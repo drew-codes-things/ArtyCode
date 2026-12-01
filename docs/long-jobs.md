@@ -23,15 +23,15 @@ replaced with `[hidden]` and that change is then reported as impossible to check
 holds the text, flattened to one line and cut in the middle if it is over 4,000 characters before it is looked at, and a result is cut to 200 characters.
 These are replaced with `[hidden]`: values after `token`, `secret`, `password`, `passwd`, `passphrase`, `pass`, `pwd`,
 `credential`, `api key`, `auth` or `cookie` names with `=` or `:` (a quoted value to its closing quote), the values
-of `--password`, `--token`, `--secret`, `--api-key` and similar flags, `-p<value>`, the user of `curl -u`, the password
+of `--password`, `--token`, `--secret`, `--api-key` and similar flags, `-p<value>` after `mysql` and the like, the value after `sshpass -p` and `docker login -p`, the text piped into `--password-stdin`, `gh secret set --body`, `aws_secret_access_key`, the user and password of `curl -u`, the password
 in `scheme://user:password@host`, whole `Cookie:` and `Set-Cookie:` lines, `key`, `token`, `secret` and similar
-values in a URL's query, bearer and basic values, well-known token prefixes (`sk-`, `ghp_`, `AKIA` and others) and any
+values in a URL's query, bearer and basic values, well-known token prefixes (`sk-`, `ghp_`, `AKIA` and others) Discord bot tokens and any
 other run of 32 or more letters, digits, `_` or `-` that holds both a digit and a letter. A 40 or 64 character hexadecimal commit hash
-in a `git` command is kept so you can tell which commit it was. Other shapes may get through, so treat the receipt
-file like the saved conversation. Looking-only steps leave nothing. A step you stop with Esc or Ctrl-C, or one that
-fails with an error, is closed in the receipt at once. If ArtyCode dies between a step's effect and its closing line
-(a crash, a power cut, a killed terminal), or you stopped a step and later resume that conversation, it lists each
-such step and says what it found. For a file change it compares the file with its fingerprints and says that the
+in a `git` command is kept so you can tell which commit it was, unless it sits in a web address before an `@`. Values are hidden to their end however long they are. Other shapes may get through, so treat the receipt
+file like the saved conversation. Looking-only steps leave nothing. A step that fails with an error is closed in the receipt at once. A step you stop with Esc or Ctrl-C
+is marked stopped and, like one cut off by a crash, a power cut, a killed terminal or an unexpected error, is listed
+when you resume that conversation, and says what it found. Steps you stopped are listed under their own calm line,
+"Earlier you stopped N steps before they finished". For a file change it compares the file with its fingerprints and says that the
 change did happen, did not happen, or may or may not have happened (the file matches neither); for a step you stopped
 it words this as the file's present state ("the file is exactly as it was before the change") and never asks for a
 redo. A command or a server call can't be checked, so it is marked uncertain and is never run again by itself: the model
@@ -39,7 +39,7 @@ is told not to repeat it and to ask you first, and the recorded text is shown to
 goes into the saved conversation before the step is marked as reported, so it can't be lost, and the model can't say an
 uncertain step finished. A step is reported once. A crash during the very first step of a brand new conversation
 leaves a receipt file but no saved conversation to resume, so nothing is reported for it. If the receipt file can't be
-written, ArtyCode says so once and carries on; a damaged line is skipped with a note.
+written, before or after a step, ArtyCode says so once and carries on (a step whose start couldn't be written is not checked on resume); a damaged line is skipped with a note.
 
 The model's instructions come in short labelled sections (looking, changing files, tests, commands, working through a
 job, finishing); guidance for tools that are only offered sometimes lives in those tools' own descriptions.

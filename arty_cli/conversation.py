@@ -161,12 +161,19 @@ class Conversation:
         self.workspace.receipts = receipts.Journal.beside(self.saved, self.terminal.note)
         journal = self.workspace.receipts
         findings = receipts.unfinished_findings(journal) if journal else []
-        for found in findings:
-            self.terminal.note(found.text, "dim" if found.verdict == receipts.DID_NOT_HAPPEN else "error")
+        self.report_findings([found for found in findings if found.stopped], stopped=True)
+        self.report_findings([found for found in findings if not found.stopped], stopped=False)
         if findings:
             self.messages.append({"role": "user", "content": receipts.note_for_model(findings)})
             self.remember()
             receipts.settle(journal, findings)
+
+    def report_findings(self, findings: list, stopped: bool) -> None:
+        if stopped and findings:
+            self.terminal.note(receipts.stopped_lead(findings), "dim")
+        for found in findings:
+            calm = stopped or found.verdict == receipts.DID_NOT_HAPPEN
+            self.terminal.note(found.text, "dim" if calm else "error")
 
     def restored(self, saved) -> list[dict]:
         self.workspace.todos = list(getattr(saved, "todos", None) or [])

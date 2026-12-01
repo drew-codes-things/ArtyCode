@@ -245,18 +245,86 @@ def test_an_edit_the_user_stopped_gets_a_state_verdict_that_does_not_ask_for_a_r
     assert "make it again" not in shown
 
 
-def test_a_step_that_raised_an_error_is_closed_and_not_reported_at_resume(project, monkeypatch):
-    session = session_for(project, ScriptedBrain([[("run_command", {"command": "touch made.txt"})], "Done."]))
+def raise_during(monkeypatch, name, error):
+    real = tools.run
 
-    def explode(*_arguments):
-        raise RuntimeError("boom")
+    def run(tool, arguments, workspace):
+        if tool == name:
+            raise error
+        return real(tool, arguments, workspace)
 
-    monkeypatch.setattr(tools, "run", explode)
-    with pytest.raises(RuntimeError):
-        session.ask("go")
+    monkeypatch.setattr(tools, "run", run)
+
+
+@pytest.mark.parametrize("error", [SystemExit(143), RuntimeError("boom")])
+def test_a_command_cut_off_by_anything_but_the_user_is_still_reported_at_resume(project, monkeypatch, error):
+    (project / "calc.py").write_text(ORIGINAL)
+    deploy = [("run_command", {"command": "make deploy"})]
+    session = session_for(project, ScriptedBrain([[READ_CALC], "Read it.", deploy, "Done."]))
+    assert session.ask("read calc.py")
+    raise_during(monkeypatch, "run_command", error)
+    with pytest.raises(type(error)):
+        session.ask("deploy")
     monkeypatch.undo()
-    assert [record["step"] for record in session.workspace.receipts.records()] == [receipts.STARTED, receipts.STOPPED]
-    assert session.workspace.receipts.unfinished() == []
+    records = session.workspace.receipts.records()
+    assert [record["step"] for record in records] == [receipts.STARTED, receipts.STOPPED]
+    assert records[1]["reason"] == type(error).__name__
+    assert len(session.workspace.receipts.unfinished()) == 1
+    shown = resumed(project, session.saved).terminal.err.getvalue()
+    assert "was running when ArtyCode stopped" in shown and "You stopped" not in shown
+
+
+@pytest.mark.parametrize("error", [SystemExit(1), RuntimeError("boom")])
+def test_an_edit_cut_off_after_the_write_is_reported_as_happened(project, monkeypatch, error):
+    (project / "calc.py").write_text(ORIGINAL)
+    session = session_for(project, ScriptedBrain([[READ_CALC], "Read it.", [READ_CALC, EDIT], "Done."]))
+    assert session.ask("read calc.py")
+    real = tools.run
+
+    def run(tool, arguments, workspace):
+        result = real(tool, arguments, workspace)
+        if tool == "edit_file":
+            raise error
+        return result
+
+    monkeypatch.setattr(tools, "run", run)
+    with pytest.raises(type(error)):
+        session.ask("fix it")
+    monkeypatch.undo()
+    shown = resumed(project, session.saved).terminal.err.getvalue()
+    assert 'This change to "calc.py" did happen' in shown
+
+
+def test_a_stopped_step_gets_a_calm_lead_and_the_crash_lead_is_kept_for_crashes(project, monkeypatch):
+    (project / "calc.py").write_text(ORIGINAL)
+    session = session_for(project, ScriptedBrain([[("run_command", {"command": "make deploy"})], "Next."]))
+    interrupt_during(monkeypatch, "run_command")
+    assert session.ask("deploy") is False
+    monkeypatch.undo()
+    again = resumed(project, session.saved)
+    shown = again.terminal.err.getvalue()
+    assert "Earlier you stopped 1 step before it finished:" in shown
+    note = again.messages[-1]["content"]
+    assert note.startswith("[The user stopped these actions themselves") and "ArtyCode found actions" not in note
+
+
+def test_a_crash_and_a_stop_are_listed_under_their_own_leads():
+    crash = receipts.Finding(receipts.UNCERTAIN, "crashed one", "a", False)
+    stop = receipts.Finding(receipts.UNCERTAIN, "stopped one", "b", True)
+    note = receipts.note_for_model([stop, crash])
+    assert note.index("ArtyCode found actions") < note.index("crashed one") < note.index("The user stopped these")
+    assert note.index("The user stopped these") < note.index("stopped one")
+
+
+def test_a_journal_that_cannot_be_written_before_the_step_says_so_once_and_the_step_still_runs(project):
+    session = session_for(project, ScriptedBrain([[("write_file", {"path": "made.txt", "content": "x\n"})],
+                                                   [("write_file", {"path": "again.txt", "content": "y\n"})], "Done."]))
+    journal = session.workspace.receipts
+    journal.path.mkdir(parents=True)
+    assert session.ask("write both") is True
+    assert (project / "made.txt").exists() and (project / "again.txt").exists()
+    shown = session.terminal.err.getvalue()
+    assert shown.count("Couldn't write to the action journal") == 1
 
 
 def test_half_an_emoji_in_a_write_is_an_ordinary_tool_error(project):
@@ -416,3 +484,66 @@ def test_a_failing_end_call_is_reported_once_and_returns_the_result(project, mon
     workspace.receipts = journal
     assert receipts.around(workspace, True, "run_command", {"command": "touch a"}, lambda: "done") == "done"
     assert len(told) == 1 and "Couldn't write to the action journal" in told[0]
+
+
+LONG_JWT = ".".join(["eyJhbGciOiJIUzI1NiJ9" + "a" * 30, "b" * 400, "c" * 340])
+
+
+@pytest.mark.parametrize("text, hidden", [
+    (f'{{"access_token": "{LONG_JWT}", "expires_in": 3600}}', "c" * 20),
+    (f'{{"access_token": "{LONG_JWT}", "expires_in": 3600}}', "b" * 20),
+    (f"curl -H 'Authorization: Bearer {LONG_JWT}' https://x.example", "c" * 20),
+    (f"tool --token {LONG_JWT} run", "c" * 20),
+    ("echo " + "0123456789abcdef" * 16, "0123456789abcdef" * 4),
+    ("ENC_KEY_HEX=" + "0123456789abcdef" * 16, "0123456789abcdef" * 2),
+    ('password="' + "S3cr3t " * 40 + '" next', "S3cr3t S3cr3t"),
+    ('password="' + "S3cr3tPass" * 30 + " never closed", "S3cr3tPass" * 3),
+    ('password="has \\"escaped\\" S3cretTail" after', "S3cretTail"),
+])
+def test_long_secret_values_are_hidden_to_the_end(text, hidden):
+    assert hidden not in receipts.scrubbed(text)
+
+
+def test_long_secret_values_scrub_fast():
+    text = ('password="' + "x" * 3_000 + '" ' + 'token="' * 100 + "a-" * 400) * 2
+    started = time.monotonic()
+    receipts.scrubbed(text)
+    receipts.summarised(text, receipts.SUMMARY_CHARS)
+    assert time.monotonic() - started < 1.0
+
+
+HEX_TOKEN = "0123456789abcdef" "0123456789abcdef" "01234567"
+
+
+@pytest.mark.parametrize("command", [
+    f"git clone https://{HEX_TOKEN}@host.example/repo.git",
+    f"git clone https://user:{HEX_TOKEN}@host.example/repo.git",
+    f"curl -uadmin:{HEX_TOKEN[:12]}Pass https://x.example",
+    "sshpass -p S3cretPass ssh me@host",
+    "docker login -u me -p S3cretPass registry.example",
+    "echo S3cretPass | docker login -u me --password-stdin registry.example",
+    "gh secret set NAME --body S3cretPass",
+    'gh secret set NAME --body "S3cret Pass"',
+    "aws configure set aws_secret_access_key S3cretPass",
+    "bot.run('MTIzNDU2Nzg5MDEy" "MzQ1Njc4OTA" ".GabcDE.abcdefgh" "ijklmnopqrstuvwx" "yz0123456789')",
+    "export KEY=s" "k-abcdefghijklmnop",
+])
+def test_known_leaks_are_hidden_even_in_a_git_command(command):
+    shown = receipts.summarised(command, 300, keep_git_hashes=command.startswith("git"))
+    for secret in (HEX_TOKEN, "S3cretPass", "S3cret Pass", HEX_TOKEN[:12] + "Pass", "GabcDE", "s" "k-abcdefghijklmnop"):
+        assert secret not in shown
+
+
+@pytest.mark.parametrize("command", [
+    "find . -path ./node_modules -prune -o -print",
+    "cp -pr a b && gcc -pedantic x.c",
+    "docker login --password-stdin registry.example < file",
+    "ls -p && ps -p 1234",
+])
+def test_ordinary_flags_that_start_with_p_are_kept(command):
+    assert receipts.scrubbed(command) == command
+
+
+def test_a_commit_hash_after_a_git_command_is_still_kept():
+    sha = "0123456789abcdef" "0123456789abcdef" "01234567"
+    assert sha in receipts.summarised(f"git show {sha} && git log {sha}", 300, keep_git_hashes=True)
