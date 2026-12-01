@@ -284,3 +284,26 @@ def test_a_sandboxed_command_cannot_plant_a_git_hook_a_git_program_or_arty_setti
     assert "fsmonitor" not in (tmp_path / ".git" / "config").read_text()
     assert (tmp_path / ".arty" / "settings.json").read_text() == "{}\n"
     assert (tmp_path / "made.txt").read_text() == "hi\n" and "Read-only file system" in result
+
+
+def test_the_status_says_plainly_whether_isolation_is_engaged(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox, "platform_problem", lambda root: "")
+    monkeypatch.setattr(sandbox.sys, "platform", "linux")
+    assert sandbox.Sandbox(tmp_path, sandbox.Choice(sandbox.OFF, False)).status().startswith("off:")
+    on = sandbox.Sandbox(tmp_path, sandbox.Choice(sandbox.ON, False)).status()
+    assert on.startswith("on:") and "no network" in on
+    required = sandbox.Sandbox(tmp_path, sandbox.Choice(sandbox.REQUIRED, True)).status()
+    assert required.startswith("required:") and "network allowed" in required
+
+
+def test_the_status_names_the_reason_when_the_sandbox_cannot_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox, "platform_problem", lambda root: "bubblewrap (bwrap) isn't installed")
+    fell_back = sandbox.Sandbox(tmp_path, sandbox.Choice(sandbox.ON, False)).status()
+    assert fell_back.startswith("on, but fell back:") and "bubblewrap (bwrap) isn't installed" in fell_back
+    assert "run without the sandbox" in fell_back
+    refusing = sandbox.Sandbox(tmp_path, sandbox.Choice(sandbox.REQUIRED, False)).status()
+    assert refusing.startswith("required, but can't run here:") and "commands are refused" in refusing
+
+
+def test_a_workspace_with_no_sandbox_object_has_no_status(tmp_path):
+    assert sandbox.status_of(tools.Workspace(tmp_path)) == ""

@@ -55,7 +55,7 @@ Notes and questions still go to standard error, so standard output is only the J
 | `/rules`, `/rules on`, `/rules tell-only`, `/rules off` | Show or change the built-in working rules for this session ([Built-in working rules](working-rules.md)) |
 | `?` or `/help` | The commands and keys, in short groups (your own commands last) |
 | `/last` (or Ctrl-O in the interface) | Everything the last step with output gave back, where only a few lines were shown |
-| `/mode`, `/plan`, `/status`, `/todos`, `/memory`, `/resume`, `/clear`, `/exit` | The rest |
+| `/mode`, `/plan`, `/status`, `/todos`, `/memory`, `/resume`, `/clear`, `/exit` | The rest. `/status` includes a Sandbox line |
 
 ## Project notes, trusted folders and saved conversations
 

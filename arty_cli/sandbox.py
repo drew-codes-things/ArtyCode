@@ -35,6 +35,11 @@ FALLBACK_NOTE = ("The sandbox is switched on but can't run here ({reason}), so c
                  "behind the usual approvals.")
 REFUSED_NOTE = ("The sandbox is set to required but can't run here ({reason}), so commands are refused. "
                 "Set \"sandbox\": true to fall back, or fix the reason.")
+STATUS_OFF = "off: commands run on your computer behind the usual approvals"
+STATUS_ON = "on: commands run in a sandbox, only the project folder is writable, {network}"
+STATUS_REQUIRED = "required: commands only run in the sandbox, only the project folder is writable, {network}"
+STATUS_FELL_BACK = "on, but fell back: {reason}, so commands run without the sandbox"
+STATUS_REFUSING = "required, but can't run here: {reason}, so commands are refused"
 
 
 @dataclass(frozen=True)
@@ -56,6 +61,11 @@ def chosen(personal_folder: Path, project_root: Path, include_project: bool, ask
         modes.append(mode_of(switches.value_in(Path(project_root) / switches.PROJECT_SETTINGS, SWITCH)))
     network = switches.value_in(personal_file, NETWORK_SWITCH) is True
     return Choice(max(modes, key=STRENGTH.get), network)
+
+
+def status_of(workspace) -> str:
+    found = getattr(workspace, "sandbox", None)
+    return found.status() if found is not None else ""
 
 
 def hidden_paths(home: Path, extra: tuple = ()) -> list[Path]:
@@ -156,6 +166,18 @@ class Sandbox:
             return ""
         template = REFUSED_NOTE if self.choice.mode == REQUIRED else FALLBACK_NOTE
         return template.format(reason=self.reason)
+
+    def status(self) -> str:
+        network = "network allowed" if self.choice.network else "no network"
+        if self.choice.mode == OFF:
+            return STATUS_OFF
+        if self.active and self.choice.mode == REQUIRED:
+            return STATUS_REQUIRED.format(network=network)
+        if self.active:
+            return STATUS_ON.format(network=network)
+        if self.choice.mode == REQUIRED:
+            return STATUS_REFUSING.format(reason=self.reason)
+        return STATUS_FELL_BACK.format(reason=self.reason)
 
     def describe(self) -> str:
         if not self.active:

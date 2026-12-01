@@ -185,7 +185,8 @@ Every command is in [Use](docs/usage.md#in-the-chat), and every key in
   wins over everything.
 - A folder's own `ARTY.md`, `AGENTS.md` and `.arty` files are left out until you say you trust that folder.
 - `--sandbox` also runs every command in a sandbox (bubblewrap on Linux, an AppContainer on Windows) where secrets in
-  your home folder are hidden and there is no network unless you allow it.
+  your home folder are hidden and there is no network unless you allow it. The welcome and `/status` say whether it is
+  off, on, required, or switched on but unable to run here.
 
 Details: [Permissions](docs/permissions.md) and
 [Checks after edits, project map and sandbox](docs/checks-and-sandbox.md).

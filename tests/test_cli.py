@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from arty_cli import chat_session, cli, conversation, screen, settings, welcome
+from arty_cli import chat_session, cli, conversation, sandbox, screen, settings, welcome
 from tests.portable import file_making_call, python_call
 
 MAKE_THE_FILE = file_making_call("made.txt")
@@ -329,6 +329,20 @@ def test_the_mode_can_be_switched_and_shown(ready, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "Mode: plan" in err
     assert "Project:" in err
+
+
+def test_the_welcome_and_status_say_whether_the_sandbox_is_engaged(ready, monkeypatch, capsys):
+    monkeypatch.setattr(sandbox, "platform_problem", lambda root: "bubblewrap (bwrap) isn't installed")
+    monkeypatch.setattr("sys.stdin", io.StringIO("/status\n/exit\n"))
+    assert cli.main(["--sandbox"]) == 0
+    rows = capsys.readouterr().err.splitlines()
+    assert any(row.split()[:1] == ["Sandbox"] and "on, but fell back" in row for row in rows)
+    assert any(row.startswith("Sandbox: on, but fell back") for row in rows)
+
+
+def test_the_welcome_says_the_sandbox_is_off_when_nothing_switched_it_on(ready, monkeypatch, capsys):
+    chat_with(monkeypatch, "/exit")
+    assert any(row.split()[:2] == ["Sandbox", "off:"] for row in capsys.readouterr().err.splitlines())
 
 
 def test_a_mode_can_be_chosen_on_the_command_line(ready, monkeypatch, capsys):

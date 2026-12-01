@@ -1,7 +1,7 @@
 import socket
 
 from arty_cli import (commands, context, helpers, hooks, mcp, mcp_sign_in, memory, models, oauth, permissions,
-                      providers, remote, rules, screen, sessions, settings, sign_ins, skills, suggest, tools, view)
+                      providers, remote, rules, sandbox, screen, sessions, settings, sign_ins, skills, suggest, tools, view)
 from arty_cli.conversation import NOTE_ACK, RESUME, SUMMARY_ACK, SUMMARY_LEADS, TODO_MARKS, Conversation
 
 SESSIONS_FOLDER = "sessions"
@@ -102,6 +102,9 @@ class Session(Conversation):
         self.terminal.note(f"Address: {self.client.address() or 'not contacted yet'}")
         self.terminal.note(f"Mode: {self.gate.mode}")
         self.terminal.note(f"Project: {self.workspace.root}")
+        box = sandbox.status_of(self.workspace)
+        if box:
+            self.terminal.note(f"Sandbox: {box}")
         self.terminal.note(f'Remote control: on as "{self.remote_name}"' if self.remote else "Remote control: off")
         self.terminal.note(f"Conversation: {len(self.messages)} messages, about "
                            f"{context.estimated_tokens(self.messages, self.client)} tokens (summarised past "
