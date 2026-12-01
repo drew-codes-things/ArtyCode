@@ -7,7 +7,7 @@ from arty_cli import extras as extras_module
 from arty_cli import rules
 
 from arty_cli import (agent, brain, context, memory, mentions, models, offering, prompts, providers, prune, remote,
-                      settings, skills, tools)
+                      settings, skills, speed, tools)
 from arty_cli.screen import ERROR_MARK
 
 NOTE_MARK = "#"
@@ -192,6 +192,7 @@ class Conversation:
         if allowed is None:
             return False
         self.turn_start, self.compacted_in_turn = len(self.messages), False
+        speed.begin_turn(self.client)
         self.refresh_budget()
         content = mentions.expand(allowed, self.workspace)
         self.messages.append({"role": "user", "content": content})

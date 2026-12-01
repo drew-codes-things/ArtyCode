@@ -17,7 +17,7 @@ from arty_cli import rules
 
 from arty_cli import (__version__, brain, commands, context, helpers, hooks, lint, mcp, mcp_sign_in, memory,
                       permissions, prompt_line, providers, remote, repomap, sandbox, screen, sessions, settings,
-                      sign_ins, skills, tools, websearch, wrap)
+                      sign_ins, skills, speed, tools, websearch, wrap)
 from arty_cli import update, upkeep
 from arty_cli import look, notify, view
 from arty_cli.chat_session import SESSIONS_FOLDER, Session
@@ -202,6 +202,9 @@ class SessionHost:
         if self.branch_checked is None or now - self.branch_checked >= BRANCH_CHECK_SECONDS:
             self.branch, self.branch_checked = look.git_branch(self.root) or "", now
         return self.branch
+
+    def slow_note(self) -> str:
+        return speed.slow_note(speed.last_report(self.session.client))
 
     def footer_details(self) -> tuple[str, str, context.ContextRoom | None]:
         return self.session.client.model, self.current_branch(), self.room

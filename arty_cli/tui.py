@@ -395,7 +395,8 @@ def footer_model(model: str) -> str:
     return named.group("prefix") + re.sub(GGUF_TAIL, "", named.group("repo"))
 
 
-def footer_pieces(mode: str, shared: bool, model: str, branch: str, room: context.ContextRoom | None, width: int):
+def footer_pieces(mode: str, shared: bool, model: str, branch: str, room: context.ContextRoom | None, width: int,
+                  slow: str = ""):
     mode_part = [(MODE_STYLES.get(mode, "class:accent"), f"{mode} mode")]
     hint = [("class:dim", f" {MODE_HINT}")]
     remote_part = [("class:accent", prompt_line.REMOTE_MARK)] if shared else []
@@ -404,12 +405,14 @@ def footer_pieces(mode: str, shared: bool, model: str, branch: str, room: contex
     used_part = [("class:dim", context_used_text(room))] if room else []
     branch_part = [("class:dim", BRANCH_MARK + branch)] if branch else []
     model_part = [("class:dim", footer_model(model))] if model else []
-    optional = {"model": model_part, "branch": branch_part, "used": used_part, "shortcuts": shortcuts, "hint": hint}
-    for dropped in (None, "hint", "model", "branch", "used", "shortcuts"):
+    slow_part = [("class:warning", slow)] if slow else []
+    optional = {"slow": slow_part, "model": model_part, "branch": branch_part, "used": used_part,
+                "shortcuts": shortcuts, "hint": hint}
+    for dropped in (None, "slow", "hint", "model", "branch", "used", "shortcuts"):
         if dropped:
             optional[dropped] = []
         left = [("", prompt_line.BAR_INDENT), *mode_part, *optional["hint"], *remote_part, *optional["shortcuts"]]
-        right = joined([optional["model"], optional["branch"], optional["used"], context_part])
+        right = joined([optional["slow"], optional["model"], optional["branch"], optional["used"], context_part])
         if fragment_width(left) + len(FOOTER_GAP) + fragment_width(right) <= width:
             return left, right
     return left, []
@@ -995,7 +998,8 @@ class Interface:
         details = getattr(self.host, "footer_details", lambda: ("", "", None))
         model, branch, context_room = details()
         width = self.room()
-        left, right = footer_pieces(self.host.mode(), self.host.shared(), model, branch, context_room, width)
+        slow = getattr(self.host, "slow_note", lambda: "")()
+        left, right = footer_pieces(self.host.mode(), self.host.shared(), model, branch, context_room, width, slow)
         filler = " " * max(width - fragment_width(left) - fragment_width(right), 0)
         return left + [("", filler)] + right
 

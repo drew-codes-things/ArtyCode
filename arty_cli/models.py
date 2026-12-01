@@ -2,7 +2,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-from arty_cli import brain, view
+from arty_cli import brain, capabilities, view
 
 STALE_SECONDS = 60
 WAIT_POLL_SECONDS = 0.02
@@ -15,6 +15,10 @@ NO_MODELS = "Arty's brain listed no models. /model <name> still switches to one 
 class Choice:
     model: str
     about: str
+    facts: capabilities.ModelFacts | None = None
+
+    def tag_text(self) -> str:
+        return self.facts.tag_text() if self.facts else ""
 
 
 class Choices:
@@ -30,13 +34,15 @@ class Choices:
         shown, width = [], len(str(len(self.listed)))
         for number, choice in enumerate(self.listed, 1):
             mark = "●" if choice.model == model else " "
-            about = f"  {choice.about}" if choice.about and choice.about != choice.model else ""
-            shown.append(f"{mark} {number:>{width}}. {choice.model}{about}")
+            about = f"  {shown_about(choice)}" if shown_about(choice) and choice.about != choice.model else ""
+            shown.append(f"{mark} {number:>{width}}. {choice.model}{about}{tagged(choice)}")
         return shown
 
 
 def listed_for(client, current_model: str = "") -> list[Choice]:
-    cleaned = [Choice(one_line(model), one_line(about)) for model, about in client.available_models()]
+    listed = client.available_models()
+    known = getattr(client, "listed_model_facts", lambda: {})()
+    cleaned = [Choice(one_line(model), one_line(about), known.get(model)) for model, about in listed]
     found = [choice for choice in cleaned if choice.model]
     if not found:
         raise brain.BrainError(NO_MODELS)
@@ -49,19 +55,30 @@ def one_line(text) -> str:
     return " ".join(view.readable(str(text)).split())
 
 
+def shown_about(choice: Choice) -> str:
+    if choice.facts and choice.facts.tags():
+        return capabilities.without_capability_words(choice.about)
+    return choice.about
+
+
+def tagged(choice: Choice) -> str:
+    return f"  [{choice.tag_text()}]" if choice.tag_text() else ""
+
+
 def described(choice: Choice) -> str:
-    return choice.about if choice.about not in (choice.model, CURRENT_WORD) else ""
+    about = shown_about(choice)
+    return about if about not in (choice.model, CURRENT_WORD) else ""
 
 
 def picker_text(choice: Choice, current: str) -> str:
     marked = f"({CURRENT_WORD})" if choice.model == current else ""
-    return "  ".join(part for part in (choice.model, described(choice), marked) if part)
+    return "  ".join(part for part in (choice.model, described(choice), tagged(choice).strip(), marked) if part)
 
 
 def menu_meanings(listed: Choices, current: str) -> dict[str, str]:
     meanings = {}
     for choice in listed.listed:
-        about = described(choice)
+        about = ", ".join(part for part in (described(choice), choice.tag_text()) if part)
         if choice.model == current:
             about = ", ".join(part for part in (f"{CURRENT_MARK} {CURRENT_WORD}", about) if part)
         meanings[choice.model] = about

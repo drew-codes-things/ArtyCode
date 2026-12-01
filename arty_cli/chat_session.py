@@ -1,6 +1,6 @@
 import socket
 
-from arty_cli import (commands, context, helpers, hooks, mcp, mcp_sign_in, memory, models, oauth, permissions,
+from arty_cli import (commands, context, context_view, helpers, hooks, mcp, mcp_sign_in, memory, models, oauth, permissions,
                       providers, remote, rules, sandbox, screen, sessions, settings, sign_ins, skills, suggest, tools, view)
 from arty_cli.conversation import NOTE_ACK, RESUME, SUMMARY_ACK, SUMMARY_LEADS, TODO_MARKS, Conversation
 
@@ -38,6 +38,7 @@ HELP_GROUPS = (
         "/todos": "the current checklist",
         "/last": "everything the last step gave back (only a few lines are shown)",
         "/memory": "which ARTY.md notes are loaded",
+        "/context": "the model, its context limit, what fills it and how long the last turn took",
         "/mcp, /skills": "MCP servers and skills",
         "/mcp add [service]": "pick an online service and sign in to it in the browser",
         "/mcp login|remove <name>": "sign in to a service again, or remove it",
@@ -115,6 +116,10 @@ class Session(Conversation):
             self.terminal.note("No checklist yet.")
         for item in self.workspace.todos:
             self.terminal.note(f"{TODO_MARKS.get(item.get('status'), '[ ]')} {item.get('text', '')}")
+
+    def show_context(self) -> None:
+        for line in context_view.lines(self):
+            self.terminal.note(line)
 
     def show_memory(self) -> None:
         files = memory.memory_files(self.workspace, self.personal, self.project_trusted)
@@ -401,6 +406,7 @@ class Session(Conversation):
             "/status": self.show_status,
             "/todos": self.show_todos,
             "/memory": self.show_memory,
+            "/context": self.show_context,
             "/compact": lambda: self.compact() and self.terminal.note("Summarised."),
             "/undo": self.undo,
             "/rewind": lambda: self.rewind(rest.strip()),
