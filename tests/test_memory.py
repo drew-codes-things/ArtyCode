@@ -151,5 +151,5 @@ def test_nested_notes_are_found_cheaply_and_skip_dependency_folders(tmp_path):
 def test_the_scoped_text_says_where_each_rule_applies(tmp_path):
     make_tree(tmp_path)
     workspace = tools.Workspace(tmp_path)
-    text = memory.scoped_instructions(workspace, memory.scoped_note_files(tmp_path, [tmp_path / "api" / "v2" / "x.py"])).text
+    text = memory.scoped_instructions(workspace, [memory.read_note(path) for path in memory.scoped_note_files(tmp_path, [tmp_path / "api" / "v2" / "x.py"])]).text
     assert "for files under api/):\nAPI rule." in text and "for files under api/v2/):\nV2 rule." in text

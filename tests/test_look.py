@@ -203,3 +203,27 @@ def test_the_sandbox_line_keeps_its_whole_meaning_at_any_width(value, width):
     sandbox_rows = lines[2:]
     said = " ".join(row.strip() for row in sandbox_rows).removeprefix("sandbox").split()
     assert said == value.split()
+
+
+def test_a_folder_with_spaces_is_never_broken_across_lines():
+    details = [("folder", "~/Projects/My  Client Work/site"), ("sandbox", "on: commands run in a sandbox, no network")]
+    lines = look.detail_lines(details, 80, PLAIN)
+    assert lines[0].endswith("~/Projects/My  Client Work/site") and len(lines) == 2
+    narrow = look.detail_lines(details[:1], 24, PLAIN)
+    assert len(narrow) == 1 and narrow[0].endswith("…")
+
+
+def test_a_sandbox_that_cannot_run_is_painted_as_a_failure():
+    details = [("sandbox", "on, but fell back: bwrap is missing", "failure")]
+    [line] = look.detail_lines(details, 100, COLOURED)
+    assert "\033[31mon, but fell back: bwrap is missing" in line
+
+
+def test_the_header_marks_a_sandbox_problem_but_not_a_working_sandbox(tmp_path, monkeypatch):
+    from arty_cli import sandbox, tools, welcome
+    workspace = tools.Workspace(tmp_path)
+    workspace.sandbox = sandbox.Sandbox(tmp_path, sandbox.Choice(sandbox.ON, False))
+    monkeypatch.setattr(workspace.sandbox, "problem", "it can't run")
+    assert sandbox.has_problem(workspace)
+    monkeypatch.setattr(workspace.sandbox, "problem", "")
+    assert not sandbox.has_problem(workspace)

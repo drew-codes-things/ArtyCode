@@ -37,6 +37,7 @@ TRUST_QUESTION = ("This folder has its own Arty setup: notes Arty would follow (
                   "Trust this folder? [y/n]: ")
 CHANGED_QUESTION = ("This folder's hooks, MCP servers or permission rules (.arty/settings.json, .arty/mcp.json) "
                     "changed since you trusted it, so they may run different programs now. Trust it again? [y/n]: ")
+NOTES_QUESTION = "Follow them? [y/n]: "
 REPO_MAP_FOLDER = "repomap"
 FINGERPRINTED_FILES = (hooks.PROJECT_FOLDER / hooks.SETTINGS_FILE, mcp.PROJECT_FILE)
 SETUP_CHANGED_BEFORE_SAVE = ("This folder's settings or MCP servers changed since you trusted it, so you'll be "
@@ -101,11 +102,51 @@ def nested_notes_trusted(workspace, personal: Path) -> bool:
     return memory.is_trusted(personal, workspace.root, setup_fingerprint(workspace))
 
 
+def approved_nested_notes(workspace, personal: Path) -> dict[str, str]:
+    return memory.approved_notes(personal, workspace.root)
+
+
+def notes_to_review(scan: memory.NestedScan, recorded: dict[str, str]) -> dict[str, str]:
+    current = memory.digests_of(scan.files)
+    return {path: digest for path, digest in current.items() if recorded.get(path) != digest}
+
+
+def trust_with_notes(workspace, personal: Path, fingerprint: str) -> None:
+    memory.trust(personal, workspace.root, fingerprint, memory.digests_of(memory.scan_nested_notes(workspace.root).files))
+
+
+def review_nested_notes(workspace, personal: Path, terminal: Terminal, fingerprint: str) -> None:
+    scan = memory.scan_nested_notes(workspace.root)
+    recorded = memory.approved_notes(personal, workspace.root)
+    waiting = notes_to_review(scan, recorded)
+    current = memory.digests_of(scan.files)
+    if not waiting:
+        memory.trust(personal, workspace.root, fingerprint, current)
+        return
+    unchanged = {path: digest for path, digest in current.items() if path not in waiting}
+    if screen.is_interactive():
+        listed = "\n".join(f"  {path}" for path in sorted(waiting))
+        terminal.note(f"{len(waiting)} new or changed rules file{'' if len(waiting) == 1 else 's'} since you trusted "
+                      f"this folder:\n{listed}", "error")
+        try:
+            answer = terminal.asked(NOTES_QUESTION).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer in ("y", "yes"):
+            memory.trust(personal, workspace.root, fingerprint, current)
+            return
+    else:
+        terminal.note(f"{len(waiting)} new or changed rules file(s) in this folder were not followed. Start ArtyCode "
+                      "here in a terminal to approve them.", "error")
+    memory.trust(personal, workspace.root, fingerprint, unchanged)
+    terminal.note("Leaving the new or changed rules files out.")
+
+
 def project_notes_allowed(workspace, personal: Path, terminal: Terminal) -> bool:
     fingerprint = setup_fingerprint(workspace)
     state = memory.trust_state(personal, workspace.root, fingerprint)
     if state == memory.TRUSTED:
-        memory.trust(personal, workspace.root, fingerprint)
+        review_nested_notes(workspace, personal, terminal, fingerprint)
         return True
     if not has_project_setup(workspace):
         return True
@@ -121,7 +162,7 @@ def project_notes_allowed(workspace, personal: Path, terminal: Terminal) -> bool
     except (EOFError, KeyboardInterrupt):
         answer = ""
     if answer in ("y", "yes"):
-        memory.trust(personal, workspace.root, fingerprint)
+        trust_with_notes(workspace, personal, fingerprint)
         return True
     terminal.note("Leaving this folder's notes, /commands, skills, helpers, hooks and MCP servers out.")
     return False
@@ -463,6 +504,7 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
         client.model = brains_coding_model(client) or client.model
     trusted = project_notes_allowed(workspace, settings.config_dir(), terminal)
     nested_trusted = trusted and nested_notes_trusted(workspace, settings.config_dir())
+    approved = approved_nested_notes(workspace, settings.config_dir()) if nested_trusted else {}
     gate.rules, problems = permissions.load_rules(settings.config_dir(), workspace, trusted)
     if trusted:
         gate.rule_file = project_rule_file(workspace, terminal)
@@ -482,7 +524,8 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
     gate.review = notifying(terminal.review_plan, loaded, terminal, PLAN_APPROVAL)
     try:
         session = Session(client, workspace, gate, terminal, saved, project_trusted=trusted, extras=loaded,
-                          nested_trusted=nested_trusted)
+                          nested_trusted=nested_trusted, approved_notes=approved,
+                          search_was_cut=not memory.scan_nested_notes(workspace.root).complete)
         once = arguments.once or " ".join(arguments.words)
         if workspace.repo_map and workspace.repo_map.problem:
             terminal.note(workspace.repo_map.problem, "error")

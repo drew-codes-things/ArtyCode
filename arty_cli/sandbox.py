@@ -68,6 +68,11 @@ def status_of(workspace) -> str:
     return found.status() if found is not None else ""
 
 
+def has_problem(workspace) -> bool:
+    found = getattr(workspace, "sandbox", None)
+    return bool(found is not None and found.problem)
+
+
 def hidden_paths(home: Path, extra: tuple = ()) -> list[Path]:
     home = Path(home)
     patterned = sorted(path for pattern in SECRET_PATTERNS for path in home.glob(pattern))

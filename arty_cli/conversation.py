@@ -45,10 +45,13 @@ SUMMARY_REQUEST = ("Summarise this conversation for yourself so the work can car
                    "the user wants, decisions made, files changed and how, commands run and their results, and "
                    "what is left to do. Be specific with file paths. Plain text, no tools.")
 SCOPED_LEAD = "(You are now working in a folder with its own notes; follow them for files under it:)"
-NEW_NOTE_NOTICE = ("New rules file found at {path}; it was not loaded. Start ArtyCode in this folder again to review "
-                   "and trust it.")
-CHANGED_NOTE_NOTICE = ("The rules file {path} changed since this session started; it was not loaded. Start ArtyCode in "
-                       "this folder again to review and trust it.")
+NEW_NOTE_NOTICE = ("New rules file found at {path}; it was not loaded. It will be shown for approval next time "
+                   "ArtyCode starts here.")
+CHANGED_NOTE_NOTICE = ("The rules file {path} changed since it was approved; it was not loaded. It will be shown for "
+                       "approval next time ArtyCode starts here.")
+TOO_BIG_NOTICE = ("This folder is too big to search for rules files, so {path} was not loaded. Only notes found in "
+                  "the first {limit:,} folders can be approved.")
+UNUSABLE_SAVED_PATH = "Ignored a saved rules file that can't be used: {path!r}."
 FOLLOWING_NOTE = "Following {path} for files under {folder}/"
 TODO_MARKS = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}
 SUMMARY_LEADS = (COMPACTED_LEAD, SUMMARY_LEAD, SUMMARY_HEADING, NO_SUMMARY_LEAD)
@@ -125,7 +128,7 @@ def changes_after(count: int) -> str:
 
 class Conversation:
     def __init__(self, client, workspace, gate, terminal, saved, project_trusted=True, extras=None,
-                 nested_trusted=None):
+                 nested_trusted=None, approved_notes=None, search_was_cut=False):
         self.client = client
         self.extras = extras or extras_module.NONE
         self.workspace = workspace
@@ -149,7 +152,8 @@ class Conversation:
         self.scoped_seen: set[Path] = set()
         self.scoped_active: list[Path] = []
         self.scoped_loads: list[ScopedLoad] = []
-        self.known_notes = self.notes_at_start()
+        self.search_was_cut = search_was_cut
+        self.known_notes = self.notes_at_start(approved_notes)
         self.notice_situational_tools("")
         self.messages = self.restored(saved)
 
@@ -163,24 +167,36 @@ class Conversation:
             return self.fresh()
         return self.fresh() + kept[1:] if kept[0].get("role") == "system" else self.fresh() + kept
 
-    def notes_at_start(self) -> dict[Path, str]:
+    def notes_at_start(self, approved: dict | None) -> dict[Path, str]:
         if not self.nested_trusted:
             return {}
-        found = memory.scan_nested_notes(self.workspace.root).files
-        return {path.resolve(): memory.note_digest(path) for path in found}
+        if approved is not None:
+            return {Path(path): digest for path, digest in approved.items()}
+        scan = memory.scan_nested_notes(self.workspace.root)
+        self.search_was_cut = not scan.complete
+        return {Path(path): digest for path, digest in memory.digests_of(scan.files).items()}
+
+    def usable_saved_files(self, load: ScopedLoad, content: str) -> tuple[Path, ...]:
+        usable = []
+        for path in load.files:
+            if memory.is_inside(self.workspace.root, path) and f"Notes from {path} " in content:
+                usable.append(path)
+            else:
+                self.terminal.note(UNUSABLE_SAVED_PATH.format(path=str(path)), "error")
+        return tuple(usable)
 
     def scoped_from(self, messages: list[dict]) -> None:
-        present = {digest_of(message["content"]) for message in messages if is_scoped_message(message)}
-        root = self.workspace.root
-        self.scoped_loads = [load for load in self.scoped_loads if load.digest in present]
-        self.scoped_active = [path for load in self.scoped_loads for path in load.files if memory.is_inside(root, path)]
+        contents = {digest_of(message["content"]): message["content"] for message in messages if is_scoped_message(message)}
+        self.scoped_loads = [ScopedLoad(load.digest, self.usable_saved_files(load, contents[load.digest]))
+                             for load in self.scoped_loads if load.digest in contents]
+        self.scoped_active = [path for load in self.scoped_loads for path in load.files]
         self.scoped_seen = {path.resolve() for path in self.scoped_active}
 
     def forget_scoped(self) -> None:
         self.scoped_seen, self.scoped_active, self.scoped_loads = set(), [], []
 
-    def paths_in_use(self) -> set[Path]:
-        found = set(self.workspace.seen)
+    def paths_in_steps(self) -> set[Path]:
+        found = set()
         for step in (step for step in prune.steps_of(self.messages) if step.path()):
             try:
                 found.add(self.workspace.resolve(step.path()))
@@ -189,32 +205,39 @@ class Conversation:
         return found
 
     def new_scoped_notes(self) -> list[Path]:
-        self.touched |= self.paths_in_use()
+        self.touched |= self.paths_in_steps()
         already = {path.resolve() for path in memory.memory_files(self.workspace, self.personal)} | self.scoped_seen
         wanted = memory.scoped_note_files(self.workspace.root, self.touched)
         fresh = [path for path in wanted if path.resolve() not in already]
         self.scoped_seen |= {path.resolve() for path in fresh}
         return fresh
 
-    def is_approved_note(self, path: Path) -> bool:
-        return self.known_notes.get(path.resolve()) == memory.note_digest(path)
+    def is_approved_note(self, read: memory.NoteRead) -> bool:
+        return bool(read.digest) and self.known_notes.get(read.path.resolve()) == read.digest
 
-    def approved_notes(self, found: list[Path]) -> list[Path]:
+    def tell_unapproved(self, read: memory.NoteRead) -> None:
+        shown = self.workspace.shown(read.path)
+        if self.search_was_cut and read.path.resolve() not in self.known_notes:
+            self.terminal.note(TOO_BIG_NOTICE.format(path=shown, limit=memory.MAX_SCANNED_FOLDERS), "error")
+            return
+        lead = CHANGED_NOTE_NOTICE if read.path.resolve() in self.known_notes else NEW_NOTE_NOTICE
+        self.terminal.note(lead.format(path=shown), "error")
+
+    def approved_reads(self, found: list[Path]) -> list[memory.NoteRead]:
         approved = []
-        for path in found:
-            if self.is_approved_note(path):
-                approved.append(path)
-                continue
-            lead = CHANGED_NOTE_NOTICE if path.resolve() in self.known_notes else NEW_NOTE_NOTICE
-            self.terminal.note(lead.format(path=self.workspace.shown(path)), "error")
+        for read in (memory.read_note(path) for path in found):
+            if read.problem:
+                self.terminal.note(read.problem, "error")
+            elif self.is_approved_note(read):
+                approved.append(read)
+            else:
+                self.tell_unapproved(read)
         return approved
 
     def load_scoped_notes(self) -> None:
         if not self.project_trusted:
             return
-        read = memory.scoped_instructions(self.workspace, self.approved_notes(self.new_scoped_notes()))
-        for problem in read.problems:
-            self.terminal.note(problem, "error")
+        read = memory.scoped_instructions(self.workspace, self.approved_reads(self.new_scoped_notes()))
         if not read.text:
             return
         content = f"{SCOPED_LEAD}\n{read.text}"
@@ -412,6 +435,7 @@ class Conversation:
         self.files_back_to(turn.checkpoints)
         del self.messages[turn.index:]
         self.scoped_from(self.messages)
+        self.touched = self.paths_in_steps()
         self.turns = turns[:number - 1]
         self.remember()
         self.terminal.note(f"Went back to before request {number}. You asked: {turn.text}", "green")

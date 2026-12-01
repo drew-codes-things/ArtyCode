@@ -150,3 +150,12 @@ def test_a_placeholder_inside_the_checklist_is_not_filled_in_with_what_the_user_
     repository_with_checklist(tmp_path, "- check $ARGUMENTS carefully\n")
     prompt = review_prompt(tmp_path, "only src/")
     assert "check $ARGUMENTS carefully" in prompt and prompt.count("only src/") == 1
+
+
+def test_git_is_given_full_ref_names_and_no_end_of_options_flag(tmp_path, monkeypatch):
+    repository_with_checklist(tmp_path)
+    asked = []
+    original = commands.git_output
+    monkeypatch.setattr(commands, "git_output", lambda root, *words: asked.append(words) or original(root, *words))
+    assert "check every new endpoint for auth" in review_prompt(tmp_path)
+    assert any(words[0] == "show" for words in asked) and not any("--end-of-options" in words for words in asked)

@@ -82,8 +82,8 @@ def default_branch(root: Path) -> str | None:
 
 def review_checklist(root: Path) -> str:
     branch = default_branch(root)
-    text = git_output(root, "show", "--end-of-options", f"{branch}:{REVIEW_FILE}") if branch else None
-    commit = git_output(root, "rev-parse", "--short", "--end-of-options", branch) if text else None
+    text = git_output(root, "show", f"{branch}:{REVIEW_FILE}") if branch else None
+    commit = git_output(root, "rev-parse", "--short", branch) if text else None
     if not text or not commit:
         return ""
     cut = f"\n{CHECKLIST_CUT}" if len(text) > MAX_CHECKLIST_CHARS else ""

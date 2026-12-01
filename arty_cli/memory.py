@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +18,8 @@ MAX_SCANNED_FOLDERS = 5_000
 VIRTUALENV_MARKER = "pyvenv.cfg"
 OWN_REPOSITORY_MARKER = ".git"
 NOT_READ = ""
+FINGERPRINT_KEY = "fingerprint"
+NOTES_KEY = "notes"
 
 
 @dataclass(frozen=True)
@@ -30,22 +33,43 @@ class NestedScan:
 
 
 @dataclass(frozen=True)
+class NoteRead:
+    path: Path
+    text: str
+    digest: str
+    problem: str
+
+
+@dataclass(frozen=True)
 class ScopedNotes:
     text: str
     loaded: tuple[Path, ...]
-    problems: tuple[str, ...]
 
 
-def trusted_folders(personal_folder: Path) -> dict[str, str]:
+def stored_records(personal_folder: Path) -> dict[str, dict]:
     try:
         stored = json.loads((Path(personal_folder) / TRUST_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     if isinstance(stored, list):
-        return {str(folder): NOT_RECORDED for folder in stored}
-    if isinstance(stored, dict):
-        return {str(folder): str(fingerprint) for folder, fingerprint in stored.items()}
-    return {}
+        return {str(folder): {FINGERPRINT_KEY: NOT_RECORDED} for folder in stored}
+    if not isinstance(stored, dict):
+        return {}
+    return {str(folder): record if isinstance(record, dict) else {FINGERPRINT_KEY: str(record)}
+            for folder, record in stored.items()}
+
+
+def trusted_folders(personal_folder: Path) -> dict[str, str]:
+    return {folder: str(record.get(FINGERPRINT_KEY) or NOT_RECORDED)
+            for folder, record in stored_records(personal_folder).items()}
+
+
+def approved_notes(personal_folder: Path, project: Path) -> dict[str, str]:
+    record = stored_records(personal_folder).get(str(Path(project).resolve()), {})
+    notes = record.get(NOTES_KEY)
+    if not isinstance(notes, dict):
+        return {}
+    return {str(path): str(digest) for path, digest in notes.items() if digest}
 
 
 def trust_state(personal_folder: Path, project: Path, fingerprint: str = NOT_RECORDED) -> str:
@@ -61,16 +85,18 @@ def is_trusted(personal_folder: Path, project: Path, fingerprint: str = NOT_RECO
     return trust_state(personal_folder, project, fingerprint) == TRUSTED
 
 
-def trust(personal_folder: Path, project: Path, fingerprint: str = NOT_RECORDED) -> None:
-    folders = trusted_folders(personal_folder)
+def trust(personal_folder: Path, project: Path, fingerprint: str = NOT_RECORDED, notes: dict | None = None) -> None:
+    records = stored_records(personal_folder)
     folder = str(Path(project).resolve())
-    if folders.get(folder) == fingerprint:
+    kept = approved_notes(personal_folder, project) if notes is None else dict(notes)
+    record = {FINGERPRINT_KEY: fingerprint, **({NOTES_KEY: kept} if kept else {})}
+    if records.get(folder) == record:
         return
     target = Path(personal_folder) / TRUST_FILE
     target.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE_MODE)
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        json.dump({**folders, folder: fingerprint}, handle, indent=2)
+        json.dump({**records, folder: record}, handle, indent=2)
 
 
 def project_note_files(root: Path) -> list[Path]:
@@ -99,7 +125,10 @@ def working_folder(place: Path) -> Path:
 
 
 def is_inside(root: Path, path: Path) -> bool:
-    return Path(path).resolve().is_relative_to(Path(root).resolve())
+    try:
+        return Path(path).resolve().is_relative_to(Path(root).resolve())
+    except (OSError, ValueError):
+        return False
 
 
 def is_skipped_folder(root: Path, folder: Path) -> bool:
@@ -131,17 +160,25 @@ def scoped_note_files(root: Path, touched) -> list[Path]:
     return unique_files(found)
 
 
+def subfolders(folder: Path) -> list[Path]:
+    try:
+        with os.scandir(folder) as entries:
+            return sorted(Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False))
+    except OSError:
+        return []
+
+
 def scan_nested_notes(root: Path) -> NestedScan:
     root = Path(root)
-    found, scanned = [], 0
-    for folder, names, _files in os.walk(root):
+    found, scanned, waiting = [], 0, deque([root])
+    while waiting:
+        folder = waiting.popleft()
         scanned += 1
         if scanned > MAX_SCANNED_FOLDERS:
             return NestedScan(tuple(found), False)
-        here = Path(folder)
-        names[:] = [name for name in names if not is_skipped_folder(root, here / name)]
-        if here != root:
-            found.extend(project_note_files(here))
+        if folder != root:
+            found.extend(project_note_files(folder))
+        waiting.extend(child for child in subfolders(folder) if not is_skipped_folder(root, child))
     return NestedScan(tuple(found), True)
 
 
@@ -150,6 +187,11 @@ def note_digest(path: Path) -> str:
         return hashlib.sha256(Path(path).read_bytes()).hexdigest()
     except OSError:
         return NOT_READ
+
+
+def digests_of(files) -> dict[str, str]:
+    found = {str(Path(path).resolve()): note_digest(path) for path in files}
+    return {path: digest for path, digest in found.items() if digest}
 
 
 def note_text(path: Path) -> str:
@@ -165,24 +207,22 @@ def instructions(workspace, personal_folder: Path, include_project: bool = True)
     return "\n\n".join(parts)
 
 
-def read_note(path: Path) -> tuple[str, str]:
+def read_note(path: Path) -> NoteRead:
     try:
-        return note_text(path), ""
+        data = Path(path).read_bytes()
     except OSError as error:
-        return "", f"Couldn't read {path}: {error.strerror or type(error).__name__}. Its rules were left out."
+        reason = error.strerror or type(error).__name__
+        return NoteRead(path, "", NOT_READ, f"Couldn't read {path}: {reason}. Its rules were left out.")
+    return NoteRead(path, data.decode("utf-8", errors="replace").strip(), hashlib.sha256(data).hexdigest(), "")
 
 
-def scoped_instructions(workspace, files: list[Path]) -> ScopedNotes:
-    parts, loaded, problems = [], [], []
-    for path in files:
-        text, problem = read_note(path)
-        if problem:
-            problems.append(problem)
-        if text:
-            folder = Path(path).parent.relative_to(workspace.root).as_posix()
-            parts.append(f"Notes from {path} (follow them for files under {folder}/):\n{text}")
-            loaded.append(path)
-    return ScopedNotes("\n\n".join(parts), tuple(loaded), tuple(problems))
+def scoped_instructions(workspace, reads: list[NoteRead]) -> ScopedNotes:
+    parts, loaded = [], []
+    for found in (read for read in reads if read.text):
+        folder = Path(found.path).parent.relative_to(workspace.root).as_posix()
+        parts.append(f"Notes from {found.path} (follow them for files under {folder}/):\n{found.text}")
+        loaded.append(found.path)
+    return ScopedNotes("\n\n".join(parts), tuple(loaded))
 
 
 def add_note(workspace, note: str) -> Path:
