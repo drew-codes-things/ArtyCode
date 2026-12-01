@@ -25,13 +25,13 @@ These are replaced with `[hidden]`: values after `token`, `secret`, `password`, 
 `credential`, `api key`, `auth` or `cookie` names with `=` or `:` (a quoted value to its closing quote), the values
 of `--password`, `--token`, `--secret`, `--api-key` and similar flags, `-p<value>` after `mysql` and the like, the value after `sshpass -p` and `docker login -p`, the text piped into `--password-stdin`, `gh secret set --body`, `aws_secret_access_key`, the user and password of `curl -u`, the password
 in `scheme://user:password@host`, whole `Cookie:` and `Set-Cookie:` lines, `key`, `token`, `secret` and similar
-values in a URL's query, bearer and basic values, well-known token prefixes (`sk-`, `ghp_`, `AKIA` and others) Discord bot tokens and any
+values in a URL's query, bearer and basic values after an `Authorization:` header or `-H`, `git config` values for `credential.*` and `*.token`, well-known token prefixes (`sk-`, `ghp_`, `AKIA` and others) Discord bot tokens and any
 other run of 32 or more letters, digits, `_` or `-` that holds both a digit and a letter. A 40 or 64 character hexadecimal commit hash
 in a `git` command is kept so you can tell which commit it was, unless it sits in a web address before an `@`. Values are hidden to their end however long they are. Other shapes may get through, so treat the receipt
 file like the saved conversation. Looking-only steps leave nothing. A step that fails with an error is closed in the receipt at once. A step you stop with Esc or Ctrl-C
 is marked stopped and, like one cut off by a crash, a power cut, a killed terminal or an unexpected error, is listed
 when you resume that conversation, and says what it found. Steps you stopped are listed under their own calm line,
-"Earlier you stopped N steps before they finished". For a file change it compares the file with its fingerprints and says that the
+"Earlier you stopped N steps before they finished"; steps cut off by a crash get their own line after a blank line, "ArtyCode stopped before N steps finished". For a file change it compares the file with its fingerprints and says that the
 change did happen, did not happen, or may or may not have happened (the file matches neither); for a step you stopped
 it words this as the file's present state ("the file is exactly as it was before the change") and never asks for a
 redo. A command or a server call can't be checked, so it is marked uncertain and is never run again by itself: the model

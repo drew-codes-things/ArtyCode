@@ -547,3 +547,53 @@ def test_ordinary_flags_that_start_with_p_are_kept(command):
 def test_a_commit_hash_after_a_git_command_is_still_kept():
     sha = "0123456789abcdef" "0123456789abcdef" "01234567"
     assert sha in receipts.summarised(f"git show {sha} && git log {sha}", 300, keep_git_hashes=True)
+
+
+@pytest.mark.parametrize("text", [
+    "node build.js my-very-long-com" "ponent-name-here" ".module.another-" "really-long-file" "-name-here.ts",
+    "pytest --skip-slow-integration-tests tests/",
+    "npm run skip-prerelease-checks",
+    "git update-index --skip-worktree notes.txt",
+    "tool --auth-type basic --secret-name db-main",
+    "basic authentication failed, bearer of bad news",
+])
+def test_ordinary_long_words_are_not_hidden(text):
+    assert receipts.scrubbed(text) == text
+
+
+@pytest.mark.parametrize("command, secret", [
+    (f"git config --global credential.token {HEX_TOKEN}", HEX_TOKEN),
+    (f"git config credential.helper.password {HEX_TOKEN}", HEX_TOKEN),
+    (f"git config --global github.token {HEX_TOKEN}", HEX_TOKEN),
+    ("git config --global gitlab.token 'S3cret Pass'", "S3cret Pass"),
+    ("git push https://:S3cretPass@example.invalid/r.git", "S3cretPass"),
+    ("curl -H 'Bearer abcdef0123456789' x", "abcdef0123456789"),
+    ("MTIzNDU2Nzg5MDEy" "MzQ1Njc4OTA" ".GabcDE.abcdefgh" "ijklmnopqrstuvwx" "yz0123456789", "GabcDE"),
+])
+def test_the_remaining_leaks_are_hidden(command, secret):
+    assert secret not in receipts.summarised(command, 300, keep_git_hashes=command.startswith("git"))
+
+
+def test_git_config_keeps_ordinary_values():
+    plain = "git config --global user.name Drew && git config core.editor vim"
+    assert receipts.scrubbed(plain, keep_git_hashes=True) == plain
+
+
+def test_crashed_steps_get_their_own_lead_and_a_blank_line_after_the_stopped_ones(project, monkeypatch):
+    (project / "calc.py").write_text(ORIGINAL)
+    brain = ScriptedBrain([[READ_CALC], "Read it.", [("run_command", {"command": "make deploy"})],
+                           [("run_command", {"command": "make publish"})], "Last."])
+    session = session_for(project, brain)
+    assert session.ask("read calc.py")
+    interrupt_during(monkeypatch, "run_command")
+    assert session.ask("deploy") is False
+    monkeypatch.undo()
+    raise_during(monkeypatch, "run_command", SystemExit(143))
+    with pytest.raises(SystemExit):
+        session.ask("publish")
+    monkeypatch.undo()
+    lines = resumed(project, session.saved).terminal.err.getvalue().splitlines()
+    stopped_at = next(index for index, line in enumerate(lines) if line.startswith("Earlier you stopped"))
+    crash_lead = next(index for index, line in enumerate(lines) if line.startswith("ArtyCode stopped before"))
+    assert lines[crash_lead - 1] == "" and crash_lead > stopped_at + 1
+    assert "make deploy" in lines[stopped_at + 1] and "make publish" in lines[crash_lead + 1]
