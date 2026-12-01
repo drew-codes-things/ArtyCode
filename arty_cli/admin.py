@@ -1,5 +1,6 @@
 import fnmatch
 import getpass
+import glob
 import os
 import re
 import sys
@@ -105,7 +106,8 @@ SYSTEM_SERVICE_NAMES = ("org.freedesktop.login1", "org.freedesktop.systemd1", "o
                         "org.freedesktop.import1", "org.freedesktop.resolve1", "org.freedesktop.network1",
                         "org.freedesktop.home1", "org.freedesktop.fwupd")
 
-DISK_PROGRAMS = {"umount", "fdisk", "sfdisk", "cfdisk", "gdisk", "sgdisk", "parted", "partprobe", "wipefs", "losetup",
+DISK_PROGRAMS = {"umount", "pmount", "pumount", "fdisk", "sfdisk", "cfdisk", "gdisk", "sgdisk", "parted", "partprobe",
+                 "wipefs", "losetup",
                  "cryptsetup", "mdadm", "mkswap", "swapon", "swapoff", "blkdiscard", "hdparm", "tune2fs", "resize2fs",
                  "e2fsck", "fsck", "xfs_repair", "xfs_growfs", "lvcreate", "lvremove", "lvextend", "lvresize",
                  "lvreduce", "vgcreate", "vgremove", "vgextend", "pvcreate", "pvremove", "pvmove", "mke2fs", "mkdosfs",
@@ -120,6 +122,10 @@ ALWAYS_DISK_PROGRAMS = {"eject"}
 GIO_PROGRAM, GIO_MOUNT = "gio", "mount"
 GIO_MOUNT_LOOKING = {"-l", "--list", "-i", "--detail", "-o", "--monitor", "-h", "--help"}
 
+SESSION_POWER_PROGRAMS = {"gnome-session-quit", "xfce4-session-logout", "cinnamon-session-quit", "mate-session-save",
+                          "lxqt-leave", "lxsession-logout"}
+SESSION_POWER_SERVICES = ("org.kde.Shutdown", "org.kde.ksmserver", "org.kde.LogoutPrompt", "org.gnome.SessionManager",
+                          "org.xfce.SessionManager", "org.mate.SessionManager", "org.cinnamon.SessionManager")
 POWER_PROGRAMS = {"shutdown", "reboot", "poweroff", "halt", "telinit", "stop-computer", "restart-computer", "kexec"}
 INIT_PROGRAM = "init"
 
@@ -135,13 +141,23 @@ FIREWALL_PROGRAMS = {"iptables", "ip6tables", "iptables-restore", "ip6tables-res
                      "ifup", "ifdown", "ifenslave", "wg-quick"}
 NETWORK_CHANGING_WORDS = {
     "route": {"add", "del", "delete", "change", "flush"},
-    "nmcli": {"add", "modify", "delete", "up", "down", "connect", "disconnect", "reload", "on", "off", "edit",
-              "import", "set", "clone", "migrate"},
     "tc": {"add", "del", "delete", "change", "replace", "link"},
     "brctl": {"addbr", "delbr", "addif", "delif", "setageing", "stp"},
     "wg": {"set", "setconf", "addconf", "syncconf"},
     "iw": {"set", "connect", "disconnect", "del", "add"},
 }
+NMCLI_PROGRAM = "nmcli"
+NMCLI_VALUE_OPTIONS = {"-f", "--fields", "-g", "--get-values", "-e", "--escape", "-c", "--colors", "-m", "--mode", "-w",
+                       "--wait"}
+NMCLI_OBJECTS = ("general", "networking", "radio", "connection", "device", "agent", "monitor")
+NMCLI_LOOKING = {"general": ("status", "permissions"), "networking": ("connectivity",), "radio": (),
+                 "connection": ("show",), "device": ("status", "show", "lldp"), "agent": (), "monitor": ()}
+NMCLI_SHOWING_ALONE = {"general": ("hostname", "logging"), "radio": ("all", "wifi", "wwan"), "device": ("wifi",)}
+NMCLI_LISTING = "list"
+NMCLI_DEVICE = "device"
+NMCLI_WATCHING = "monitor"
+BLUETOOTHCTL_PROGRAM = "bluetoothctl"
+BLUETOOTHCTL_LOOKING = {"list", "show", "devices", "paired-devices", "info", "version"}
 IFCONFIG_PROGRAM = "ifconfig"
 IP_PROGRAM = "ip"
 IP_VALUE_OPTIONS = {"-n", "-netns", "-f", "-family", "-rc", "-rcvbuf", "-l", "-loops"}
@@ -184,7 +200,13 @@ MACHINE_LOOKING = {
     "virsh": {"list", "dominfo", "domstate", "version", "nodeinfo", "capabilities", "net-list", "pool-list",
               "vol-list", "dumpxml", "help", "uri", "hostname", "domblklist", "domiflist"},
     "machinectl": {"list", "status", "show", "list-images", "image-status", "show-image", "help"},
+    "distrobox": {"list", "ls", "version"},
+    "toolbox": {"list"},
+    "buildah": {"images", "containers", "inspect", "info", "version", "ps", "ls"},
+    "multipass": {"list", "ls", "info", "find", "version", "networks", "get", "aliases"},
 }
+KUBECTL_PROGRAM = "kubectl"
+KUBECTL_RUNNING = {"exec", "attach", "debug", "cp", "run"}
 ALWAYS_MACHINE_PROGRAMS = {"systemd-nspawn"}
 HOST_SPAWNING = {"flatpak-spawn": "--host"}
 REMOTE_LOGIN_PROGRAMS = {"ssh", "scp", "sftp", "rsync", "mosh", "sshfs"}
@@ -214,6 +236,7 @@ CAPABILITIES = "changes file capabilities ({program})"
 LATER = "could run code later or at login ({program})"
 LATER_PLACE = "could run code later or at login: {path}"
 SECRET = "reads a secret file"
+SECRETS_REACHED = "may read secret files"
 NEW_LINK = "writes through a link this command makes: {path}"
 PLACES_CHANGED = "changes HOME, PWD or CDPATH, so ArtyCode can't tell the folder"
 SCRIPT_WRITTEN = "runs a script this command writes: {path}"
@@ -272,12 +295,15 @@ OUTPUT_OPTIONS = {"curl": ("-o", "--output"), "wget": ("-O", "--output-document"
                   "find": ("-fprint", "-fprint0", "-fprintf", "-fls")}
 INTO_FOLDER_OPTIONS = {"curl": ("--output-dir",), "wget": ("-P", "--directory-prefix"), "unzip": ("-d",),
                        "tar": ("-C", "--directory", "--one-top-level"), "git": ("-C",), "env": ("-C", "--chdir"),
-                       "make": ("-C", "--directory")}
+                       "make": ("-C", "--directory"), "cpio": ("-D", "--directory"), "7z": ("-o",), "7za": ("-o",),
+                       "7zr": ("-o",), "7zz": ("-o",)}
 CURL_NAMING = ("-O", "--remote-name", "--remote-name-all", "-J", "--remote-header-name")
 WGET_ELSEWHERE = ("-O", "--output-document", "-P", "--directory-prefix", "--spider")
 ANY_FILE = "*"
 MIN_LONG_PREFIX = 4
 TAR_PROGRAM, TAR_FILE_OPTION, TAR_FILE_LETTER = "tar", ("--file",), "f"
+TAR_PROGRAMS = {TAR_PROGRAM, "bsdtar", "gtar"}
+GIT_FOLDER = ".git"
 TAR_VALUE_LETTERS = set("bCfFgHIKLNTVX")
 TAR_DIRECTORY_LETTER = "C"
 TAR_EXTRACTING_LETTERS = set("x")
@@ -287,8 +313,26 @@ TAR_ANYWHERE_LETTER = "P"
 CURL_PROGRAM, WGET_PROGRAM, UNZIP_PROGRAM = "curl", "wget", "unzip"
 GIT_PROGRAM = "git"
 GIT_MAKING = {"clone", "init"}
-LINK_PROGRAMS = {"ln", "mklink"}
+GIT_CONFIG_COMMAND = "config"
+GIT_CONFIG_SHOWN = "git config"
+GIT_GLOBAL_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"}
+GIT_CONFIG_VALUE_OPTIONS = {"-f", "--file", "--blob", "-t", "--type", "--default", "--comment", "--value"}
+GIT_CONFIG_VERBS = {"get", "set", "unset", "list", "rename-section", "remove-section", "edit"}
+GIT_CONFIG_EDITING = {"-e", "--edit", "edit"}
+GIT_CONFIG_SET = "set"
+GIT_CONFIG_ADDING = {"--add", "--replace-all"}
+GIT_CONFIG_LOOKING = {"get", "list", "unset", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list",
+                      "--unset", "--unset-all", "--get-color", "--get-colorbool"}
+GIT_RUNNING_SETTINGS = re.compile(r"^(core\.(hookspath|fsmonitor|sshcommand|pager|editor|askpass)|alias\..+|filter\..+|"
+                                  r"diff\.external|diff\..+\.(textconv|command)|credential(\..+)?\.helper|"
+                                  r"include\.path|includeif\..+\.path|pager\..+|sequence\.editor|gpg(\..+)?\.program|"
+                                  r"merge\..+\.driver)$", re.IGNORECASE)
+LN_PROGRAM = "ln"
+LINK_PROGRAMS = {LN_PROGRAM, "mklink"}
 LINKING_COPY_OPTIONS = ("-s", "--symbolic-link", "-l", "--link")
+SYMBOLIC_LINK_OPTIONS = ("-s", "--symbolic")
+RELATIVE_LINK_OPTIONS = ("-r", "--relative")
+MODE_ONLY_PROGRAMS = {"chmod", "chgrp", "chattr", "setfacl", "touch", "icacls", "cacls", "attrib", "set-acl"}
 CP_PROGRAM, ENV_PROGRAM = "cp", "env"
 TAR_CREATING_LETTERS = set("cru")
 TAR_CREATING_OPTIONS = {"--create", "--append", "--update"}
@@ -334,9 +378,16 @@ POSIX_TEMP_FOLDERS = ("/tmp", "/var/tmp", "/dev/shm")
 TEMP_VARIABLES = ("TMPDIR", "TEMP", "TMP")
 POSIX_SYSTEM_FOLDERS = ("/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/sys",
                         "/proc", "/dev", "/run", "/System", "/Library", "/private/etc")
-LATER_RUNNING_FILES = (".bashrc", ".profile", ".zshrc", ".bash_profile", ".bash_login", ".bash_logout", ".zprofile",
-                       ".zshenv", ".zlogin", ".ssh/authorized_keys", ".ssh/config")
-LATER_RUNNING_FOLDERS = (".config/fish", ".config/autostart", ".config/systemd/user", ".local/share/applications")
+LATER_RUNNING_FILES = (".bashrc", ".profile", ".zshrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases",
+                       ".xprofile", ".xsessionrc", ".pam_environment", ".gitconfig", ".config/git/config", ".ssh/rc",
+                       ".gnupg/gpg-agent.conf", ".zprofile", ".zshenv", ".zlogin", ".ssh/authorized_keys", ".ssh/config")
+LATER_RUNNING_FOLDERS = (".config/fish", ".config/autostart", ".config/autostart-scripts", ".config/systemd/user",
+                         ".local/share/systemd/user", ".local/share/applications", ".config/environment.d",
+                         ".config/plasma-workspace/env")
+PYTHON_USER_SITES = ".local/lib/python*/site-packages"
+PYTHON_STARTUP_FILES = ("*.pth", "usercustomize.py", "sitecustomize.py")
+GIT_HOOKS, GIT_CONFIG, GIT_WORKTREE_CONFIG = "hooks", "config", "config.worktree"
+GIT_FOLDER_LINK, GIT_COMMON_FILE = "gitdir:", "commondir"
 WINDOWS_SYSTEM_VARIABLES = ("SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
                             "ProgramData")
 
@@ -496,8 +547,13 @@ def power_reason(program: str, arguments: list[str]) -> str:
 def session_reason(program: str, arguments: list[str]) -> str:
     if program == LOGINCTL_PROGRAM:
         return "" if looks_only(arguments, LOGINCTL_LOOKING) else SESSIONS.format(program=program)
+    if program in SESSION_POWER_PROGRAMS:
+        return "" if HELP_OPTIONS & set(arguments) else SESSIONS.format(program=program)
     if program not in DBUS_PROGRAMS:
         return ""
+    names_power = any(name in word for word in arguments for name in SESSION_POWER_SERVICES)
+    if names_power and not looks_only(arguments, DBUS_LOOKING):
+        return SESSIONS.format(program=program)
     names_system = any(name in word for word in arguments for name in SYSTEM_SERVICE_NAMES)
     busctl_default = program == BUSCTL_PROGRAM and USER_SCOPE not in arguments
     on_system = bool(DBUS_SYSTEM_OPTIONS & set(arguments)) or busctl_default
@@ -518,6 +574,10 @@ def network_reason(program: str, arguments: list[str]) -> str:
         return NETWORK.format(program=program)
     if program in NETWORK_CHANGING_WORDS and NETWORK_CHANGING_WORDS[program] & set(arguments):
         return NETWORK.format(program=program)
+    if program == NMCLI_PROGRAM and nmcli_changes(arguments):
+        return NETWORK.format(program=program)
+    if program == BLUETOOTHCTL_PROGRAM and not looks_only(arguments, BLUETOOTHCTL_LOOKING):
+        return SYSTEM_SETTINGS.format(program=program)
     if program == IFCONFIG_PROGRAM and len([word for word in arguments if not word.startswith("-")]) > 1:
         return NETWORK.format(program=program)
     if program == IP_PROGRAM and ip_changes(arguments):
@@ -527,6 +587,39 @@ def network_reason(program: str, arguments: list[str]) -> str:
     if program == RFKILL_PROGRAM and first_argument(arguments) in RFKILL_CHANGING:
         return NETWORK.format(program=program)
     return ""
+
+
+def without_option_values(arguments: list[str], taking_values: set[str]) -> list[str]:
+    words, skipping = [], False
+    for word in arguments:
+        if skipping:
+            skipping = False
+        elif word in taking_values:
+            skipping = True
+        elif not word.startswith("-"):
+            words.append(word)
+    return words
+
+
+def is_abbreviation(word: str, names) -> bool:
+    return any(name.startswith(word) for name in names)
+
+
+def nmcli_changes(arguments: list[str]) -> bool:
+    words = without_option_values(arguments, NMCLI_VALUE_OPTIONS)
+    if not words or words[0] in HELP_WORDS:
+        return False
+    found = next((name for name in NMCLI_OBJECTS if name.startswith(words[0])), "")
+    if not found:
+        return True
+    if found == NMCLI_WATCHING:
+        return False
+    rest = words[1:]
+    if not rest or rest[0] in HELP_WORDS or is_abbreviation(rest[0], NMCLI_LOOKING[found]):
+        return False
+    if is_abbreviation(rest[0], NMCLI_SHOWING_ALONE.get(found, ())):
+        return len(rest) > 1 and not (found == NMCLI_DEVICE and NMCLI_LISTING.startswith(rest[1]))
+    return True
 
 
 def ip_words(arguments: list[str]) -> list[str] | None:
@@ -625,6 +718,8 @@ def container_looks_only(arguments: list[str]) -> bool:
 
 
 def container_reason(program: str, arguments: list[str]) -> str:
+    if program == KUBECTL_PROGRAM:
+        return CONTAINERS.format(program=program) if KUBECTL_RUNNING & set(non_options(arguments)) else ""
     if program in CONTAINER_PROGRAMS:
         return "" if container_looks_only(arguments) else CONTAINERS.format(program=program)
     if program in MACHINE_LOOKING:
@@ -642,6 +737,40 @@ def remote_reason(program: str, arguments: list[str]) -> str:
     named = [value.lower() for value in option_values(arguments, (LOGIN_NAME_OPTION, "-o"))]
     as_root = any(ROOT_LOGIN_WORD.search(word) for word in arguments + named) or ROOT_NAME in named
     return ROOT_LOGIN.format(program=program) if as_root else ""
+
+
+def git_subcommand_at(arguments: list[str]) -> int:
+    skipping = False
+    for index, word in enumerate(arguments):
+        if skipping:
+            skipping = False
+        elif word in GIT_GLOBAL_VALUE_OPTIONS:
+            skipping = True
+        elif not word.startswith("-"):
+            return index
+    return -1
+
+
+def git_config_sets_a_program(arguments: list[str]) -> bool:
+    if GIT_CONFIG_EDITING & set(arguments):
+        return True
+    words = without_option_values(arguments, GIT_CONFIG_VALUE_OPTIONS)
+    verb = words[0] if words and words[0] in GIT_CONFIG_VERBS else ""
+    if verb in GIT_CONFIG_EDITING:
+        return True
+    named = words[1:] if verb else words
+    looking = bool(GIT_CONFIG_LOOKING & set(arguments)) or verb in GIT_CONFIG_LOOKING
+    sets = verb == GIT_CONFIG_SET or len(named) > 1 or bool(GIT_CONFIG_ADDING & set(arguments))
+    return not looking and sets and bool(named) and bool(GIT_RUNNING_SETTINGS.match(named[0]))
+
+
+def git_reason(program: str, arguments: list[str]) -> str:
+    if program != GIT_PROGRAM:
+        return ""
+    start = git_subcommand_at(arguments)
+    if start < 0 or arguments[start] != GIT_CONFIG_COMMAND:
+        return ""
+    return LATER.format(program=GIT_CONFIG_SHOWN) if git_config_sets_a_program(arguments[start + 1:]) else ""
 
 
 def names_system_hive(word: str) -> bool:
@@ -666,6 +795,9 @@ AWK_PROGRAMS = {"awk", "gawk", "mawk", "nawk"}
 INLINE_CODE_READERS = re.compile(r"^(python[0-9.]*|pypy[0-9.]*|py|node|nodejs|deno|bun|ruby|perl|php|lua)$")
 INLINE_CODE_OPTIONS = ("-c", "-e", "-E", "-r", "--eval", "--print")
 LISTED_NEXT = re.compile(r"\s*,\s*['\"`]")
+RUNNING_CALL = re.compile(r"(?:\b(?:system|popen|run|call|check_call|check_output|Popen|getoutput|getstatusoutput|"
+                          r"exec\w*|spawn\w*|shell_exec|passthru|proc_open|startfile)\s*\(\s*\[?\s*|\bqx\s*[({]?\s*)$")
+PERL_RUBY_RUNNING = "`"
 FIND_PLACEHOLDER = re.compile(r"(?<!\S)\{\}(?=$|[\s;+])")
 PLACEHOLDER_WORD = "_"
 STRING_LITERAL = re.compile(r"'([^']*)'|\"([^\"]*)\"|`([^`]*)`")
@@ -676,7 +808,8 @@ ADMIN_PROGRAM_NAMES = (ESCALATING_PROGRAMS | set(PACKAGE_LOOKING) | PACMAN_LIKE 
                        | DBUS_PROGRAMS | AT_PROGRAMS | POLICY_PROGRAMS | WINDOWS_FEATURE_PROGRAMS
                        | {DPKG_PROGRAM, RPM_PROGRAM, ALTERNATIVES_PROGRAM, MOUNT_PROGRAM, IFCONFIG_PROGRAM, IP_PROGRAM,
                           RESOLVECTL_PROGRAM, RFKILL_PROGRAM, SYSCTL_PROGRAM, BOOTCTL_PROGRAM, LOGINCTL_PROGRAM,
-                          CRONTAB_PROGRAM, INIT_PROGRAM, *SETTING_TOOLS})
+                          CRONTAB_PROGRAM, INIT_PROGRAM, NMCLI_PROGRAM, BLUETOOTHCTL_PROGRAM, KUBECTL_PROGRAM,
+                          *SETTING_TOOLS} | SESSION_POWER_PROGRAMS)
 
 
 def names_admin_program(word: str) -> str:
@@ -696,11 +829,15 @@ def starts_a_command(code: str, found: re.Match, words: list[str]) -> bool:
     return len(words) > 1 or bool(LISTED_NEXT.match(code, found.end()))
 
 
+def is_run_by_the_code(code: str, found: re.Match) -> bool:
+    return found.group(0).startswith(PERL_RUBY_RUNNING) or bool(RUNNING_CALL.search(code, 0, found.start()))
+
+
 def code_reason(code: str) -> str:
     for found in STRING_LITERAL.finditer(code):
         words = next(group for group in found.groups() if group is not None).split()
         named = names_admin_program(words[0]) if words else ""
-        if named and starts_a_command(code, found, words):
+        if named and starts_a_command(code, found, words) and is_run_by_the_code(code, found):
             return MAY_USE.format(program=named)
     return ""
 
@@ -711,7 +848,7 @@ def without_find_placeholders(command: str) -> str:
 
 REASON_FINDERS = (service_reason, package_reason, disk_reason, power_reason, session_reason, user_reason,
                   network_reason, kernel_reason, ownership_reason, later_reason, container_reason, remote_reason,
-                  windows_reason)
+                  windows_reason, git_reason)
 
 
 def run_reason(program: str, arguments: list[str]) -> str:
@@ -854,7 +991,7 @@ def git_made(arguments: list[str]) -> list[str]:
 
 
 def folders_written_into(program: str, arguments: list[str]) -> list[str]:
-    if program == TAR_PROGRAM:
+    if program in TAR_PROGRAMS:
         return tar_folders(arguments)
     folders = option_values(arguments, INTO_FOLDER_OPTIONS.get(program, ()))
     if program == ENV_PROGRAM:
@@ -880,23 +1017,37 @@ def written_paths(program: str, arguments: list[str]) -> list[str]:
     if program == DD_PROGRAM:
         return [word[len(DD_OUTPUT):] for word in arguments if word.startswith(DD_OUTPUT)]
     found = option_values(arguments, OUTPUT_OPTIONS.get(program, ())) + into
-    if program == TAR_PROGRAM and tar_creates(arguments):
+    if program in TAR_PROGRAMS and tar_creates(arguments):
         found += tar_files(arguments)
     return found
 
 
-def links_made(program: str, arguments: list[str]) -> list[str]:
+def points_from_link_folder(program: str, arguments: list[str]) -> bool:
+    if program not in LINK_PROGRAMS:
+        return False
+    symbolic = program != LN_PROGRAM or uses_option(arguments, SYMBOLIC_LINK_OPTIONS)
+    return symbolic and not uses_option(arguments, RELATIVE_LINK_OPTIONS)
+
+
+def links_made(program: str, arguments: list[str]) -> list[tuple[str, str, bool]]:
     makes_links = program in LINK_PROGRAMS or (program == CP_PROGRAM and uses_option(arguments, LINKING_COPY_OPTIONS))
     if not makes_links:
         return []
+    from_link_folder = points_from_link_folder(program, arguments)
     words = non_options(arguments)
     folders = option_values(arguments, TARGET_DIRECTORY_OPTIONS)
     if folders:
-        return [os.path.join(folders[0], os.path.basename(word.rstrip("/"))) for word in words]
+        return [(os.path.join(folders[0], os.path.basename(word.rstrip("/"))), word, from_link_folder) for word in words]
     if len(words) == 1:
-        return [os.path.basename(words[0].rstrip("/"))]
+        return [(os.path.basename(words[0].rstrip("/")), words[0], from_link_folder)]
     sources, target = words[:-1], words[-1]
-    return [target, *(os.path.join(target, os.path.basename(word.rstrip("/"))) for word in sources)]
+    whole = [(target, sources[0], from_link_folder)] if len(sources) == 1 else []
+    return whole + [(os.path.join(target, os.path.basename(word.rstrip("/"))), word, from_link_folder)
+                    for word in sources]
+
+
+def content_written_paths(program: str, arguments: list[str]) -> list[str]:
+    return [] if program in MODE_ONLY_PROGRAMS else written_paths(program, arguments)
 
 
 def directory_after(program: str, arguments: list[str]) -> str | None:
@@ -915,6 +1066,67 @@ def directory_after(program: str, arguments: list[str]) -> str | None:
 
 def later_running_places(home: Path) -> list[Path]:
     return [Path(home) / name for name in LATER_RUNNING_FILES + LATER_RUNNING_FOLDERS]
+
+
+def home_path_folders(home: Path, project: Path, environ=os.environ) -> list[Path]:
+    home_place, project_place = real_place(str(home)), real_place(str(project))
+    entries = [os.path.expanduser(entry) for entry in environ.get("PATH", "").split(os.pathsep)]
+    found = [real_place(entry) for entry in entries if os.path.isabs(entry)]
+    return list(dict.fromkeys(place for place in found if is_inside(place, home_place)
+                              and not is_within(place, project_place) and not is_within(project_place, place)))
+
+
+def python_user_sites(home: Path) -> list[Path]:
+    return [Path(found) for found in sorted(glob.glob(str(Path(home) / PYTHON_USER_SITES)))]
+
+
+def python_startup_files(home: Path) -> list[Path]:
+    return [place for site in python_user_sites(home) for pattern in PYTHON_STARTUP_FILES
+            for place in sorted(site.glob(pattern))]
+
+
+def is_python_startup_file(place: Path, home: Path) -> bool:
+    home_place = real_place(str(home))
+    if not is_inside(place, home_place):
+        return False
+    relative = PurePosixPath(Path(os.path.relpath(place, home_place)).as_posix())
+    site = PurePosixPath(PYTHON_USER_SITES)
+    return (len(relative.parent.parts) == len(site.parts) and fnmatch.fnmatch(relative.parent.as_posix(), str(site))
+            and any(fnmatch.fnmatch(relative.name, pattern) for pattern in PYTHON_STARTUP_FILES))
+
+
+def git_folders(root: Path) -> tuple[Path, Path] | None:
+    marker = Path(root) / GIT_FOLDER
+    if marker.is_dir():
+        return real_place(str(marker)), real_place(str(marker))
+    try:
+        named = marker.read_text(errors="replace").strip()
+    except OSError:
+        return None
+    if not named.startswith(GIT_FOLDER_LINK):
+        return None
+    own = Path(root) / named[len(GIT_FOLDER_LINK):].strip()
+    try:
+        common = own / (own / GIT_COMMON_FILE).read_text(errors="replace").strip()
+    except OSError:
+        common = own
+    return real_place(str(own)), real_place(str(common))
+
+
+def git_running_places(root: Path) -> list[Path]:
+    folders = git_folders(root)
+    if folders is None:
+        return []
+    own, common = folders
+    return [common / GIT_HOOKS, common / GIT_CONFIG, own / GIT_WORKTREE_CONFIG]
+
+
+def runs_in_git(place: Path, root: Path) -> bool:
+    found = git_running_places(root)
+    if not found:
+        return False
+    hooks, *files = found
+    return is_within(place, hooks) or any(compared(place) == compared(file) for file in files)
 
 
 def real_place(path: str) -> Path:
@@ -967,17 +1179,19 @@ def is_own_setting(place: Path, own_settings: list[Path]) -> bool:
     return any(folded(place).is_relative_to(folded(real_place(str(folder)))) for folder in own_settings)
 
 
-def runs_later(place: Path, home: Path) -> bool:
+def runs_later(place: Path, home: Path, project: Path | None = None) -> bool:
     files = [real_place(str(Path(home) / name)) for name in LATER_RUNNING_FILES]
     folders = [real_place(str(Path(home) / name)) for name in LATER_RUNNING_FOLDERS]
-    return any(compared(place) == compared(file) for file in files) or any(
-        is_within(place, folder) for folder in folders)
+    folders += home_path_folders(home, project) if project is not None else []
+    if any(compared(place) == compared(file) for file in files) or any(is_within(place, folder) for folder in folders):
+        return True
+    return is_python_startup_file(place, home) or (project is not None and runs_in_git(place, project))
 
 
 def place_reason(place: Path, project: Path, own_settings: list[Path]) -> str:
     if is_own_setting(place, own_settings):
         return OWN_SETTINGS.format(path=place)
-    if runs_later(place, Path.home()):
+    if runs_later(place, Path.home(), project):
         return LATER_PLACE.format(path=place)
     if is_harmless_device(place):
         return ""
@@ -1093,3 +1307,11 @@ def is_secret_place(place: Path, home: Path, project: Path, extra: tuple = ()) -
     if any(relative.is_relative_to(folder) for folder in SECRET_HOME_FOLDERS):
         return True
     return any(matches_pattern_start(relative, pattern) for pattern in SECRET_PATTERNS_AT_HOME + SECRET_HOME_PATTERNS)
+
+
+def holds_secrets(place: Path, home: Path, project: Path, extra: tuple = ()) -> bool:
+    if is_secret_place(place, home, project, extra):
+        return True
+    home_place, place = real_place(str(home)), real_place(str(place))
+    named = [home_place / name for name in SECRET_HOME_FOLDERS + SECRET_HOME_FILES + SECRET_FILES_AT_HOME]
+    return any(is_within(found, place) for found in [*named, *(real_place(str(path)) for path in extra)])

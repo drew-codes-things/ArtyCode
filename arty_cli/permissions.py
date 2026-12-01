@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -232,8 +233,14 @@ SCRIPT_FILE_OPTION = "-f"
 TEE_PROGRAM = "tee"
 READ_FILE = "read_file"
 SECRET_MARK = "secret:"
-OUTSIDE_MARK = "outside-sandbox:"
-BLOCKED_QUESTION = "Run again outside the sandbox: {command}? (blocked in auto: needs admin or system access)"
+ONE_TIME = "\0one-time"
+BLOCKED_QUESTION = ("Run again outside the sandbox: {command}? (it failed in the auto sandbox with a message that looks "
+                    "like a sandbox block: \"{line}\")")
+HOME_PROGRAM = "{program} is {path}"
+SSH_RESOLVE_SECONDS = 5
+SSH_USER_SETTING = "user"
+SECRET_WORD = re.compile(r"[^\s;&|<>()'\"`]+")
+LISTING_TOOLS = ("search", "list_files")
 REPARSED_PROGRAMS = {"eval"}
 TRAP_PROGRAM, FIND_PROGRAM, ALIAS_PROGRAM, HASH_PROGRAM, SSH_PROGRAM = "trap", "find", "alias", "hash", "ssh"
 FIND_RUNNING = {"-exec", "-execdir", "-ok", "-okdir"}
@@ -1019,21 +1026,62 @@ def find_runs(arguments: list[str]) -> list[str]:
     return texts + ([shlex.join(current)] if current else [])
 
 
-def ssh_remote_text(arguments: list[str]) -> str:
+def ssh_destination_at(arguments: list[str]) -> int:
     skipping = False
     for index, word in enumerate(arguments):
         if skipping:
             skipping = False
             continue
         if word == END_OF_OPTIONS:
-            return shlex.join(arguments[index + 2:])
+            return index + 1
         if word.startswith("-") and len(word) > 1:
             letters = word[1:]
             taking = next((position for position, letter in enumerate(letters) if letter in SSH_VALUE_LETTERS), -1)
             skipping = taking == len(letters) - 1
             continue
-        return " ".join(arguments[index + 1:])
-    return ""
+        return index
+    return len(arguments)
+
+
+def ssh_remote_text(arguments: list[str]) -> str:
+    at = ssh_destination_at(arguments)
+    remote = arguments[at + 1:]
+    return shlex.join(remote) if END_OF_OPTIONS in arguments[:at] else " ".join(remote)
+
+
+def ssh_login_user(arguments: list[str]) -> str:
+    at = ssh_destination_at(arguments)
+    options = [word for word in arguments[:at] if word != END_OF_OPTIONS]
+    destination = arguments[at] if at < len(arguments) else ""
+    if not destination:
+        return ""
+    try:
+        shown = subprocess.run([SSH_PROGRAM, "-G", *options, destination], capture_output=True, text=True,
+                               timeout=SSH_RESOLVE_SECONDS, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    settings_shown = (line.split(None, 1) for line in shown.stdout.splitlines())
+    return next((parts[1].strip() for parts in settings_shown if len(parts) == 2 and parts[0] == SSH_USER_SETTING), "")
+
+
+def home_programs_note(command: str) -> str:
+    home = admin.real_place(str(Path.home()))
+    notes = []
+    for words in auto_runs(command):
+        program = words[0]
+        found = shutil.which(program) if os.sep not in program else None
+        if found and admin.is_inside(admin.real_place(found), home):
+            shown = "~" + os.sep + os.path.relpath(admin.real_place(found), home)
+            notes.append(HOME_PROGRAM.format(program=program, path=shown))
+    return "; ".join(dict.fromkeys(notes))
+
+
+def secret_candidates(command: str, folder: Path) -> list[Path]:
+    words = [word.split("=", 1)[-1] for word in SECRET_WORD.findall(command)]
+    places = [admin.lexical_place(word, folder) for word in words if word]
+    found = [place for place in places if place is not None]
+    return found + [Path(match) for place in found if admin.GLOB_CHARACTERS & set(str(place))
+                    for match in glob.glob(str(place))]
 
 
 def renamed_programs(words: list[str]) -> list[str]:
@@ -1112,9 +1160,31 @@ def script_of(words: list[str]) -> tuple[str, bool] | None:
         named = admin.non_options(arguments)
         return (named[0], program in SCRIPT_SOURCES or program in SHELL_SCRIPT_READERS) if named else None
     if program in WRAPPER_PROGRAMS:
-        path = next((word for word in arguments if "/" in word and not word.startswith("-")), "")
-        return (path, False) if path else None
+        return wrapped_script(arguments)
     return (words[0], False) if "/" in words[0] else None
+
+
+def wrapped_script(arguments: list[str]) -> tuple[str, bool] | None:
+    for index, word in enumerate(arguments):
+        if word.startswith("-") or ENVIRONMENT_SETTING.match(word):
+            continue
+        if "/" in word:
+            return word, False
+        if PROGRAM_WORD.match(word) and not word.isdigit():
+            return script_of(arguments[index:])
+    return None
+
+
+def decoded_command(command: str) -> str:
+    return admin.without_find_placeholders(admin.with_ansi_c_decoded(admin.without_line_continuations(command)))
+
+
+def named_words(program: str, arguments: list[str]) -> list[str]:
+    return [word.split("=", 1)[-1] for word in [program, *arguments]]
+
+
+def logs_in_as_root(words: list[str]) -> bool:
+    return program_name(words[0]) == SSH_PROGRAM and ssh_login_user(words[1:]) == admin.ROOT_NAME
 
 
 def scripts_run(command: str) -> list[tuple[str, bool]]:
@@ -1634,42 +1704,80 @@ class Gate:
                                            self.command_folder(arguments))
         if name == READ_FILE:
             return self.check_auto_read(str(arguments.get("path") or ""))
+        if name in LISTING_TOOLS:
+            return self.check_auto_listing(name, arguments)
         return self.check_auto_change(name, arguments) if name in tools.CHANGING_TOOLS else None
 
-    def reason_to_ask(self, command: str, folder: Path) -> str:
+    def admin_reason_to_ask(self, command: str, folder: Path) -> str:
         if is_read_only_command(command) and not names_an_option_by_wildcard(command, folder):
             return ""
         return self.admin_reason(command, folder)
 
+    def reason_to_ask(self, command: str, folder: Path) -> str:
+        return self.admin_reason_to_ask(command, folder) or self.secret_reason(command, folder)
+
     def check_auto_command(self, command: str, background: bool, folder: Path) -> str | None:
         if command in self.always:
             return None
-        reason = self.reason_to_ask(command, folder)
+        admin_found = self.admin_reason_to_ask(command, folder)
+        reason = admin_found or self.secret_reason(command, folder)
         if not reason:
             return None
-        return self.check_command(command, background, folder, AUTO_ASKS.format(reason=reason))
+        programs = home_programs_note(command)
+        note = AUTO_ASKS.format(reason=reason) + (f"; {programs}" if programs else "")
+        if admin_found:
+            return self.check_command(command, background, folder, note)
+        label = "Start in the background" if background else "Run"
+        return self.confirm(f"{label}: {command} ({note})", remember=command)
+
+    def secret_reason(self, command: str, folder: Path) -> str:
+        decoded = decoded_command(command)
+        places = self.written_places(auto_runs(decoded), folder, named_words) + secret_candidates(decoded, folder)
+        extra = (settings.config_dir(),)
+        found = any(admin.is_secret_place(place, Path.home(), self.workspace.root, extra) for place in places)
+        return admin.SECRET if found else ""
+
+    def confirm_secret(self, place: Path, action: str, reason: str = admin.SECRET) -> str | None:
+        if SECRET_MARK + str(place) in self.always:
+            return None
+        return self.confirm(f"{action}? ({AUTO_ASKS.format(reason=reason)})", remember=SECRET_MARK + str(place))
 
     def check_auto_read(self, path: str) -> str | None:
         try:
             place = self.workspace.resolve(path)
         except (tools.ToolError, OSError, ValueError):
             return None
-        secret = admin.is_secret_place(place, Path.home(), self.workspace.root, (settings.config_dir(),))
-        if not secret or SECRET_MARK + str(place) in self.always:
+        if not admin.is_secret_place(place, Path.home(), self.workspace.root, (settings.config_dir(),)):
             return None
-        question = f"Read {path}? ({AUTO_ASKS.format(reason=admin.SECRET)})"
-        return self.confirm(question, remember=SECRET_MARK + str(place))
+        return self.confirm_secret(place, f"Read {path}")
+
+    def check_auto_listing(self, name: str, arguments: dict) -> str | None:
+        path = str(arguments.get("path") or ".")
+        try:
+            if name == "list_files":
+                place, _rest = tools.listing_folder(self.workspace, str(arguments.get("pattern") or ""), path)
+            else:
+                place = self.workspace.resolve(path)
+        except (tools.ToolError, OSError, ValueError):
+            return None
+        if not admin.holds_secrets(place, Path.home(), self.workspace.root, (settings.config_dir(),)):
+            return None
+        verb = "Search" if name == "search" else "List files in"
+        return self.confirm_secret(place, f"{verb} {path}", admin.SECRETS_REACHED)
 
     def confines(self, name: str, arguments: dict) -> bool:
         if self.mode != AUTO or name != "run_command":
             return False
         command = str(arguments.get("command") or "")
-        if OUTSIDE_MARK + command in self.always:
-            return False
-        return not self.reason_to_ask(command, self.command_folder(arguments))
+        return not self.admin_reason_to_ask(command, self.command_folder(arguments))
 
-    def approves_outside(self, command: str) -> bool:
-        return self.confirm(BLOCKED_QUESTION.format(command=command), remember=OUTSIDE_MARK + command) is None
+    def confirm_one_time(self, question: str) -> bool:
+        return self.ask(question, "", ONE_TIME) in AGREEING
+
+    def approves_outside(self, command: str, line: str) -> bool:
+        programs = home_programs_note(command)
+        question = BLOCKED_QUESTION.format(command=command, line=line) + (f" ({programs})" if programs else "")
+        return self.confirm_one_time(question)
 
     def check_auto_change(self, name: str, arguments: dict) -> str | None:
         try:
@@ -1686,15 +1794,14 @@ class Gate:
         return [settings.config_dir(), self.workspace.root / OWN_SETTINGS_FOLDER]
 
     def admin_reason(self, command: str, folder: Path) -> str:
-        decoded = admin.without_find_placeholders(
-            admin.with_ansi_c_decoded(admin.without_line_continuations(command)))
+        decoded = decoded_command(command)
         redirected = without_redirections(decoded)
         looked_at = redirected.command if redirected.readable else decoded
         runs = auto_runs(looked_at)
         found = next((reason for reason in (admin.run_reason(program_name(words[0]), words[1:]) for words in runs)
                       if reason), "")
-        if found:
-            return found
+        if found or any(logs_in_as_root(words) for words in runs):
+            return found or admin.ROOT_LOGIN.format(program=SSH_PROGRAM)
         mentioned = admin.mention_reason(looked_at) or admin.mention_reason(run_words_text(runs))
         if mentioned:
             return mentioned
@@ -1721,35 +1828,61 @@ class Gate:
                 found += [place for place in (admin.lexical_place(path, base) for base in folders) if place]
         return found
 
+    def links_made(self, runs: list[list[str]], folder: Path) -> list[tuple[Path, Path | None]]:
+        folders, found = [folder], []
+        for words in runs:
+            program, arguments = program_name(words[0]), words[1:]
+            folders = folders_after(folders, admin.directory_after(program, arguments))
+            for link, source, from_link_folder in admin.links_made(program, arguments):
+                for base in folders:
+                    place = admin.lexical_place(link, base)
+                    if place is not None:
+                        found.append((place, admin.lexical_place(source, place.parent if from_link_folder else base)))
+        return found
+
     def writing_reason(self, runs: list[list[str]], folder: Path) -> str:
-        links = self.written_places(runs, folder, admin.links_made)
+        links = self.links_made(runs, folder)
         folders, own = [folder], self.own_settings()
         for words in runs:
             program, arguments = program_name(words[0]), words[1:]
             folders = folders_after(folders, admin.directory_after(program, arguments))
+            through = links if not admin.links_made(program, arguments) else []
             for path in admin.written_paths(program, arguments):
-                reason = self.path_reason(path, folders, links, own)
+                reason = self.path_reason(path, folders, links, through, own)
                 if reason:
                     return reason
         return ""
 
-    def path_reason(self, path: str, folders: list[Path | None], links: list[Path], own: list[Path]) -> str:
+    def path_reason(self, path: str, folders: list[Path | None], links: list[tuple[Path, Path | None]],
+                    through: list[tuple[Path, Path | None]], own: list[Path]) -> str:
         for base in folders:
             place = admin.lexical_place(path, base)
-            if place is not None and any(admin.is_inside(place, link) for link in links):
+            inside = place is not None and any(
+                admin.is_inside(place, link) and self.leaves_safe_places(place, link, pointed, own)
+                for link, pointed in links)
+            onto = place is not None and any(
+                admin.compared(place) == admin.compared(link) and self.leaves_safe_places(place, link, pointed, own)
+                for link, pointed in through)
+            if inside or onto:
                 return admin.NEW_LINK.format(path=path)
             reason = admin.folder_reason(path, base, self.workspace.root, own)
             if reason:
                 return reason
         return ""
 
+    def leaves_safe_places(self, place: Path, link: Path, pointed: Path | None, own: list[Path]) -> bool:
+        if pointed is None:
+            return True
+        reached = Path(os.path.normpath(pointed / os.path.relpath(place, link)))
+        return bool(admin.folder_reason(str(reached), None, self.workspace.root, own))
+
     def script_reason(self, command: str, runs: list[list[str]], folder: Path) -> str:
-        written = {admin.compared(place) for place in self.written_places(runs, folder, admin.written_paths)}
+        written = {admin.compared(place) for place in self.written_places(runs, folder, admin.content_written_paths)}
         for path, shell in scripts_run(command):
             place = admin.lexical_place(path, folder)
             if place is None:
                 continue
-            if admin.compared(place) in written:
+            if admin.compared(place) in written or admin.compared(place.parent / admin.ANY_FILE) in written:
                 return admin.SCRIPT_WRITTEN.format(path=path)
             content = script_text(place)
             if content is None:

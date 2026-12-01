@@ -536,6 +536,8 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
             terminal.note(workspace.repo_map.problem, "error")
         if once:
             tell_sandbox_state(workspace, terminal)
+        warning = sandbox.auto_warning(workspace) if gate.mode == permissions.AUTO else ""
+        terminal.tell_mode_entered(gate.mode, warning if once else "")
         session.start_hook(RESUME if saved.messages else STARTUP)
         if once and arguments.remote:
             terminal.note(REMOTE_ONLY_IN_CHAT, "error")

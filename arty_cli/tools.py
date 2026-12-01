@@ -173,6 +173,7 @@ class Workspace:
         self.sandbox = None
         self.rules = None
         self.result_chars = DEFAULT_RESULT_CHARS
+        self.watched = None
 
     def lint_note(self, path: Path, text: str) -> str:
         if self.lint is None:

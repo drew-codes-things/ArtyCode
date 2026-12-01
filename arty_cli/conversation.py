@@ -7,8 +7,8 @@ from pathlib import Path
 from arty_cli import extras as extras_module
 from arty_cli import rules
 
-from arty_cli import (agent, brain, context, memory, mentions, models, offering, prompts, providers, prune, remote,
-                      settings, skills, speed, tools)
+from arty_cli import (agent, brain, context, memory, mentions, models, offering, permissions, prompts, providers,
+                      prune, remote, sandbox, settings, skills, speed, tools)
 from arty_cli.screen import ERROR_MARK
 
 NOTE_MARK = "#"
@@ -616,6 +616,8 @@ class Conversation:
             self.remote.send(event)
 
     def tell_mode(self) -> None:
+        warning = sandbox.auto_warning(self.workspace) if self.gate.mode == permissions.AUTO else ""
+        self.terminal.tell_mode_entered(self.gate.mode, warning)
         if self.remote:
             self.remote.tell_mode(self.gate.mode)
 

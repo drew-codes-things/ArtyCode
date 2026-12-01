@@ -1,3 +1,4 @@
+import glob
 import os
 import re
 import shutil
@@ -17,7 +18,7 @@ LINUX_SHELL = "/bin/bash"
 SECRET_FOLDERS = admin.SECRET_HOME_FOLDERS
 SECRET_FILES = admin.SECRET_HOME_FILES
 SECRET_PATTERNS = admin.SECRET_HOME_PATTERNS
-GIT_FOLDER = ".git"
+GIT_FOLDER = admin.GIT_FOLDER
 PROTECTED_GIT_PARTS = ("config", "config.worktree", "hooks", "info")
 ARTY_FOLDER = ".arty"
 LINUX_ISOLATION = ["--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session"]
@@ -38,7 +39,11 @@ AUTO_SANDBOXED = ("commands run in the auto sandbox: your home, temp and project
                   "the rest is read-only and admin rights can't be gained")
 AUTO_UNSANDBOXED = "auto without the sandbox: admin checks are best effort ({reason})"
 AUTO_PLATFORM_PROBLEM = "there is no auto sandbox for {platform}"
-BLOCKED_NOTE = "blocked in auto: needs admin or system access; approve to run it outside"
+BLOCKED_NOTE = ("it failed in the auto sandbox with a message that looks like a sandbox block, and the user did not run "
+                "it outside the sandbox")
+MAX_BLOCKED_LINE = 160
+ENDED_WITH_COMMAND = ("auto sandbox: anything this command left running with & was stopped when it finished; start "
+                      "servers and other long-running programs with background: true instead")
 BLOCKED_SIGNS = ("Read-only file system", "no new privileges", "must be setuid root",
                  "Failed to connect to system scope bus", "Failed to connect to user scope bus",
                  "Error connecting to the udisks daemon", "Could not connect: No such file or directory",
@@ -52,6 +57,12 @@ ADMIN_SOCKETS = ("/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket
                  "/run/systemd/seats", "/run/systemd/sessions", "/run/systemd/users")
 KEPT_RUNTIME_PARTS = ("gnupg",)
 X11_SOCKETS = Path("/tmp/.X11-unix")
+RUN_FOLDER = Path("/run")
+RESOLVER_PLACES = ("/run/systemd/resolve", "/run/nscd")
+RESOLVER_FILE = Path("/etc/resolv.conf")
+AUTO_DEVICES = ("/dev/dri", "/dev/nvidia*", "/dev/kvm", "/dev/fuse", "/dev/snd", "/dev/video*", "/dev/bus/usb")
+AUTO_KEPT_VARIABLES = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO", "GPG_TTY", "GNUPGHOME", "GH_TOKEN",
+                       "GITHUB_TOKEN")
 
 
 @dataclass(frozen=True)
@@ -142,9 +153,25 @@ def auto_writable(root: Path, home: Path) -> list[Path]:
     return unique_places([home, *admin.temporary_folders(), *project])
 
 
-def auto_read_only(root: Path, home: Path) -> list[Path]:
+def auto_read_only(root: Path, home: Path, environ) -> list[Path]:
     own = [settings.config_dir(), Path(root) / ARTY_FOLDER]
-    return unique_places([*own, *admin.later_running_places(home)])
+    later = [*admin.later_running_places(home), *admin.home_path_folders(home, root, environ),
+             *admin.python_startup_files(home), *admin.git_running_places(root)[:1]]
+    return unique_places([*own, *later])
+
+
+def auto_environment(environ) -> dict:
+    return {name: value for name, value in environ.items() if name in AUTO_KEPT_VARIABLES or not is_secret_name(name)}
+
+
+def auto_devices() -> list[str]:
+    return [found for pattern in AUTO_DEVICES for found in sorted(glob.glob(pattern))]
+
+
+def resolver_places() -> list[Path]:
+    linked = Path(os.path.realpath(RESOLVER_FILE)).parent
+    named = [linked] if linked.is_relative_to(RUN_FOLDER) else []
+    return [place for place in unique_places([*RESOLVER_PLACES, *named]) if place.is_relative_to(RUN_FOLDER)]
 
 
 def runtime_folder(environ) -> Path:
@@ -162,7 +189,7 @@ def auto_hidden(environ) -> list[Path]:
     runtime = runtime_folder(environ)
     sockets = [path for path in (*ADMIN_SOCKETS, *bus_paths(environ.get("DBUS_SESSION_BUS_ADDRESS", "")))
                if not Path(path).is_relative_to(runtime)]
-    return unique_places([*sockets, X11_SOCKETS])
+    return [place for place in unique_places([*sockets, X11_SOCKETS]) if not place.is_relative_to(RUN_FOLDER)]
 
 
 def hiding(path: Path) -> list[str]:
@@ -170,7 +197,12 @@ def hiding(path: Path) -> list[str]:
 
 
 def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ) -> list[str]:
-    arguments = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    arguments = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev"]
+    for device in auto_devices():
+        arguments += ["--dev-bind-try", device, device]
+    arguments += ["--proc", "/proc", "--tmpfs", str(RUN_FOLDER)]
+    for place in resolver_places():
+        arguments += ["--ro-bind", str(place), str(place)]
     for place in auto_writable(root, home):
         arguments += ["--bind", str(place), str(place)]
     runtime = runtime_folder(environ)
@@ -178,7 +210,7 @@ def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ) ->
         arguments += ["--tmpfs", str(runtime)]
         for part in kept_runtime_parts(environ):
             arguments += ["--bind", str(part), str(part)]
-    for place in auto_read_only(root, home):
+    for place in auto_read_only(root, home, environ):
         arguments += ["--ro-bind", str(place), str(place)]
     for path in auto_hidden(environ):
         arguments += hiding(path)
@@ -201,9 +233,13 @@ def auto_problem(root: Path, home: Path, environ=os.environ) -> str:
     return ""
 
 
-def was_blocked(result: str) -> bool:
+def blocked_line(result: str) -> str:
     ended = EXIT_CODE_LINE.search(result)
-    return bool(ended and ended.group(1) != "0" and any(sign in result for sign in BLOCKED_SIGNS))
+    if not ended or ended.group(1) == "0":
+        return ""
+    found = next((line for line in result.splitlines() if any(sign in line for sign in BLOCKED_SIGNS)), "")
+    return found.strip()[:MAX_BLOCKED_LINE]
+
 
 
 def auto_status_of(workspace) -> tuple[str, bool]:
@@ -245,6 +281,11 @@ def platform_problem(root: Path) -> str:
     if sys.platform.startswith("linux"):
         return linux_problem(root)
     return f"there is no sandbox for {sys.platform} yet"
+
+
+def auto_warning(workspace) -> str:
+    said, troubled = auto_status_of(workspace)
+    return said if troubled else ""
 
 
 class Sandbox:
@@ -312,4 +353,4 @@ class Sandbox:
         if not confined or self.auto_problem():
             return None
         confining = auto_arguments(shutil.which("bwrap"), self.root, command, self.home, os.environ)
-        return subprocess.Popen(confining, start_new_session=True, **options)
+        return subprocess.Popen(confining, start_new_session=True, env=auto_environment(os.environ), **options)

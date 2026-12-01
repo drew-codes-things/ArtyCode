@@ -6,9 +6,10 @@ import threading
 
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
-from arty_cli import checks, context, finish, hooks, offering, permissions, prune, remote, sandbox, tools
+from arty_cli import auto_watch, checks, context, finish, hooks, offering, permissions, prune, remote, sandbox, tools
 
 STUCK_REPEATS = 3
+BACKGROUNDING = re.compile(r"(?<![&>|<])&(?![&>])")
 ANNOUNCED_STEP = re.compile(r"\b(let'?s|let me(?! know)|i'?ll|i will|i'?m going to|next,? i)\b[^.?!]{0,80}\b(check|look|"
                             r"read|open|run|search|find|inspect|examine|fix|edit|change|update|try|see|test|start|"
                             r"create|write|install|build|add|implement|verify|download|launch|serve)\b", re.I)
@@ -409,15 +410,50 @@ def is_auto_sandboxed(workspace) -> bool:
     return box is not None and not box.active and not box.auto_problem()
 
 
-def run_where_allowed(name: str, arguments: dict, workspace, gate) -> str:
-    confining = gate.confines(name, arguments) and is_auto_sandboxed(workspace)
-    with tools.confined(confining):
+def has_running_jobs(workspace) -> bool:
+    return any(job.process.poll() is None for job in workspace.jobs.values())
+
+
+def background_review(workspace, gate) -> str:
+    if workspace.watched is None:
+        return ""
+    note, now = auto_watch.reviewed(workspace.watched, gate.confirm_one_time, auto_watch.WHILE_BACKGROUND)
+    workspace.watched = now if has_running_jobs(workspace) else None
+    return note.lstrip("\n") + "\n" if note else ""
+
+
+def leaves_processes_behind(command: str) -> bool:
+    return bool(BACKGROUNDING.search(permissions.QUOTED_OR_ESCAPED.sub("", command)))
+
+
+def confined_run(name: str, arguments: dict, workspace, gate) -> str:
+    watch = auto_watch.taken(workspace.root)
+    with tools.confined(True):
         result = tools.run(name, arguments, workspace)
-    if not confining or not sandbox.was_blocked(result):
+    if arguments.get("background"):
+        workspace.watched = workspace.watched or watch
         return result
-    if gate.approves_outside(str(arguments.get("command") or "")):
-        return tools.run(name, arguments, workspace)
-    return f"{result}\n[{sandbox.BLOCKED_NOTE}]"
+    note, _now = auto_watch.reviewed(watch, gate.confirm_one_time)
+    command = str(arguments.get("command") or "")
+    ending = f"\n[{sandbox.ENDED_WITH_COMMAND}]" if leaves_processes_behind(command) else ""
+    line = sandbox.blocked_line(result)
+    if not line:
+        return result + note + ending
+    if gate.approves_outside(command, line):
+        return (note.strip() + "\n" if note else "") + tools.run(name, arguments, workspace)
+    return f"{result}{note}\n[{sandbox.BLOCKED_NOTE}]"
+
+
+def run_where_allowed(name: str, arguments: dict, workspace, gate) -> str:
+    earlier = background_review(workspace, gate)
+    watched = workspace.watched
+    if gate.confines(name, arguments) and is_auto_sandboxed(workspace):
+        result = confined_run(name, arguments, workspace, gate)
+    else:
+        result = tools.run(name, arguments, workspace)
+    if watched is not None:
+        workspace.watched = auto_watch.taken_again(watched)
+    return earlier + result
 
 
 def performed(name: str, arguments: dict, workspace, gate, extras, done: list, decision: str = "",
@@ -803,6 +839,8 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
             tell(screen, "show_tool_result", call, result)
             if is_approval(call, result):
                 approved_with = len(done)
+                warning = sandbox.auto_warning(workspace) if gate.mode == permissions.AUTO else ""
+                tell(screen, "tell_mode_entered", gate.mode, warning)
         offered = with_undo_offered(offered, workspace)
         if squeeze:
             squeeze(messages)

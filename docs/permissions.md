@@ -45,20 +45,44 @@ operating system holds the line and the checks below only decide what to ask abo
 
 - `/` is read-only. Your home folder, the temp folders and the project are writable, and so are drives mounted inside
   them. Drives mounted elsewhere (`/media`, `/mnt`, other disks) are read-only.
-- ArtyCode's config folder, the project's `.arty` folder and the files that run code later (below) are read-only.
+- ArtyCode's config folder, the project's `.arty` folder, the files that run code later (below) that already exist
+  (a linked dotfile's real file), the folders in your home folder that are on `PATH` (`~/.local/bin`, `~/bin`; not
+  ones inside the project), `.pth` and `usercustomize.py` files in the Python user site and the project's
+  `.git/hooks` are read-only.
 - No program can gain root: `sudo`, `pkexec` and other setuid programs are refused.
-- The system bus, your session bus, the logind and polkit services, the docker, podman, containerd, libvirt, lxd,
-  incus and snapd sockets and the X11 sockets are hidden. The network stays on, and so do your ssh and gpg agents.
+- `/run` is a fresh empty folder apart from the resolver files (`/run/systemd/resolve`, nscd, the folder
+  `/etc/resolv.conf` links into) and your ssh and gpg agents, so the system bus, your session bus, logind, polkit,
+  cups, avahi and the other services there can't be reached. The docker, podman, lxd and incus sockets elsewhere and
+  the X11 sockets in `/tmp` are hidden too. Abstract sockets (such as X11's `@/tmp/.X11-unix/X0`) stay reachable,
+  since the network is shared; X still needs its cookie, which stays hidden.
+- The network stays on. `/dev/dri`, `/dev/nvidia*`, `/dev/kvm`, `/dev/fuse`, `/dev/snd`, `/dev/video*` and
+  `/dev/bus/usb` are passed in when they exist, for GPU jobs, emulators, sound, cameras and `adb`.
+- Secret-looking variables (names with `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `AUTH` and the like) are left out of
+  the environment, apart from `SSH_AUTH_SOCK`, `SSH_AGENT_PID`, `GPG_AGENT_INFO`, `GPG_TTY`, `GNUPGHOME`, `GH_TOKEN`
+  and `GITHUB_TOKEN`, so `git push` and `gh` keep working. `~/.ssh` is not hidden, since git over ssh needs the keys.
+- Each command has its own process list, so it can't see or reach other processes. Anything a command leaves running
+  with `&` is stopped when it finishes, and the model is told to start servers with `background: true` instead.
+
+After each quiet command ArtyCode compares the files that run code later, the `PATH` folders in your home folder, the
+Python user site's `.pth` files, `.git/hooks` and the program settings in `.git/config` (`core.hooksPath`,
+`core.fsmonitor`, `core.sshCommand`, `core.pager`, `core.editor`, `alias.*`, `filter.*`, `diff.external`,
+`credential.helper`, `include.path` and the like) with how they were before. If something was made, changed,
+removed or swapped for a link, it lists exactly what and asks `Put them back?`. Yes moves the new versions into
+`put-back` in ArtyCode's config folder and puts back what was there; no keeps them. A background job is checked at
+the next step.
 
 A step you approve after a question, or one a rule allows, runs outside the sandbox as before. When a quiet command
-fails because the sandbox blocked it (a read-only file system, no new privileges, a hidden bus or socket), ArtyCode
-asks `Run again outside the sandbox: ...? (blocked in auto: needs admin or system access)`. Yes (or always) runs it
-again from the start outside; no gives the model the failure with that note. Background jobs aren't offered this.
-When `"sandbox"` is switched on, its stricter sandbox is used instead.
+fails with a message that looks like a sandbox block (a read-only file system, no new privileges, a hidden bus or
+socket), ArtyCode asks `Run again outside the sandbox: ...? (it failed in the auto sandbox with a message that looks
+like a sandbox block: "<the line>")`. Only yes or no is offered, never always. Yes runs it again from the start
+outside; no gives the model the failure with a note. Background jobs aren't offered this. When a question is about a
+program that `PATH` finds inside your home folder, it says so (`sudo is ~/.local/bin/sudo`). When `"sandbox"` is
+switched on, its stricter sandbox is used instead.
 
 Without the auto sandbox (on Windows or macOS, without bubblewrap, or in a container without user namespaces) the
-welcome lines and `/status` say `auto without the sandbox: admin checks are best effort`, and only the checks below
-stand between the model and your computer.
+welcome lines, `/status` and every switch into auto (Shift+Tab, `/mode auto`, approving a plan with **u**, and the
+start of a `-p` run) say `auto without the sandbox: admin checks are best effort`, and only the checks below stand
+between the model and your computer.
 
 The checks:
 
@@ -77,34 +101,56 @@ The checks:
   `modprobe`, `insmod`, `sysctl -w`, `bcdedit`, `grub-*`, `update-grub`; `chown`; `crontab -u` for another user;
   `reg add` or `reg delete` on `HKLM`, `Set-ExecutionPolicy`, `New-Service`, `Set-Service` and the other service
   commands. Also containers and machines (`docker`, `podman`, `lxc`, `incus`, `virsh`, `machinectl`,
-  `systemd-nspawn`, `flatpak-spawn --host`; not their look-only words such as `ps`, `images` or `logs`), logind and
-  system D-Bus calls (`loginctl poweroff`, `busctl call`, `dbus-send --system`, `gdbus call --system`), power words
-  even with `systemctl --user`, `ip` changes in any abbreviation (`ip l s eth0 down`), `resolvectl dns`, `rfkill block`,
-  `hostnamectl hostname`, `udisksctl mount`, `gio mount`, `eject`, `pkcon install`, `setcap`, and logging in as root
-  (`ssh root@host`). The command run by `ssh`, `eval`, `trap`, `find -exec`, `git -c alias.x=!...`, `env -S` (after
-  its escapes are read) and inline code (`awk 'BEGIN{system("apt-get ...")}'`) is checked too, and so is a program
-  renamed with `alias`, `hash -p` or `ln -s`.
+  `systemd-nspawn`, `flatpak-spawn --host`, `distrobox`, `toolbox`, `buildah`, `multipass`, `kubectl exec`; not
+  their look-only words such as `ps`, `images`, `list` or `logs`), logind and system D-Bus calls (`loginctl poweroff`,
+  `busctl call`, `dbus-send --system`, `gdbus call --system`), logging out or powering off the desktop session
+  (`qdbus org.kde.Shutdown ...`, `gnome-session-quit --power-off`, `xfce4-session-logout`), power words even with
+  `systemctl --user`, `ip` and `nmcli` changes in any abbreviation (`ip l s eth0 down`, `nmcli c u home`; looking,
+  such as `nmcli c show`, does not ask), `bluetoothctl power off`, `resolvectl dns`, `rfkill block`,
+  `hostnamectl hostname`, `udisksctl mount`, `gio mount`, `eject`, `pmount`, `pkcon install`, `setcap`, and logging
+  in as root (`ssh root@host`, or an ssh alias whose `User` is root: ArtyCode runs `ssh -G` for the host first, which
+  opens no connection). The command run by `ssh`, `eval`, `trap`, `find -exec`, `git -c alias.x=!...`, `env -S` (after
+  its escapes are read) and inline code that runs a program (`awk 'BEGIN{system("apt-get ...")}'`,
+  `os.system('sudo ...')`, `subprocess.run(['systemctl', ...])`; other text in quotes, such as
+  `print('service started')`, is not a command) is checked too, and so is a program renamed with `alias`, `hash -p` or
+  `ln -s`.
 - **Files that run code later or at login:** `~/.bashrc`, `~/.profile`, `~/.bash_profile`, `~/.bash_login`,
-  `~/.zshrc`, `~/.zprofile`, `~/.zshenv`, `~/.zlogin`, `~/.config/fish`, `~/.config/autostart`,
-  `~/.config/systemd/user`, `~/.local/share/applications`, `~/.ssh/authorized_keys` and `~/.ssh/config`, and
-  `crontab`, `at` and `systemctl --user enable` ("could run code later or at login").
-- **Reading a secret file** with the read tool: `~/.ssh/id_*`, `~/.aws/credentials`, `~/.config/gh/hosts.yml`,
-  `~/.netrc`, `~/.docker/config.json`, a `.env` file outside the project and the other places the sandbox hides
-  (`~/.ssh`, `~/.gnupg`, ArtyCode's config folder and the like). Other reads stay quiet.
+  `~/.bash_aliases`, `~/.bash_logout`, `~/.zshrc`, `~/.zprofile`, `~/.zshenv`, `~/.zlogin`, `~/.xprofile`,
+  `~/.xsessionrc`, `~/.pam_environment`, `~/.gitconfig`, `~/.config/git/config`, `~/.ssh/rc`,
+  `~/.gnupg/gpg-agent.conf`, `~/.ssh/authorized_keys`, `~/.ssh/config`, `~/.config/fish`, `~/.config/autostart`,
+  `~/.config/autostart-scripts`, `~/.config/systemd/user`, `~/.local/share/systemd/user`,
+  `~/.local/share/applications`, `~/.config/environment.d`, `~/.config/plasma-workspace/env`, `.pth`,
+  `usercustomize.py` and `sitecustomize.py` files in the Python user site, every folder in your home folder that is
+  on `PATH` (a program there would be run in place of the real one), the project's `.git/hooks` and `.git/config`,
+  `git config` setting a key that runs a program (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`,
+  `core.pager`, `core.editor`, `alias.*`, `filter.*`, `diff.external`, `credential.helper`, `include.path` and the
+  like, or `git config --edit`), and `crontab`, `at` and `systemctl --user enable` ("could run code later or at
+  login").
+- **Reading a secret file**, with the read tool or a command that names it (`cat ~/.ssh/id_ed25519`,
+  `cd ~/.ssh && cat id_rsa`): `~/.ssh/id_*`, `~/.aws/credentials`, `~/.config/gh/hosts.yml`, `~/.netrc`,
+  `~/.docker/config.json`, a `.env` file outside the project and the other secret places (`~/.ssh`, `~/.gnupg`,
+  ArtyCode's config folder and the like). `search` and `list_files` in one of those places, or in a folder that holds
+  one (your home folder), ask too ("may read secret files"). A command that is asked about only for this still runs
+  in the auto sandbox once you say yes. Other reads stay quiet.
 - **Changing files outside your home folder and the temp folders**, with a file tool or a command that names the
-  file (`rm`, `mv`, `cp`, `tee`, `chmod`, `sed -i`, `dd of=`, `curl -o`, `tar -C` and the like, also after a `cd`),
+  file (`rm`, `mv`, `cp`, `tee`, `chmod`, `sed -i`, `dd of=`, `curl -o`, `tar -C`, `bsdtar -C`, `7z -o`, `cpio -D`
+  and the like, also after a `cd`),
   for example in `/etc`, `/usr`, `/boot`, `/var` (apart from its temp folders), `C:\Windows` or `C:\Program Files`.
   The project folder counts as yours even when it is outside your home folder, unless it is itself in a system
   folder. Paths are followed through links, so a link in your home folder to `/etc/hosts` asks. Removing or changing
   the whole home folder (`rm -rf ~`) asks too, and so does a device (`dd of=/dev/sda`).
 - **ArtyCode's own settings:** changes to its config folder or a project's `.arty` folder (in any letters), since they
   hold the permission rules, hooks and folder trust, and any command that names either folder, even in a script or
-  through a wildcard (`node -e "...writeFileSync('.arty/settings.json')"`). A `.git` folder does not ask in auto,
-  since any command could change it.
-- **Writes ArtyCode can't place:** through a link the same command makes (`ln -s /etc link && touch link/x`), after
-  the command sets `HOME`, `PWD`, `OLDPWD` or `CDPATH`, or under `~+` or `~-`.
-- **Scripts:** a script the command runs (`./deploy.sh`, `bash x.sh`, `source x.sh`, `python3 tool.py`) is read
-  first, and one with `sudo` or another admin step in it asks; so does running a script the same command writes.
+  through a wildcard (`node -e "...writeFileSync('.arty/settings.json')"`). The rest of a `.git` folder does not ask
+  in auto, since any git command changes it; its `hooks` and `config` are covered above.
+- **Writes ArtyCode can't place:** through a link the same command makes when the link points outside the places
+  above (`ln -s /etc link && touch link/x`; a link inside the project, such as
+  `ln -s ../shared node_modules/shared`, does not ask), after the command sets `HOME`, `PWD`, `OLDPWD` or `CDPATH`,
+  or under `~+` or `~-`.
+- **Scripts:** a script the command runs (`./deploy.sh`, `bash x.sh`, `source x.sh`, `python3 tool.py`, also behind
+  `xargs`, `sudo` or `env`) is read first, and one with `sudo` or another admin step in it asks; so does running a
+  script the same command writes or downloads (`curl -O .../i.sh && sh i.sh`). Making a script executable
+  (`chmod +x build.sh && ./build.sh`) doesn't count as writing it.
 - **A command ArtyCode can't read**, as in allow-all: a `$` or backtick, a wildcard where a program's name goes,
   brackets, process substitution (`<(...)`, `>(...)`), quoting it can't follow, a script piped into a shell or
   interpreter (`curl ... | sh`, also `bash /dev/stdin` and `/dev/fd/3`), `make -f -`, or
