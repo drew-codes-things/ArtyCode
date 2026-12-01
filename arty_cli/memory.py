@@ -10,6 +10,8 @@ TRUST_FILE = "trusted-folders.json"
 PRIVATE_FILE_MODE = 0o600
 TRUSTED, CHANGED, UNKNOWN = "trusted", "changed", "unknown"
 NOT_RECORDED = ""
+SKIPPED_FOLDERS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv"})
+MAX_SCANNED_FOLDERS = 5_000
 
 
 def trusted_folders(personal_folder: Path) -> dict[str, str]:
@@ -53,18 +55,75 @@ def project_note_files(root: Path) -> list[Path]:
     return [Path(root) / name for name in PROJECT_NOTE_FILES if (Path(root) / name).is_file()]
 
 
+def unique_files(paths) -> list[Path]:
+    found = {}
+    for path in paths:
+        found.setdefault(Path(path).resolve(), Path(path))
+    return list(found.values())
+
+
 def memory_files(workspace, personal_folder: Path, include_project: bool = True) -> list[Path]:
     personal = [Path(personal_folder) / MEMORY_FILE]
     project = project_note_files(workspace.root) if include_project else []
-    return [path for path in personal + project if path.is_file()]
+    return unique_files(path for path in personal + project if path.is_file())
+
+
+def folders_below(root: Path, folder: Path) -> list[Path]:
+    return [place for place in reversed(folder.parents) if place != root and place.is_relative_to(root)] + [folder]
+
+
+def working_folder(place: Path) -> Path:
+    return place if place.is_dir() else place.parent
+
+
+def is_inside(root: Path, path: Path) -> bool:
+    return Path(path).resolve().is_relative_to(Path(root).resolve())
+
+
+def scoped_note_files(root: Path, touched) -> list[Path]:
+    root = Path(root).resolve()
+    folders = set()
+    for place in touched:
+        folder = working_folder(Path(place).resolve())
+        if folder != root and folder.is_relative_to(root):
+            folders.update(folders_below(root, folder))
+    ordered = sorted(folders, key=lambda folder: (len(folder.parts), str(folder)))
+    found = [path for folder in ordered for path in project_note_files(folder) if is_inside(root, path)]
+    return unique_files(found)
+
+
+def has_nested_notes(root: Path) -> bool:
+    scanned = 0
+    for folder, names, _files in os.walk(root):
+        names[:] = [name for name in names if name not in SKIPPED_FOLDERS and not name.startswith(".")]
+        scanned += 1
+        if scanned > MAX_SCANNED_FOLDERS:
+            return False
+        if Path(folder) != Path(root) and project_note_files(Path(folder)):
+            return True
+    return False
+
+
+def note_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace").strip()
 
 
 def instructions(workspace, personal_folder: Path, include_project: bool = True) -> str:
     parts = []
     for path in memory_files(workspace, personal_folder, include_project):
-        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        text = note_text(path)
         if text:
             parts.append(f"Notes from {path} (follow them):\n{text}")
+    return "\n\n".join(parts)
+
+
+def scoped_instructions(workspace, files: list[Path]) -> str:
+    parts = []
+    for path in files:
+        text = note_text(path)
+        if text:
+            folder = Path(path).parent.relative_to(workspace.root).as_posix()
+            parts.append(f"Notes from {path} (follow them for files under {folder}/):\n{text}")
     return "\n\n".join(parts)
 
 

@@ -37,7 +37,7 @@ HELP_GROUPS = (
     ("Looking at the setup", {
         "/todos": "the current checklist",
         "/last": "everything the last step gave back (only a few lines are shown)",
-        "/memory": "which ARTY.md notes are loaded",
+        "/memory": "which ARTY.md and AGENTS.md notes are loaded",
         "/context": "the model, its context limit, what fills it and how long the last turn took",
         "/mcp, /skills": "MCP servers and skills",
         "/mcp add [service]": "pick an online service and sign in to it in the browser",
@@ -122,9 +122,10 @@ class Session(Conversation):
             self.terminal.note(line)
 
     def show_memory(self) -> None:
-        files = memory.memory_files(self.workspace, self.personal, self.project_trusted)
+        files = context_view.active_rule_files(self)
         for path in files:
-            self.terminal.note(f"{path} ({len(path.read_text(encoding='utf-8', errors='replace'))} characters)")
+            self.terminal.note(f"{path} ({len(path.read_text(encoding='utf-8', errors='replace'))} characters, "
+                               f"for {context_view.rule_scope(self, path)})")
         if not files:
             self.terminal.note(f"No notes yet. /init writes {self.workspace.root / memory.MEMORY_FILE}; "
                                f"'# note' adds one line; {self.personal / memory.MEMORY_FILE} holds notes for every project.")

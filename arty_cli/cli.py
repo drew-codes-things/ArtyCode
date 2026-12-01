@@ -81,7 +81,8 @@ def parse_arguments(argv):
 
 def has_project_setup(workspace) -> bool:
     root = workspace.root
-    return (bool(memory.project_note_files(root)) or (root / commands.PROJECT_COMMANDS).is_dir()
+    return (bool(memory.project_note_files(root)) or memory.has_nested_notes(root)
+            or (root / commands.PROJECT_COMMANDS).is_dir()
             or (root / skills.PROJECT_SKILLS).is_dir() or (root / helpers.PROJECT_HELPERS).is_dir()
             or (root / hooks.PROJECT_FOLDER / hooks.SETTINGS_FILE).is_file()
             or (root / mcp.PROJECT_FILE).is_file())

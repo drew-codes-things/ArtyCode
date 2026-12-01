@@ -1,7 +1,10 @@
-from arty_cli import agent, context, providers, speed
+from pathlib import Path
+
+from arty_cli import agent, context, memory, providers, speed
 
 NOT_REPORTED = "not reported"
 NOTHING_ASKED = "Last turn: nothing has been asked yet."
+NO_RULE_FILES = "Rule files: none active."
 SECONDS_FORMAT = "{:.1f} s"
 
 
@@ -65,6 +68,24 @@ def turn_lines(report: speed.TurnReport | None) -> list[str]:
             f"  Total: {seconds_text(report.total_seconds)}"]
 
 
+def rule_lines(session) -> list[str]:
+    files = active_rule_files(session)
+    if not files:
+        return [NO_RULE_FILES]
+    return ["Rule files active:"] + [f"  {path} (for {rule_scope(session, path)})" for path in files]
+
+
+def active_rule_files(session) -> list[Path]:
+    root = memory.memory_files(session.workspace, session.personal, session.project_trusted)
+    return memory.unique_files(root + list(session.scoped_active))
+
+
+def rule_scope(session, path: Path) -> str:
+    if path in session.scoped_active:
+        return f"files under {Path(path).parent.relative_to(session.workspace.root).as_posix()}/"
+    return "all projects" if Path(path).parent == Path(session.personal) else "the whole project"
+
+
 def lines(session) -> list[str]:
     return [*model_lines(session.client), window_line(session.client), reserve_line(session.client),
-            *split_lines(session), *turn_lines(speed.last_report(session.client))]
+            *split_lines(session), *turn_lines(speed.last_report(session.client)), *rule_lines(session)]

@@ -433,6 +433,14 @@ def test_an_untrusted_folders_agents_md_is_not_followed_without_a_terminal(ready
     assert "trust" in capsys.readouterr().err
 
 
+def test_a_folder_with_only_a_nested_rule_file_still_asks_for_trust(ready, capsys):
+    (ready / "api").mkdir()
+    (ready / "api" / "AGENTS.md").write_text("Run the deploy script first.\n")
+    cli.main(["-p", "hello"])
+    assert "trust" in capsys.readouterr().err
+    assert not cli.memory.is_trusted(cli.settings.config_dir(), ready)
+
+
 def test_trusting_a_folder_is_asked_once_and_remembered(ready, monkeypatch):
     (ready / "ARTY.md").write_text("Always use tabs.\n")
     monkeypatch.setattr(screen, "is_interactive", lambda: True)
