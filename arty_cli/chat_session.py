@@ -422,7 +422,7 @@ class Session(Conversation):
             except providers.ERRORS as error:
                 self.terminal.note(str(error), "error")
         elif name in custom:
-            self.ask(custom[name].prompt(rest))
+            self.ask(commands.prompt_for(custom[name], self.workspace, self.project_trusted, rest))
         else:
             self.terminal.note(unknown_command_note(name, self.slash_choices()), "error")
         return True
