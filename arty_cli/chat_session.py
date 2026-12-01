@@ -149,6 +149,7 @@ class Session(Conversation):
             return
         self.saved = found
         self.messages = self.restored(found)
+        self.settle_unfinished_actions()
         self.turns = []
         self.start_hook(RESUME)
         self.terminal.note(f"Carrying on with {found.id}: {found.first_request}", "green")

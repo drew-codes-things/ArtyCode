@@ -7,8 +7,8 @@ from pathlib import Path
 from arty_cli import extras as extras_module
 from arty_cli import rules
 
-from arty_cli import (agent, brain, context, memory, mentions, models, offering, prompts, providers, prune, remote,
-                      settings, skills, speed, tools)
+from arty_cli import (agent, brain, context, memory, mentions, models, offering, prompts, providers, prune, receipts,
+                      remote, settings, skills, speed, tools)
 from arty_cli.screen import ERROR_MARK
 
 NOTE_MARK = "#"
@@ -155,6 +155,16 @@ class Conversation:
         self.known_notes = {Path(path): digest for path, digest in (approved_notes or {}).items()}
         self.notice_situational_tools("")
         self.messages = self.restored(saved)
+        self.settle_unfinished_actions()
+
+    def settle_unfinished_actions(self) -> None:
+        self.workspace.receipts = receipts.Journal.beside(self.saved)
+        findings = receipts.settle_unfinished(self.workspace.receipts) if self.workspace.receipts else []
+        for found in findings:
+            self.terminal.note(found.text, "dim" if found.verdict == receipts.DID_NOT_HAPPEN else "error")
+        if findings:
+            self.messages.append({"role": "user", "content": receipts.note_for_model(findings)})
+            self.remember()
 
     def restored(self, saved) -> list[dict]:
         self.workspace.todos = list(getattr(saved, "todos", None) or [])

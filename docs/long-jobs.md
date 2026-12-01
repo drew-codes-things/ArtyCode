@@ -14,6 +14,20 @@ background build that is still running doesn't count. Every eight steps without 
 reminded of the request (shortened to 600 characters) and the checklist so far, so a small model keeps sight of the job
 deep into a long request.
 
+Action receipts: every step that changes something (a file write or edit, a command that is not read-only, a call to
+a connected server) leaves a small receipt next to the saved conversation, in `sessions/<project>/<id>.receipts.jsonl`.
+One line is written and flushed to disk before the step ("started") and another after it ("completed" or "failed",
+with a short summary of the result). Output is flattened to one line, cut to 200 characters and has anything that looks
+like a token, password or key replaced with `[hidden]`; file contents are never stored, only fingerprints of the file
+before and after the change. Looking-only steps leave nothing. If ArtyCode stops between a step's effect and the saved
+conversation (a crash, a power cut, a killed terminal), the next time you resume that conversation it lists each
+step that never finished and says what it found. For a file change it compares the file with its fingerprints and says
+that the change did happen, did not happen, or may or may not have happened (the file matches neither). A command or
+a server call can't be checked, so it is always marked uncertain and is never run again by itself: the model is told
+not to repeat it and to ask you first. The same note goes into the conversation the model reads, so it can't say an
+uncertain step finished. A step is reported once. A crash during the very first step of a brand new conversation
+leaves a receipt file but no saved conversation to resume, so nothing is reported for it.
+
 The model's instructions come in short labelled sections (looking, changing files, tests, commands, working through a
 job, finishing); guidance for tools that are only offered sometimes lives in those tools' own descriptions.
 
