@@ -15,18 +15,31 @@ reminded of the request (shortened to 600 characters) and the checklist so far, 
 deep into a long request.
 
 Action receipts: every step that changes something (a file write or edit, a command that is not read-only, a call to
-a connected server) leaves a small receipt next to the saved conversation, in `sessions/<project>/<id>.receipts.jsonl`.
-One line is written and flushed to disk before the step ("started") and another after it ("completed" or "failed",
-with a short summary of the result). Output is flattened to one line, cut to 200 characters and has anything that looks
-like a token, password or key replaced with `[hidden]`; file contents are never stored, only fingerprints of the file
-before and after the change. Looking-only steps leave nothing. If ArtyCode stops between a step's effect and the saved
-conversation (a crash, a power cut, a killed terminal), the next time you resume that conversation it lists each
-step that never finished and says what it found. For a file change it compares the file with its fingerprints and says
-that the change did happen, did not happen, or may or may not have happened (the file matches neither). A command or
-a server call can't be checked, so it is always marked uncertain and is never run again by itself: the model is told
-not to repeat it and to ask you first. The same note goes into the conversation the model reads, so it can't say an
+a connected server) leaves a small receipt next to the saved conversation, in `sessions/<project>/<id>.receipts.jsonl`
+(private to you, like the conversation file). One line is written and flushed to disk before the step ("started") and
+another after it ("completed" or "failed"). For a file change the receipt holds the file's name, the number of lines and
+fingerprints of the file before and after, and never any of its text; a file name that looks like it holds a token is
+replaced with `[hidden]` and that change is then reported as impossible to check. For a command or a server call it
+holds the text, flattened to one line and cut in the middle if it is over 4,000 characters before it is looked at, and a result is cut to 200 characters.
+These are replaced with `[hidden]`: values after `token`, `secret`, `password`, `passwd`, `passphrase`, `pass`, `pwd`,
+`credential`, `api key`, `auth` or `cookie` names with `=` or `:` (a quoted value to its closing quote), the values
+of `--password`, `--token`, `--secret`, `--api-key` and similar flags, `-p<value>`, the user of `curl -u`, the password
+in `scheme://user:password@host`, whole `Cookie:` and `Set-Cookie:` lines, `key`, `token`, `secret` and similar
+values in a URL's query, bearer and basic values, well-known token prefixes (`sk-`, `ghp_`, `AKIA` and others) and any
+other run of 32 or more letters, digits, `_` or `-` that holds both a digit and a letter. A 40 or 64 character hexadecimal commit hash
+in a `git` command is kept so you can tell which commit it was. Other shapes may get through, so treat the receipt
+file like the saved conversation. Looking-only steps leave nothing. A step you stop with Esc or Ctrl-C, or one that
+fails with an error, is closed in the receipt at once. If ArtyCode dies between a step's effect and its closing line
+(a crash, a power cut, a killed terminal), or you stopped a step and later resume that conversation, it lists each
+such step and says what it found. For a file change it compares the file with its fingerprints and says that the
+change did happen, did not happen, or may or may not have happened (the file matches neither); for a step you stopped
+it words this as the file's present state ("the file is exactly as it was before the change") and never asks for a
+redo. A command or a server call can't be checked, so it is marked uncertain and is never run again by itself: the model
+is told not to repeat it and to ask you first, and the recorded text is shown to it in quotes as data. The same note
+goes into the saved conversation before the step is marked as reported, so it can't be lost, and the model can't say an
 uncertain step finished. A step is reported once. A crash during the very first step of a brand new conversation
-leaves a receipt file but no saved conversation to resume, so nothing is reported for it.
+leaves a receipt file but no saved conversation to resume, so nothing is reported for it. If the receipt file can't be
+written, ArtyCode says so once and carries on; a damaged line is skipped with a note.
 
 The model's instructions come in short labelled sections (looking, changing files, tests, commands, working through a
 job, finishing); guidance for tools that are only offered sometimes lives in those tools' own descriptions.

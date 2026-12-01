@@ -158,13 +158,15 @@ class Conversation:
         self.settle_unfinished_actions()
 
     def settle_unfinished_actions(self) -> None:
-        self.workspace.receipts = receipts.Journal.beside(self.saved)
-        findings = receipts.settle_unfinished(self.workspace.receipts) if self.workspace.receipts else []
+        self.workspace.receipts = receipts.Journal.beside(self.saved, self.terminal.note)
+        journal = self.workspace.receipts
+        findings = receipts.unfinished_findings(journal) if journal else []
         for found in findings:
             self.terminal.note(found.text, "dim" if found.verdict == receipts.DID_NOT_HAPPEN else "error")
         if findings:
             self.messages.append({"role": "user", "content": receipts.note_for_model(findings)})
             self.remember()
+            receipts.settle(journal, findings)
 
     def restored(self, saved) -> list[dict]:
         self.workspace.todos = list(getattr(saved, "todos", None) or [])
