@@ -271,7 +271,8 @@ def test_a_command_cut_off_by_anything_but_the_user_is_still_reported_at_resume(
     assert records[1]["reason"] == type(error).__name__
     assert len(session.workspace.receipts.unfinished()) == 1
     shown = resumed(project, session.saved).terminal.err.getvalue()
-    assert "was running when ArtyCode stopped" in shown and "You stopped" not in shown
+    expected = "was running when ArtyCode stopped" if isinstance(error, SystemExit) else "did not finish (an error stopped it)"
+    assert expected in shown and "You stopped" not in shown
 
 
 @pytest.mark.parametrize("error", [SystemExit(1), RuntimeError("boom")])
@@ -597,3 +598,77 @@ def test_crashed_steps_get_their_own_lead_and_a_blank_line_after_the_stopped_one
     crash_lead = next(index for index, line in enumerate(lines) if line.startswith("ArtyCode stopped before"))
     assert lines[crash_lead - 1] == "" and crash_lead > stopped_at + 1
     assert "make deploy" in lines[stopped_at + 1] and "make publish" in lines[crash_lead + 1]
+
+
+@pytest.mark.parametrize("text, hidden", [
+    ("curl --oauth2-bearer Zq7u8jzPde0IgxLd6Gnc https://x", "Zq7u8jzPde0IgxLd6Gnc"),
+    ('h["Authorization"] = "Bearer Zq7u8jzPde0IgxLd6Gnc"', "Zq7u8jzPde0IgxLd6Gnc"),
+    ('x.setRequestHeader("Authorization", "Bearer Zq7u8jzPde0IgxLd6Gnc")', "Zq7u8jzPde0IgxLd6Gnc"),
+    ('export HEADER="Bearer Zq7u8jzPde0IgxLd6Gnc" && ./run', "Zq7u8jzPde0IgxLd6Gnc"),
+    ("Authorization header: Bearer Zq7u8jzPde0IgxLd6Gnc", "Zq7u8jzPde0IgxLd6Gnc"),
+    ("curl --oauth2-bearer ya2" "9.a0AfXlrWi0B26R" "08qzjI6GKF.Sufrd" "ZSlB5er8bOfZqfM https://x", "SufrdZSlB5er8bOfZqfM"),
+    ("python bot.py ODAzNTExMTAyMjQ2" "Nzg5MTI.l31iEl.2" "hpChYgCfrL1spNxn" "yVmihA-2O7", "l31iEl"),
+    ("curl -H 'Authorization: Token Zq7u8jzPde0IgxLd6Gnc' x", "Zq7u8jzPde0IgxLd6Gnc"),
+    ("curl -H 'Authorization: Bot Zq7u8jzPde0IgxLd6Gnc' x", "Zq7u8jzPde0IgxLd6Gnc"),
+    ("curl -H 'Authorization: SSWS 00Zq7u8jzPde0IgxLd6Gnc' x", "00Zq7u8jzPde0IgxLd6Gnc"),
+    ('curl -H \'Authorization: Digest username="me", response="d41d8cd98f00b204"\' x', "d41d8cd98f00b204"),
+    ("curl -H Authorization:Bearer\\ Zq7u8jzPde0IgxLd6Gnc x", "Zq7u8jzPde0IgxLd6Gnc"),
+    ("http -A bearer -a Zq7u8jzPde0IgxLd6Gnc example.invalid", "Zq7u8jzPde0IgxLd6Gnc"),
+    ("git config sendemail.smtpPass Zq7u8jzPde0IgxLd6", "Zq7u8jzPde0IgxLd6"),
+    ("git config github.oauth-token Zq7u8jzPde0IgxLd6", "Zq7u8jzPde0IgxLd6"),
+    ("git config hub.oauthtoken Zq7u8jzPde0IgxLd6", "Zq7u8jzPde0IgxLd6"),
+    ("git clone https://u:p@ssTOKEN@host.example/r.git", "ssTOKEN"),
+])
+def test_more_secret_shapes_from_the_lows_are_hidden(text, hidden):
+    assert hidden not in receipts.scrubbed(text)
+
+
+@pytest.mark.parametrize("text", [
+    "ALTER TABLE t ADD CONSTRAINT pk_orders_customer_id PRIMARY KEY (id)",
+    "dbt run --select sk_customer_dimension_key",
+    "MyVeryLongComponentNameHereX" ".module.anotherReallyLongFileNameHere.ts",
+    "NotificationCent" "erPanelWidget.he" "lpers.notificati" "onCenterPanelWid" "getSpec.js",
+    "git config credential.helper store",
+    "git config --global credential.helper 'cache --timeout=3600'",
+    "git config --get credential.helper && make test",
+    "git config --unset github.token && make test",
+    "grep -h basic src/main.py",
+    "grep -rh bearer src/ && echo done",
+    "model --max-tokens=4096 --token-budget=1000",
+    "echo bearer token handling is documented",
+])
+def test_names_and_prose_from_the_lows_are_kept(text):
+    assert receipts.scrubbed(text) == text
+
+
+def test_a_value_hidden_by_git_config_does_not_swallow_the_next_command():
+    shown = receipts.scrubbed("git config github.token Zq7u8jzPde0IgxLd6Gnc && make test; ls")
+    assert shown.endswith("&& make test; ls") and "Zq7u8jzPde0IgxLd6Gnc" not in shown
+
+
+def test_the_scrubber_stays_fast_on_the_new_shapes():
+    shapes = ["M-" * 2_000, "git config " + "a.b" * 1_300, "bearer " * 570, "sk_" * 1_300, "https://u:" + "@" * 3_900,
+              ("a" * 30 + ".") * 130, "Authorization: Digest " + "a=b," * 900, "-A bearer -a " * 300]
+    started = time.monotonic()
+    for text in shapes:
+        receipts.scrubbed(text)
+    assert time.monotonic() - started < 1.0
+
+
+def test_a_step_that_raised_while_artycode_carried_on_gets_neutral_wording_and_its_own_lead(project, monkeypatch):
+    (project / "calc.py").write_text(ORIGINAL)
+    first = session_for(project, ScriptedBrain([[READ_CALC], "Read it.", [("run_command", {"command": "make deploy"})]]))
+    assert first.ask("read calc.py")
+    raise_during(monkeypatch, "run_command", RuntimeError("boom"))
+    with pytest.raises(RuntimeError):
+        first.ask("deploy")
+    monkeypatch.undo()
+    shown = resumed(project, first.saved).terminal.err.getvalue()
+    assert "An error ended 1 step before it finished:" in shown
+    assert "ArtyCode stopped before" not in shown and "was running when ArtyCode stopped" not in shown
+
+
+def test_the_lead_is_dim_when_every_step_under_it_did_not_happen():
+    calm = receipts.Finding(receipts.DID_NOT_HAPPEN, "calm", "a", False, True)
+    loud = receipts.Finding(receipts.UNCERTAIN, "loud", "b", False, True)
+    assert receipts.lead_colour([calm]) == "dim" and receipts.lead_colour([calm, loud]) == "error"

@@ -161,24 +161,24 @@ class Conversation:
         self.workspace.receipts = receipts.Journal.beside(self.saved, self.terminal.note)
         journal = self.workspace.receipts
         findings = receipts.unfinished_findings(journal) if journal else []
-        stopped = [found for found in findings if found.stopped]
-        crashed = [found for found in findings if not found.stopped]
-        self.report_findings(stopped, receipts.stopped_lead, "dim")
-        if stopped and crashed:
-            self.terminal.note("")
-        self.report_findings(crashed, receipts.crashed_lead, None)
+        groups = [([found for found in findings if found.stopped], receipts.stopped_lead),
+                  ([found for found in findings if found.errored], receipts.errored_lead),
+                  ([found for found in findings if not found.stopped and not found.errored], receipts.crashed_lead)]
+        shown = [(group, lead) for group, lead in groups if group]
+        for position, (group, lead) in enumerate(shown):
+            if position:
+                self.terminal.note("")
+            self.report_findings(group, lead)
         if findings:
             self.messages.append({"role": "user", "content": receipts.note_for_model(findings)})
             self.remember()
             receipts.settle(journal, findings)
 
-    def report_findings(self, findings: list, lead, calm_colour: str | None) -> None:
-        if not findings:
-            return
-        self.terminal.note(lead(findings), calm_colour or "error")
+    def report_findings(self, findings: list, lead) -> None:
+        self.terminal.note(lead(findings), receipts.lead_colour(findings))
         for found in findings:
-            calm = calm_colour or (found.verdict == receipts.DID_NOT_HAPPEN and "dim")
-            self.terminal.note(found.text, calm or "error")
+            calm = found.stopped or found.verdict == receipts.DID_NOT_HAPPEN
+            self.terminal.note(found.text, "dim" if calm else "error")
 
     def restored(self, saved) -> list[dict]:
         self.workspace.todos = list(getattr(saved, "todos", None) or [])
