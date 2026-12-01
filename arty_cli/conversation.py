@@ -128,7 +128,7 @@ def changes_after(count: int) -> str:
 
 class Conversation:
     def __init__(self, client, workspace, gate, terminal, saved, project_trusted=True, extras=None,
-                 nested_trusted=None, approved_notes=None, search_was_cut=False):
+                 approved_notes=None, search_was_cut=False):
         self.client = client
         self.extras = extras or extras_module.NONE
         self.workspace = workspace
@@ -137,7 +137,6 @@ class Conversation:
         self.saved = saved
         self.personal = settings.config_dir()
         self.project_trusted = project_trusted
-        self.nested_trusted = project_trusted if nested_trusted is None else nested_trusted
         self.turn_start = 0
         self.compacted_in_turn = False
         self.listing = models.Listing(lambda: models.listed_for(self.client, self.client.model))
@@ -153,7 +152,7 @@ class Conversation:
         self.scoped_active: list[Path] = []
         self.scoped_loads: list[ScopedLoad] = []
         self.search_was_cut = search_was_cut
-        self.known_notes = self.notes_at_start(approved_notes)
+        self.known_notes = {Path(path): digest for path, digest in (approved_notes or {}).items()}
         self.notice_situational_tools("")
         self.messages = self.restored(saved)
 
@@ -166,15 +165,6 @@ class Conversation:
         if not kept:
             return self.fresh()
         return self.fresh() + kept[1:] if kept[0].get("role") == "system" else self.fresh() + kept
-
-    def notes_at_start(self, approved: dict | None) -> dict[Path, str]:
-        if not self.nested_trusted:
-            return {}
-        if approved is not None:
-            return {Path(path): digest for path, digest in approved.items()}
-        scan = memory.scan_nested_notes(self.workspace.root)
-        self.search_was_cut = not scan.complete
-        return {Path(path): digest for path, digest in memory.digests_of(scan.files).items()}
 
     def usable_saved_files(self, load: ScopedLoad, content: str) -> tuple[Path, ...]:
         usable = []

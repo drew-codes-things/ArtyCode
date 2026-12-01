@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from arty_cli import chat_session, cli, context, conversation, login_flow, permissions, screen, sessions, tools, welcome
+from arty_cli import chat_session, cli, context, conversation, login_flow, memory, permissions, screen, sessions, tools, welcome
 
 DREWS_WINDOW = 24_576
 SUMMARY_MARK = "SUMMARY"
@@ -90,6 +90,7 @@ def session_for(folder: Path, brain, mode: str = permissions.ALLOW_ALL, saved=No
     terminal = cli.Terminal(io.StringIO(), io.StringIO())
     gate = permissions.Gate(workspace, terminal.ask, mode=mode)
     saved = saved or sessions.Store(folder.parent / "sessions").start(folder)
+    options.setdefault("approved_notes", memory.digests_of(memory.scan_nested_notes(folder).files))
     return cli.Session(brain, workspace, gate, terminal, saved, **options)
 
 

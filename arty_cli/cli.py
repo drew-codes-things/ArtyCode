@@ -162,7 +162,11 @@ def project_notes_allowed(workspace, personal: Path, terminal: Terminal) -> bool
     except (EOFError, KeyboardInterrupt):
         answer = ""
     if answer in ("y", "yes"):
-        trust_with_notes(workspace, personal, fingerprint)
+        if state == memory.CHANGED:
+            memory.trust(personal, workspace.root, fingerprint)
+            review_nested_notes(workspace, personal, terminal, fingerprint)
+        else:
+            trust_with_notes(workspace, personal, fingerprint)
         return True
     terminal.note("Leaving this folder's notes, /commands, skills, helpers, hooks and MCP servers out.")
     return False
@@ -524,7 +528,7 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
     gate.review = notifying(terminal.review_plan, loaded, terminal, PLAN_APPROVAL)
     try:
         session = Session(client, workspace, gate, terminal, saved, project_trusted=trusted, extras=loaded,
-                          nested_trusted=nested_trusted, approved_notes=approved,
+                          approved_notes=approved,
                           search_was_cut=not memory.scan_nested_notes(workspace.root).complete)
         once = arguments.once or " ".join(arguments.words)
         if workspace.repo_map and workspace.repo_map.problem:

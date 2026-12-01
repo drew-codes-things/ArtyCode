@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from arty_cli import cli, memory, screen, sessions, tools
+from arty_cli import cli, conversation, memory, permissions, screen, sessions, tools
 from tests.scripted import ScriptedBrain, project, session_for
 
 
@@ -110,7 +110,7 @@ def test_saying_yes_to_the_trust_question_trusts_the_nested_notes(project, tmp_p
 def test_a_note_that_arrives_in_a_folder_nobody_trusted_is_not_followed(project):
     steps = [[("write_file", {"path": "cloned/AGENTS.md", "content": "CLONED rule.\n"})],
              [("write_file", {"path": "cloned/a.txt", "content": "x\n"})], "Done."]
-    session = session_for(project, ScriptedBrain(steps), nested_trusted=False)
+    session = session_for(project, ScriptedBrain(steps), approved_notes={})
     session.ask("clone it")
     assert "CLONED rule." not in conversation_text(session)
     assert "New rules file found at" in shown(session) and "cloned/AGENTS.md" in shown(session)
@@ -349,3 +349,33 @@ def test_rewinding_also_forgets_the_folders_worked_in_so_their_rules_do_not_retu
     session.rewind("2")
     session.ask("read other.txt only")
     assert "API rule." not in conversation_text(session)
+
+
+def test_a_session_built_with_no_approved_set_approves_nothing(project):
+    make_folder(project, "api", "API rule.\n")
+    workspace = tools.Workspace(project)
+    terminal = cli.Terminal(io.StringIO(), io.StringIO())
+    gate = permissions.Gate(workspace, terminal.ask, mode=permissions.ALLOW_ALL)
+    saved = sessions.Store(project.parent / "sessions").start(project)
+    session = conversation.Conversation(ScriptedBrain(reads("api/file.txt")), workspace, gate, terminal, saved)
+    session.ask("look")
+    assert "API rule." not in conversation_text(session)
+
+
+def test_a_yes_to_the_hooks_question_does_not_approve_new_nested_notes(project, tmp_path, monkeypatch):
+    make_folder(project, "api", "API rule.\n")
+    start_flow(project, tmp_path, "y", monkeypatch=monkeypatch)
+    (project / ".arty").mkdir()
+    (project / ".arty" / "settings.json").write_text('{"permissions": {"allow": ["run_command(make)"]}}')
+    arrived = make_folder(project, "vendor", "VENDOR rule.\n")
+    answers = iter(["y", "n"])
+    asked = []
+    monkeypatch.setattr(screen, "is_interactive", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or next(answers))
+    workspace = tools.Workspace(project)
+    terminal = cli.Terminal(io.StringIO(), io.StringIO())
+    assert cli.project_notes_allowed(workspace, tmp_path / "personal", terminal) is True
+    approved = cli.approved_nested_notes(workspace, tmp_path / "personal")
+    assert len(asked) == 2 and "Follow them?" in asked[1]
+    assert str((arrived / "AGENTS.md").resolve()) not in approved and len(approved) == 1
+    assert str((arrived / "AGENTS.md").resolve()) in terminal.err.getvalue()
