@@ -43,7 +43,8 @@ def test_nothing_known_means_no_tags():
     assert capabilities.facts_of({"id": "arty/x", "context_tokens": True}).tags() == []
 
 
-@pytest.mark.parametrize("tokens, tag", [(32768, "32K"), (12288, "12K"), (40000, "40K"), (None, ""), (0, "")])
+@pytest.mark.parametrize("tokens, tag", [(32768, "32K"), (12288, "12K"), (40000, "40K"), (128000, "128K"),
+                                         (256000, "256K"), (2500, "2K"), (None, ""), (0, "")])
 def test_a_window_is_shown_in_thousands(tokens, tag):
     assert capabilities.window_tag(tokens) == tag
 
@@ -51,9 +52,15 @@ def test_a_window_is_shown_in_thousands(tokens, tag):
 def test_the_capability_words_are_taken_out_of_the_description_when_they_become_tags():
     about = "Qwen3.8 27B, 27.3B · thinks when needed · all tools · sees images"
     assert capabilities.without_capability_words(about) == "Qwen3.8 27B, 27.3B"
-    assert capabilities.without_capability_words("all tools (offline)") == "(offline)"
+    assert capabilities.without_capability_words("all tools (offline)") == "all tools (offline)"
     assert capabilities.without_capability_words("a · all tools · b") == "a · b"
     assert capabilities.without_capability_words("chat only, no tools") == ""
+
+
+def test_words_inside_a_sentence_are_kept_and_only_whole_capability_parts_go():
+    about = "Helper that calls all tools quickly · sees images of charts"
+    assert capabilities.without_capability_words(about) == about
+    assert capabilities.without_capability_words("Helper · sees images · all tools") == "Helper"
 
 
 def test_the_brain_keeps_the_structured_facts_of_each_model_it_lists():

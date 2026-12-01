@@ -177,8 +177,13 @@ def logo_lines(logo: tuple[str, ...], named: str, painted_name: str, width: int,
 def detail_lines(details: list[tuple[str, str]], width: int, theme: Theme) -> list[str]:
     label_width = max((len(label) for label, _value in details), default=0) + DETAIL_LABEL_GAP
     room = width - len(HEADER_INDENT) - label_width
-    return [HEADER_INDENT + theme.paint(label.ljust(label_width), "dim") + clipped(value, room)
-            for label, value in details]
+    hang = " " * (len(HEADER_INDENT) + label_width)
+    lines = []
+    for label, value in details:
+        pieces = wrap.wrapped_line(" ".join(value.split()), max(room, 1), "") or [""]
+        lines.append(HEADER_INDENT + theme.paint(label.ljust(label_width), "dim") + clipped(pieces[0], room))
+        lines.extend(hang + clipped(piece, room) for piece in pieces[1:])
+    return lines
 
 
 def user_block(text: str, width: int, theme: Theme) -> list[str]:

@@ -1,4 +1,3 @@
-import re
 from dataclasses import dataclass
 
 TAG_JOIN = " · "
@@ -8,7 +7,6 @@ DESCRIPTION_PARTS = {"all tools": ("tools", True), "chat only, no tools": ("tool
                      "sees images": ("vision", True), "thinks when needed": ("thinking", True)}
 FLAG_NAMES = ("tools", "vision", "audio", "thinking")
 WINDOW_FIELDS = ("context_tokens", "context_length")
-CAPABILITY_WORDS = re.compile("|".join(re.escape(words) for words in DESCRIPTION_PARTS))
 
 
 @dataclass(frozen=True)
@@ -34,7 +32,9 @@ class ModelFacts:
 def window_tag(tokens: int | None) -> str:
     if not tokens:
         return ""
-    return f"{tokens // KIBI}K" if tokens % KIBI == 0 else f"{round(tokens / THOUSAND)}K"
+    if tokens % THOUSAND == 0:
+        return f"{tokens // THOUSAND}K"
+    return f"{tokens // KIBI}K" if tokens % KIBI == 0 else f"{tokens // THOUSAND}K"
 
 
 def is_token_count(value) -> bool:
@@ -60,5 +60,5 @@ def facts_of(entry: dict, label: str = "") -> ModelFacts:
 
 
 def without_capability_words(about: str) -> str:
-    parts = [CAPABILITY_WORDS.sub("", part).strip(" ,") for part in about.split(TAG_JOIN)]
-    return TAG_JOIN.join(part for part in parts if part)
+    parts = [part.strip() for part in about.split(TAG_JOIN)]
+    return TAG_JOIN.join(part for part in parts if part and part not in DESCRIPTION_PARTS)

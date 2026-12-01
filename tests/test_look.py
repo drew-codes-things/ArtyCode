@@ -1,6 +1,8 @@
 import re
 
-from arty_cli import look, wrap
+import pytest
+
+from arty_cli import look, sandbox, wrap
 
 PLAIN = look.Theme(colour=False)
 COLOURED = look.Theme(colour=True, depth=look.TRUE)
@@ -50,11 +52,11 @@ def test_under_sixty_columns_the_header_uses_the_compact_logo():
     assert all(len(line) <= 52 for line in lines) and any("ArtyCode 1.0.0" in line for line in lines)
 
 
-def test_under_forty_columns_the_logo_is_one_line_and_long_values_are_cut():
+def test_under_forty_columns_the_logo_is_one_line_and_long_values_wrap_under_their_label():
     lines = header(30)
     assert lines[0] == "  ◆ ArtyCode 1.0.0" and not any("█" in line for line in lines)
     assert all(len(line) <= 30 for line in lines)
-    assert any(line.endswith("…") for line in lines)
+    assert any(line.strip() == "anything" for line in lines)
 
 
 def test_every_logo_row_is_only_plain_terminal_characters():
@@ -181,3 +183,23 @@ def test_the_branch_comes_from_the_repository_head_even_in_a_worktree(tmp_path):
 def test_no_branch_outside_a_repository(tmp_path):
     (tmp_path / ".git").write_text("not a link\n")
     assert look.git_branch(tmp_path) is None
+
+
+SANDBOX_STATES = (
+    sandbox.STATUS_ON.format(network="no network"),
+    sandbox.STATUS_REQUIRED.format(network="network allowed"),
+    sandbox.STATUS_FELL_BACK.format(reason="bubblewrap (bwrap) isn't installed"),
+    sandbox.STATUS_REFUSING.format(reason="bwrap failed: bwrap: setting up uid map: Permission denied"),
+    sandbox.STATUS_FELL_BACK.format(reason="bwrap failed: line one\nline two"),
+)
+
+
+@pytest.mark.parametrize("width", [60, 80, 100])
+@pytest.mark.parametrize("value", SANDBOX_STATES)
+def test_the_sandbox_line_keeps_its_whole_meaning_at_any_width(value, width):
+    details = [("model", "arty/qwen3:14b"), ("mode", "default: asks first"), ("sandbox", value)]
+    lines = look.detail_lines(details, width, PLAIN)
+    assert all(len(line) <= width for line in lines)
+    sandbox_rows = lines[2:]
+    said = " ".join(row.strip() for row in sandbox_rows).removeprefix("sandbox").split()
+    assert said == value.split()

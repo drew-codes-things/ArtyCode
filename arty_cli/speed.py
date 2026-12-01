@@ -33,6 +33,7 @@ class TurnReport:
     generation_seconds: float | None
     first_token_seconds: float | None
     total_seconds: float | None
+    slow_new_tokens: int | None = None
 
 
 def is_count(value) -> bool:
@@ -69,6 +70,21 @@ def new_token_count(prompt: int | None, cached: int | None) -> int | None:
     return None if prompt is None or cached is None else max(prompt - cached, 0)
 
 
+def slow_request_tokens(request: Request) -> int | None:
+    usage = request.usage
+    new = new_token_count(usage_count(usage, "prompt_tokens"), cached_count(usage))
+    prompt_seconds = round_seconds(usage, PROMPT_FIELD)
+    if new is None or prompt_seconds is None:
+        return None
+    generation = round_seconds(usage, GENERATION_FIELD) or 0.0
+    is_slow = new >= SLOW_NEW_TOKENS and prompt_seconds >= SLOW_PREFILL_SECONDS and prompt_seconds >= generation
+    return new if is_slow else None
+
+
+def worst_slow_tokens(requests: list[Request]) -> int | None:
+    return max((found for found in map(slow_request_tokens, requests) if found is not None), default=None)
+
+
 def summarised(requests: list[Request]) -> TurnReport | None:
     if not requests:
         return None
@@ -84,19 +100,16 @@ def summarised(requests: list[Request]) -> TurnReport | None:
         generation_seconds=total_of([round_seconds(usage, GENERATION_FIELD) for usage in usages]),
         first_token_seconds=first if is_seconds(first) else None,
         total_seconds=total_of([request.total_seconds if is_seconds(request.total_seconds) else None
-                                for request in requests]))
+                                for request in requests]),
+        slow_new_tokens=worst_slow_tokens(requests))
 
 
 def is_slow_from_prefill(report: TurnReport | None) -> bool:
-    if report is None or report.new_tokens is None or report.prompt_seconds is None:
-        return False
-    generation = report.generation_seconds or 0.0
-    return (report.new_tokens >= SLOW_NEW_TOKENS and report.prompt_seconds >= SLOW_PREFILL_SECONDS
-            and report.prompt_seconds >= generation)
+    return report is not None and report.slow_new_tokens is not None
 
 
 def slow_note(report: TurnReport | None) -> str:
-    return SLOW_NOTE.format(tokens=waiting.tokens_text(report.new_tokens)) if is_slow_from_prefill(report) else ""
+    return SLOW_NOTE.format(tokens=waiting.tokens_text(report.slow_new_tokens)) if is_slow_from_prefill(report) else ""
 
 
 def begin_turn(client) -> None:

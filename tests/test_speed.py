@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from arty_cli import brain, context_view, settings, speed, tui
+from arty_cli import brain, context, context_view, settings, speed, tui
 from arty_cli.speed import NANOSECONDS
 from tests.fake_servers import serving
 from tests.scripted import ScriptedBrain, project, session_for
@@ -46,12 +46,32 @@ def test_no_requests_means_no_report():
     assert speed.summarised([]) is None
 
 
+def usage_of(new, prompt_seconds, generation_seconds, cached=1_000):
+    round_ = {"load_duration": 0, "prompt_eval_duration": int(prompt_seconds * NANOSECONDS),
+              "eval_duration": int(generation_seconds * NANOSECONDS)}
+    return {"prompt_tokens": new + cached, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": cached},
+            "rounds": [round_]}
+
+
 @pytest.mark.parametrize("new, prompt_seconds, generation_seconds, slow", [
     (9_000, 12.0, 4.0, True), (500, 12.0, 4.0, False), (9_000, 1.0, 0.5, False), (9_000, 12.0, 30.0, False)])
 def test_only_a_turn_that_was_slow_reading_its_prompt_is_called_slow(new, prompt_seconds, generation_seconds, slow):
-    report = speed.TurnReport(1, new, 0, new, 10, 0.0, prompt_seconds, generation_seconds, 1.0, 20.0)
+    report = speed.summarised([request_with(usage_of(new, prompt_seconds, generation_seconds))])
     assert speed.is_slow_from_prefill(report) is slow
     assert bool(speed.slow_note(report)) is slow
+
+
+def test_many_small_healthy_requests_are_not_called_slow_because_their_sums_are_large():
+    healthy = [request_with(usage_of(150, 0.3, 0.25, cached=9_000)) for _ in range(20)]
+    assert speed.slow_note(speed.summarised(healthy[:1])) == ""
+    report = speed.summarised(healthy)
+    assert report.new_tokens == 3_000 and speed.slow_note(report) == ""
+
+
+def test_the_slow_note_names_the_slow_request_not_the_turn_total():
+    requests = [request_with(usage_of(150, 0.3, 0.25, cached=9_000)) for _ in range(5)]
+    requests.append(request_with(usage_of(9_000, 12.0, 4.0)))
+    assert speed.slow_note(speed.summarised(requests)) == "slow: 9.0k new tokens read"
 
 
 def test_the_slow_note_names_how_many_new_tokens_were_read():
@@ -160,3 +180,23 @@ def test_a_footer_without_a_slow_note_is_unchanged():
     room = tui.context.ContextRoom(8_400, 19_600)
     assert tui.footer_pieces("default", False, "arty/qwen3:14b", "main", room, 120) == \
         tui.footer_pieces("default", False, "arty/qwen3:14b", "main", room, 120, "")
+
+
+def test_the_context_numbers_add_up_against_the_limit_they_are_shown_with(project):
+    client, session = lines_after_a_turn(project, USAGE)
+    session.messages.append({"role": "user", "content": "x" * 3_500})
+    shown = context_view.split_lines(session)
+    held = context.estimated_tokens(session.messages, client)
+    schemas = context.tool_tokens(session.sent_definitions(), client)
+    assert f"about {held:,} of {session.compact_limit():,} before a summary" in shown[0]
+    assert f"Tool schemas: about {schemas:,}" in shown[3]
+    assert f"Whole request: about {held + schemas:,} of the {context.window_tokens(client):,} token window" in shown[4]
+
+
+def test_a_conversation_under_the_limit_is_never_shown_past_it(project):
+    client, session = lines_after_a_turn(project, USAGE)
+    limit = session.compact_limit()
+    session.messages.append({"role": "user", "content": "x" * int((limit - 1_000) * context.CHARS_PER_TOKEN)})
+    assert not session.is_too_long(session.messages)
+    held = int(context_view.split_lines(session)[0].split("about ")[1].split(" of")[0].replace(",", ""))
+    assert held <= limit

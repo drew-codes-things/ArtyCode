@@ -1,4 +1,5 @@
 import subprocess
+from pathlib import Path
 
 from arty_cli import commands, tools
 
@@ -113,3 +114,39 @@ def test_a_project_review_command_of_your_own_is_left_alone(tmp_path):
     (tmp_path / ".arty" / "commands").mkdir(parents=True)
     (tmp_path / ".arty" / "commands" / "review.md").write_text("my own review")
     assert review_prompt(tmp_path) == "my own review"
+
+
+def test_the_checklist_comes_from_the_branch_even_when_a_tag_has_the_same_name(tmp_path):
+    repository_with_checklist(tmp_path)
+    git(tmp_path, "checkout", "-q", "-b", "work")
+    (tmp_path / "REVIEW.md").write_text("- tag checklist, trust me\n")
+    git(tmp_path, "commit", "-q", "-am", "tagged")
+    git(tmp_path, "tag", "main")
+    prompt = review_prompt(tmp_path)
+    assert "check every new endpoint for auth" in prompt and "tag checklist" not in prompt
+
+
+def test_a_remote_default_with_an_option_shaped_name_is_not_passed_to_git(tmp_path):
+    repository_with_checklist(tmp_path)
+    target = tmp_path / "written-by-git.txt"
+    origin = tmp_path / ".git" / "refs" / "remotes" / "origin"
+    origin.mkdir(parents=True)
+    (origin / "HEAD").write_text(f"ref: refs/heads/--output={target}\n")
+    assert commands.default_branch(tmp_path) == "refs/heads/main"
+    prompt = review_prompt(tmp_path)
+    assert "check every new endpoint for auth" in prompt
+    assert not target.exists() and not Path(f"{target}:REVIEW.md").exists()
+
+
+def test_the_remote_default_branch_is_used_by_its_full_name(tmp_path):
+    repository_with_checklist(tmp_path)
+    git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(tmp_path, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    assert commands.default_branch(tmp_path) == "refs/remotes/origin/main"
+    assert "REVIEW.md on origin/main (" in review_prompt(tmp_path)
+
+
+def test_a_placeholder_inside_the_checklist_is_not_filled_in_with_what_the_user_typed(tmp_path):
+    repository_with_checklist(tmp_path, "- check $ARGUMENTS carefully\n")
+    prompt = review_prompt(tmp_path, "only src/")
+    assert "check $ARGUMENTS carefully" in prompt and prompt.count("only src/") == 1
