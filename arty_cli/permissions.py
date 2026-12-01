@@ -214,6 +214,22 @@ FILTER_PROGRAMS = {"tail", "head", "grep", "egrep", "fgrep", "wc", "sort", "uniq
 FLAGS_ONLY_FILTERS = {"sort", "uniq"}
 SORT_WRITING_LETTERS = set("oT")
 SORT_WRITING_OPTIONS = ("--o", "--compress", "--temporary")
+HEREDOC_MARK = "<<"
+HERE_STRING = "<<<"
+TAB_STRIPPING_MARK = "-"
+DUPLICATING_INPUT = "<&"
+OUTPUT_REDIRECTION = re.compile(r"(?:&>>?|>&|<&|>>?\|?)(?:[ \t]*(\d+|-)(?=$|[\s;&|<>()]))?")
+REDIRECTION_SPACING = " \t"
+WORD_ENDS = set(";&|<>()")
+PIECE_BREAKS = set(";&|\n")
+BODY_EXPANSIONS = ("`", "$(", "$[")
+UNRESOLVABLE_TARGET = set("$`*?[{(")
+STDIN_RUNNERS = {"ssh", "at", "batch", "expect", "tclsh", "wish", "osascript", "rscript", "r", "julia", "gdb", "lldb"}
+INLINE_SCRIPT_PROGRAMS = {"awk", "gawk", "mawk", "nawk", "sed"}
+ARGUMENTS_FROM_INPUT = {"xargs", "parallel"}
+STANDARD_INPUT_FILES = {"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
+SCRIPT_FILE_OPTION = "-f"
+TEE_PROGRAM = "tee"
 
 
 def refuse(question: str, preview: str = "", scope: str = "") -> str:
@@ -827,6 +843,142 @@ def piece_hides_programs(words: list[str]) -> bool:
     return any(hides_its_programs(word) for word in words[1:] if not word.startswith("-"))
 
 
+@dataclass
+class Redirections:
+    command: str
+    targets: list[str] = field(default_factory=list)
+    readable: bool = True
+
+
+@dataclass
+class Heredoc:
+    delimiter: str
+    quoted: bool
+    strips_tabs: bool
+
+
+def is_script_receiver(piece: str) -> bool:
+    words = words_of(piece) or piece.split()
+    if not without_settings_and_keywords(words) or STANDARD_INPUT_FILES & set(words):
+        return True
+    runs = [each for each in (words_of(run) or run.split() for run in program_runs(piece)) if each]
+    return any(runs_its_input(program_name(each[0]), each[1:]) for each in runs)
+
+
+def runs_its_input(program: str, arguments: list[str]) -> bool:
+    if program in STDIN_RUNNERS or program in ARGUMENTS_FROM_INPUT:
+        return True
+    if program in INLINE_SCRIPT_PROGRAMS and SCRIPT_FILE_OPTION in arguments:
+        return True
+    return admin.hides_a_script(program, arguments, True)
+
+
+def word_at(command: str, index: int) -> tuple[str, bool, int]:
+    while index < len(command) and command[index] in REDIRECTION_SPACING:
+        index += 1
+    text, quoted, quote = "", False, ""
+    while index < len(command):
+        character = command[index]
+        if quote:
+            if character == quote:
+                quote = ""
+            else:
+                text += character
+            index += 1
+        elif character in QUOTES:
+            quote, quoted, index = character, True, index + 1
+        elif character == "\\" and backslash_escapes():
+            text, quoted, index = text + command[index + 1:index + 2], True, index + 2
+        elif character.isspace() or character in WORD_ENDS:
+            break
+        else:
+            text, index = text + character, index + 1
+    return text, quoted and not quote, index if not quote else -1
+
+
+def heredoc_body(command: str, index: int, heredoc: Heredoc) -> tuple[str, int]:
+    lines = command[index:].split("\n")
+    for number, line in enumerate(lines):
+        shown = line.lstrip("\t") if heredoc.strips_tabs else line
+        if shown == heredoc.delimiter:
+            return "\n".join(lines[:number]), index + sum(len(each) + 1 for each in lines[:number]) + len(line)
+    return "", -1
+
+
+def body_expands(body: str) -> bool:
+    return any(mark in body for mark in BODY_EXPANSIONS)
+
+
+def without_redirections(command: str) -> Redirections:
+    if not backslash_escapes() or CARRIAGE_RETURN in command:
+        return Redirections(command, readable=False)
+    found, written, quote, index, piece_start, waiting = Redirections(""), "", "", 0, 0, []
+    while index < len(command):
+        character = command[index]
+        if quote:
+            if character == "\\" and quote == '"':
+                written, index = written + command[index:index + 2], index + 2
+                continue
+            quote = "" if character == quote else quote
+            written, index = written + character, index + 1
+            continue
+        if character == "\\":
+            written, index = written + command[index:index + 2], index + 2
+            continue
+        if character in QUOTES:
+            quote, written, index = character, written + character, index + 1
+            continue
+        if command.startswith(SUBSTITUTIONS, index) or command.startswith(HERE_STRING, index):
+            return Redirections(command, readable=False)
+        if command.startswith(HEREDOC_MARK, index):
+            if is_script_receiver(written[piece_start:]):
+                return Redirections(command, readable=False)
+            index += len(HEREDOC_MARK)
+            strips_tabs = command.startswith(TAB_STRIPPING_MARK, index)
+            delimiter, quoted, index = word_at(command, index + strips_tabs)
+            if index < 0 or not delimiter:
+                return Redirections(command, readable=False)
+            waiting.append(Heredoc(delimiter, quoted, strips_tabs))
+            continue
+        if character == "\n" and waiting:
+            index += 1
+            for heredoc in waiting:
+                body, index = heredoc_body(command, index, heredoc)
+                if index < 0 or (not heredoc.quoted and body_expands(body)):
+                    return Redirections(command, readable=False)
+            waiting, written, piece_start = [], written + "\n", len(written) + 1
+            continue
+        if character == "<" and not command.startswith(DUPLICATING_INPUT, index):
+            if is_script_receiver(written[piece_start:]):
+                return Redirections(command, readable=False)
+            target, _quoted, index = word_at(command, index + 1)
+            if index < 0 or not target or has_unresolvable_target(target):
+                return Redirections(command, readable=False)
+            continue
+        redirection = OUTPUT_REDIRECTION.match(command, index)
+        if redirection:
+            written = DESCRIPTOR_AT_END.sub(r"\1", written)
+            index = redirection.end()
+            if redirection.group(1):
+                continue
+            target, _quoted, index = word_at(command, index)
+            if index < 0 or not target or has_unresolvable_target(target):
+                return Redirections(command, readable=False)
+            found.targets.append(target)
+            continue
+        if character in PIECE_BREAKS:
+            piece_start = len(written) + 1
+        written, index = written + character, index + 1
+    if quote or waiting:
+        return Redirections(command, readable=False)
+    found.command = written
+    return found
+
+
+def has_unresolvable_target(target: str) -> bool:
+    return bool(UNRESOLVABLE_TARGET & set(target))
+
+
 def names_an_option_by_wildcard(command: str, folder: Path) -> bool:
     return any(wildcard_names_an_option(text, folder) for _joiner, text in command_pieces(command))
 
@@ -1352,17 +1504,20 @@ class Gate:
         return [settings.config_dir(), self.workspace.root / OWN_SETTINGS_FOLDER]
 
     def admin_reason(self, command: str, folder: Path) -> str:
-        runs = [words for words in (words_of(run) or run.split() for run in program_runs(command)) if words]
+        redirected = without_redirections(command)
+        looked_at = redirected.command if redirected.readable else command
+        runs = [words for words in (words_of(run) or run.split() for run in program_runs(looked_at)) if words]
         found = next((reason for reason in (admin.run_reason(program_name(words[0]), words[1:]) for words in runs)
                       if reason), "")
         if found:
             return found
-        mentioned = admin.mention_reason(command)
+        mentioned = admin.mention_reason(looked_at)
         if mentioned:
             return mentioned
-        if hides_its_programs(command) or runs_a_hidden_script(command, runs):
+        if not redirected.readable or hides_its_programs(looked_at) or runs_a_hidden_script(looked_at, runs):
             return admin.UNREADABLE
-        return self.writing_reason(runs, folder)
+        targets = [[TEE_PROGRAM, END_OF_OPTIONS, target] for target in redirected.targets]
+        return self.writing_reason(runs + targets, folder)
 
     def writing_reason(self, runs: list[list[str]], folder: Path) -> str:
         folders, own = [folder], self.own_settings()

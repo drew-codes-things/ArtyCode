@@ -64,8 +64,17 @@ added to the question (`Run: sudo apt install curl? (Asks even in auto: uses sud
 - **ArtyCode's own settings:** changes to its config folder or a project's `.arty` folder, since they hold the
   permission rules, hooks and folder trust. A `.git` folder does not ask in auto, since any command could change it.
 - **A command ArtyCode can't read**, as in allow-all: a `$` or backtick, a wildcard where a program's name goes,
-  brackets, `<` or `>` into a file, quoting it can't follow, a script piped into a shell or interpreter
-  (`curl ... | sh`), or `powershell -EncodedCommand`. These could hide `sudo`.
+  brackets, process substitution (`<(...)`, `>(...)`), quoting it can't follow, a script piped into a shell or
+  interpreter (`curl ... | sh`), or `powershell -EncodedCommand`. These could hide `sudo`.
+
+Redirections don't ask by themselves in auto. `>`, `>>`, `>|`, `2>`, `&>` and `tee` into a file in your home folder,
+a temp folder or the project run without a question (`echo x > out.txt`, `make > log.txt 2>&1`,
+`pytest 2>&1 | tee log.txt`), and so does `<` from a file. A target outside those places asks, and so does one
+ArtyCode can't work out (`> $HOME/a`, a backtick or a wildcard in it). A heredoc (`<<EOF`, `<<'EOF'`, `<<-EOF`) is data
+and its lines are not checked for `sudo`, unless it can run code: it is fed into a shell or interpreter reading its
+script from its input (`bash <<EOF`, `python - <<EOF`, `xargs`, `ssh`, `awk -f -`, also behind `env` or `timeout`), or
+its delimiter isn't quoted and its lines have a backtick, `$(` or `$[`. Those ask, as does a heredoc that never ends. On Windows
+PowerShell redirections are not read this way yet and still ask in auto.
 
 Everything else runs without a question: commands inside or outside the project, edits anywhere in your home folder,
 web fetches and searches, and MCP tools. Deny rules still forbid, hooks still run, and the sandbox and folder trust

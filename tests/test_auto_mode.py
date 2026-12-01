@@ -354,3 +354,70 @@ def test_a_project_outside_the_home_folder_counts_as_writable_unless_it_is_a_sys
     assert len(command_questions(outside, f"rm -rf {tmp_path / 'other'}")) == 1
     assert admin.is_system_place(Path("/etc/app")) and admin.is_system_place(Path("/"))
     assert not admin.is_system_place(project)
+
+
+SAFE_REDIRECTIONS = [
+    "echo x > out.txt",
+    "echo x >> out.txt",
+    "make 2> errors.txt",
+    "make &> all.txt",
+    "make > out.txt 2>&1",
+    "echo x >| out.txt",
+    "echo x > ~/elsewhere/a.txt",
+    "echo x > ../elsewhere/a.txt",
+    "python3 -m pytest 2>&1 | tee log.txt",
+    "cat > notes.md <<'EOF'\n# Notes\nsudo is mentioned here as data\nEOF",
+    'cat > notes.md <<"EOF"\n$(sudo id) stays text\nEOF',
+    "cat <<EOF > notes.md\nplain $HOME text\nEOF",
+    "cat <<-EOF > notes.md\n\tindented\n\tEOF",
+    "cat > a.txt <<'A' && cat > b.txt <<'B'\none\nA\ntwo\nB",
+    "python3 tool.py < input.txt > output.txt",
+    "sort < data.txt",
+]
+
+
+@pytest.mark.parametrize("command", SAFE_REDIRECTIONS)
+def test_redirections_and_heredocs_into_home_temp_or_the_project_run_without_asking_in_auto(workspace, command):
+    assert command_questions(workspace, command) == []
+
+
+ASKING_REDIRECTIONS = [
+    "echo x > /etc/foo",
+    "echo x >> /etc/foo",
+    "cd /etc && echo x > foo",
+    "echo x > $HOME/a",
+    "echo x > `pwd`/a",
+    "echo x > out*.txt",
+    "echo x > >(sudo tee /etc/x)",
+    "diff <(sudo cat /etc/shadow) a.txt",
+    "bash <<EOF\nsudo id\nEOF",
+    "bash <<'EOF'\nid\nEOF",
+    "python - <<'EOF'\nimport os\nEOF",
+    "sh < script.sh",
+    "env bash <<'EOF'\nid\nEOF",
+    "xargs rm <<'EOF'\n/etc/x\nEOF",
+    "cat <<EOF > notes.md\n$(sudo id)\nEOF",
+    "cat <<EOF > notes.md\n`id`\nEOF",
+    "cat > notes.md <<'EOF'\nnever closed",
+    "cat <<'EOF' | sh\nid\nEOF",
+    "cat > /etc/x <<'EOF'\ndata\nEOF",
+    "echo x > " + "~/.config/arty-cli/settings.json",
+]
+
+
+@pytest.mark.parametrize("command", ASKING_REDIRECTIONS)
+def test_redirections_outside_or_unreadable_and_heredocs_into_a_shell_still_ask_in_auto(workspace, command):
+    questions = command_questions(workspace, command)
+    assert len(questions) == 1 and AUTO_NOTE in questions[0]
+
+
+@pytest.mark.parametrize("command", ["bash -c sh <<'EOF'\nid\nEOF", "source /dev/stdin <<'EOF'\nid\nEOF",
+                                     "awk -f - <<'EOF'\n{print}\nEOF", "ssh build-box <<'EOF'\nid\nEOF",
+                                     "timeout 5 bash < script.sh", "<<'EOF' cat\nx\nEOF"])
+def test_input_that_ends_up_as_a_script_still_asks_in_auto(workspace, command):
+    assert len(command_questions(workspace, command)) == 1
+
+
+def test_heredoc_data_into_a_program_with_its_own_script_does_not_ask(workspace):
+    assert command_questions(workspace, "python3 tool.py <<'EOF'\nsudo rm -rf /\nEOF") == []
+    assert command_questions(workspace, "git commit -F - <<'EOF'\nUse sudo less\nEOF") == []
