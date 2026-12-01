@@ -27,12 +27,51 @@ no rule fits, **s** lasts the session like **a**. When there's no terminal to as
 ## Permission modes
 
 `--permission-mode` (or `/mode` in the chat) sets how much is asked: `default`; `auto-edit` (edits inside the project
-without asking, apart from `.arty` and `.git` folders); `plan` (look and plan only, nothing changed or run; `/plan` switches it; when the model has a plan it
+without asking, apart from `.arty` and `.git` folders); `auto` (below); `plan` (look and plan only, nothing changed or run; `/plan` switches it; when the model has a plan it
 presents it with the `present_plan` tool and you answer **y** to approve it, so plan mode ends and the work carries on
-in `default`, **a** to approve it and carry on in `auto-edit`, or **n** to keep planning, with what should change); `allow-all` (nothing asked,
+in `default`, **a** to approve it and carry on in `auto-edit`, **u** to approve it and carry on in `auto`, or **n** to keep planning, with what should change); `allow-all` (nothing asked,
 apart from a command ArtyCode can't read, such as one with `$` or a wildcard where the program's name goes; only for a
 folder you can throw away). **Shift+Tab** moves on to the next mode, keeping what you have typed: default,
-auto-edit, plan, then default again. allow-all is never reached with Shift+Tab, only with `/mode allow-all` or the flag.
+auto-edit, auto, plan, then default again. allow-all is never reached with Shift+Tab, only with `/mode allow-all` or the flag.
+The footer, the prompt and `/status` show `auto` and `allow-all` in the warning colour.
+
+### Auto mode
+
+In `auto` nothing is asked except the admin steps below, which ask exactly as in the default mode, with the reason
+added to the question (`Run: sudo apt install curl? (Asks even in auto: uses sudo)`):
+
+- **Running as another user or as administrator**, anywhere in the command: after `|`, `&&`, `;` or `||`, inside
+  `bash -c` or `sh -c`, behind `env`, `xargs`, `nohup`, `timeout`, `nice` and the other programs that start another,
+  behind a path (`/usr/bin/sudo`) or a quote or backslash. That is `sudo`, `su`, `doas`, `pkexec`, `run0`, `sudoedit`,
+  `gksudo`, `kdesu`, `runuser`, `sg`, `newgrp` and the like, and on Windows `runas`, `gsudo` and `Start-Process -Verb
+  RunAs` (in any letters, through `saps` or `start`, with `-Verb:RunAs` too). A command that names one of these
+  anywhere, even inside a quoted script (`python3 -c "os.system('sudo ...')"`), asks too.
+- **System administration:** system package managers that change the system (`apt`, `apt-get`, `dpkg -i`, `dnf`,
+  `yum`, `pacman -S`, `zypper`, `snap`, `flatpak --system`, `winget`, `choco`, `scoop -g` and the like; looking, such as
+  `apt list` or `pacman -Ss`, does not ask); `systemctl`, `service` and `launchctl` (not with `--user`, and not their
+  look-only words such as `status`, `show` or `list-units`); `mount`, `umount`, `mkfs`, `fdisk`, `parted` and other
+  disk tools; `shutdown`, `reboot`, `poweroff`, `halt`; `useradd`, `usermod`, `passwd`, `chpasswd` and other user and
+  group tools; `iptables`, `nft`, `ufw`, `netsh`, `firewall-cmd` and network changes through `ip`, `nmcli` and the like;
+  `modprobe`, `insmod`, `sysctl -w`, `bcdedit`, `grub-*`, `update-grub`; `chown`; `crontab -u` for another user;
+  `reg add` or `reg delete` on `HKLM`, `Set-ExecutionPolicy`, `New-Service`, `Set-Service` and the other service
+  commands.
+- **Changing files outside your home folder and the temp folders**, with a file tool or a command that names the
+  file (`rm`, `mv`, `cp`, `tee`, `chmod`, `sed -i`, `dd of=`, `curl -o`, `tar -C` and the like, also after a `cd`),
+  for example in `/etc`, `/usr`, `/boot`, `/var` (apart from its temp folders), `C:\Windows` or `C:\Program Files`.
+  The project folder counts as yours even when it is outside your home folder, unless it is itself in a system
+  folder. Paths are followed through links, so a link in your home folder to `/etc/hosts` asks. Removing or changing
+  the whole home folder (`rm -rf ~`) asks too, and so does a device (`dd of=/dev/sda`).
+- **ArtyCode's own settings:** changes to its config folder or a project's `.arty` folder, since they hold the
+  permission rules, hooks and folder trust. A `.git` folder does not ask in auto, since any command could change it.
+- **A command ArtyCode can't read**, as in allow-all: a `$` or backtick, a wildcard where a program's name goes,
+  brackets, `<` or `>` into a file, quoting it can't follow, a script piped into a shell or interpreter
+  (`curl ... | sh`), or `powershell -EncodedCommand`. These could hide `sudo`.
+
+Everything else runs without a question: commands inside or outside the project, edits anywhere in your home folder,
+web fetches and searches, and MCP tools. Deny rules still forbid, hooks still run, and the sandbox and folder trust
+work as in the other modes. With no terminal to ask in (`-p` or piped input) the admin steps are refused and the rest
+runs. A program or script that does admin work by itself (a `make install` target, a script file that calls `sudo`)
+is not seen through; without `sudo` your system still refuses a normal user's writes to its own folders.
 
 ## Look-only commands
 
