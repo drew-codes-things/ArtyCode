@@ -1,4 +1,6 @@
 import collections
+import contextlib
+import contextvars
 import difflib
 import fnmatch
 import hashlib
@@ -933,11 +935,23 @@ def stop(process: subprocess.Popen) -> None:
             pass
 
 
+CONFINED = contextvars.ContextVar("confined", default=False)
+
+
+@contextlib.contextmanager
+def confined(wanted: bool):
+    token = CONFINED.set(wanted)
+    try:
+        yield
+    finally:
+        CONFINED.reset(token)
+
+
 def start_process(workspace, command: str) -> subprocess.Popen:
     pipes = {"cwd": workspace.root, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT,
              "stdin": subprocess.DEVNULL, "text": True, "encoding": "utf-8", "errors": "replace"}
     if workspace.sandbox is not None:
-        sandboxed = workspace.sandbox.start(command, **pipes)
+        sandboxed = workspace.sandbox.start(command, confined=CONFINED.get(), **pipes)
         if sandboxed is not None:
             return sandboxed
     arguments, options = shell_command(command)

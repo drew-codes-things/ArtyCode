@@ -6,7 +6,7 @@ import threading
 
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
-from arty_cli import checks, context, finish, hooks, offering, permissions, prune, remote, tools
+from arty_cli import checks, context, finish, hooks, offering, permissions, prune, remote, sandbox, tools
 
 STUCK_REPEATS = 3
 ANNOUNCED_STEP = re.compile(r"\b(let'?s|let me(?! know)|i'?ll|i will|i'?m going to|next,? i)\b[^.?!]{0,80}\b(check|look|"
@@ -404,6 +404,22 @@ def done_line(name: str, arguments: dict, result: str) -> str:
     return f"{line}: {command_outcome(result)[0]}" if name == "run_command" else line
 
 
+def is_auto_sandboxed(workspace) -> bool:
+    box = getattr(workspace, "sandbox", None)
+    return box is not None and not box.active and not box.auto_problem()
+
+
+def run_where_allowed(name: str, arguments: dict, workspace, gate) -> str:
+    confining = gate.confines(name, arguments) and is_auto_sandboxed(workspace)
+    with tools.confined(confining):
+        result = tools.run(name, arguments, workspace)
+    if not confining or not sandbox.was_blocked(result):
+        return result
+    if gate.approves_outside(str(arguments.get("command") or "")):
+        return tools.run(name, arguments, workspace)
+    return f"{result}\n[{sandbox.BLOCKED_NOTE}]"
+
+
 def performed(name: str, arguments: dict, workspace, gate, extras, done: list, decision: str = "",
               reason: str = "") -> str:
     try:
@@ -424,7 +440,7 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
     recorded = name in RECORDED_TOOLS
     watched = checks.watch(workspace, name, arguments)
     try:
-        result = tools.run(name, arguments, workspace)
+        result = run_where_allowed(name, arguments, workspace, gate)
     except KeyboardInterrupt:
         if recorded:
             done.append(f"{activity_line(name, arguments)} (stopped part way)")

@@ -181,7 +181,8 @@ Every command is in [Use](docs/usage.md#in-the-chat), and every key in
   `ls`, `cat`, `grep` and `git status` that stay inside the project run without a question.
 - `--permission-mode` (or `/mode`) sets how much is asked: `default`, `auto-edit` (edits inside the project without
   asking, apart from `.arty` and `.git` folders), `auto` (asks only before `sudo` and other admin steps, changes outside
-  your home folder and commands it can't read; see [Auto mode](docs/permissions.md#auto-mode)), `plan` (look and plan
+  your home folder and commands it can't read, and on Linux runs the rest in a sandbox where `/` is read-only and root
+  can't be gained; see [Auto mode](docs/permissions.md#auto-mode)), `plan` (look and plan
   only) and `allow-all` (only for a folder you can throw away).
 - Saved rules in `settings.json` or a trusted project's `.arty/settings.json` allow or forbid tools and commands. Deny
   wins over everything.

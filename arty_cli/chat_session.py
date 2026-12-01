@@ -103,6 +103,9 @@ class Session(Conversation):
         self.terminal.note(f"Address: {self.client.address() or 'not contacted yet'}")
         self.terminal.note(f"Mode: {self.gate.mode}", "error" if self.gate.mode in permissions.QUIET_MODES else "dim")
         self.terminal.note(f"Project: {self.workspace.root}")
+        if self.gate.mode == permissions.AUTO:
+            said, troubled = sandbox.auto_status_of(self.workspace)
+            self.terminal.note(f"Auto: {said}", "error" if troubled else "reset")
         box = sandbox.status_of(self.workspace)
         if box:
             self.terminal.note(f"Sandbox: {box}")

@@ -1,9 +1,10 @@
+import fnmatch
 import getpass
 import os
 import re
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ESCALATING_PROGRAMS = {"sudo", "su", "doas", "pkexec", "run0", "sudoedit", "gksudo", "gksu", "kdesu", "kdesudo",
                        "gsudo", "runas", "runuser", "sg", "newgrp", "calife"}
@@ -13,6 +14,7 @@ ESCALATION_MENTION = re.compile(r"(?<![\w.%$-])(" + "|".join(NAMED_ESCALATIONS) 
                                 re.IGNORECASE)
 
 HELP_WORDS = {"help", "--help", "-h", "-?", "/?", "--version", "-v", "-V", "version"}
+HELP_OPTIONS = {"--help", "--version"}
 PACKAGE_LOOKING = {
     "apt": {"list", "search", "show", "showsrc", "policy", "depends", "rdepends", "changelog", "madison", "download"},
     "apt-get": {"download", "changelog", "source"},
@@ -34,6 +36,9 @@ PACKAGE_LOOKING = {
     "xbps-remove": set(),
     "dpkg-reconfigure": set(),
     "eopkg": {"search", "info", "list-installed", "li", "list-available", "la"},
+    "pkcon": {"search", "resolve", "get-details", "get-details-local", "get-files", "get-files-local", "get-updates",
+              "get-update-detail", "get-packages", "get-categories", "get-depends", "get-requires", "what-provides",
+              "get-repos", "get-distro-upgrades", "get-time", "get-roles", "get-transactions", "backend-details"},
 }
 PACMAN_LIKE = {"pacman", "yay", "paru"}
 PACMAN_CHANGING_OPERATIONS = set("SRUD")
@@ -67,6 +72,13 @@ SERVICE_LOOKING = {
 }
 SERVICE_STATUS_WORD = "status"
 SERVICE_PROGRAM = "service"
+SERVICE_ALL_STATUS = "--status-all"
+SYSTEMCTL_PROGRAM = "systemctl"
+SYSTEMCTL_POWER = {"reboot", "poweroff", "halt", "kexec", "suspend", "hibernate", "hybrid-sleep",
+                   "suspend-then-hibernate", "soft-reboot", "emergency", "rescue"}
+SYSTEMCTL_LATER = {"enable", "reenable", "link", "edit", "preset", "preset-all", "add-wants", "add-requires",
+                   "set-property", "revert", "mask", "set-environment", "import-environment"}
+OTHER_MACHINE_OPTIONS = ("-M", "--machine", "-H", "--host")
 SERVICE_ALWAYS = {"rc-service", "rc-update", "update-rc.d", "chkconfig", "new-service", "set-service",
                   "remove-service", "start-service", "sasv", "stop-service", "spsv", "restart-service",
                   "suspend-service", "resume-service"}
@@ -77,6 +89,21 @@ NET_USER_WORDS = {"user", "localgroup", "group", "accounts"}
 NET_SHARE_WORD = "share"
 SETTING_PREFIX = "set-"
 SETTING_TOOLS = {"hostnamectl", "timedatectl", "localectl"}
+HOSTNAMECTL_PROGRAM = "hostnamectl"
+HOSTNAMECTL_SETTING = {"hostname", "icon-name", "chassis", "deployment", "location"}
+LOGINCTL_PROGRAM = "loginctl"
+LOGINCTL_LOOKING = {"list-sessions", "list-users", "list-seats", "session-status", "show-session", "user-status",
+                    "show-user", "seat-status", "show-seat"}
+DBUS_PROGRAMS = {"dbus-send", "busctl", "gdbus", "qdbus", "qdbus6", "qdbus-qt5", "dbus-monitor"}
+DBUS_SYSTEM_OPTIONS = {"--system", "-y"}
+DBUS_LOOKING = {"list", "status", "monitor", "capture", "tree", "introspect", "get-property", "help", "--version"}
+BUSCTL_PROGRAM, DBUS_SEND_PROGRAM = "busctl", "dbus-send"
+SYSTEM_SERVICE_NAMES = ("org.freedesktop.login1", "org.freedesktop.systemd1", "org.freedesktop.PolicyKit1",
+                        "org.freedesktop.UDisks2", "org.freedesktop.PackageKit", "org.freedesktop.NetworkManager",
+                        "org.freedesktop.hostname1", "org.freedesktop.timedate1", "org.freedesktop.locale1",
+                        "org.freedesktop.machine1", "org.freedesktop.Flatpak", "org.freedesktop.portal.Flatpak",
+                        "org.freedesktop.import1", "org.freedesktop.resolve1", "org.freedesktop.network1",
+                        "org.freedesktop.home1", "org.freedesktop.fwupd")
 
 DISK_PROGRAMS = {"umount", "fdisk", "sfdisk", "cfdisk", "gdisk", "sgdisk", "parted", "partprobe", "wipefs", "losetup",
                  "cryptsetup", "mdadm", "mkswap", "swapon", "swapoff", "blkdiscard", "hdparm", "tune2fs", "resize2fs",
@@ -88,7 +115,10 @@ DISK_PROGRAMS = {"umount", "fdisk", "sfdisk", "cfdisk", "gdisk", "sgdisk", "part
 DISK_PREFIXES = ("mkfs", "fsck.", "mount.", "umount.")
 MOUNT_PROGRAM = "mount"
 DISK_LOOKING = {"zfs": {"list", "get"}, "zpool": {"list", "status", "get", "iostat", "history"},
-                "diskutil": {"list", "info", "activity"}}
+                "diskutil": {"list", "info", "activity"}, "udisksctl": {"status", "info", "dump", "monitor"}}
+ALWAYS_DISK_PROGRAMS = {"eject"}
+GIO_PROGRAM, GIO_MOUNT = "gio", "mount"
+GIO_MOUNT_LOOKING = {"-l", "--list", "-i", "--detail", "-o", "--monitor", "-h", "--help"}
 
 POWER_PROGRAMS = {"shutdown", "reboot", "poweroff", "halt", "telinit", "stop-computer", "restart-computer", "kexec"}
 INIT_PROGRAM = "init"
@@ -104,7 +134,6 @@ FIREWALL_PROGRAMS = {"iptables", "ip6tables", "iptables-restore", "ip6tables-res
                      "iptables-nft", "ebtables", "arptables", "nft", "ufw", "netsh", "firewall-cmd", "pfctl", "ipfw",
                      "ifup", "ifdown", "ifenslave", "wg-quick"}
 NETWORK_CHANGING_WORDS = {
-    "ip": {"add", "del", "delete", "set", "change", "replace", "flush", "append", "prepend", "exec"},
     "route": {"add", "del", "delete", "change", "flush"},
     "nmcli": {"add", "modify", "delete", "up", "down", "connect", "disconnect", "reload", "on", "off", "edit",
               "import", "set", "clone", "migrate"},
@@ -114,6 +143,19 @@ NETWORK_CHANGING_WORDS = {
     "iw": {"set", "connect", "disconnect", "del", "add"},
 }
 IFCONFIG_PROGRAM = "ifconfig"
+IP_PROGRAM = "ip"
+IP_VALUE_OPTIONS = {"-n", "-netns", "-f", "-family", "-rc", "-rcvbuf", "-l", "-loops"}
+IP_BATCH_OPTIONS = {"-b", "-batch", "-force"}
+IP_LOOKING_WORDS = ("show", "list", "lst")
+IP_LOOKING_EXACT = {"get", "help", "l"}
+IP_LOOKING_OBJECTS = {"monitor", "mon"}
+MIN_IP_ABBREVIATION = 2
+RESOLVECTL_PROGRAM = "resolvectl"
+RESOLVECTL_SETTING = {"dns", "domain", "default-route", "llmnr", "mdns", "dnssec", "dnsovertls", "nta"}
+RESOLVECTL_CHANGING = {"revert", "flush-caches", "reset-statistics", "reset-server-features", "log-level"}
+RESOLVECTL_SETTING_WORDS = 3
+RFKILL_PROGRAM = "rfkill"
+RFKILL_CHANGING = {"block", "unblock", "toggle"}
 POWERSHELL_NETWORK = re.compile(r"^(new|set|remove|enable|disable|restart|rename|add|reset)-(net|dnsclient)")
 
 KERNEL_PROGRAMS = {"modprobe", "insmod", "rmmod", "depmod", "bcdedit", "bcdboot", "update-grub", "update-grub2",
@@ -124,8 +166,30 @@ SYSCTL_PROGRAM = "sysctl"
 SYSCTL_WRITING = {"-w", "--write", "-p", "--load", "--system"}
 
 OWNERSHIP_PROGRAMS = {"chown", "takeown"}
+CAPABILITY_PROGRAMS = {"setcap"}
 CRONTAB_PROGRAM = "crontab"
 CRONTAB_USER_OPTION = "-u"
+CRONTAB_LOOKING = {"-l"}
+AT_PROGRAMS = {"at", "batch"}
+AT_LOOKING = {"-l", "-c", "-V"}
+
+CONTAINER_LOOKING = {"ps", "images", "version", "info", "logs", "inspect", "search", "stats", "top", "events",
+                     "history", "port", "diff", "help", "ls", "list", "df", "show", "config", "login", "logout"}
+CONTAINER_GROUPS = {"container", "image", "network", "volume", "system", "compose", "buildx", "context", "plugin",
+                    "builder", "manifest", "machine", "pod", "secret", "node", "service", "stack", "swarm"}
+CONTAINER_PROGRAMS = {"docker", "podman", "nerdctl", "docker-compose", "podman-compose"}
+MACHINE_LOOKING = {
+    "lxc": {"list", "ls", "info", "version", "remote", "help"},
+    "incus": {"list", "ls", "info", "version", "remote", "help"},
+    "virsh": {"list", "dominfo", "domstate", "version", "nodeinfo", "capabilities", "net-list", "pool-list",
+              "vol-list", "dumpxml", "help", "uri", "hostname", "domblklist", "domiflist"},
+    "machinectl": {"list", "status", "show", "list-images", "image-status", "show-image", "help"},
+}
+ALWAYS_MACHINE_PROGRAMS = {"systemd-nspawn"}
+HOST_SPAWNING = {"flatpak-spawn": "--host"}
+REMOTE_LOGIN_PROGRAMS = {"ssh", "scp", "sftp", "rsync", "mosh", "sshfs"}
+ROOT_LOGIN_WORD = re.compile(r"(?:^|//)root@|^user=root$", re.IGNORECASE)
+LOGIN_NAME_OPTION, ROOT_NAME = "-l", "root"
 REG_PROGRAM = "reg"
 REG_CHANGING = {"add", "delete", "import", "restore", "load", "unload", "copy"}
 REG_WHOLE_HIVE = {"import", "restore", "load", "unload"}
@@ -142,6 +206,18 @@ BOOTCTL_PROGRAM, ALTERNATIVES_PROGRAM, FLATPAK_PROGRAM, SCOOP_PROGRAM = (
 DPKG_PROGRAM, RPM_PROGRAM = "dpkg", "rpm"
 
 USES = "uses {program}"
+CONTAINERS = "runs containers or machines with system access ({program})"
+ROOT_LOGIN = "logs in as root ({program})"
+SESSIONS = "manages login sessions or power ({program})"
+SYSTEM_BUS = "talks to system services over D-Bus ({program})"
+CAPABILITIES = "changes file capabilities ({program})"
+LATER = "could run code later or at login ({program})"
+LATER_PLACE = "could run code later or at login: {path}"
+SECRET = "reads a secret file"
+NEW_LINK = "writes through a link this command makes: {path}"
+PLACES_CHANGED = "changes HOME, PWD or CDPATH, so ArtyCode can't tell the folder"
+SCRIPT_WRITTEN = "runs a script this command writes: {path}"
+IN_SCRIPT = "{reason} (in {path})"
 MAY_USE = "may use {program}"
 RUN_AS_ADMINISTRATOR = "runs as administrator (RunAs)"
 RUN_AS = "runas"
@@ -163,36 +239,94 @@ WHOLE_FOLDER = "changes the whole of {path}"
 UNKNOWN_FOLDER = "changes files where ArtyCode can't tell the folder: {path}"
 DEVICE = "writes to a device: {path}"
 OWN_SETTINGS = "changes ArtyCode's own settings: {path}"
+NAMES_OWN_SETTINGS = "names ArtyCode's own settings ({name})"
 UNREADABLE = "ArtyCode can't tell which programs this runs"
 SCRIPT_READERS = re.compile(r"^(python[0-9.]*|pypy[0-9.]*|py|node|nodejs|deno|bun|ruby|perl|php|lua|sh|bash|zsh|dash|"
                             r"ksh|fish|pwsh|powershell|cmd|busybox)$")
 FROM_INPUT_MARKS = {"-", "-s"}
+STANDARD_INPUT_PATH = re.compile(r"^(/dev/stdin|/dev/fd/\d+|/proc/(self|thread-self|\d+)/fd/\d+)$")
+MAKE_PROGRAMS = {"make", "gmake", "bmake"}
+MAKEFILE_OPTIONS = ("-f", "--file", "--makefile")
 POWERSHELL_PROGRAMS = {"pwsh", "powershell"}
 ENCODED_COMMAND = "encodedcommand"
 ENCODED_SHORT = "ec"
 OPTION_LEADS = "-/"
 
-WRITING_EVERY_ARGUMENT = {"rm", "rmdir", "unlink", "shred", "truncate", "touch", "mkdir", "chmod", "chgrp", "chattr",
+WRITING_EVERY_ARGUMENT = {"gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "lzma", "unlzma", "zstd", "unzstd",
+                          "lz4", "compress", "uncompress", "patch", "rm", "rmdir", "unlink", "shred", "truncate",
+                          "touch", "mkdir", "chmod", "chgrp", "chattr",
                           "setfacl", "tee", "mv", "mkfifo", "mknod", "icacls", "cacls", "attrib", "del", "erase", "rd",
                           "md", "ren", "rename", "robocopy", "sc", "set-acl", "remove-item", "ri", "new-item", "ni",
                           "move-item", "mi", "move", "rename-item", "rni", "set-content", "add-content", "ac",
                           "clear-content", "clc", "out-file", "set-item", "si", "clear-item", "cli", "tee-object",
                           "new-itemproperty", "set-itemproperty", "sp", "remove-itemproperty", "rp"}
-WRITING_LAST_ARGUMENT = {"cp", "ln", "install", "rsync", "scp", "copy", "xcopy", "copy-item", "cpi", "mklink"}
+WRITING_LAST_ARGUMENT = {"cp", "ln", "install", "rsync", "scp", "copy", "xcopy", "copy-item", "cpi", "mklink",
+                         "split", "csplit"}
+WRITING_FIRST_ARGUMENT = {"sqlite3", "sqlite"}
 TARGET_DIRECTORY_OPTIONS = ("-t", "--target-directory")
 IN_PLACE_EDITORS = {"sed", "perl"}
 IN_PLACE_LETTER = "i"
 IN_PLACE_OPTION = "--in-place"
 DD_PROGRAM, DD_OUTPUT = "dd", "of="
-OUTPUT_OPTIONS = {"curl": ("-o", "--output"), "wget": ("-O", "--output-document", "-P", "--directory-prefix"),
-                  "unzip": ("-d",), "tar": ("-C", "--directory")}
+OUTPUT_OPTIONS = {"curl": ("-o", "--output"), "wget": ("-O", "--output-document"), "sort": ("-o", "--output"),
+                  "find": ("-fprint", "-fprint0", "-fprintf", "-fls")}
+INTO_FOLDER_OPTIONS = {"curl": ("--output-dir",), "wget": ("-P", "--directory-prefix"), "unzip": ("-d",),
+                       "tar": ("-C", "--directory", "--one-top-level"), "git": ("-C",), "env": ("-C", "--chdir"),
+                       "make": ("-C", "--directory")}
+CURL_NAMING = ("-O", "--remote-name", "--remote-name-all", "-J", "--remote-header-name")
+WGET_ELSEWHERE = ("-O", "--output-document", "-P", "--directory-prefix", "--spider")
+ANY_FILE = "*"
+MIN_LONG_PREFIX = 4
 TAR_PROGRAM, TAR_FILE_OPTION, TAR_FILE_LETTER = "tar", ("--file",), "f"
+TAR_VALUE_LETTERS = set("bCfFgHIKLNTVX")
+TAR_DIRECTORY_LETTER = "C"
+TAR_EXTRACTING_LETTERS = set("x")
+TAR_EXTRACTING_OPTIONS = ("--extract", "--get")
+TAR_ANYWHERE_OPTIONS = ("-P", "--absolute-names")
+TAR_ANYWHERE_LETTER = "P"
+CURL_PROGRAM, WGET_PROGRAM, UNZIP_PROGRAM = "curl", "wget", "unzip"
+GIT_PROGRAM = "git"
+GIT_MAKING = {"clone", "init"}
+LINK_PROGRAMS = {"ln", "mklink"}
+LINKING_COPY_OPTIONS = ("-s", "--symbolic-link", "-l", "--link")
+CP_PROGRAM, ENV_PROGRAM = "cp", "env"
 TAR_CREATING_LETTERS = set("cru")
 TAR_CREATING_OPTIONS = {"--create", "--append", "--update"}
 CHANGE_DIRECTORY = {"cd", "chdir", "pushd", "set-location", "sl"}
 UNKNOWN_DIRECTORY_WORDS = {"-"}
 POPD, PUSHD, HOME_MARK = "popd", "pushd", "~"
 FOLDER_UNKNOWN_MARK = "%"
+UNKNOWN_TILDES = ("~+", "~-")
+PLACE_VARIABLES = re.compile(r"(?<![\w$])(?:HOME|PWD|OLDPWD|CDPATH)\+?=")
+OWN_PROJECT_FOLDER = ".arty"
+SECRET_HOME_FOLDERS = (".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config/arty-cli", ".config/Arty",
+                       ".config/gh", ".password-store", ".local/share/keyrings", ".config/gcloud", ".config/rclone",
+                       ".mozilla", ".config/chromium", ".config/BraveSoftware")
+SECRET_HOME_FILES = (".netrc", ".git-credentials", ".npmrc", ".pypirc", ".arty-android.properties",
+                     ".config/git/credentials", ".cargo/credentials", ".cargo/credentials.toml",
+                     ".gradle/gradle.properties", ".m2/settings.xml", ".gem/credentials",
+                     ".terraform.d/credentials.tfrc.json", ".vault-token", ".android/adbkey", ".bash_history",
+                     ".zsh_history", ".python_history", ".psql_history", ".mysql_history", ".node_repl_history",
+                     ".local/share/fish/fish_history")
+SECRET_HOME_PATTERNS = (".config/*chrome*", "*.jks", "*.keystore", "*.p12", "*.pfx", "*.pem", "*.key")
+SECRET_FILES_AT_HOME = (".aws/credentials", ".config/gh/hosts.yml", ".netrc", ".docker/config.json")
+SECRET_PATTERNS_AT_HOME = (".ssh/id_*",)
+ENVIRONMENT_FILE = re.compile(r"^\.env(\..+)?$")
+ANSI_C_STRING = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.DOTALL)
+ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}|c.|.)", re.DOTALL)
+SIMPLE_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f",
+                  "v": "\v", "_": " "}
+LINE_CONTINUATION = "\\\n"
+HEX_ESCAPES = "xuU"
+OCTAL_DIGITS = "01234567"
+CONTROL_ESCAPE = "c"
+CONTROL_MASK = 31
+LARGEST_CHARACTER = 0x10FFFF
+QUOTING = re.compile(r"[\\'\"]")
+GLOB_CHARACTERS = set("*?[")
+WORD_SPLITTING = re.compile(r"[\s/\\;&|<>()=:,]+")
+NAME_EDGE_BEFORE, NAME_EDGE_AFTER = r"(?<![\w.-])", r"(?![\w.-])"
+VARIABLE_FORMS = ("$HOME/", "${HOME}/", "~/")
 DEVICE_FOLDER = Path("/dev")
 HARMLESS_DEVICES = {Path("/dev/null"), Path("/dev/stdout"), Path("/dev/stderr"), Path("/dev/tty"), Path("/dev/zero")}
 DEVICE_DESCRIPTORS = Path("/dev/fd")
@@ -200,6 +334,9 @@ POSIX_TEMP_FOLDERS = ("/tmp", "/var/tmp", "/dev/shm")
 TEMP_VARIABLES = ("TMPDIR", "TEMP", "TMP")
 POSIX_SYSTEM_FOLDERS = ("/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/sys",
                         "/proc", "/dev", "/run", "/System", "/Library", "/private/etc")
+LATER_RUNNING_FILES = (".bashrc", ".profile", ".zshrc", ".bash_profile", ".bash_login", ".bash_logout", ".zprofile",
+                       ".zshenv", ".zlogin", ".ssh/authorized_keys", ".ssh/config")
+LATER_RUNNING_FOLDERS = (".config/fish", ".config/autostart", ".config/systemd/user", ".local/share/applications")
 WINDOWS_SYSTEM_VARIABLES = ("SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
                             "ProgramData")
 
@@ -289,13 +426,44 @@ def service_reason(program: str, arguments: list[str]) -> str:
     if program == NET_PROGRAM:
         return net_reason(first_argument(arguments).lower())
     if program in SETTING_TOOLS:
-        changing = any(word.startswith(SETTING_PREFIX) for word in arguments)
-        return SYSTEM_SETTINGS.format(program=program) if changing else ""
+        return SYSTEM_SETTINGS.format(program=program) if sets_system(program, arguments) else ""
+    if program == SYSTEMCTL_PROGRAM:
+        return systemctl_reason(arguments)
+    if program == SERVICE_PROGRAM:
+        return "" if service_looks_only(arguments) else SERVICES.format(program=program)
     if program not in SERVICE_LOOKING or USER_SCOPE in arguments:
         return ""
-    if program == SERVICE_PROGRAM and SERVICE_STATUS_WORD in arguments:
-        return ""
     return "" if looks_only(arguments, SERVICE_LOOKING[program]) else SERVICES.format(program=program)
+
+
+def sets_system(program: str, arguments: list[str]) -> bool:
+    if any(word.startswith(SETTING_PREFIX) for word in arguments):
+        return True
+    words = non_options(arguments)
+    return program == HOSTNAMECTL_PROGRAM and len(words) > 1 and words[0] in HOSTNAMECTL_SETTING
+
+
+def reaches_other_machine(arguments: list[str]) -> bool:
+    return bool(option_values(arguments, OTHER_MACHINE_OPTIONS))
+
+
+def systemctl_reason(arguments: list[str]) -> str:
+    verb = first_argument(arguments)
+    if verb in SYSTEMCTL_POWER:
+        return POWER.format(program=SYSTEMCTL_PROGRAM)
+    only_yours = USER_SCOPE in arguments and SYSTEM_SCOPE not in arguments and not reaches_other_machine(arguments)
+    if only_yours:
+        return LATER.format(program=SYSTEMCTL_PROGRAM) if verb in SYSTEMCTL_LATER else ""
+    if looks_only(arguments, SERVICE_LOOKING[SYSTEMCTL_PROGRAM]):
+        return ""
+    return SERVICES.format(program=SYSTEMCTL_PROGRAM)
+
+
+def service_looks_only(arguments: list[str]) -> bool:
+    words = non_options(arguments)
+    if SERVICE_ALL_STATUS in arguments or not words:
+        return True
+    return len(words) == 2 and words[1] == SERVICE_STATUS_WORD
 
 
 def net_reason(verb: str) -> str:
@@ -307,8 +475,11 @@ def net_reason(verb: str) -> str:
 
 
 def disk_reason(program: str, arguments: list[str]) -> str:
-    if program in DISK_PROGRAMS or program.startswith(DISK_PREFIXES):
+    if program in DISK_PROGRAMS or program in ALWAYS_DISK_PROGRAMS or program.startswith(DISK_PREFIXES):
         return DISKS.format(program=program)
+    if program == GIO_PROGRAM and first_argument(arguments) == GIO_MOUNT:
+        options = {word for word in arguments if word.startswith("-")}
+        return "" if options and options <= GIO_MOUNT_LOOKING else DISKS.format(program=program)
     if program == MOUNT_PROGRAM and arguments:
         return DISKS.format(program=program)
     if program in DISK_LOOKING and not looks_only(arguments, DISK_LOOKING[program]):
@@ -320,6 +491,18 @@ def power_reason(program: str, arguments: list[str]) -> str:
     if program in POWER_PROGRAMS or (program == INIT_PROGRAM and arguments):
         return POWER.format(program=program)
     return ""
+
+
+def session_reason(program: str, arguments: list[str]) -> str:
+    if program == LOGINCTL_PROGRAM:
+        return "" if looks_only(arguments, LOGINCTL_LOOKING) else SESSIONS.format(program=program)
+    if program not in DBUS_PROGRAMS:
+        return ""
+    names_system = any(name in word for word in arguments for name in SYSTEM_SERVICE_NAMES)
+    busctl_default = program == BUSCTL_PROGRAM and USER_SCOPE not in arguments
+    on_system = bool(DBUS_SYSTEM_OPTIONS & set(arguments)) or busctl_default
+    sends = program == DBUS_SEND_PROGRAM or not looks_only(arguments, DBUS_LOOKING)
+    return SYSTEM_BUS.format(program=program) if sends and (on_system or names_system) else ""
 
 
 def user_reason(program: str, arguments: list[str]) -> str:
@@ -337,7 +520,53 @@ def network_reason(program: str, arguments: list[str]) -> str:
         return NETWORK.format(program=program)
     if program == IFCONFIG_PROGRAM and len([word for word in arguments if not word.startswith("-")]) > 1:
         return NETWORK.format(program=program)
+    if program == IP_PROGRAM and ip_changes(arguments):
+        return NETWORK.format(program=program)
+    if program == RESOLVECTL_PROGRAM and resolvectl_changes(arguments):
+        return NETWORK.format(program=program)
+    if program == RFKILL_PROGRAM and first_argument(arguments) in RFKILL_CHANGING:
+        return NETWORK.format(program=program)
     return ""
+
+
+def ip_words(arguments: list[str]) -> list[str] | None:
+    words, skipping = [], False
+    for word in arguments:
+        if skipping:
+            skipping = False
+            continue
+        if not word.startswith("-"):
+            words.append(word)
+            continue
+        name = word.split("=", 1)[0]
+        if name in IP_BATCH_OPTIONS:
+            return None
+        skipping = name in IP_VALUE_OPTIONS and "=" not in word and not words
+    return words
+
+
+def is_ip_looking(verb: str) -> bool:
+    if verb in IP_LOOKING_EXACT or verb in HELP_WORDS:
+        return True
+    return len(verb) >= MIN_IP_ABBREVIATION and any(word.startswith(verb) for word in IP_LOOKING_WORDS)
+
+
+def ip_changes(arguments: list[str]) -> bool:
+    words = ip_words(arguments)
+    if words is None:
+        return True
+    if len(words) < 2 or words[0] in IP_LOOKING_OBJECTS:
+        return False
+    return not is_ip_looking(words[1])
+
+
+def resolvectl_changes(arguments: list[str]) -> bool:
+    words = non_options(arguments)
+    if not words:
+        return False
+    if words[0] in RESOLVECTL_CHANGING:
+        return words[0] != "log-level" or len(words) > 1
+    return words[0] in RESOLVECTL_SETTING and len(words) >= RESOLVECTL_SETTING_WORDS
 
 
 def kernel_reason(program: str, arguments: list[str]) -> str:
@@ -370,10 +599,49 @@ def current_user() -> str:
 def ownership_reason(program: str, arguments: list[str]) -> str:
     if program in OWNERSHIP_PROGRAMS:
         return OWNERSHIP.format(program=program)
+    if program in CAPABILITY_PROGRAMS:
+        return CAPABILITIES.format(program=program)
     if program == CRONTAB_PROGRAM:
         named = crontab_user(arguments)
         return OTHER_CRONTAB if named and named != current_user() else ""
     return ""
+
+
+def later_reason(program: str, arguments: list[str]) -> str:
+    if program == CRONTAB_PROGRAM and not CRONTAB_LOOKING & set(arguments) and not HELP_OPTIONS & set(arguments):
+        return LATER.format(program=program)
+    if program in AT_PROGRAMS and not AT_LOOKING & set(arguments) and not HELP_OPTIONS & set(arguments):
+        return LATER.format(program=program)
+    return ""
+
+
+def container_looks_only(arguments: list[str]) -> bool:
+    words = non_options(arguments)
+    if not words:
+        return True
+    if words[0] in CONTAINER_GROUPS:
+        return len(words) < 2 or words[1] in CONTAINER_LOOKING or words[1] in HELP_WORDS
+    return words[0] in CONTAINER_LOOKING or words[0] in HELP_WORDS
+
+
+def container_reason(program: str, arguments: list[str]) -> str:
+    if program in CONTAINER_PROGRAMS:
+        return "" if container_looks_only(arguments) else CONTAINERS.format(program=program)
+    if program in MACHINE_LOOKING:
+        return "" if looks_only(arguments, MACHINE_LOOKING[program]) else CONTAINERS.format(program=program)
+    if program in ALWAYS_MACHINE_PROGRAMS:
+        return CONTAINERS.format(program=program)
+    if program in HOST_SPAWNING and HOST_SPAWNING[program] in arguments:
+        return CONTAINERS.format(program=program)
+    return ""
+
+
+def remote_reason(program: str, arguments: list[str]) -> str:
+    if program not in REMOTE_LOGIN_PROGRAMS:
+        return ""
+    named = [value.lower() for value in option_values(arguments, (LOGIN_NAME_OPTION, "-o"))]
+    as_root = any(ROOT_LOGIN_WORD.search(word) for word in arguments + named) or ROOT_NAME in named
+    return ROOT_LOGIN.format(program=program) if as_root else ""
 
 
 def names_system_hive(word: str) -> bool:
@@ -394,8 +662,56 @@ def windows_reason(program: str, arguments: list[str]) -> str:
     return ""
 
 
-REASON_FINDERS = (service_reason, package_reason, disk_reason, power_reason, user_reason, network_reason, kernel_reason,
-                  ownership_reason, windows_reason)
+AWK_PROGRAMS = {"awk", "gawk", "mawk", "nawk"}
+INLINE_CODE_READERS = re.compile(r"^(python[0-9.]*|pypy[0-9.]*|py|node|nodejs|deno|bun|ruby|perl|php|lua)$")
+INLINE_CODE_OPTIONS = ("-c", "-e", "-E", "-r", "--eval", "--print")
+LISTED_NEXT = re.compile(r"\s*,\s*['\"`]")
+FIND_PLACEHOLDER = re.compile(r"(?<!\S)\{\}(?=$|[\s;+])")
+PLACEHOLDER_WORD = "_"
+STRING_LITERAL = re.compile(r"'([^']*)'|\"([^\"]*)\"|`([^`]*)`")
+ADMIN_PROGRAM_NAMES = (ESCALATING_PROGRAMS | set(PACKAGE_LOOKING) | PACMAN_LIKE | set(SERVICE_LOOKING) | SERVICE_ALWAYS
+                       | DISK_PROGRAMS | ALWAYS_DISK_PROGRAMS | set(DISK_LOOKING) | POWER_PROGRAMS | USER_PROGRAMS
+                       | FIREWALL_PROGRAMS | set(NETWORK_CHANGING_WORDS) | KERNEL_PROGRAMS | OWNERSHIP_PROGRAMS
+                       | CAPABILITY_PROGRAMS | CONTAINER_PROGRAMS | set(MACHINE_LOOKING) | ALWAYS_MACHINE_PROGRAMS
+                       | DBUS_PROGRAMS | AT_PROGRAMS | POLICY_PROGRAMS | WINDOWS_FEATURE_PROGRAMS
+                       | {DPKG_PROGRAM, RPM_PROGRAM, ALTERNATIVES_PROGRAM, MOUNT_PROGRAM, IFCONFIG_PROGRAM, IP_PROGRAM,
+                          RESOLVECTL_PROGRAM, RFKILL_PROGRAM, SYSCTL_PROGRAM, BOOTCTL_PROGRAM, LOGINCTL_PROGRAM,
+                          CRONTAB_PROGRAM, INIT_PROGRAM, *SETTING_TOOLS})
+
+
+def names_admin_program(word: str) -> str:
+    name = Path(word).name.lower().removesuffix(".exe")
+    return name if name in ADMIN_PROGRAM_NAMES else ""
+
+
+def inline_code(program: str, arguments: list[str]) -> list[str]:
+    if program in AWK_PROGRAMS:
+        return non_options(arguments)[:1]
+    if INLINE_CODE_READERS.match(program):
+        return option_values(arguments, INLINE_CODE_OPTIONS)
+    return []
+
+
+def starts_a_command(code: str, found: re.Match, words: list[str]) -> bool:
+    return len(words) > 1 or bool(LISTED_NEXT.match(code, found.end()))
+
+
+def code_reason(code: str) -> str:
+    for found in STRING_LITERAL.finditer(code):
+        words = next(group for group in found.groups() if group is not None).split()
+        named = names_admin_program(words[0]) if words else ""
+        if named and starts_a_command(code, found, words):
+            return MAY_USE.format(program=named)
+    return ""
+
+
+def without_find_placeholders(command: str) -> str:
+    return FIND_PLACEHOLDER.sub(PLACEHOLDER_WORD, command)
+
+
+REASON_FINDERS = (service_reason, package_reason, disk_reason, power_reason, session_reason, user_reason,
+                  network_reason, kernel_reason, ownership_reason, later_reason, container_reason, remote_reason,
+                  windows_reason)
 
 
 def run_reason(program: str, arguments: list[str]) -> str:
@@ -409,8 +725,17 @@ def is_encoded_option(word: str) -> bool:
     return word[:1] in OPTION_LEADS and bool(name) and (name == ENCODED_SHORT or ENCODED_COMMAND.startswith(name))
 
 
+def reads_standard_input(word: str) -> bool:
+    return word == "-" or bool(STANDARD_INPUT_PATH.match(word))
+
+
 def hides_a_script(program: str, arguments: list[str], piped: bool) -> bool:
     if program in POWERSHELL_PROGRAMS and any(is_encoded_option(word) for word in arguments):
+        return True
+    if SCRIPT_READERS.match(program) and any(STANDARD_INPUT_PATH.match(word) for word in arguments):
+        return True
+    makefiles = option_values(arguments, MAKEFILE_OPTIONS) if program in MAKE_PROGRAMS else []
+    if any(reads_standard_input(word) for word in makefiles):
         return True
     if not piped or not SCRIPT_READERS.match(program):
         return False
@@ -421,21 +746,41 @@ def non_options(arguments: list[str]) -> list[str]:
     return [word for word in arguments if not word.startswith("-")]
 
 
+def is_short_option(option: str) -> bool:
+    return len(option) == 2 and option.startswith("-") and option != "--"
+
+
+def abbreviates(word: str, option: str) -> bool:
+    name = word.split("=", 1)[0]
+    return word.startswith("--") and len(name) >= MIN_LONG_PREFIX and option.startswith(name)
+
+
+def short_option_values(word: str, following: list[str], letter: str) -> list[str]:
+    letters = short_letters(word)
+    if letter not in letters:
+        return []
+    rest = letters.split(letter, 1)[1]
+    return [rest, *following] if rest else following
+
+
 def option_values(arguments: list[str], options: tuple[str, ...]) -> list[str]:
     values = []
     for index, word in enumerate(arguments):
+        following = arguments[index + 1:index + 2]
         for option in options:
-            if word == option:
-                values += arguments[index + 1:index + 2]
-            elif option.startswith("--") and word.startswith(option + "="):
+            if is_short_option(option):
+                values += short_option_values(word, following, option[1])
+            elif option.startswith("--") and abbreviates(word, option):
+                values += [word.split("=", 1)[1]] if "=" in word else following
+            elif word == option:
+                values += following
+            elif word.startswith(option + "="):
                 values.append(word.split("=", 1)[1])
-            elif not option.startswith("--") and word.startswith(option) and len(word) > len(option):
-                values.append(word[len(option):])
     return values
 
 
 def edits_in_place(arguments: list[str]) -> bool:
-    return any(IN_PLACE_LETTER in short_letters(word) or word.startswith(IN_PLACE_OPTION) for word in arguments)
+    return any(IN_PLACE_LETTER in short_letters(word) or abbreviates(word, IN_PLACE_OPTION) for word in arguments)
 
 
 def tar_creates(arguments: list[str]) -> bool:
@@ -454,31 +799,122 @@ def tar_files(arguments: list[str]) -> list[str]:
     return found
 
 
+def tar_old_style_values(arguments: list[str], wanted: str) -> list[str]:
+    if not arguments or arguments[0].startswith("-"):
+        return []
+    values, waiting = [], iter(arguments[1:])
+    for letter in arguments[0]:
+        if letter in TAR_VALUE_LETTERS:
+            value = next(waiting, "")
+            values += [value] if letter == wanted and value else []
+    return values
+
+
+def tar_extracts(arguments: list[str]) -> bool:
+    first = arguments[0] if arguments and not arguments[0].startswith("-") else ""
+    lettered = any(TAR_EXTRACTING_LETTERS & set(short_letters(word)) for word in arguments)
+    named = any(abbreviates(word, option) for word in arguments for option in TAR_EXTRACTING_OPTIONS)
+    return bool(TAR_EXTRACTING_LETTERS & set(first)) or lettered or named
+
+
+def tar_folders(arguments: list[str]) -> list[str]:
+    folders = option_values(arguments, INTO_FOLDER_OPTIONS[TAR_PROGRAM])
+    folders += tar_old_style_values(arguments, TAR_DIRECTORY_LETTER)
+    old_style = arguments[0] if arguments and not arguments[0].startswith("-") else ""
+    if uses_option(arguments, TAR_ANYWHERE_OPTIONS) or TAR_ANYWHERE_LETTER in old_style:
+        folders.append(os.sep)
+    return folders or (["."] if tar_extracts(arguments) else [])
+
+
+def uses_option(arguments: list[str], options: tuple[str, ...]) -> bool:
+    return any(option[1] in short_letters(word) if is_short_option(option)
+               else abbreviates(word, option) or word == option or word.startswith(option + "=")
+               for word in arguments for option in options)
+
+
+def downloads_here(program: str, arguments: list[str]) -> bool:
+    if program == CURL_PROGRAM:
+        return uses_option(arguments, CURL_NAMING) and not option_values(arguments, INTO_FOLDER_OPTIONS[CURL_PROGRAM])
+    if program == WGET_PROGRAM:
+        return not uses_option(arguments, WGET_ELSEWHERE)
+    if program == UNZIP_PROGRAM:
+        return not option_values(arguments, INTO_FOLDER_OPTIONS[UNZIP_PROGRAM])
+    return False
+
+
+def git_made(arguments: list[str]) -> list[str]:
+    words = non_options(arguments)
+    verb = next((word for word in words if word in GIT_MAKING), "")
+    if not verb:
+        return []
+    after = words[words.index(verb) + 1:]
+    if verb == "clone":
+        return after[1:2] or ["."]
+    return after[:1] or ["."]
+
+
+def folders_written_into(program: str, arguments: list[str]) -> list[str]:
+    if program == TAR_PROGRAM:
+        return tar_folders(arguments)
+    folders = option_values(arguments, INTO_FOLDER_OPTIONS.get(program, ()))
+    if program == ENV_PROGRAM:
+        return []
+    if program == GIT_PROGRAM:
+        folders += git_made(arguments)
+    if downloads_here(program, arguments):
+        folders.append(".")
+    return folders
+
+
 def written_paths(program: str, arguments: list[str]) -> list[str]:
+    into = [os.path.join(folder, ANY_FILE) for folder in folders_written_into(program, arguments)]
     if program in WRITING_EVERY_ARGUMENT:
-        return non_options(arguments)
+        return non_options(arguments) + into
     if program in WRITING_LAST_ARGUMENT:
         targets = option_values(arguments, TARGET_DIRECTORY_OPTIONS)
-        return targets or non_options(arguments)[-1:]
+        return (targets or non_options(arguments)[-1:]) + into
+    if program in WRITING_FIRST_ARGUMENT:
+        return non_options(arguments)[:1]
     if program in IN_PLACE_EDITORS:
         return non_options(arguments) if edits_in_place(arguments) else []
     if program == DD_PROGRAM:
         return [word[len(DD_OUTPUT):] for word in arguments if word.startswith(DD_OUTPUT)]
-    found = option_values(arguments, OUTPUT_OPTIONS.get(program, ()))
+    found = option_values(arguments, OUTPUT_OPTIONS.get(program, ())) + into
     if program == TAR_PROGRAM and tar_creates(arguments):
         found += tar_files(arguments)
     return found
 
 
+def links_made(program: str, arguments: list[str]) -> list[str]:
+    makes_links = program in LINK_PROGRAMS or (program == CP_PROGRAM and uses_option(arguments, LINKING_COPY_OPTIONS))
+    if not makes_links:
+        return []
+    words = non_options(arguments)
+    folders = option_values(arguments, TARGET_DIRECTORY_OPTIONS)
+    if folders:
+        return [os.path.join(folders[0], os.path.basename(word.rstrip("/"))) for word in words]
+    if len(words) == 1:
+        return [os.path.basename(words[0].rstrip("/"))]
+    sources, target = words[:-1], words[-1]
+    return [target, *(os.path.join(target, os.path.basename(word.rstrip("/"))) for word in sources)]
+
+
 def directory_after(program: str, arguments: list[str]) -> str | None:
     if program == POPD:
         return None
+    if program == ENV_PROGRAM:
+        moved = option_values(arguments, INTO_FOLDER_OPTIONS[ENV_PROGRAM])
+        return moved[0] if moved else ""
     if program not in CHANGE_DIRECTORY:
         return ""
     target = first_argument(arguments)
     if UNKNOWN_DIRECTORY_WORDS & set(arguments) or (not target and program == PUSHD):
         return None
     return target or HOME_MARK
+
+
+def later_running_places(home: Path) -> list[Path]:
+    return [Path(home) / name for name in LATER_RUNNING_FILES + LATER_RUNNING_FOLDERS]
 
 
 def real_place(path: str) -> Path:
@@ -523,9 +959,26 @@ def is_harmless_device(place: Path) -> bool:
     return place in HARMLESS_DEVICES or place.is_relative_to(DEVICE_DESCRIPTORS)
 
 
+def folded(place: Path) -> Path:
+    return Path(str(compared(place)).casefold())
+
+
+def is_own_setting(place: Path, own_settings: list[Path]) -> bool:
+    return any(folded(place).is_relative_to(folded(real_place(str(folder)))) for folder in own_settings)
+
+
+def runs_later(place: Path, home: Path) -> bool:
+    files = [real_place(str(Path(home) / name)) for name in LATER_RUNNING_FILES]
+    folders = [real_place(str(Path(home) / name)) for name in LATER_RUNNING_FOLDERS]
+    return any(compared(place) == compared(file) for file in files) or any(
+        is_within(place, folder) for folder in folders)
+
+
 def place_reason(place: Path, project: Path, own_settings: list[Path]) -> str:
-    if any(is_within(place, real_place(str(folder))) for folder in own_settings):
+    if is_own_setting(place, own_settings):
         return OWN_SETTINGS.format(path=place)
+    if runs_later(place, Path.home()):
+        return LATER_PLACE.format(path=place)
     if is_harmless_device(place):
         return ""
     if place.is_relative_to(DEVICE_FOLDER) and sys.platform != "win32":
@@ -540,7 +993,103 @@ def place_reason(place: Path, project: Path, own_settings: list[Path]) -> str:
 
 def folder_reason(path: str, folder: Path | None, project: Path, own_settings: list[Path]) -> str:
     expanded = os.path.expanduser(path)
-    if FOLDER_UNKNOWN_MARK in path or (folder is None and not os.path.isabs(expanded)):
+    unknown_tilde = path.startswith(UNKNOWN_TILDES)
+    if FOLDER_UNKNOWN_MARK in path or unknown_tilde or (folder is None and not os.path.isabs(expanded)):
         return UNKNOWN_FOLDER.format(path=path)
     place = real_place(expanded if os.path.isabs(expanded) else str(Path(folder) / expanded))
     return place_reason(place, project, own_settings)
+
+
+def lexical_place(path: str, folder: Path | None) -> Path | None:
+    expanded = os.path.expanduser(path)
+    if os.path.isabs(expanded):
+        return Path(os.path.normpath(expanded))
+    return Path(os.path.normpath(Path(folder) / expanded)) if folder is not None else None
+
+
+def escaped_character(found: re.Match) -> str:
+    code = found.group(1)
+    if code[0] in HEX_ESCAPES and len(code) > 1:
+        value = int(code[1:], 16)
+        return chr(value) if value <= LARGEST_CHARACTER else ""
+    if code[0] in OCTAL_DIGITS:
+        return chr(int(code, 8))
+    if code[0] == CONTROL_ESCAPE and len(code) > 1:
+        return chr(ord(code[1]) & CONTROL_MASK)
+    return SIMPLE_ESCAPES.get(code, code)
+
+
+def decoded_escapes(text: str) -> str:
+    return ESCAPE.sub(escaped_character, text)
+
+
+def without_line_continuations(command: str) -> str:
+    return command.replace(LINE_CONTINUATION, "")
+
+
+def with_ansi_c_decoded(command: str) -> str:
+    return ANSI_C_STRING.sub(lambda found: shlex_quoted(decoded_escapes(found.group(1))), command)
+
+
+def shlex_quoted(text: str) -> str:
+    return "'" + text.replace("'", "'\"'\"'") + "'"
+
+
+def flattened(command: str) -> str:
+    return QUOTING.sub("", without_line_continuations(command))
+
+
+def changes_places(command: str) -> bool:
+    return bool(PLACE_VARIABLES.search(flattened(command)))
+
+
+def setting_spellings(folder: Path, home: Path) -> list[str]:
+    folder, home = Path(folder), Path(home)
+    spellings = [str(folder)]
+    if folder.is_relative_to(home) and folder != home:
+        relative = folder.relative_to(home).as_posix()
+        spellings += [relative, *(form + relative for form in VARIABLE_FORMS)]
+    if len(folder.parts) > 1:
+        spellings.append(f"{folder.parent.name}/{folder.name}")
+    return spellings
+
+
+def names_spelling(text: str, spelling: str) -> bool:
+    flexible = re.escape(spelling).replace("/", r"[\\/]+")
+    return bool(re.search(NAME_EDGE_BEFORE + flexible + NAME_EDGE_AFTER, text, re.IGNORECASE))
+
+
+def glob_names(text: str, name: str) -> bool:
+    return any(GLOB_CHARACTERS & set(word) and fnmatch.fnmatch(name.casefold(), word.casefold())
+               for word in WORD_SPLITTING.split(text) if word)
+
+
+def own_settings_named(command: str, own_settings: list[Path], home: Path) -> str:
+    text = flattened(command)
+    for folder in own_settings:
+        spellings = setting_spellings(folder, home) if folder.name != OWN_PROJECT_FOLDER else [OWN_PROJECT_FOLDER]
+        named = next((spelling for spelling in spellings if names_spelling(text, spelling)), "")
+        if named or glob_names(text, folder.name):
+            return NAMES_OWN_SETTINGS.format(name=named or folder.name)
+    return ""
+
+
+def matches_pattern_start(relative: PurePosixPath, pattern: str) -> bool:
+    size = len(PurePosixPath(pattern).parts)
+    return len(relative.parts) >= size and fnmatch.fnmatch(PurePosixPath(*relative.parts[:size]).as_posix(), pattern)
+
+
+def is_secret_place(place: Path, home: Path, project: Path, extra: tuple = ()) -> bool:
+    home, place = real_place(str(home)), real_place(str(place))
+    if any(is_within(place, real_place(str(path))) for path in extra):
+        return True
+    if ENVIRONMENT_FILE.match(place.name) and not place.is_relative_to(real_place(str(project))):
+        return True
+    if not place.is_relative_to(home):
+        return False
+    relative = PurePosixPath(place.relative_to(home).as_posix())
+    if relative.as_posix() in SECRET_FILES_AT_HOME + SECRET_HOME_FILES:
+        return True
+    if any(relative.is_relative_to(folder) for folder in SECRET_HOME_FOLDERS):
+        return True
+    return any(matches_pattern_start(relative, pattern) for pattern in SECRET_PATTERNS_AT_HOME + SECRET_HOME_PATTERNS)

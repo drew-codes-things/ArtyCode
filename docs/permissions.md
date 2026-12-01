@@ -38,7 +38,29 @@ The footer, the prompt and `/status` show `auto` and `allow-all` in the warning 
 ### Auto mode
 
 In `auto` nothing is asked except the admin steps below, which ask exactly as in the default mode, with the reason
-added to the question (`Run: sudo apt install curl? (Asks even in auto: uses sudo)`):
+added to the question (`Run: sudo apt install curl? (Asks even in auto: uses sudo)`).
+
+On Linux with bubblewrap (`bwrap`), the commands that run without a question run in the **auto sandbox**, so the
+operating system holds the line and the checks below only decide what to ask about:
+
+- `/` is read-only. Your home folder, the temp folders and the project are writable, and so are drives mounted inside
+  them. Drives mounted elsewhere (`/media`, `/mnt`, other disks) are read-only.
+- ArtyCode's config folder, the project's `.arty` folder and the files that run code later (below) are read-only.
+- No program can gain root: `sudo`, `pkexec` and other setuid programs are refused.
+- The system bus, your session bus, the logind and polkit services, the docker, podman, containerd, libvirt, lxd,
+  incus and snapd sockets and the X11 sockets are hidden. The network stays on, and so do your ssh and gpg agents.
+
+A step you approve after a question, or one a rule allows, runs outside the sandbox as before. When a quiet command
+fails because the sandbox blocked it (a read-only file system, no new privileges, a hidden bus or socket), ArtyCode
+asks `Run again outside the sandbox: ...? (blocked in auto: needs admin or system access)`. Yes (or always) runs it
+again from the start outside; no gives the model the failure with that note. Background jobs aren't offered this.
+When `"sandbox"` is switched on, its stricter sandbox is used instead.
+
+Without the auto sandbox (on Windows or macOS, without bubblewrap, or in a container without user namespaces) the
+welcome lines and `/status` say `auto without the sandbox: admin checks are best effort`, and only the checks below
+stand between the model and your computer.
+
+The checks:
 
 - **Running as another user or as administrator**, anywhere in the command: after `|`, `&&`, `;` or `||`, inside
   `bash -c` or `sh -c`, behind `env`, `xargs`, `nohup`, `timeout`, `nice` and the other programs that start another,
@@ -54,18 +76,39 @@ added to the question (`Run: sudo apt install curl? (Asks even in auto: uses sud
   group tools; `iptables`, `nft`, `ufw`, `netsh`, `firewall-cmd` and network changes through `ip`, `nmcli` and the like;
   `modprobe`, `insmod`, `sysctl -w`, `bcdedit`, `grub-*`, `update-grub`; `chown`; `crontab -u` for another user;
   `reg add` or `reg delete` on `HKLM`, `Set-ExecutionPolicy`, `New-Service`, `Set-Service` and the other service
-  commands.
+  commands. Also containers and machines (`docker`, `podman`, `lxc`, `incus`, `virsh`, `machinectl`,
+  `systemd-nspawn`, `flatpak-spawn --host`; not their look-only words such as `ps`, `images` or `logs`), logind and
+  system D-Bus calls (`loginctl poweroff`, `busctl call`, `dbus-send --system`, `gdbus call --system`), power words
+  even with `systemctl --user`, `ip` changes in any abbreviation (`ip l s eth0 down`), `resolvectl dns`, `rfkill block`,
+  `hostnamectl hostname`, `udisksctl mount`, `gio mount`, `eject`, `pkcon install`, `setcap`, and logging in as root
+  (`ssh root@host`). The command run by `ssh`, `eval`, `trap`, `find -exec`, `git -c alias.x=!...`, `env -S` (after
+  its escapes are read) and inline code (`awk 'BEGIN{system("apt-get ...")}'`) is checked too, and so is a program
+  renamed with `alias`, `hash -p` or `ln -s`.
+- **Files that run code later or at login:** `~/.bashrc`, `~/.profile`, `~/.bash_profile`, `~/.bash_login`,
+  `~/.zshrc`, `~/.zprofile`, `~/.zshenv`, `~/.zlogin`, `~/.config/fish`, `~/.config/autostart`,
+  `~/.config/systemd/user`, `~/.local/share/applications`, `~/.ssh/authorized_keys` and `~/.ssh/config`, and
+  `crontab`, `at` and `systemctl --user enable` ("could run code later or at login").
+- **Reading a secret file** with the read tool: `~/.ssh/id_*`, `~/.aws/credentials`, `~/.config/gh/hosts.yml`,
+  `~/.netrc`, `~/.docker/config.json`, a `.env` file outside the project and the other places the sandbox hides
+  (`~/.ssh`, `~/.gnupg`, ArtyCode's config folder and the like). Other reads stay quiet.
 - **Changing files outside your home folder and the temp folders**, with a file tool or a command that names the
   file (`rm`, `mv`, `cp`, `tee`, `chmod`, `sed -i`, `dd of=`, `curl -o`, `tar -C` and the like, also after a `cd`),
   for example in `/etc`, `/usr`, `/boot`, `/var` (apart from its temp folders), `C:\Windows` or `C:\Program Files`.
   The project folder counts as yours even when it is outside your home folder, unless it is itself in a system
   folder. Paths are followed through links, so a link in your home folder to `/etc/hosts` asks. Removing or changing
   the whole home folder (`rm -rf ~`) asks too, and so does a device (`dd of=/dev/sda`).
-- **ArtyCode's own settings:** changes to its config folder or a project's `.arty` folder, since they hold the
-  permission rules, hooks and folder trust. A `.git` folder does not ask in auto, since any command could change it.
+- **ArtyCode's own settings:** changes to its config folder or a project's `.arty` folder (in any letters), since they
+  hold the permission rules, hooks and folder trust, and any command that names either folder, even in a script or
+  through a wildcard (`node -e "...writeFileSync('.arty/settings.json')"`). A `.git` folder does not ask in auto,
+  since any command could change it.
+- **Writes ArtyCode can't place:** through a link the same command makes (`ln -s /etc link && touch link/x`), after
+  the command sets `HOME`, `PWD`, `OLDPWD` or `CDPATH`, or under `~+` or `~-`.
+- **Scripts:** a script the command runs (`./deploy.sh`, `bash x.sh`, `source x.sh`, `python3 tool.py`) is read
+  first, and one with `sudo` or another admin step in it asks; so does running a script the same command writes.
 - **A command ArtyCode can't read**, as in allow-all: a `$` or backtick, a wildcard where a program's name goes,
   brackets, process substitution (`<(...)`, `>(...)`), quoting it can't follow, a script piped into a shell or
-  interpreter (`curl ... | sh`), or `powershell -EncodedCommand`. These could hide `sudo`.
+  interpreter (`curl ... | sh`, also `bash /dev/stdin` and `/dev/fd/3`), `make -f -`, or
+  `powershell -EncodedCommand`. These could hide `sudo`.
 
 Redirections don't ask by themselves in auto. `>`, `>>`, `>|`, `2>`, `&>` and `tee` into a file in your home folder,
 a temp folder or the project run without a question (`echo x > out.txt`, `make > log.txt 2>&1`,

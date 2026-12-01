@@ -6,7 +6,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import sandbox_windows, switches, tools
+from arty_cli import admin, sandbox_windows, settings, switches, tools
 
 SWITCH = "sandbox"
 NETWORK_SWITCH = "sandboxNetwork"
@@ -14,15 +14,9 @@ OFF, ON, REQUIRED = "off", "on", "required"
 STRENGTH = {OFF: 0, ON: 1, REQUIRED: 2}
 PROBE_SECONDS = 10
 LINUX_SHELL = "/bin/bash"
-SECRET_FOLDERS = (".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config/arty-cli", ".config/Arty",
-                  ".config/gh", ".password-store", ".local/share/keyrings", ".config/gcloud", ".config/rclone",
-                  ".mozilla", ".config/chromium", ".config/BraveSoftware")
-SECRET_FILES = (".netrc", ".git-credentials", ".npmrc", ".pypirc", ".arty-android.properties",
-                ".config/git/credentials", ".cargo/credentials", ".cargo/credentials.toml", ".gradle/gradle.properties",
-                ".m2/settings.xml", ".gem/credentials", ".terraform.d/credentials.tfrc.json", ".vault-token",
-                ".android/adbkey", ".bash_history", ".zsh_history", ".python_history", ".psql_history",
-                ".mysql_history", ".node_repl_history", ".local/share/fish/fish_history")
-SECRET_PATTERNS = (".config/*chrome*", "*.jks", "*.keystore", "*.p12", "*.pfx", "*.pem", "*.key")
+SECRET_FOLDERS = admin.SECRET_HOME_FOLDERS
+SECRET_FILES = admin.SECRET_HOME_FILES
+SECRET_PATTERNS = admin.SECRET_HOME_PATTERNS
 GIT_FOLDER = ".git"
 PROTECTED_GIT_PARTS = ("config", "config.worktree", "hooks", "info")
 ARTY_FOLDER = ".arty"
@@ -40,6 +34,24 @@ STATUS_ON = "on: commands run in a sandbox, only the project folder is writable,
 STATUS_REQUIRED = "required: commands only run in the sandbox, only the project folder is writable, {network}"
 STATUS_FELL_BACK = "on, but fell back: {reason}, so commands run without the sandbox"
 STATUS_REFUSING = "required, but can't run here: {reason}, so commands are refused"
+AUTO_SANDBOXED = ("commands run in the auto sandbox: your home, temp and project folders are writable, "
+                  "the rest is read-only and admin rights can't be gained")
+AUTO_UNSANDBOXED = "auto without the sandbox: admin checks are best effort ({reason})"
+AUTO_PLATFORM_PROBLEM = "there is no auto sandbox for {platform}"
+BLOCKED_NOTE = "blocked in auto: needs admin or system access; approve to run it outside"
+BLOCKED_SIGNS = ("Read-only file system", "no new privileges", "must be setuid root",
+                 "Failed to connect to system scope bus", "Failed to connect to user scope bus",
+                 "Error connecting to the udisks daemon", "Could not connect: No such file or directory",
+                 "mkstemp: Permission denied", "Cannot connect to the Docker daemon", "Cannot connect to Podman")
+EXIT_CODE_LINE = re.compile(r"\n\[exit code (-?\d+)\]$")
+ADMIN_SOCKETS = ("/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket", "/run/docker.sock",
+                 "/var/run/docker.sock", "/run/podman", "/run/containerd", "/run/libvirt", "/var/run/libvirt",
+                 "/run/incus", "/var/lib/incus/unix.socket", "/var/lib/lxd/unix.socket",
+                 "/var/snap/lxd/common/lxd/unix.socket", "/run/snapd.socket", "/run/snapd-snap.socket",
+                 "/run/systemd/private", "/run/systemd/io.systemd.Manager", "/run/polkit-1",
+                 "/run/systemd/seats", "/run/systemd/sessions", "/run/systemd/users")
+KEPT_RUNTIME_PARTS = ("gnupg",)
+X11_SOCKETS = Path("/tmp/.X11-unix")
 
 
 @dataclass(frozen=True)
@@ -120,6 +132,87 @@ def linux_arguments(bwrap: str, root: Path, command: str, network: bool, hidden:
     return arguments + ["--chdir", str(root), LINUX_SHELL, "-c", command]
 
 
+def unique_places(paths) -> list[Path]:
+    found = [Path(os.path.realpath(path)) for path in paths if Path(path).exists()]
+    return sorted(dict.fromkeys(found), key=lambda place: len(place.parts))
+
+
+def auto_writable(root: Path, home: Path) -> list[Path]:
+    project = [] if admin.is_system_place(Path(os.path.realpath(root))) else [root]
+    return unique_places([home, *admin.temporary_folders(), *project])
+
+
+def auto_read_only(root: Path, home: Path) -> list[Path]:
+    own = [settings.config_dir(), Path(root) / ARTY_FOLDER]
+    return unique_places([*own, *admin.later_running_places(home)])
+
+
+def runtime_folder(environ) -> Path:
+    return Path(environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+
+
+def kept_runtime_parts(environ) -> list[Path]:
+    runtime = runtime_folder(environ)
+    agent = [Path(environ["SSH_AUTH_SOCK"])] if environ.get("SSH_AUTH_SOCK") else []
+    kept = [*agent, *(runtime / part for part in KEPT_RUNTIME_PARTS)]
+    return [path for path in kept if path.exists() and path.is_relative_to(runtime)]
+
+
+def auto_hidden(environ) -> list[Path]:
+    runtime = runtime_folder(environ)
+    sockets = [path for path in (*ADMIN_SOCKETS, *bus_paths(environ.get("DBUS_SESSION_BUS_ADDRESS", "")))
+               if not Path(path).is_relative_to(runtime)]
+    return unique_places([*sockets, X11_SOCKETS])
+
+
+def hiding(path: Path) -> list[str]:
+    return ["--tmpfs", str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
+
+
+def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ) -> list[str]:
+    arguments = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    for place in auto_writable(root, home):
+        arguments += ["--bind", str(place), str(place)]
+    runtime = runtime_folder(environ)
+    if runtime.is_dir():
+        arguments += ["--tmpfs", str(runtime)]
+        for part in kept_runtime_parts(environ):
+            arguments += ["--bind", str(part), str(part)]
+    for place in auto_read_only(root, home):
+        arguments += ["--ro-bind", str(place), str(place)]
+    for path in auto_hidden(environ):
+        arguments += hiding(path)
+    return arguments + LINUX_ISOLATION + ["--chdir", str(root), LINUX_SHELL, "-c", command]
+
+
+def auto_problem(root: Path, home: Path, environ=os.environ) -> str:
+    if not sys.platform.startswith("linux"):
+        return AUTO_PLATFORM_PROBLEM.format(platform=sys.platform)
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        return "bubblewrap (bwrap) isn't installed"
+    probe = auto_arguments(bwrap, root, "true", home, environ)
+    try:
+        finished = subprocess.run(probe, capture_output=True, text=True, timeout=PROBE_SECONDS, errors="replace")
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"bwrap didn't start: {error}"
+    if finished.returncode != 0:
+        return f"bwrap failed: {(finished.stderr.strip() or f'exit code {finished.returncode}')[:200]}"
+    return ""
+
+
+def was_blocked(result: str) -> bool:
+    ended = EXIT_CODE_LINE.search(result)
+    return bool(ended and ended.group(1) != "0" and any(sign in result for sign in BLOCKED_SIGNS))
+
+
+def auto_status_of(workspace) -> tuple[str, bool]:
+    found = getattr(workspace, "sandbox", None)
+    if found is None:
+        return AUTO_UNSANDBOXED.format(reason="no sandbox was set up"), True
+    return found.auto_status()
+
+
 def linux_problem(root: Path) -> str:
     bwrap = shutil.which("bwrap")
     if not bwrap:
@@ -165,6 +258,18 @@ class Sandbox:
             self.reason = sandbox_windows.prepared(self.root, self.home)
         self.active = choice.mode != OFF and not self.reason
         self.problem = self.note()
+        self.auto_reason = None
+
+    def auto_problem(self) -> str:
+        if self.auto_reason is None:
+            self.auto_reason = auto_problem(self.root, self.home)
+        return self.auto_reason
+
+    def auto_status(self) -> tuple[str, bool]:
+        if self.active:
+            return self.status(), bool(self.problem)
+        problem = self.auto_problem()
+        return (AUTO_UNSANDBOXED.format(reason=problem), True) if problem else (AUTO_SANDBOXED, False)
 
     def note(self) -> str:
         if self.choice.mode == OFF or self.active:
@@ -198,10 +303,13 @@ class Sandbox:
         hidden = hidden_paths(self.home, self.secret_paths + tuple(session_paths(os.environ)))
         return linux_arguments(shutil.which("bwrap"), self.root, command, self.choice.network, hidden)
 
-    def start(self, command: str, **options):
+    def start(self, command: str, confined: bool = False, **options):
         if sys.platform == "win32" and self.active:
             return sandbox_windows.start(self.root, command, self.choice.network)
         arguments = self.wrapped(command)
-        if arguments is None:
+        if arguments is not None:
+            return subprocess.Popen(arguments, start_new_session=True, env=sandbox_environment(os.environ), **options)
+        if not confined or self.auto_problem():
             return None
-        return subprocess.Popen(arguments, start_new_session=True, env=sandbox_environment(os.environ), **options)
+        confining = auto_arguments(shutil.which("bwrap"), self.root, command, self.home, os.environ)
+        return subprocess.Popen(confining, start_new_session=True, **options)
