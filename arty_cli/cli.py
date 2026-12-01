@@ -65,8 +65,9 @@ def parse_arguments(argv):
     parser.add_argument("--model", help="model for this session, e.g. arty/qwen3:14b")
     parser.add_argument("--project", type=Path, default=None, help="project folder (default: here)")
     parser.add_argument("--permission-mode", choices=permissions.MODES, default=permissions.DEFAULT,
-                        help="how much to ask first (allow-all asks only before a command it can't read: only "
-                             "in a throwaway folder)")
+                        help="how much to ask first (auto asks only before sudo, admin tools and changes outside "
+                             "your home folder; allow-all asks only before a command it can't read: only in a "
+                             "throwaway folder)")
     parser.add_argument("--auto-edit", action="store_true", help="same as --permission-mode auto-edit")
     parser.add_argument("--remote", action="store_true",
                         help="share the chat with Arty on your phone or starfire.ai from the start (same as /remote)")

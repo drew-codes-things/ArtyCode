@@ -1199,9 +1199,9 @@ def test_a_plan_is_approved_from_a_menu_with_keys(monkeypatch):
     assert screen.plan_review(terminal, "1. Fix it.") == (cli.permissions.ALWAYS, "")
     rows = err.getvalue().splitlines()
     question = rows.index("Approve the plan?")
-    assert [row.split()[0] for row in rows[question + 1:]] == ["y", "a", "n"]
-    assert "auto-edit" in rows[question + 2]
-    assert prompts_seen == ["Choose y, a or n: "]
+    assert [row.split()[0] for row in rows[question + 1:]] == ["y", "a", "u", "n"]
+    assert "auto-edit" in rows[question + 2] and "(auto)" in rows[question + 3]
+    assert prompts_seen == ["Choose y, a, u or n: "]
 
 
 def test_after_a_no_here_the_user_is_asked_what_to_do_instead(monkeypatch):

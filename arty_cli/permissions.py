@@ -14,9 +14,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import eyes, finish, rules, tools
+from arty_cli import admin, eyes, finish, rules, settings, tools
 
 YES, NO, ALWAYS, SAVE = "y", "n", "a", "s"
+AUTO_ANSWER = "u"
 AGREEING = (YES, ALWAYS, SAVE)
 RULE_WILDCARDS = re.compile(r"([*?\[])")
 MAX_PREVIEW_CHARS = 6_000
@@ -96,12 +97,17 @@ READING_TOOLS = ("read_file", "list_files", "search", eyes.VIEW_IMAGE)
 FREE_TOOLS = ("command_output", "stop_command", "todo_write")
 EDITS = "edits"
 WEB_SEARCH = "web_search"
-DEFAULT, AUTO_EDIT, PLAN, ALLOW_ALL = "default", "auto-edit", "plan", "allow-all"
-MODES = (DEFAULT, AUTO_EDIT, PLAN, ALLOW_ALL)
+DEFAULT, AUTO_EDIT, AUTO, PLAN, ALLOW_ALL = "default", "auto-edit", "auto", "plan", "allow-all"
+MODES = (DEFAULT, AUTO_EDIT, AUTO, PLAN, ALLOW_ALL)
+QUIET_MODES = (AUTO, ALLOW_ALL)
 MODE_MEANINGS = {DEFAULT: "asks before it changes anything",
                  AUTO_EDIT: "edits without asking, asks before commands",
+                 AUTO: "asks only before sudo, admin tools and changes outside your home folder",
                  PLAN: "looks and plans, changes nothing",
                  ALLOW_ALL: "asks only before a command it can't read"}
+PLAN_MODES = {ALWAYS: AUTO_EDIT, AUTO_ANSWER: AUTO}
+AUTO_ASKS = "Asks even in auto: {reason}"
+OWN_SETTINGS_FOLDER = ".arty"
 REFUSED_LEAD = "The user didn't allow that, so it wasn't done."
 REFUSED = REFUSED_LEAD + " Don't try another way round it; say so and ask what they'd like."
 REFUSED_INSTEAD = (REFUSED_LEAD + " They said what to do instead: {said}. Do that, and don't try another way round "
@@ -821,6 +827,26 @@ def piece_hides_programs(words: list[str]) -> bool:
     return any(hides_its_programs(word) for word in words[1:] if not word.startswith("-"))
 
 
+def names_an_option_by_wildcard(command: str, folder: Path) -> bool:
+    return any(wildcard_names_an_option(text, folder) for _joiner, text in command_pieces(command))
+
+
+def runs_a_hidden_script(command: str, runs: list[list[str]]) -> bool:
+    piped = PIPES[0] in command
+    return any(admin.hides_a_script(program_name(words[0]), words[1:], piped) for words in runs)
+
+
+def folders_after(folders: list[Path | None], moved: str | None) -> list[Path | None]:
+    if moved == "":
+        return folders
+    if moved is None:
+        return list(dict.fromkeys([*folders, None]))
+    target = os.path.expanduser(moved)
+    reached = [Path(target) if os.path.isabs(target) else (base / target if base is not None else None)
+               for base in folders]
+    return list(dict.fromkeys([*folders, *reached]))
+
+
 def prefix_covers_an_option(rule: str, name: str, target: str) -> bool:
     parts = rule_parts(rule)
     words = words_of(target)
@@ -1024,7 +1050,7 @@ class Gate:
         arguments = {"path": path}
         if self.rule_refusal("read_file", arguments):
             return False
-        if self.mode == ALLOW_ALL or not self.reads_outside(arguments) or self.rule_allows("read_file", arguments):
+        if self.mode in QUIET_MODES or not self.reads_outside(arguments) or self.rule_allows("read_file", arguments):
             return True
         return self.has_read(path)
 
@@ -1163,6 +1189,8 @@ class Gate:
             return rules.append_only_refusal(self.workspace, name, arguments)
         if self.mode == ALLOW_ALL and name == "run_command":
             return self.confirm_unreadable(str(arguments.get("command") or ""))
+        if self.mode == AUTO:
+            return self.check_auto(name, arguments)
         if self.mode == ALLOW_ALL or name in FREE_TOOLS:
             return None
         if name in tools.CHANGING_TOOLS and self.mode != PLAN and self.protects(arguments):
@@ -1199,7 +1227,7 @@ class Gate:
         denied = self.rule_refusal(name, arguments or {})
         if denied:
             return denied
-        if self.mode == ALLOW_ALL or name in self.always:
+        if self.mode in QUIET_MODES or name in self.always:
             return None
         if self.rule_allows(name, arguments or {}) and (self.mode != PLAN or read_only):
             return None
@@ -1209,7 +1237,7 @@ class Gate:
 
     def check_server(self, server: str, name: str, read_only: bool, preview: str, arguments: dict) -> str | None:
         denied = self.rule_refusal(name, arguments)
-        if denied or self.mode == ALLOW_ALL:
+        if denied or self.mode in QUIET_MODES:
             return denied
         if self.mode == PLAN and not read_only:
             return PLAN_REFUSAL
@@ -1262,9 +1290,9 @@ class Gate:
             decision, feedback = self.ask(f"Approve this plan and leave plan mode?\n{plan}", ""), ""
         else:
             decision, feedback = self.review(plan)
-        if decision not in AGREEING:
+        if decision not in AGREEING and decision not in PLAN_MODES:
             return PLAN_REJECTED + (PLAN_FEEDBACK.format(feedback=feedback) if feedback else PLAN_NO_FEEDBACK)
-        self.mode = AUTO_EDIT if decision == ALWAYS else DEFAULT
+        self.mode = PLAN_MODES.get(decision, DEFAULT)
         return PLAN_APPROVED.format(mode=self.mode)
 
     def check_search(self, query: str) -> str | None:
@@ -1282,8 +1310,8 @@ class Gate:
         return self.confirm(f"{verb} {arguments.get('path')}?", preview, remember=EDITS,
                             rule=self.rule_for(name, arguments))
 
-    def check_command(self, command: str, background: bool, folder: Path) -> str | None:
-        hidden_option = any(wildcard_names_an_option(text, folder) for _joiner, text in command_pieces(command))
+    def check_command(self, command: str, background: bool, folder: Path, note: str = "") -> str | None:
+        hidden_option = names_an_option_by_wildcard(command, folder)
         if is_read_only_command(command) and not background and not hidden_option:
             return self.check_looking(command, folder)
         if self.mode == PLAN:
@@ -1291,7 +1319,62 @@ class Gate:
         if command in self.always or (not hidden_option and self.pieces_allowed(command, folder)):
             return None
         label = "Start in the background" if background else "Run"
-        return self.confirm_command(f"{label}: {command}", command, folder)
+        return self.confirm_command(f"{label}: {command}{f' ({note})' if note else ''}", command, folder)
+
+    def check_auto(self, name: str, arguments: dict) -> str | None:
+        if name == "run_command":
+            return self.check_auto_command(str(arguments.get("command") or ""), bool(arguments.get("background")),
+                                           self.command_folder(arguments))
+        return self.check_auto_change(name, arguments) if name in tools.CHANGING_TOOLS else None
+
+    def check_auto_command(self, command: str, background: bool, folder: Path) -> str | None:
+        if command in self.always:
+            return None
+        if is_read_only_command(command) and not names_an_option_by_wildcard(command, folder):
+            return None
+        reason = self.admin_reason(command, folder)
+        if not reason:
+            return None
+        return self.check_command(command, background, folder, AUTO_ASKS.format(reason=reason))
+
+    def check_auto_change(self, name: str, arguments: dict) -> str | None:
+        try:
+            place = self.workspace.resolve(str(arguments.get("path") or ""))
+        except (tools.ToolError, OSError, ValueError):
+            return None
+        reason = admin.place_reason(place, self.workspace.root, self.own_settings())
+        if not reason:
+            return None
+        question = f"{change_verb(name, arguments)} {arguments.get('path')}? ({AUTO_ASKS.format(reason=reason)})"
+        return self.confirm(question, diff_preview(self.workspace, name, arguments))
+
+    def own_settings(self) -> list[Path]:
+        return [settings.config_dir(), self.workspace.root / OWN_SETTINGS_FOLDER]
+
+    def admin_reason(self, command: str, folder: Path) -> str:
+        runs = [words for words in (words_of(run) or run.split() for run in program_runs(command)) if words]
+        found = next((reason for reason in (admin.run_reason(program_name(words[0]), words[1:]) for words in runs)
+                      if reason), "")
+        if found:
+            return found
+        mentioned = admin.mention_reason(command)
+        if mentioned:
+            return mentioned
+        if hides_its_programs(command) or runs_a_hidden_script(command, runs):
+            return admin.UNREADABLE
+        return self.writing_reason(runs, folder)
+
+    def writing_reason(self, runs: list[list[str]], folder: Path) -> str:
+        folders, own = [folder], self.own_settings()
+        for words in runs:
+            program, arguments = program_name(words[0]), words[1:]
+            folders = folders_after(folders, admin.directory_after(program, arguments))
+            for path in admin.written_paths(program, arguments):
+                reason = next((found for found in (admin.folder_reason(path, base, self.workspace.root, own)
+                                                   for base in folders) if found), "")
+                if reason:
+                    return reason
+        return ""
 
     def check_looking(self, command: str, folder: Path) -> str | None:
         if command in self.always:

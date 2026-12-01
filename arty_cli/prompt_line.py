@@ -10,9 +10,9 @@ from arty_cli import permissions, suggest
 
 PROMPT_MARK = "› "
 REMOTE_MARK = " · remote"
-MODE_CYCLE = (permissions.DEFAULT, permissions.AUTO_EDIT, permissions.PLAN)
-MODE_COLOURS = {permissions.DEFAULT: "dim", permissions.AUTO_EDIT: "accent", permissions.PLAN: "accent",
-                permissions.ALLOW_ALL: "error"}
+MODE_CYCLE = (permissions.DEFAULT, permissions.AUTO_EDIT, permissions.AUTO, permissions.PLAN)
+MODE_COLOURS = {permissions.DEFAULT: "dim", permissions.AUTO_EDIT: "accent", permissions.AUTO: "error",
+                permissions.PLAN: "accent", permissions.ALLOW_ALL: "error"}
 SHIFT_TAB_SEQUENCE = r"\e[Z"
 MODE_MARK = "<arty-next-mode>"
 CLEAR_ROW_ABOVE = "\033[F\033[2K"

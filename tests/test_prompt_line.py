@@ -8,7 +8,8 @@ from arty_cli import cli, permissions, prompt_line, screen
 
 @pytest.mark.parametrize("mode, following", [
     (permissions.DEFAULT, permissions.AUTO_EDIT),
-    (permissions.AUTO_EDIT, permissions.PLAN),
+    (permissions.AUTO_EDIT, permissions.AUTO),
+    (permissions.AUTO, permissions.PLAN),
     (permissions.PLAN, permissions.DEFAULT),
     (permissions.ALLOW_ALL, permissions.DEFAULT),
 ])
@@ -146,11 +147,11 @@ class CyclingReader:
 
 
 def test_the_chat_prompt_cycles_the_session_mode_and_keeps_the_text(ready_session):
-    reader = CyclingReader(("fix", True), ("fix", True), ("fix it", False))
+    reader = CyclingReader(("fix", True), ("fix", True), ("fix", True), ("fix it", False))
     assert cli.read_request(ready_session, reader) == "fix it"
     assert ready_session.gate.mode == permissions.PLAN
-    assert [call[0] for call in reader.calls] == ["default › ", "auto-edit › ", "plan › "]
-    assert [call[1] for call in reader.calls] == ["", "fix", "fix"]
+    assert [call[0] for call in reader.calls] == ["default › ", "auto-edit › ", "auto › ", "plan › "]
+    assert [call[1] for call in reader.calls] == ["", "fix", "fix", "fix"]
 
 
 def test_no_reader_means_the_plain_prompt(ready_session, monkeypatch):
@@ -283,7 +284,7 @@ def test_on_linux_tab_after_a_whole_slash_mode_lists_the_modes():
     reader, module, _written, _prompts = readline_reader("/mode", choices=lambda: COMMANDS)
     reader.read("default › ", 10, "")
     module.buffer = "/mode"
-    assert [module.completer("/mode", state) for state in range(5)] == [
+    assert [module.completer("/mode", state) for state in range(len(permissions.MODES) + 1)] == [
         f"/mode {name}" for name in permissions.MODES] + [None]
 
 

@@ -45,7 +45,7 @@ HELP_GROUPS = (
         "/helpers, /hooks": "your own helpers and hooks",
     }),
     ("Keys", {
-        "Shift+Tab": "next mode: default, auto-edit, plan",
+        "Shift+Tab": "next mode: default, auto-edit, auto, plan",
         "Esc": "stop the current request",
         "Ctrl-C": "clear what you typed, twice to leave (at the plain prompt it stops the request)",
         "Ctrl-D, /exit": "leave",
@@ -101,7 +101,7 @@ class Session(Conversation):
     def show_status(self) -> None:
         self.terminal.note(f"Model: {self.client.model}")
         self.terminal.note(f"Address: {self.client.address() or 'not contacted yet'}")
-        self.terminal.note(f"Mode: {self.gate.mode}")
+        self.terminal.note(f"Mode: {self.gate.mode}", "error" if self.gate.mode in permissions.QUIET_MODES else "dim")
         self.terminal.note(f"Project: {self.workspace.root}")
         box = sandbox.status_of(self.workspace)
         if box:

@@ -27,11 +27,12 @@ OUTCOME_MARK = "└"
 ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "n": permissions.NO, "no": permissions.NO,
            "a": permissions.ALWAYS, "always": permissions.ALWAYS}
 SAVE_ANSWERS = {"s": permissions.SAVE, "save": permissions.SAVE}
-PLAN_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "a": permissions.ALWAYS, "auto": permissions.ALWAYS,
-                "n": permissions.NO, "no": permissions.NO}
+PLAN_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "a": permissions.ALWAYS, "auto-edit": permissions.ALWAYS,
+                "u": permissions.AUTO_ANSWER, "auto": permissions.AUTO_ANSWER, "n": permissions.NO, "no": permissions.NO}
 PLAN_QUESTION = "Approve the plan?"
 PLAN_CHOICES = (("y", "Yes, carry it out, asking before each change"),
                 ("a", "Yes, and make its edits without asking (auto-edit)"),
+                ("u", "Yes, and ask only before admin steps (auto)"),
                 ("n", "No, keep planning"))
 PLAN_FEEDBACK_QUESTION = "What should change? (Enter to skip) "
 YES_CHOICE = ("y", "Yes")
