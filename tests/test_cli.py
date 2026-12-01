@@ -1058,6 +1058,14 @@ def test_the_sandbox_flag_switches_it_on_and_says_so(ready, monkeypatch, capsys)
     assert "sandbox" in capsys.readouterr().err
 
 
+def test_the_sandbox_state_is_told_once_in_a_chat_because_the_welcome_shows_it(ready, monkeypatch, capsys):
+    monkeypatch.setattr(cli.sandbox, "platform_problem", lambda root: "bwrap isn't installed")
+    chat_with_flag = io.StringIO("/exit\n")
+    monkeypatch.setattr("sys.stdin", chat_with_flag)
+    cli.main(["--sandbox"])
+    assert capsys.readouterr().err.count("bwrap isn't installed") == 1
+
+
 def test_a_sandbox_that_cannot_run_is_reported(ready, monkeypatch, capsys):
     monkeypatch.setattr(cli.sandbox, "platform_problem", lambda root: "bwrap isn't installed")
     cli.main(["--sandbox", "-p", "hello"])

@@ -81,7 +81,7 @@ def parse_arguments(argv):
 
 def has_project_setup(workspace) -> bool:
     root = workspace.root
-    return (bool(memory.project_note_files(root)) or memory.has_nested_notes(root)
+    return (bool(memory.project_note_files(root)) or memory.scan_nested_notes(root).needs_asking
             or (root / commands.PROJECT_COMMANDS).is_dir()
             or (root / skills.PROJECT_SKILLS).is_dir() or (root / helpers.PROJECT_HELPERS).is_dir()
             or (root / hooks.PROJECT_FOLDER / hooks.SETTINGS_FILE).is_file()
@@ -95,6 +95,10 @@ def setup_fingerprint(workspace) -> str:
         digest.update(f"{name.as_posix()}\0".encode())
         digest.update(path.read_bytes() if path.is_file() else b"\0absent\0")
     return digest.hexdigest()
+
+
+def nested_notes_trusted(workspace, personal: Path) -> bool:
+    return memory.is_trusted(personal, workspace.root, setup_fingerprint(workspace))
 
 
 def project_notes_allowed(workspace, personal: Path, terminal: Terminal) -> bool:
@@ -458,6 +462,7 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
     elif not arguments.model and not settings.model_was_chosen():
         client.model = brains_coding_model(client) or client.model
     trusted = project_notes_allowed(workspace, settings.config_dir(), terminal)
+    nested_trusted = trusted and nested_notes_trusted(workspace, settings.config_dir())
     gate.rules, problems = permissions.load_rules(settings.config_dir(), workspace, trusted)
     if trusted:
         gate.rule_file = project_rule_file(workspace, terminal)
@@ -476,15 +481,14 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
     gate.instead = terminal.instead
     gate.review = notifying(terminal.review_plan, loaded, terminal, PLAN_APPROVAL)
     try:
-        session = Session(client, workspace, gate, terminal, saved, project_trusted=trusted, extras=loaded)
+        session = Session(client, workspace, gate, terminal, saved, project_trusted=trusted, extras=loaded,
+                          nested_trusted=nested_trusted)
+        once = arguments.once or " ".join(arguments.words)
         if workspace.repo_map and workspace.repo_map.problem:
             terminal.note(workspace.repo_map.problem, "error")
-        if workspace.sandbox.problem:
-            terminal.note(workspace.sandbox.problem, "error")
-        elif workspace.sandbox.active:
-            terminal.note(workspace.sandbox.describe())
+        if once:
+            tell_sandbox_state(workspace, terminal)
         session.start_hook(RESUME if saved.messages else STARTUP)
-        once = arguments.once or " ".join(arguments.words)
         if once and arguments.remote:
             terminal.note(REMOTE_ONLY_IN_CHAT, "error")
             return FAILED
@@ -502,6 +506,13 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
     finally:
         for problem in loaded.close():
             terminal.note(problem, "error")
+
+
+def tell_sandbox_state(workspace, terminal: Terminal) -> None:
+    if workspace.sandbox.problem:
+        terminal.note(workspace.sandbox.problem, "error")
+    elif workspace.sandbox.active:
+        terminal.note(workspace.sandbox.describe())
 
 
 def notifying(ask, extras, terminal: Terminal, kind: str = PERMISSION_PROMPT):

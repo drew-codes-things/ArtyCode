@@ -1,10 +1,11 @@
 from pathlib import Path
 
-from arty_cli import agent, context, memory, providers, speed
+from arty_cli import context, memory, providers, speed
 
 NOT_REPORTED = "not reported"
 NOTHING_ASKED = "Last turn: nothing has been asked yet."
 NO_RULE_FILES = "Rule files: none active."
+OUTSIDE_PROJECT = "a folder outside this project"
 SECONDS_FORMAT = "{:.1f} s"
 
 
@@ -43,14 +44,15 @@ def model_lines(client) -> list[str]:
 def split_lines(session) -> list[str]:
     client, messages = session.client, session.messages
     system = [message for message in messages[:1] if message.get("role") == "system"]
-    offered = session.offered() + agent.planning_definitions(session.gate)
     instructions = context.estimated_tokens(system, client)
-    schemas = context.tool_tokens(offered, client)
     conversation = context.estimated_tokens(messages[len(system):], client)
-    total = instructions + schemas + conversation
-    return [f"Tokens used (estimated from characters): about {total:,}, summarised past {session.compact_limit():,}",
-            f"  Instructions: about {instructions:,}", f"  Tool schemas: about {schemas:,}",
-            f"  Conversation: about {conversation:,}"]
+    schemas = context.tool_tokens(session.sent_definitions(), client)
+    held = context.estimated_tokens(messages, client)
+    return [f"Messages (estimated from characters): about {held:,} of {session.compact_limit():,} before a summary",
+            f"  Instructions: about {instructions:,}", f"  Conversation: about {conversation:,}",
+            f"Tool schemas: about {schemas:,}, counted outside that limit",
+            f"Whole request: about {held + schemas:,} of the {context.window_tokens(client):,} token window, "
+            f"with {context.reply_room(client):,} kept free for the reply"]
 
 
 def turn_lines(report: speed.TurnReport | None) -> list[str]:
@@ -82,8 +84,18 @@ def active_rule_files(session) -> list[Path]:
 
 def rule_scope(session, path: Path) -> str:
     if path in session.scoped_active:
-        return f"files under {Path(path).parent.relative_to(session.workspace.root).as_posix()}/"
+        try:
+            return f"files under {Path(path).parent.relative_to(session.workspace.root).as_posix()}/"
+        except ValueError:
+            return OUTSIDE_PROJECT
     return "all projects" if Path(path).parent == Path(session.personal) else "the whole project"
+
+
+def size_text(path: Path) -> str:
+    try:
+        return f"{len(Path(path).read_text(encoding='utf-8', errors='replace'))} characters"
+    except OSError as error:
+        return f"can't be read: {error.strerror or type(error).__name__}"
 
 
 def lines(session) -> list[str]:

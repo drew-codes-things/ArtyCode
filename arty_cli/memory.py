@@ -1,5 +1,7 @@
+import hashlib
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 MEMORY_FILE = "ARTY.md"
@@ -12,6 +14,26 @@ TRUSTED, CHANGED, UNKNOWN = "trusted", "changed", "unknown"
 NOT_RECORDED = ""
 SKIPPED_FOLDERS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv"})
 MAX_SCANNED_FOLDERS = 5_000
+VIRTUALENV_MARKER = "pyvenv.cfg"
+OWN_REPOSITORY_MARKER = ".git"
+NOT_READ = ""
+
+
+@dataclass(frozen=True)
+class NestedScan:
+    files: tuple[Path, ...]
+    complete: bool
+
+    @property
+    def needs_asking(self) -> bool:
+        return bool(self.files) or not self.complete
+
+
+@dataclass(frozen=True)
+class ScopedNotes:
+    text: str
+    loaded: tuple[Path, ...]
+    problems: tuple[str, ...]
 
 
 def trusted_folders(personal_folder: Path) -> dict[str, str]:
@@ -80,28 +102,54 @@ def is_inside(root: Path, path: Path) -> bool:
     return Path(path).resolve().is_relative_to(Path(root).resolve())
 
 
+def is_skipped_folder(root: Path, folder: Path) -> bool:
+    folder = Path(folder)
+    if folder == Path(root):
+        return False
+    return (folder.name in SKIPPED_FOLDERS or folder.name.startswith(".")
+            or (folder / VIRTUALENV_MARKER).is_file() or (folder / OWN_REPOSITORY_MARKER).exists())
+
+
+def reachable_folders(root: Path, folders: list[Path]) -> list[Path]:
+    reachable = []
+    for folder in folders:
+        if is_skipped_folder(root, folder):
+            break
+        reachable.append(folder)
+    return reachable
+
+
 def scoped_note_files(root: Path, touched) -> list[Path]:
     root = Path(root).resolve()
     folders = set()
     for place in touched:
         folder = working_folder(Path(place).resolve())
         if folder != root and folder.is_relative_to(root):
-            folders.update(folders_below(root, folder))
+            folders.update(reachable_folders(root, folders_below(root, folder)))
     ordered = sorted(folders, key=lambda folder: (len(folder.parts), str(folder)))
     found = [path for folder in ordered for path in project_note_files(folder) if is_inside(root, path)]
     return unique_files(found)
 
 
-def has_nested_notes(root: Path) -> bool:
-    scanned = 0
+def scan_nested_notes(root: Path) -> NestedScan:
+    root = Path(root)
+    found, scanned = [], 0
     for folder, names, _files in os.walk(root):
-        names[:] = [name for name in names if name not in SKIPPED_FOLDERS and not name.startswith(".")]
         scanned += 1
         if scanned > MAX_SCANNED_FOLDERS:
-            return False
-        if Path(folder) != Path(root) and project_note_files(Path(folder)):
-            return True
-    return False
+            return NestedScan(tuple(found), False)
+        here = Path(folder)
+        names[:] = [name for name in names if not is_skipped_folder(root, here / name)]
+        if here != root:
+            found.extend(project_note_files(here))
+    return NestedScan(tuple(found), True)
+
+
+def note_digest(path: Path) -> str:
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return NOT_READ
 
 
 def note_text(path: Path) -> str:
@@ -117,14 +165,24 @@ def instructions(workspace, personal_folder: Path, include_project: bool = True)
     return "\n\n".join(parts)
 
 
-def scoped_instructions(workspace, files: list[Path]) -> str:
-    parts = []
+def read_note(path: Path) -> tuple[str, str]:
+    try:
+        return note_text(path), ""
+    except OSError as error:
+        return "", f"Couldn't read {path}: {error.strerror or type(error).__name__}. Its rules were left out."
+
+
+def scoped_instructions(workspace, files: list[Path]) -> ScopedNotes:
+    parts, loaded, problems = [], [], []
     for path in files:
-        text = note_text(path)
+        text, problem = read_note(path)
+        if problem:
+            problems.append(problem)
         if text:
             folder = Path(path).parent.relative_to(workspace.root).as_posix()
             parts.append(f"Notes from {path} (follow them for files under {folder}/):\n{text}")
-    return "\n\n".join(parts)
+            loaded.append(path)
+    return ScopedNotes("\n\n".join(parts), tuple(loaded), tuple(problems))
 
 
 def add_note(workspace, note: str) -> Path:

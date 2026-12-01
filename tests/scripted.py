@@ -85,12 +85,12 @@ def project(tmp_path, monkeypatch):
     return folder
 
 
-def session_for(folder: Path, brain, mode: str = permissions.ALLOW_ALL, saved=None) -> cli.Session:
+def session_for(folder: Path, brain, mode: str = permissions.ALLOW_ALL, saved=None, **options) -> cli.Session:
     workspace = tools.Workspace(folder)
     terminal = cli.Terminal(io.StringIO(), io.StringIO())
     gate = permissions.Gate(workspace, terminal.ask, mode=mode)
     saved = saved or sessions.Store(folder.parent / "sessions").start(folder)
-    return cli.Session(brain, workspace, gate, terminal, saved)
+    return cli.Session(brain, workspace, gate, terminal, saved, **options)
 
 
 def copy_of_arty_cli_source(folder: Path, name: str = "big.py") -> Path:

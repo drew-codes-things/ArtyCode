@@ -142,14 +142,14 @@ def test_nested_notes_are_found_cheaply_and_skip_dependency_folders(tmp_path):
     (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
     (tmp_path / "node_modules" / "pkg" / "AGENTS.md").write_text("Not a project rule.\n")
     (tmp_path / "ARTY.md").write_text("Root.\n")
-    assert memory.has_nested_notes(tmp_path) is False
+    assert memory.scan_nested_notes(tmp_path).files == ()
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "ARTY.md").write_text("Nested.\n")
-    assert memory.has_nested_notes(tmp_path) is True
+    assert names_of(memory.scan_nested_notes(tmp_path).files, tmp_path) == ["src/ARTY.md"]
 
 
 def test_the_scoped_text_says_where_each_rule_applies(tmp_path):
     make_tree(tmp_path)
     workspace = tools.Workspace(tmp_path)
-    text = memory.scoped_instructions(workspace, memory.scoped_note_files(tmp_path, [tmp_path / "api" / "v2" / "x.py"]))
+    text = memory.scoped_instructions(workspace, memory.scoped_note_files(tmp_path, [tmp_path / "api" / "v2" / "x.py"])).text
     assert "for files under api/):\nAPI rule." in text and "for files under api/v2/):\nV2 rule." in text

@@ -124,8 +124,7 @@ class Session(Conversation):
     def show_memory(self) -> None:
         files = context_view.active_rule_files(self)
         for path in files:
-            self.terminal.note(f"{path} ({len(path.read_text(encoding='utf-8', errors='replace'))} characters, "
-                               f"for {context_view.rule_scope(self, path)})")
+            self.terminal.note(f"{path} ({context_view.size_text(path)}, for {context_view.rule_scope(self, path)})")
         if not files:
             self.terminal.note(f"No notes yet. /init writes {self.workspace.root / memory.MEMORY_FILE}; "
                                f"'# note' adds one line; {self.personal / memory.MEMORY_FILE} holds notes for every project.")

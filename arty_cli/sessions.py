@@ -40,6 +40,13 @@ def todos_from(stored) -> list[dict]:
     return [item for item in stored if isinstance(item, dict) and item.get("status") in tools.TODO_MARKS]
 
 
+def scoped_loads_from(stored) -> list[dict]:
+    if not isinstance(stored, list):
+        return []
+    return [item for item in stored if isinstance(item, dict) and isinstance(item.get("digest"), str)
+            and isinstance(item.get("files"), list) and all(isinstance(path, str) for path in item["files"])]
+
+
 @dataclass
 class Saved:
     id: str
@@ -48,16 +55,19 @@ class Saved:
     model: str = ""
     todos: list = field(default_factory=list)
     checkpoints: list = field(default_factory=list)
+    scoped_loads: list = field(default_factory=list)
 
     @property
     def first_request(self) -> str:
         return first_request_of(self.messages)
 
-    def save(self, messages: list[dict], model: str, todos=None, checkpoints=None) -> None:
+    def save(self, messages: list[dict], model: str, todos=None, checkpoints=None, scoped_loads=None) -> None:
         self.messages, self.model = messages, model
+        self.scoped_loads = list(scoped_loads or [])
         self.todos, self.checkpoints = list(todos or []), list(checkpoints or [])[-MAX_SAVED_CHECKPOINTS:]
         self.path.parent.mkdir(parents=True, exist_ok=True)
         settings.write_private_json(self.path, {"model": model, "messages": messages, "todos": self.todos,
+                                                "scoped_loads": self.scoped_loads,
                                                 "checkpoints": [stored_checkpoint(kept) for kept in self.checkpoints]})
 
 
@@ -90,7 +100,7 @@ class Store:
             return None
         found = [checkpoint_from(kept) for kept in stored.get("checkpoints") or []]
         return Saved(path.stem, path, stored["messages"], str(stored.get("model") or ""), todos_from(stored.get("todos")),
-                     [kept for kept in found if kept is not None])
+                     [kept for kept in found if kept is not None], scoped_loads_from(stored.get("scoped_loads")))
 
     def listed(self, project: Path) -> list[Saved]:
         folder = self.folder(project)
