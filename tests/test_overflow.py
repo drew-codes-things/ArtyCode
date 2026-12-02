@@ -9,11 +9,11 @@ from tests.test_follow_ups import BRAINS_FOLLOW_UP
 
 assert project
 
-MODEL = "arty/hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS"
+MODEL = "arty/big-35b:latest"
 WINDOW = 24576
-REFUSAL = (f"This conversation is longer than hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS's context window of {WINDOW} tokens, so the model did not "
+REFUSAL = (f"This conversation is longer than big-35b:latest's context window of {WINDOW} tokens, so the model did not "
            "read it. Shorten or compact the conversation and send it again.")
-DETAILS = {"message": REFUSAL, "type": "context_length_exceeded", "code": 413, "model": "hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS",
+DETAILS = {"message": REFUSAL, "type": "context_length_exceeded", "code": 413, "model": "big-35b:latest",
            "context_tokens": WINDOW}
 
 
@@ -38,7 +38,7 @@ def test_a_streamed_refusal_for_length_is_an_overflow_and_its_text_is_never_show
     with pytest.raises(brain.WindowOverflow) as raised:
         brain.read_reply(refused_stream(), shown.append)
     assert shown == []
-    assert raised.value.window == WINDOW and raised.value.model == "hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS"
+    assert raised.value.window == WINDOW and raised.value.model == "big-35b:latest"
     assert "context window of 24576 tokens" in str(raised.value)
 
 
@@ -106,7 +106,7 @@ class Refusing:
     def reply(self, messages, tools, on_text):
         self.sent += 1
         if self.sent <= self.refusals:
-            raise brain.WindowOverflow(REFUSAL, "hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS", WINDOW)
+            raise brain.WindowOverflow(REFUSAL, "big-35b:latest", WINDOW)
         return {"role": "assistant", "content": "Done.", "tool_calls": []}
 
 
@@ -139,7 +139,7 @@ def refused_once(steps):
 
     def refuse(messages):
         refusals.append(len(messages))
-        raise brain.WindowOverflow(REFUSAL, "hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS", WINDOW)
+        raise brain.WindowOverflow(REFUSAL, "big-35b:latest", WINDOW)
 
     return [refuse if step == "refuse" else step for step in steps], refusals
 

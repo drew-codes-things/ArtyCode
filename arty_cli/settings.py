@@ -8,8 +8,9 @@ from pathlib import Path
 
 APP_FOLDER = "arty-cli"
 CONFIG_NAME = "config.json"
-DEFAULT_MODEL = "arty/hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS"
+DEFAULT_MODEL = "arty/bonsai2.5-27b-ptq1:latest"
 RETIRED_DEFAULT_MODELS = ("arty/qwen2.5-coder:14b",)
+RETIRED_MODEL_PATH = "arty/hf.co/"
 PRIVATE_FILE_MODE = 0o600
 OPTIONAL_SETTINGS = ("context_tokens", "max_command_seconds", "search_with", "finish_check", "notify", "outside_url",
                      "outside_key", "update_notice", "skipped_update")
@@ -111,9 +112,12 @@ def read_file(path: Path) -> dict:
     return {name: str(value) for name, value in stored.items() if name in known and value is not None}
 
 
+def is_retired_model(value: str) -> bool:
+    return value in RETIRED_DEFAULT_MODELS or value.startswith(RETIRED_MODEL_PATH)
+
+
 def without_retired_default(stored: dict) -> dict:
-    return {name: value for name, value in stored.items()
-            if not (name == "model" and value in RETIRED_DEFAULT_MODELS)}
+    return {name: value for name, value in stored.items() if not (name == "model" and is_retired_model(value))}
 
 
 def model_was_chosen(path: Path | None = None, environ=os.environ) -> bool:

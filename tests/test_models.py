@@ -144,19 +144,19 @@ def test_the_brain_lists_its_arty_models_with_the_key():
 def test_a_brain_that_marks_coding_models_gets_only_those_listed():
     listing = {"object": "list", "data": [
         {"id": "arty/qwen3:14b", "description": "14B", "coding": False},
-        {"id": "arty/hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS", "description": "35B, sees images", "coding": True}]}
+        {"id": "arty/big-35b:latest", "description": "35B, sees images", "coding": True}]}
     offered = {"object": "list", "data": [{"id": "Arty"}, {"id": "arty/qwen3:14b"}, {"id": "own/Persona"},
                                           {"id": "own/Paint", "description": "private coder", "coding": True}]}
     with serving([(200, json.dumps(listing)), (200, json.dumps(offered))], "application/json") as (url, _recorder):
         client = brain.Brain(settings.Settings(remote_url=url, api_key="secret"))
         listed = client.available_models()
-    assert listed == [("arty/hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS", "35B, sees images"), ("own/Paint", "private coder")]
+    assert listed == [("arty/big-35b:latest", "35B, sees images"), ("own/Paint", "private coder")]
 
 
 def test_models_arty_gets_from_starfire_are_listed_even_when_the_brain_marks_coding_models():
     listing = {"object": "list", "data": [
         {"id": "arty/qwen3:14b", "description": "14B", "coding": False},
-        {"id": "arty/hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS", "description": "35B, sees images", "coding": True},
+        {"id": "arty/big-35b:latest", "description": "35B, sees images", "coding": True},
         {"id": "arty/remote/starfire/qwen3.6-35b", "description": "on starfire", "coding": False},
         {"id": "arty/remote/starfire/model", "description": "offline, on starfire", "coding": False,
          "available": False}]}
@@ -164,7 +164,7 @@ def test_models_arty_gets_from_starfire_are_listed_even_when_the_brain_marks_cod
     with serving([(200, json.dumps(listing)), (200, json.dumps(offered))], "application/json") as (url, _recorder):
         client = brain.Brain(settings.Settings(remote_url=url, api_key="secret"))
         listed = [model for model, _about in client.available_models()]
-    assert listed == ["arty/hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS", "arty/remote/starfire/qwen3.6-35b", "arty/remote/starfire/model"]
+    assert listed == ["arty/big-35b:latest", "arty/remote/star" "fire/qwen3.6-35b", "arty/remote/starfire/model"]
 
 
 def test_the_brain_listing_error_is_plain():
@@ -220,8 +220,8 @@ def coding_model_from(*entries):
 
 def test_the_brains_coding_model_is_its_first_arty_entry_marked_for_coding():
     assert coding_model_from({"id": "arty/qwen3:14b", "coding": False}, {"id": "own/Paint", "coding": True},
-                             {"id": "arty/hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS", "coding": True},
-                             {"id": "arty/other:7b", "coding": True}) == "arty/hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS"
+                             {"id": "arty/big-35b:latest", "coding": True},
+                             {"id": "arty/other:7b", "coding": True}) == "arty/big-35b:latest"
 
 
 def test_a_brain_that_marks_no_coding_model_names_none():
@@ -287,7 +287,7 @@ def test_a_saved_default_that_was_retired_does_not_count_as_a_choice(tmp_path):
 
 def test_the_context_size_comes_from_the_brain_and_is_asked_for_once():
     listing = {"object": "list", "data": [{"id": "arty/qwen3:14b", "context_tokens": 24576},
-                                          {"id": "arty/hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS", "context_tokens": 24576}]}
+                                          {"id": "arty/big-35b:latest", "context_tokens": 24576}]}
     with serving([(200, json.dumps(listing))], "application/json") as (url, recorder):
         client = brain.Brain(settings.Settings(remote_url=url, api_key="secret"))
         sizes = [client.context_tokens(), client.context_tokens()]
@@ -316,7 +316,7 @@ def test_a_failed_look_up_is_tried_again_next_time():
 
 def test_the_reply_room_comes_from_the_brain_when_it_reports_one():
     listing = {"data": [{"id": "arty/qwen3:14b", "context_tokens": 24576, "reply_tokens": 6144},
-                        {"id": "arty/hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS", "context_tokens": 24576, "reply_tokens": 4096}]}
+                        {"id": "arty/big-35b:latest", "context_tokens": 24576, "reply_tokens": 4096}]}
     with serving([(200, json.dumps(listing))], "application/json") as (url, recorder):
         client = brain.Brain(settings.Settings(remote_url=url, api_key="k"))
         assert client.reply_tokens() == 4096 and client.context_tokens() == 24576
@@ -330,12 +330,12 @@ def test_without_reply_tokens_in_the_list_the_reply_room_is_unknown():
 
 
 SIZED_LISTING = {"data": [{"id": "arty/qwen3:14b", "context_tokens": 24576, "reply_tokens": 4096},
-                          {"id": "arty/hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS", "context_tokens": 49152, "reply_tokens": 6144}]}
+                          {"id": "arty/big-35b:latest", "context_tokens": 49152, "reply_tokens": 6144}]}
 
 
 def test_the_window_and_reply_room_are_those_of_the_model_requests_go_to():
     with serving([(200, json.dumps(SIZED_LISTING))], "application/json") as (url, recorder):
-        client = brain.Brain(settings.Settings(remote_url=url, api_key="k", model="arty/hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS"))
+        client = brain.Brain(settings.Settings(remote_url=url, api_key="k", model="arty/big-35b:latest"))
         assert (client.context_tokens(), client.reply_tokens()) == (49152, 6144)
         client.model = "arty/qwen3:14b"
         assert (client.context_tokens(), client.reply_tokens()) == (24576, 4096)
@@ -542,13 +542,13 @@ def picking_session(tmp_path, monkeypatch, listed, failure=None, answer=None):
 
 def test_a_bare_slash_model_says_it_is_loading_then_offers_every_model_with_the_current_one_marked(tmp_path, monkeypatch):
     session, _client, terminal = picking_session(tmp_path, monkeypatch, [("arty/qwen3:14b", "14B, tools"),
-                                                                       ("arty/hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS", "35B, sees images")])
+                                                                       ("arty/big-35b:latest", "35B, sees images")])
     session.command("/model")
     shown = terminal.err.getvalue()
     assert shown.splitlines()[0] == "Loading models..."
     question, offered = terminal.console.asked[0]
     assert "arty/qwen3:14b" in question
-    assert offered == [("1", "arty/qwen3:14b  14B, tools  (current)"), ("2", "arty/hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS  35B, sees images")]
+    assert offered == [("1", "arty/qwen3:14b  14B, tools  (current)"), ("2", "arty/big-35b:latest  35B, sees images")]
 
 
 def test_a_second_slash_model_within_a_minute_reuses_the_list_without_loading_again(tmp_path, monkeypatch):

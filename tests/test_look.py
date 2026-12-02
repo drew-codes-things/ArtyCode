@@ -220,7 +220,7 @@ def test_a_sandbox_that_cannot_run_is_painted_as_a_failure():
 
 
 def test_the_header_marks_a_sandbox_problem_but_not_a_working_sandbox(tmp_path, monkeypatch):
-    from arty_cli import sandbox, tools, welcome
+    from arty_cli import sandbox, tools
     workspace = tools.Workspace(tmp_path)
     workspace.sandbox = sandbox.Sandbox(tmp_path, sandbox.Choice(sandbox.ON, False))
     monkeypatch.setattr(workspace.sandbox, "problem", "it can't run")

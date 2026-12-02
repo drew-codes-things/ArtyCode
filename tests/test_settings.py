@@ -197,8 +197,17 @@ def test_writing_private_json_goes_through_the_retrying_replace(tmp_path, monkey
 
 
 def test_the_default_model_is_the_big_main_and_the_old_default_stays_a_choice(tmp_path):
-    assert settings.DEFAULT_MODEL == "arty/hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS"
+    assert settings.DEFAULT_MODEL == "arty/bonsai2.5-27b-ptq1:latest"
     path = tmp_path / "config.json"
     path.write_text(json.dumps({"model": "arty/qwen3:14b"}))
     assert settings.model_was_chosen(path, environ={})
     assert settings.load(path, environ={}).model == "arty/qwen3:14b"
+
+
+def test_a_saved_model_named_by_its_download_path_falls_back_to_the_default(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"base_url": "http://brain.lan:8081/v1", "model": "arty/hf.co/owner/old-main:q4"}))
+    assert settings.load(path, environ={}).model == settings.DEFAULT_MODEL
+    assert not settings.model_was_chosen(path, environ={})
+    path.write_text(json.dumps({"model": "arty/qwen3.8-27b-q2:latest"}))
+    assert settings.load(path, environ={}).model == "arty/qwen3.8-27b-q2:latest"
