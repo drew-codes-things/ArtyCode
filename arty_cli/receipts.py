@@ -39,12 +39,12 @@ GIT_VALUE = (r"(?:\"(?:[^\"\\\r\n]|\\.)*\"|'(?:[^'\\\r\n]|\\.)*'|"
 AUTH_SCHEMES = "bearer|basic|token|bot|ssws|negotiate|apikey|jwt|splunk|ntlm|sharedkey|sharedkeylite|hawk"
 WHOLE_HEADER_SCHEMES = "digest|hawk|sharedkey(?:lite)?|ntlm"
 NON_SECRET_NAME = re.compile(r"(?:max|min|num|total)[-_]?tokens?|tokens?[-_]?(?:budget|limit|count|usage|length)s?", re.I)
-KEY_NAMES_THAT_ARE_NOT_SECRETS = re.compile(
-    r"(?:primary|public|foreign|partition|sort|range|shard)[-_]?key|key[-_]?(?:id|file|name|type|path|size|length)",
-    re.I)
-BARE_KEY_NAME = re.compile(r"key", re.I)
-CODE_VALUE = re.compile(r"(?i:true|false|none|null)|(?-i:[a-z]+(?:_[a-z]+)+)|"
-                        r"(?:\.[A-Za-z_][\w.]*|\[[\w.]+\]|\{[A-Za-z_][\w.]*\})(?:[/)]\S*)?")
+KEY_NAMES_THAT_ARE_NOT_SECRETS = re.compile(r"(?:public)[-_]?key|key[-_]?(?:id|file|name|type|path|size|length)", re.I)
+KEY_NAMES_THAT_MAY_HOLD_CODE = re.compile(r"(?:key|(?:primary|secondary|foreign|partition|sort|range|shard)[-_]?key)",
+                                          re.I)
+UNSAFE_SECRET_START = r"(?!--|<|-(?:\s|$))"
+CODE_VALUE = re.compile(r"(?i:true|false|none|null)(?:[/)>]\S*)?|(?-i:[a-z]+(?:_[a-z]+)+)|"
+                        r"(?:\.[A-Za-z_][\w.]*|\[[\w.]+\]|\{[A-Za-z_][\w.]*\})(?:[/)>]\S*)?")
 MAX_IDENTIFIER_VALUE_CHARS = 32
 CAMEL_CASE_WORD = re.compile(r"[A-Z][a-z]+(?:[A-Z][a-z]+)+")
 FILE_PATH = re.compile(r"[\w.-]+(?:/[\w.-]+)+\.[A-Za-z]{1,5}")
@@ -54,12 +54,12 @@ DIGEST_AUTH = re.compile(rf"(?<![\"])(\bauthorization[\"']?\s{{0,3}}[:=]\s{{0,3}
 DIGEST_AUTH_IN_DOUBLE_QUOTES = re.compile(rf"(\"\s{{0,3}}authorization[\"']?\s{{0,3}}[:=]\s{{0,3}}[\"']?(?:{WHOLE_HEADER_SCHEMES})\s+)"
                                           r"(?:\\.|[^\"\\\r\n|;&])+", re.I)
 KEYED_SECRET = re.compile(rf"\b({NAME}(?:{'|'.join(SECRET_WORDS)}){NAME}(?:\\*[\"'])?\s{{0,3}}[:=]\s{{0,3}}"
-                          rf"(?:(?:{AUTH_SCHEMES})[ \t]+(?!-))?)(?:{QUOTED_OR_BARE})", re.I)
+                          rf"(?:(?:{AUTH_SCHEMES})[ \t]+{UNSAFE_SECRET_START})?)(?:{QUOTED_OR_BARE})", re.I)
 VALUELESS_FLAG_PREFIXES = "no|skip|ask|prompt|disable"
 EXACT_SECRET_FLAG = re.compile(r"(--(?:password|pass|token|secret|api-?key)[ =]+)(?!--|<|-(?:\s|$))\S+", re.I)
 KEYED_FLAG = re.compile(rf"(--(?!(?:{VALUELESS_FLAG_PREFIXES})-)(?:\w+-)*(?:password|passwd|pass|passphrase|token|secret|"
                         r"api-?key|access-?key|secret-?key|account-?key|private-?key|auth|credential|oauth2-bearer)"
-                        r"[ =]+)(?![-<])\S+", re.I)
+                        rf"[ =]+){UNSAFE_SECRET_START}\S+", re.I)
 HTTPIE_BASIC = re.compile(r"(\b(?:https?|xh)(?=\s)[^\n|;&]{0,200}?\s(?:-a|--auth)[ =]+[^\s:]{0,64}:)\S+")
 HTTPIE_TOKEN = re.compile(r"(\s-A[ =]*(?:bearer|jwt)\b[^\n|;&]{0,200}?\s(?:-a|--auth)[ =]+)\S+")
 ATTACHED_PASSWORD_FLAG = re.compile(rf"(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n|;&]{{0,200}}?\s-p)(?=\S){QUOTED_OR_BARE}")
@@ -173,7 +173,7 @@ def keep_token_count_names(found) -> str:
 def is_plain_key_use(name: str, value: str) -> bool:
     if KEY_NAMES_THAT_ARE_NOT_SECRETS.fullmatch(name):
         return True
-    if not BARE_KEY_NAME.fullmatch(name):
+    if not KEY_NAMES_THAT_MAY_HOLD_CODE.fullmatch(name):
         return False
     bare = value.strip("\"'\\")
     return len(bare) <= MAX_IDENTIFIER_VALUE_CHARS and bool(CODE_VALUE.fullmatch(bare))

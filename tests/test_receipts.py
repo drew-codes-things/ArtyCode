@@ -917,3 +917,56 @@ def test_secrets_that_looked_like_code_are_hidden(text, secret):
 ])
 def test_the_kept_cases_are_still_kept_after_the_stricter_key_rule(command):
     assert receipts.scrubbed(command) == command
+
+
+@pytest.mark.parametrize("flag", ["--passwd", "--passphrase", "--secret-key", "--access-key", "--auth", "--credential"])
+def test_a_secret_starting_with_a_dash_is_hidden_after_a_spaced_flag(flag):
+    import base64
+    import random
+    generator = random.Random(11)
+    for _ in range(100):
+        raw = bytes(generator.randrange(256) for _ in range(16))
+        secret = "-" + base64.urlsafe_b64encode(raw).decode().rstrip("=").lstrip("-")
+        for command in (f"tool {flag} {secret} run", f"tool {flag}={secret} run"):
+            assert secret not in receipts.scrubbed(command), command
+
+
+@pytest.mark.parametrize("scheme", ["Bearer", "Token"])
+def test_a_secret_starting_with_a_dash_is_hidden_after_an_authorization_scheme(scheme):
+    import base64
+    import random
+    generator = random.Random(13)
+    for _ in range(100):
+        raw = bytes(generator.randrange(256) for _ in range(16))
+        secret = "-" + base64.urlsafe_b64encode(raw).decode().rstrip("=").lstrip("-")
+        assert secret not in receipts.scrubbed(f"curl -H 'Authorization: {scheme} {secret}' x"), secret
+
+
+def test_valueless_flags_still_keep_the_next_argument():
+    for command in ("tool --auth --verbose run", "tool --credential <creds.txt run", "tool --auth-type=bearer --auth S3cretPassw0rd"):
+        assert "S3cretPassw0rd" not in receipts.scrubbed(command)
+    assert receipts.scrubbed("tool --auth --verbose run") == "tool --auth --verbose run"
+
+
+@pytest.mark.parametrize("text", [
+    '{"primaryKey": "S3cretPassw0rd"}',
+    'primary_key = "S3cretPassw0rd"',
+    '{"secondaryKey": "kqzvmxwplrtyhbnfgdsaceuo"}',
+    "sort_key=S3cretPassw0rd",
+])
+def test_other_plain_key_names_hide_values_that_are_not_code(text):
+    shown = receipts.scrubbed(text)
+    assert "S3cretPassw0rd" not in shown and "kqzvmxwplrtyhbn" not in shown
+
+
+@pytest.mark.parametrize("command", [
+    "grep primary_key=True models.py",
+    "sed -i 's/id = Auto(primary_key=True)/x/' models.py",
+    "sed -i 's/<li key={item.id}>/<li key={row.id}>/' src/List.jsx",
+    "echo '<li key={item.id}>'",
+    "terraform output public_key=ssh-ed25519",
+    "export KEY_ID=ABC123",
+    "echo '{\"primaryKey\": \"user_id\"}'",
+])
+def test_code_like_values_of_plain_key_names_are_kept(command):
+    assert receipts.scrubbed(command) == command
