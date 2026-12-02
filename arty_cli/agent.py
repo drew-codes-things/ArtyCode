@@ -6,7 +6,7 @@ import threading
 
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
-from arty_cli import checks, context, finish, hooks, offering, permissions, prune, remote, tools
+from arty_cli import checks, context, finish, hooks, offering, permissions, prune, receipts, remote, tools
 
 STUCK_REPEATS = 3
 ANNOUNCED_STEP = re.compile(r"\b(let'?s|let me(?! know)|i'?ll|i will|i'?m going to|next,? i)\b[^.?!]{0,80}\b(check|look|"
@@ -413,7 +413,8 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
     if refusal:
         return refusal
     if extras.handles(name):
-        result = extras.run(name, arguments)
+        result = receipts.around(workspace, extras.may_change_things(name), name, arguments,
+                                 lambda: extras.run(name, arguments))
         if extras.may_change_things(name):
             done.append(activity_line(name, arguments))
         return result
@@ -424,7 +425,8 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
     recorded = name in RECORDED_TOOLS
     watched = checks.watch(workspace, name, arguments)
     try:
-        result = tools.run(name, arguments, workspace)
+        result = receipts.around(workspace, gate.changes_things(name, arguments), name, arguments,
+                                 lambda: tools.run(name, arguments, workspace))
     except KeyboardInterrupt:
         if recorded:
             done.append(f"{activity_line(name, arguments)} (stopped part way)")

@@ -14,6 +14,33 @@ background build that is still running doesn't count. Every eight steps without 
 reminded of the request (shortened to 600 characters) and the checklist so far, so a small model keeps sight of the job
 deep into a long request.
 
+Action receipts: every step that changes something (a file write or edit, a command that is not read-only, a call to
+a connected server) leaves a small receipt next to the saved conversation, in `sessions/<project>/<id>.receipts.jsonl`
+(private to you, like the conversation file). One line is written and flushed to disk before the step ("started") and
+another after it ("completed" or "failed"). For a file change the receipt holds the file's name, the number of lines and
+fingerprints of the file before and after, and never any of its text; a file name that looks like it holds a token is
+replaced with `[hidden]` and that change is then reported as impossible to check. For a command or a server call it
+holds the text, flattened to one line and cut in the middle if it is over 4,000 characters before it is looked at, and a result is cut to 200 characters.
+These are replaced with `[hidden]`: values after `token`, `secret`, `password`, `passwd`, `passphrase`, `pass`, `pwd`,
+`credential`, `api key`, `auth` or `cookie` names with `=` or `:` (a quoted value to its closing quote), the values
+of `--password`, `--token`, `--secret`, `--api-key` and similar flags, `-p<value>` after `mysql` and the like, the value after `sshpass -p` and `docker login -p`, the text piped into `--password-stdin`, `gh secret set --body`, `aws_secret_access_key`, the user and password of `curl -u`, the password
+in `scheme://user:password@host`, whole `Cookie:` and `Set-Cookie:` lines, `key`, `token`, `secret` and similar
+values in a URL's query, bearer and basic values that look like a token (a digit, `=` or mixed case, 12 or more characters), the value after `Authorization:` for the Token, Bot, SSWS and Digest schemes, `git config` values for `credential.*` and `*.token`, well-known token prefixes (`sk-`, `ghp_`, `AKIA` and others) Discord bot tokens and any
+other run of 32 or more letters, digits, `_` or `-` that holds both a digit and a letter. A 40 or 64 character hexadecimal commit hash
+in a `git` command is kept so you can tell which commit it was, unless it sits in a web address before an `@`. Values are hidden to their end however long they are. Words such as `--pass 3`, `pass:` in a commit message and `-p` inside a quoted query may be hidden by mistake. Values of names ending in `key`, prefixed flags such as `--client-secret`, the password flags of `az login`, `twine`, `redis-cli`, `sqlcmd` and `sshpass`, JSON inside escaped quotes, Slack webhook paths and the NTLM, SharedKey and Hawk schemes are hidden too, and a `Cookie:` header is hidden up to the quote that opened it. Flags that take no value (`--ask-pass`, `--no-auth`) hide nothing, and `--with-token < file` keeps the redirect, and plain uses of key names (`primary_key=True`, `--key-file=`, `{key: .name}`) are kept. Other shapes may get through, so treat the receipt
+file like the saved conversation. Looking-only steps leave nothing. A step that fails with an error is closed in the receipt at once. A step you stop with Esc or Ctrl-C
+is marked stopped and, like one cut off by a crash, a power cut, a killed terminal or an unexpected error, is listed
+when you resume that conversation, and says what it found. Steps you stopped are listed under their own calm line,
+"Earlier you stopped N steps before they finished"; steps cut off by a crash get their own line after a blank line, "ArtyCode stopped before N steps finished". A step that raised an error while ArtyCode carried on is listed under "An error interrupted N steps" and is described as having ended with an error before its result was recorded, with some, all or none of its work done. For a file change it compares the file with its fingerprints and says that the
+change did happen, did not happen, or may or may not have happened (the file matches neither); for a step you stopped
+it words this as the file's present state ("the file is exactly as it was before the change") and never asks for a
+redo. A command or a server call can't be checked, so it is marked uncertain and is never run again by itself: the model
+is told not to repeat it and to ask you first, and the recorded text is shown to it in quotes as data. The same note
+goes into the saved conversation before the step is marked as reported, so it can't be lost, and the model can't say an
+uncertain step finished. A step is reported once. A crash during the very first step of a brand new conversation
+leaves a receipt file but no saved conversation to resume, so nothing is reported for it. If the receipt file can't be
+written, before or after a step, ArtyCode says so once and carries on (a step whose start couldn't be written is not checked on resume); a damaged line is skipped with a note.
+
 The model's instructions come in short labelled sections (looking, changing files, tests, commands, working through a
 job, finishing); guidance for tools that are only offered sometimes lives in those tools' own descriptions.
 

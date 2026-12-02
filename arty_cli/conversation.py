@@ -7,8 +7,8 @@ from pathlib import Path
 from arty_cli import extras as extras_module
 from arty_cli import rules
 
-from arty_cli import (agent, brain, context, memory, mentions, models, offering, prompts, providers, prune, remote,
-                      settings, skills, speed, tools)
+from arty_cli import (agent, brain, context, memory, mentions, models, offering, prompts, providers, prune, receipts,
+                      remote, settings, skills, speed, tools)
 from arty_cli.screen import ERROR_MARK
 
 NOTE_MARK = "#"
@@ -155,6 +155,30 @@ class Conversation:
         self.known_notes = {Path(path): digest for path, digest in (approved_notes or {}).items()}
         self.notice_situational_tools("")
         self.messages = self.restored(saved)
+        self.settle_unfinished_actions()
+
+    def settle_unfinished_actions(self) -> None:
+        self.workspace.receipts = receipts.Journal.beside(self.saved, self.terminal.note)
+        journal = self.workspace.receipts
+        findings = receipts.unfinished_findings(journal) if journal else []
+        groups = [([found for found in findings if found.stopped], receipts.stopped_lead),
+                  ([found for found in findings if found.errored], receipts.errored_lead),
+                  ([found for found in findings if not found.stopped and not found.errored], receipts.crashed_lead)]
+        shown = [(group, lead) for group, lead in groups if group]
+        for position, (group, lead) in enumerate(shown):
+            if position:
+                self.terminal.note("")
+            self.report_findings(group, lead)
+        if findings:
+            self.messages.append({"role": "user", "content": receipts.note_for_model(findings)})
+            self.remember()
+            receipts.settle(journal, findings)
+
+    def report_findings(self, findings: list, lead) -> None:
+        self.terminal.note(lead(findings), receipts.lead_colour(findings))
+        for found in findings:
+            calm = found.stopped or found.verdict == receipts.DID_NOT_HAPPEN
+            self.terminal.note(found.text, "dim" if calm else "error")
 
     def restored(self, saved) -> list[dict]:
         self.workspace.todos = list(getattr(saved, "todos", None) or [])

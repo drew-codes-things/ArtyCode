@@ -170,6 +170,7 @@ class Workspace:
         self.repo_map = None
         self.sandbox = None
         self.rules = None
+        self.receipts = None
         self.result_chars = DEFAULT_RESULT_CHARS
 
     def lint_note(self, path: Path, text: str) -> str:
