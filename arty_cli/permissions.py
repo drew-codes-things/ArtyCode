@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import admin, eyes, finish, rules, settings, tools
+from arty_cli import admin, eyes, finish, rules, sandbox, settings, tools
 
 YES, NO, ALWAYS, SAVE = "y", "n", "a", "s"
 AUTO_ANSWER = "u"
@@ -234,11 +234,20 @@ TEE_PROGRAM = "tee"
 READ_FILE = "read_file"
 SECRET_MARK = "secret:"
 ONE_TIME = "\0one-time"
+KEEP_OR_PUT_BACK = "\0keep-or-put-back"
 BLOCKED_QUESTION = ("Run again outside the sandbox: {command}? (it failed in the auto sandbox with a message that looks "
                     "like a sandbox block: \"{line}\")")
 HOME_PROGRAM = "{program} is {path}"
 SSH_RESOLVE_SECONDS = 5
 SSH_USER_SETTING = "user"
+SSH_USER_CONFIG = Path(".ssh") / "config"
+SSH_INCLUDE = re.compile(r"^[ \t]*include[ \t=]+(.+)$", re.IGNORECASE | re.MULTILINE)
+SSH_MATCH_EXEC = re.compile(r"^[ \t]*match\b.*\bexec\b", re.IGNORECASE | re.MULTILINE)
+MAX_SSH_INCLUDE_DEPTH = 4
+SSH_NAMING_USER = ("-l", "-o")
+SSH_USER_NAMED = re.compile(r"^\s*user\b", re.IGNORECASE)
+UNKNOWN_USER = "\0unknown"
+LOGIN_USER_UNKNOWN = "can't tell which user {program} logs in as, because your ssh settings run a program to decide"
 SECRET_WORD = re.compile(r"[^\s;&|<>()'\"`]+")
 LISTING_TOOLS = ("search", "list_files")
 REPARSED_PROGRAMS = {"eval"}
@@ -248,7 +257,6 @@ FIND_RUN_ENDS = {";", "+"}
 ENV_SPLITTING = ("-S", "--split-string")
 GIT_SETTING_OPTION = ("-c",)
 HASH_PATH_OPTION = ("-p",)
-SSH_VALUE_LETTERS = set("BbcDEeFIiJLlmOoPpQRSWw")
 MAX_EXPANSION_DEPTH = 4
 MAX_SCRIPT_BYTES = 256 * 1024
 SCRIPT_SOURCES = {"source", "."}
@@ -1026,42 +1034,71 @@ def find_runs(arguments: list[str]) -> list[str]:
     return texts + ([shlex.join(current)] if current else [])
 
 
-def ssh_destination_at(arguments: list[str]) -> int:
-    skipping = False
-    for index, word in enumerate(arguments):
-        if skipping:
-            skipping = False
-            continue
-        if word == END_OF_OPTIONS:
-            return index + 1
-        if word.startswith("-") and len(word) > 1:
-            letters = word[1:]
-            taking = next((position for position, letter in enumerate(letters) if letter in SSH_VALUE_LETTERS), -1)
-            skipping = taking == len(letters) - 1
-            continue
-        return index
-    return len(arguments)
-
-
 def ssh_remote_text(arguments: list[str]) -> str:
-    at = ssh_destination_at(arguments)
+    at = admin.ssh_destination_at(arguments)
     remote = arguments[at + 1:]
     return shlex.join(remote) if END_OF_OPTIONS in arguments[:at] else " ".join(remote)
 
 
-def ssh_login_user(arguments: list[str]) -> str:
-    at = ssh_destination_at(arguments)
-    options = [word for word in arguments[:at] if word != END_OF_OPTIONS]
-    destination = arguments[at] if at < len(arguments) else ""
-    if not destination:
-        return ""
+def ssh_config_texts(path: Path, depth: int = 0) -> list[str]:
     try:
-        shown = subprocess.run([SSH_PROGRAM, "-G", *options, destination], capture_output=True, text=True,
-                               timeout=SSH_RESOLVE_SECONDS, stdin=subprocess.DEVNULL)
+        text = path.read_text(errors="replace")
+    except OSError:
+        return []
+    if depth >= MAX_SSH_INCLUDE_DEPTH:
+        return [text]
+    folder = Path.home() / SSH_USER_CONFIG.parent
+    named = [word for line in SSH_INCLUDE.findall(text) for word in (words_of(line) or line.split())]
+    included = [Path(found) for word in named
+                for found in sorted(glob.glob(str(folder / os.path.expanduser(word))))]
+    return [text, *(found for place in included if place.is_file() for found in ssh_config_texts(place, depth + 1))]
+
+
+def ssh_settings_run_programs() -> bool:
+    return any(SSH_MATCH_EXEC.search(text) for text in ssh_config_texts(Path.home() / SSH_USER_CONFIG))
+
+
+def names_login_user(program: str, arguments: list[str]) -> bool:
+    options = admin.ssh_option_words(program, arguments)
+    named = admin.option_values(options, SSH_NAMING_USER[:1]) if program == admin.SSH_PROGRAM else []
+    return bool(named) or any(SSH_USER_NAMED.match(value) for value in admin.option_values(options,
+                                                                                           SSH_NAMING_USER[1:]))
+
+
+def resolved_login_user(host: str, run_shown: Callable[[list[str]], str]) -> str:
+    if "@" in host:
+        return host.split("@", 1)[0]
+    if ssh_settings_run_programs():
+        return UNKNOWN_USER
+    ssh = admin.system_program(admin.SSH_PROGRAM)
+    if not ssh:
+        return ""
+    shown = run_shown([ssh, "-G", admin.END_OF_OPTIONS, host.strip("[]")])
+    settings_shown = (line.split(None, 1) for line in shown.splitlines())
+    return next((parts[1].strip() for parts in settings_shown if len(parts) == 2 and parts[0] == SSH_USER_SETTING), "")
+
+
+def gives_login_user(program: str, arguments: list[str]) -> bool:
+    if program != admin.RSYNC_PROGRAM:
+        return names_login_user(program, arguments)
+    shells = [admin.shell_words(value) for value in admin.option_values(arguments, admin.RSYNC_SHELL_OPTIONS)]
+    return any(names_login_user(*shell) for shell in shells)
+
+
+def login_users(program: str, arguments: list[str], run_shown: Callable[[list[str]], str]) -> list[str]:
+    hosts = admin.remote_hosts(program, arguments)
+    if not hosts or gives_login_user(program, arguments):
+        return []
+    return [resolved_login_user(host, run_shown) for host in hosts]
+
+
+def plainly_shown(arguments: list[str]) -> str:
+    try:
+        shown = subprocess.run(arguments, capture_output=True, text=True, timeout=SSH_RESOLVE_SECONDS,
+                               stdin=subprocess.DEVNULL, errors="replace")
     except (OSError, subprocess.TimeoutExpired):
         return ""
-    settings_shown = (line.split(None, 1) for line in shown.stdout.splitlines())
-    return next((parts[1].strip() for parts in settings_shown if len(parts) == 2 and parts[0] == SSH_USER_SETTING), "")
+    return shown.stdout
 
 
 def home_programs_note(command: str) -> str:
@@ -1181,10 +1218,6 @@ def decoded_command(command: str) -> str:
 
 def named_words(program: str, arguments: list[str]) -> list[str]:
     return [word.split("=", 1)[-1] for word in [program, *arguments]]
-
-
-def logs_in_as_root(words: list[str]) -> bool:
-    return program_name(words[0]) == SSH_PROGRAM and ssh_login_user(words[1:]) == admin.ROOT_NAME
 
 
 def scripts_run(command: str) -> list[tuple[str, bool]]:
@@ -1774,6 +1807,9 @@ class Gate:
     def confirm_one_time(self, question: str) -> bool:
         return self.ask(question, "", ONE_TIME) in AGREEING
 
+    def confirm_keep(self, question: str) -> bool:
+        return self.ask(question, "", KEEP_OR_PUT_BACK) in AGREEING
+
     def approves_outside(self, command: str, line: str) -> bool:
         programs = home_programs_note(command)
         question = BLOCKED_QUESTION.format(command=command, line=line) + (f" ({programs})" if programs else "")
@@ -1793,6 +1829,19 @@ class Gate:
     def own_settings(self) -> list[Path]:
         return [settings.config_dir(), self.workspace.root / OWN_SETTINGS_FOLDER]
 
+    def ssh_shown(self, arguments: list[str]) -> str:
+        return plainly_shown(sandbox.auto_wrapped(self.workspace, arguments) or arguments)
+
+    def login_reason(self, runs: list[list[str]]) -> str:
+        for words in runs:
+            program = program_name(words[0])
+            users = login_users(program, words[1:], self.ssh_shown)
+            if UNKNOWN_USER in users:
+                return LOGIN_USER_UNKNOWN.format(program=program)
+            if admin.ROOT_NAME in users:
+                return admin.ROOT_LOGIN.format(program=program)
+        return ""
+
     def admin_reason(self, command: str, folder: Path) -> str:
         decoded = decoded_command(command)
         redirected = without_redirections(decoded)
@@ -1800,8 +1849,11 @@ class Gate:
         runs = auto_runs(looked_at)
         found = next((reason for reason in (admin.run_reason(program_name(words[0]), words[1:]) for words in runs)
                       if reason), "")
-        if found or any(logs_in_as_root(words) for words in runs):
-            return found or admin.ROOT_LOGIN.format(program=SSH_PROGRAM)
+        if found:
+            return found
+        login = self.login_reason(runs)
+        if login:
+            return login
         mentioned = admin.mention_reason(looked_at) or admin.mention_reason(run_words_text(runs))
         if mentioned:
             return mentioned

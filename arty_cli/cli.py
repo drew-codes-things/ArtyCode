@@ -15,7 +15,7 @@ from arty_cli import eyes
 from arty_cli import finish
 from arty_cli import rules
 
-from arty_cli import (__version__, brain, commands, context, helpers, hooks, lint, mcp, mcp_sign_in, memory,
+from arty_cli import (__version__, agent, brain, commands, context, helpers, hooks, lint, mcp, mcp_sign_in, memory,
                       permissions, prompt_line, providers, remote, repomap, sandbox, screen, sessions, settings,
                       sign_ins, skills, speed, tools, websearch, wrap)
 from arty_cli import update, upkeep
@@ -487,9 +487,14 @@ def main_session(arguments) -> int:
             return run_session(arguments, config, workspace, terminal)
         finally:
             workspace.stop_jobs()
+            agent.settle_watch(workspace, kept_by(terminal), terminal)
     except (*providers.ERRORS, settings.SettingsError) as error:
         terminal.note(str(error), "error")
         return FAILED
+
+
+def kept_by(terminal: Terminal):
+    return lambda question: terminal.ask(question, "", permissions.KEEP_OR_PUT_BACK) in permissions.AGREEING
 
 
 def brains_coding_model(client) -> str | None:

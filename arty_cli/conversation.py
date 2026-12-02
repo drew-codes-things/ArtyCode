@@ -336,6 +336,7 @@ class Conversation:
             return False
         finally:
             self.terminal.stopped_listening()
+            agent.settle_watch(self.workspace, self.gate.confirm_keep, self.terminal)
             self.tell_mode()
         self.terminal.end_line()
         self.terminal.finish_turn()

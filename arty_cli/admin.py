@@ -3,6 +3,9 @@ import getpass
 import glob
 import os
 import re
+import shlex
+import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path, PurePosixPath
@@ -210,7 +213,19 @@ KUBECTL_RUNNING = {"exec", "attach", "debug", "cp", "run"}
 ALWAYS_MACHINE_PROGRAMS = {"systemd-nspawn"}
 HOST_SPAWNING = {"flatpak-spawn": "--host"}
 REMOTE_LOGIN_PROGRAMS = {"ssh", "scp", "sftp", "rsync", "mosh", "sshfs"}
-ROOT_LOGIN_WORD = re.compile(r"(?:^|//)root@|^user=root$", re.IGNORECASE)
+ROOT_LOGIN_WORD = re.compile(r"(?:^|//)root@|^user[=\s]+root$", re.IGNORECASE)
+SSH_PROGRAM, SCP_PROGRAM, SFTP_PROGRAM, RSYNC_PROGRAM, SSHFS_PROGRAM = "ssh", "scp", "sftp", "rsync", "sshfs"
+SSH_VALUE_LETTERS = {SSH_PROGRAM: set("BbcDEeFIiJLlmOoPpQRSWw"), SCP_PROGRAM: set("cDFiJlOoPSX"),
+                     SFTP_PROGRAM: set("BbcDFiJloPRSs"), SSHFS_PROGRAM: set("Fop")}
+SSH_CONFIG_OPTION, SSH_SETTING_OPTION, SSH_LIBRARY_OPTION = "-F", "-o", "-I"
+SSH_RUNNING_SETTINGS = {"proxycommand", "localcommand", "permitlocalcommand", "match", "knownhostscommand", "include",
+                        "pkcs11provider", "securitykeyprovider"}
+SSH_SETTING_NAME = re.compile(r"^\s*([A-Za-z0-9]+)")
+RSYNC_SHELL_OPTIONS = ("-e", "--rsh")
+END_OF_OPTIONS = "--"
+REMOTE_OPERAND = re.compile(r"^((?:[^@/:\s]+@)?(?:[^@/:\s\[]+|\[[^\]]+\])):(?!:)")
+REMOTE_ADDRESS = re.compile(r"^(?:scp|sftp|ssh)://((?:[^@/:\s]+@)?(?:[^@/:\s\[]+|\[[^\]]+\]))(?::\d+)?(?:/|$)")
+SFTP_DESTINATION = re.compile(r"^((?:[^@/:\s]+@)?(?:[^@/:\s\[]+|\[[^\]]+\]))(?::|$)")
 LOGIN_NAME_OPTION, ROOT_NAME = "-l", "root"
 REG_PROGRAM = "reg"
 REG_CHANGING = {"add", "delete", "import", "restore", "load", "unload", "copy"}
@@ -230,6 +245,7 @@ DPKG_PROGRAM, RPM_PROGRAM = "dpkg", "rpm"
 USES = "uses {program}"
 CONTAINERS = "runs containers or machines with system access ({program})"
 ROOT_LOGIN = "logs in as root ({program})"
+OWN_SSH_SETTINGS = "gives ssh its own settings that can run programs ({program})"
 SESSIONS = "manages login sessions or power ({program})"
 SYSTEM_BUS = "talks to system services over D-Bus ({program})"
 CAPABILITIES = "changes file capabilities ({program})"
@@ -323,10 +339,14 @@ GIT_CONFIG_SET = "set"
 GIT_CONFIG_ADDING = {"--add", "--replace-all"}
 GIT_CONFIG_LOOKING = {"get", "list", "unset", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list",
                       "--unset", "--unset-all", "--get-color", "--get-colorbool"}
-GIT_RUNNING_SETTINGS = re.compile(r"^(core\.(hookspath|fsmonitor|sshcommand|pager|editor|askpass)|alias\..+|filter\..+|"
+GIT_RUNNING_SETTINGS = re.compile(r"^(core\.(hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|"
+                                  r"alternaterefscommand)|alias\..+|filter\..+|"
                                   r"diff\.external|diff\..+\.(textconv|command)|credential(\..+)?\.helper|"
                                   r"include\.path|includeif\..+\.path|pager\..+|sequence\.editor|gpg(\..+)?\.program|"
-                                  r"merge\..+\.driver)$", re.IGNORECASE)
+                                  r"merge\..+\.driver|(diff|merge)tool\..+\.cmd|interactive\.difffilter|"
+                                  r"submodule\..+\.update|gpg\.ssh\.defaultkeycommand|trailer\..+\.(command|cmd)|"
+                                  r"tar\..+\.command|protocol\.(ext\.)?allow|remote\..+\.(uploadpack|receivepack))$",
+                                  re.IGNORECASE)
 LN_PROGRAM = "ln"
 LINK_PROGRAMS = {LN_PROGRAM, "mklink"}
 LINKING_COPY_OPTIONS = ("-s", "--symbolic-link", "-l", "--link")
@@ -379,15 +399,26 @@ TEMP_VARIABLES = ("TMPDIR", "TEMP", "TMP")
 POSIX_SYSTEM_FOLDERS = ("/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/sys",
                         "/proc", "/dev", "/run", "/System", "/Library", "/private/etc")
 LATER_RUNNING_FILES = (".bashrc", ".profile", ".zshrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases",
-                       ".xprofile", ".xsessionrc", ".pam_environment", ".gitconfig", ".config/git/config", ".ssh/rc",
-                       ".gnupg/gpg-agent.conf", ".zprofile", ".zshenv", ".zlogin", ".ssh/authorized_keys", ".ssh/config")
+                       ".bash_completion", ".xprofile", ".xsession", ".xsessionrc", ".pam_environment", ".gitconfig",
+                       ".config/git/config", ".ssh/rc", ".gnupg/gpg-agent.conf", ".zprofile", ".zshenv", ".zlogin",
+                       ".ssh/authorized_keys", ".ssh/config", ".aws/config", ".kube/config", ".npmrc",
+                       ".cargo/config.toml", ".cargo/config", ".gdbinit", ".config/gdb/gdbinit")
 LATER_RUNNING_FOLDERS = (".config/fish", ".config/autostart", ".config/autostart-scripts", ".config/systemd/user",
                          ".local/share/systemd/user", ".local/share/applications", ".config/environment.d",
-                         ".config/plasma-workspace/env")
+                         ".config/plasma-workspace/env", ".config/plasma-workspace/shutdown",
+                         ".local/share/dbus-1/services", ".gradle/init.d", ".local/share/konsole")
 PYTHON_USER_SITES = ".local/lib/python*/site-packages"
-PYTHON_STARTUP_FILES = ("*.pth", "usercustomize.py", "sitecustomize.py")
+PYTHON_STARTUP_FILES = ("*.pth", "*.py")
 GIT_HOOKS, GIT_CONFIG, GIT_WORKTREE_CONFIG = "hooks", "config", "config.worktree"
+GIT_ATTRIBUTES = ("info", "attributes")
+GIT_RUNNING_PARTS = ((GIT_CONFIG,), (GIT_WORKTREE_CONFIG,), GIT_ATTRIBUTES)
+GIT_INNER_FOLDERS = ("modules", "worktrees")
+GIT_HEAD_FILE = "HEAD"
 GIT_FOLDER_LINK, GIT_COMMON_FILE = "gitdir:", "commondir"
+GIT_FOLDERS_ASKED = ("rev-parse", "--git-dir", "--git-common-dir")
+GIT_ASK_SECONDS = 5
+GIT_OWN_SETTINGS_ONLY = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+MAX_GIT_SEARCH_FOLDERS = 20000
 WINDOWS_SYSTEM_VARIABLES = ("SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
                             "ProgramData")
 
@@ -739,6 +770,78 @@ def remote_reason(program: str, arguments: list[str]) -> str:
     return ROOT_LOGIN.format(program=program) if as_root else ""
 
 
+def ssh_destination_at(arguments: list[str], program: str = SSH_PROGRAM) -> int:
+    value_letters = SSH_VALUE_LETTERS.get(program, SSH_VALUE_LETTERS[SSH_PROGRAM])
+    skipping = False
+    for index, word in enumerate(arguments):
+        if skipping:
+            skipping = False
+            continue
+        if word == END_OF_OPTIONS:
+            return index + 1
+        if word.startswith("-") and len(word) > 1:
+            letters = word[1:]
+            taking = next((position for position, letter in enumerate(letters) if letter in value_letters), -1)
+            skipping = taking == len(letters) - 1
+            continue
+        return index
+    return len(arguments)
+
+
+def ssh_option_words(program: str, arguments: list[str]) -> list[str]:
+    if program == SSH_PROGRAM:
+        return [word for word in arguments[:ssh_destination_at(arguments)] if word != END_OF_OPTIONS]
+    return arguments
+
+
+def ssh_setting_name(value: str) -> str:
+    found = SSH_SETTING_NAME.match(value)
+    return found.group(1).lower() if found else ""
+
+
+def gives_running_ssh_settings(program: str, arguments: list[str]) -> bool:
+    if program == RSYNC_PROGRAM:
+        return any(gives_running_ssh_settings(*shell_words(value)) for value in option_values(arguments,
+                                                                                              RSYNC_SHELL_OPTIONS))
+    if program not in SSH_VALUE_LETTERS:
+        return False
+    options = ssh_option_words(program, arguments)
+    named = option_values(options, (SSH_CONFIG_OPTION, SSH_LIBRARY_OPTION))
+    settings_given = option_values(options, (SSH_SETTING_OPTION,))
+    return bool(named) or any(ssh_setting_name(value) in SSH_RUNNING_SETTINGS for value in settings_given)
+
+
+def shell_words(text: str) -> tuple[str, list[str]]:
+    try:
+        words = shlex.split(text)
+    except ValueError:
+        words = text.split()
+    if not words:
+        return "", []
+    return os.path.basename(words[0]).lower(), words[1:]
+
+
+def ssh_settings_reason(program: str, arguments: list[str]) -> str:
+    return OWN_SSH_SETTINGS.format(program=program) if gives_running_ssh_settings(program, arguments) else ""
+
+
+def remote_operand_host(word: str) -> str:
+    found = REMOTE_ADDRESS.match(word) or REMOTE_OPERAND.match(word)
+    return found.group(1) if found else ""
+
+
+def remote_hosts(program: str, arguments: list[str]) -> list[str]:
+    if program in (SSH_PROGRAM, SFTP_PROGRAM):
+        at = ssh_destination_at(arguments, program)
+        named = arguments[at:at + 1]
+        found = (REMOTE_ADDRESS.match(word) or SFTP_DESTINATION.match(word) for word in named)
+        return [match.group(1) for match in found if match]
+    if program not in (SCP_PROGRAM, RSYNC_PROGRAM, SSHFS_PROGRAM):
+        return []
+    found = (remote_operand_host(word) for word in arguments if not word.startswith("-"))
+    return [host for host in found if host]
+
+
 def git_subcommand_at(arguments: list[str]) -> int:
     skipping = False
     for index, word in enumerate(arguments):
@@ -848,7 +951,7 @@ def without_find_placeholders(command: str) -> str:
 
 REASON_FINDERS = (service_reason, package_reason, disk_reason, power_reason, session_reason, user_reason,
                   network_reason, kernel_reason, ownership_reason, later_reason, container_reason, remote_reason,
-                  windows_reason, git_reason)
+                  ssh_settings_reason, windows_reason, git_reason)
 
 
 def run_reason(program: str, arguments: list[str]) -> str:
@@ -1113,20 +1216,106 @@ def git_folders(root: Path) -> tuple[Path, Path] | None:
     return real_place(str(own)), real_place(str(common))
 
 
-def git_running_places(root: Path) -> list[Path]:
-    folders = git_folders(root)
-    if folders is None:
+def system_program(name: str, environ=os.environ) -> str:
+    home = real_place(str(Path.home()))
+    entries = [entry for entry in environ.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)]
+    outside_home = [entry for entry in entries if not is_within(real_place(entry), home)]
+    return shutil.which(name, path=os.pathsep.join(outside_home)) or ""
+
+
+def git_environment(environ=os.environ) -> dict:
+    return {**environ, **GIT_OWN_SETTINGS_ONLY}
+
+
+def git_folders_asked(root: Path) -> list[Path]:
+    git = system_program(GIT_PROGRAM)
+    if not git or not Path(root).is_dir():
         return []
-    own, common = folders
-    return [common / GIT_HOOKS, common / GIT_CONFIG, own / GIT_WORKTREE_CONFIG]
+    try:
+        answered = subprocess.run([git, "-C", str(root), *GIT_FOLDERS_ASKED], capture_output=True, text=True,
+                                  timeout=GIT_ASK_SECONDS, stdin=subprocess.DEVNULL, errors="replace",
+                                  env=git_environment())
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if answered.returncode != 0:
+        return []
+    return [real_place(str(Path(root) / line.strip())) for line in answered.stdout.splitlines() if line.strip()]
 
 
-def runs_in_git(place: Path, root: Path) -> bool:
-    found = git_running_places(root)
-    if not found:
+def is_git_folder(folder: Path) -> bool:
+    marked = (folder / GIT_CONFIG).is_file() or (folder / GIT_COMMON_FILE).is_file()
+    return marked and (folder / GIT_HEAD_FILE).is_file()
+
+
+def inner_git_folders(git_folder: Path) -> list[Path]:
+    found = []
+    for name in GIT_INNER_FOLDERS:
+        inner = git_folder / name
+        if not inner.is_dir() or inner.is_symlink():
+            continue
+        for current, folders, _files in os.walk(inner):
+            if is_git_folder(Path(current)):
+                found.append(real_place(current))
+            if len(found) >= MAX_GIT_SEARCH_FOLDERS:
+                return found
+    return found
+
+
+def linked_git_folder(marker: Path) -> Path | None:
+    try:
+        named = marker.read_text(errors="replace").strip()
+    except OSError:
+        return None
+    if not named.startswith(GIT_FOLDER_LINK):
+        return None
+    return real_place(str(marker.parent / named[len(GIT_FOLDER_LINK):].strip()))
+
+
+def nested_git_folders(root: Path) -> list[Path]:
+    found, visited = [], 0
+    for current, folders, _files in os.walk(root):
+        visited += 1
+        if visited > MAX_GIT_SEARCH_FOLDERS:
+            break
+        marker = Path(current) / GIT_FOLDER
+        if marker.is_dir() and not marker.is_symlink():
+            found.append(real_place(str(marker)))
+        elif marker.is_file():
+            found += [folder for folder in [linked_git_folder(marker)] if folder is not None]
+        folders[:] = [name for name in folders if name != GIT_FOLDER]
+    return found
+
+
+def git_folders_in_reach(root: Path) -> list[Path]:
+    asked = git_folders_asked(root) or list(git_folders(root) or ())
+    found = [*asked, *nested_git_folders(root)]
+    found += [inner for folder in list(found) for inner in inner_git_folders(folder)]
+    return list(dict.fromkeys(found))
+
+
+def git_places(root: Path) -> tuple[list[Path], list[Path]]:
+    folders = git_folders_in_reach(root)
+    return [folder / GIT_HOOKS for folder in folders], [folder.joinpath(*part) for folder in folders
+                                                         for part in GIT_RUNNING_PARTS]
+
+
+def is_git_running_part(parts: tuple[str, ...]) -> bool:
+    if parts[:1] == (GIT_HOOKS,) or parts in GIT_RUNNING_PARTS:
+        return True
+    if parts[:1] and parts[0] in GIT_INNER_FOLDERS:
+        return any(is_git_running_part(parts[index:]) for index in range(2, len(parts)))
+    return False
+
+
+def runs_in_git(place: Path, root: Path | None) -> bool:
+    parts = compared(place).parts
+    if any(is_git_running_part(parts[index + 1:]) for index, part in enumerate(parts) if part == GIT_FOLDER):
+        return True
+    if root is None:
         return False
-    hooks, *files = found
-    return is_within(place, hooks) or any(compared(place) == compared(file) for file in files)
+    asked = git_folders_asked(root) or list(git_folders(root) or ())
+    return any(is_within(place, folder) and is_git_running_part(compared(place).relative_to(compared(folder)).parts)
+               for folder in asked)
 
 
 def real_place(path: str) -> Path:
@@ -1185,7 +1374,7 @@ def runs_later(place: Path, home: Path, project: Path | None = None) -> bool:
     folders += home_path_folders(home, project) if project is not None else []
     if any(compared(place) == compared(file) for file in files) or any(is_within(place, folder) for folder in folders):
         return True
-    return is_python_startup_file(place, home) or (project is not None and runs_in_git(place, project))
+    return is_python_startup_file(place, home) or runs_in_git(place, project)
 
 
 def place_reason(place: Path, project: Path, own_settings: list[Path]) -> str:

@@ -1,6 +1,7 @@
 import glob
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -60,7 +61,9 @@ X11_SOCKETS = Path("/tmp/.X11-unix")
 RUN_FOLDER = Path("/run")
 RESOLVER_PLACES = ("/run/systemd/resolve", "/run/nscd")
 RESOLVER_FILE = Path("/etc/resolv.conf")
-AUTO_DEVICES = ("/dev/dri", "/dev/nvidia*", "/dev/kvm", "/dev/fuse", "/dev/snd", "/dev/video*", "/dev/bus/usb")
+AUTO_DEVICES = ("/dev/dri", "/dev/nvidia*", "/dev/kvm", "/dev/fuse", "/dev/bus/usb")
+RECORDING_DEVICES = ("/dev/snd", "/dev/video*")
+RECORDING_SWITCH = "autoSoundAndCamera"
 AUTO_KEPT_VARIABLES = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO", "GPG_TTY", "GNUPGHOME", "GH_TOKEN",
                        "GITHUB_TOKEN")
 
@@ -155,8 +158,10 @@ def auto_writable(root: Path, home: Path) -> list[Path]:
 
 def auto_read_only(root: Path, home: Path, environ) -> list[Path]:
     own = [settings.config_dir(), Path(root) / ARTY_FOLDER]
+    hooks, files = admin.git_places(root)
+    git = [*hooks, *(place for place in files if place.parts[-len(admin.GIT_ATTRIBUTES):] == admin.GIT_ATTRIBUTES)]
     later = [*admin.later_running_places(home), *admin.home_path_folders(home, root, environ),
-             *admin.python_startup_files(home), *admin.git_running_places(root)[:1]]
+             *admin.python_startup_files(home), *git]
     return unique_places([*own, *later])
 
 
@@ -164,8 +169,13 @@ def auto_environment(environ) -> dict:
     return {name: value for name, value in environ.items() if name in AUTO_KEPT_VARIABLES or not is_secret_name(name)}
 
 
+def records_sound_and_camera() -> bool:
+    return switches.value_in(settings.config_dir() / switches.SETTINGS_FILE, RECORDING_SWITCH) is True
+
+
 def auto_devices() -> list[str]:
-    return [found for pattern in AUTO_DEVICES for found in sorted(glob.glob(pattern))]
+    patterns = AUTO_DEVICES + (RECORDING_DEVICES if records_sound_and_camera() else ())
+    return [found for pattern in patterns for found in sorted(glob.glob(pattern))]
 
 
 def resolver_places() -> list[Path]:
@@ -215,6 +225,13 @@ def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ) ->
     for path in auto_hidden(environ):
         arguments += hiding(path)
     return arguments + LINUX_ISOLATION + ["--chdir", str(root), LINUX_SHELL, "-c", command]
+
+
+def auto_wrapped(workspace, arguments: list[str]) -> list[str] | None:
+    box = getattr(workspace, "sandbox", None)
+    if box is None or box.active or box.auto_problem():
+        return None
+    return auto_arguments(shutil.which("bwrap"), box.root, shlex.join(arguments), box.home, os.environ)
 
 
 def auto_problem(root: Path, home: Path, environ=os.environ) -> str:

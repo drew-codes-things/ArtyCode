@@ -47,29 +47,39 @@ operating system holds the line and the checks below only decide what to ask abo
   them. Drives mounted elsewhere (`/media`, `/mnt`, other disks) are read-only.
 - ArtyCode's config folder, the project's `.arty` folder, the files that run code later (below) that already exist
   (a linked dotfile's real file), the folders in your home folder that are on `PATH` (`~/.local/bin`, `~/bin`; not
-  ones inside the project), `.pth` and `usercustomize.py` files in the Python user site and the project's
-  `.git/hooks` are read-only.
+  ones inside the project), `.pth` and `.py` files in the Python user site, and the `hooks` folder and
+  `info/attributes` of every git folder in reach (the repository the project sits in, even when the project is a
+  subfolder of it, repositories nested inside the project and submodule git folders) are read-only.
 - No program can gain root: `sudo`, `pkexec` and other setuid programs are refused.
 - `/run` is a fresh empty folder apart from the resolver files (`/run/systemd/resolve`, nscd, the folder
   `/etc/resolv.conf` links into) and your ssh and gpg agents, so the system bus, your session bus, logind, polkit,
   cups, avahi and the other services there can't be reached. The docker, podman, lxd and incus sockets elsewhere and
   the X11 sockets in `/tmp` are hidden too. Abstract sockets (such as X11's `@/tmp/.X11-unix/X0`) stay reachable,
   since the network is shared; X still needs its cookie, which stays hidden.
-- The network stays on. `/dev/dri`, `/dev/nvidia*`, `/dev/kvm`, `/dev/fuse`, `/dev/snd`, `/dev/video*` and
-  `/dev/bus/usb` are passed in when they exist, for GPU jobs, emulators, sound, cameras and `adb`.
+- The network stays on. `/dev/dri`, `/dev/nvidia*`, `/dev/kvm`, `/dev/fuse` and `/dev/bus/usb` are passed in when
+  they exist, for GPU jobs, emulators and `adb`. The microphone, speakers and cameras (`/dev/snd`, `/dev/video*`) are
+  left out, so a quiet command can't record; set `"autoSoundAndCamera": true` in your personal settings to pass them
+  in.
 - Secret-looking variables (names with `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `AUTH` and the like) are left out of
   the environment, apart from `SSH_AUTH_SOCK`, `SSH_AGENT_PID`, `GPG_AGENT_INFO`, `GPG_TTY`, `GNUPGHOME`, `GH_TOKEN`
   and `GITHUB_TOKEN`, so `git push` and `gh` keep working. `~/.ssh` is not hidden, since git over ssh needs the keys.
 - Each command has its own process list, so it can't see or reach other processes. Anything a command leaves running
   with `&` is stopped when it finishes, and the model is told to start servers with `background: true` instead.
 
-After each quiet command ArtyCode compares the files that run code later, the `PATH` folders in your home folder, the
-Python user site's `.pth` files, `.git/hooks` and the program settings in `.git/config` (`core.hooksPath`,
-`core.fsmonitor`, `core.sshCommand`, `core.pager`, `core.editor`, `alias.*`, `filter.*`, `diff.external`,
-`credential.helper`, `include.path` and the like) with how they were before. If something was made, changed,
-removed or swapped for a link, it lists exactly what and asks `Put them back?`. Yes moves the new versions into
-`put-back` in ArtyCode's config folder and puts back what was there; no keeps them. A background job is checked at
-the next step.
+Before the first quiet command ArtyCode notes the files that run code later, the `PATH` folders in your home
+folder, the Python user site's `.pth` and `.py` files, the `hooks`, `info/attributes` and program settings in
+`config` of every git folder in reach (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.gitProxy`,
+`alias.*`, `filter.*`, `difftool.*.cmd`, `remote.*.uploadpack`, `include.path` and the like, read with
+`git config --list`, which runs nothing). That is the baseline. It only moves when you keep a change or when a step
+you approved writes the file it named. Everything else that differs from it, whenever it happened, is reported
+after each quiet command, at the start and end of every step while a background job runs, when a request ends and
+when ArtyCode exits; a file made again after it was put back is reported again. The report lists exactly what was
+made, changed, removed or swapped for a link and asks `Keep this change? (y/N)`. No or Enter moves the new versions
+into `put-back` in ArtyCode's config folder (the last 20 are kept) and puts back what was there; yes keeps them.
+With no terminal to ask in (`-p`, piped input) the change is put back and reported. Putting back never follows a
+link: a folder on the way that is now a link, or was swapped, is left alone and reported. A config too big to read,
+a folder with more than 5,000 entries, more than 5,000 Python start files or more than 32 MB of watched files counts
+as a change.
 
 A step you approve after a question, or one a rule allows, runs outside the sandbox as before. When a quiet command
 fails with a message that looks like a sandbox block (a read-only file system, no new privileges, a hidden bus or
@@ -108,23 +118,31 @@ The checks:
   `systemctl --user`, `ip` and `nmcli` changes in any abbreviation (`ip l s eth0 down`, `nmcli c u home`; looking,
   such as `nmcli c show`, does not ask), `bluetoothctl power off`, `resolvectl dns`, `rfkill block`,
   `hostnamectl hostname`, `udisksctl mount`, `gio mount`, `eject`, `pmount`, `pkcon install`, `setcap`, and logging
-  in as root (`ssh root@host`, or an ssh alias whose `User` is root: ArtyCode runs `ssh -G` for the host first, which
-  opens no connection). The command run by `ssh`, `eval`, `trap`, `find -exec`, `git -c alias.x=!...`, `env -S` (after
+  in as root (`ssh root@host`, or an `ssh`, `scp`, `sftp` or `rsync` host alias whose `User` is root: ArtyCode runs
+  `ssh -G <host>` with only your own ssh settings, inside the auto sandbox when there is one, which opens no
+  connection; if your settings use `Match exec`, the user can't be known and it asks). `ssh`, `scp`, `sftp` and
+  `rsync -e` with their own settings that can run programs ask too: `-F`, `-I`, or `-o` with `ProxyCommand`,
+  `LocalCommand`, `PermitLocalCommand`, `Match`, `KnownHostsCommand`, `Include`, `PKCS11Provider` or
+  `SecurityKeyProvider`. The command run by `ssh`, `eval`, `trap`, `find -exec`, `git -c alias.x=!...`, `env -S` (after
   its escapes are read) and inline code that runs a program (`awk 'BEGIN{system("apt-get ...")}'`,
   `os.system('sudo ...')`, `subprocess.run(['systemctl', ...])`; other text in quotes, such as
   `print('service started')`, is not a command) is checked too, and so is a program renamed with `alias`, `hash -p` or
   `ln -s`.
 - **Files that run code later or at login:** `~/.bashrc`, `~/.profile`, `~/.bash_profile`, `~/.bash_login`,
-  `~/.bash_aliases`, `~/.bash_logout`, `~/.zshrc`, `~/.zprofile`, `~/.zshenv`, `~/.zlogin`, `~/.xprofile`,
-  `~/.xsessionrc`, `~/.pam_environment`, `~/.gitconfig`, `~/.config/git/config`, `~/.ssh/rc`,
-  `~/.gnupg/gpg-agent.conf`, `~/.ssh/authorized_keys`, `~/.ssh/config`, `~/.config/fish`, `~/.config/autostart`,
+  `~/.bash_aliases`, `~/.bash_completion`, `~/.bash_logout`, `~/.zshrc`, `~/.zprofile`, `~/.zshenv`, `~/.zlogin`,
+  `~/.xprofile`, `~/.xsession`, `~/.xsessionrc`, `~/.pam_environment`, `~/.gitconfig`, `~/.config/git/config`,
+  `~/.ssh/rc`, `~/.gnupg/gpg-agent.conf`, `~/.ssh/authorized_keys`, `~/.ssh/config`, `~/.aws/config`,
+  `~/.kube/config`, `~/.npmrc`, `~/.cargo/config.toml`, `~/.gdbinit`, `~/.config/fish`, `~/.config/autostart`,
   `~/.config/autostart-scripts`, `~/.config/systemd/user`, `~/.local/share/systemd/user`,
-  `~/.local/share/applications`, `~/.config/environment.d`, `~/.config/plasma-workspace/env`, `.pth`,
-  `usercustomize.py` and `sitecustomize.py` files in the Python user site, every folder in your home folder that is
-  on `PATH` (a program there would be run in place of the real one), the project's `.git/hooks` and `.git/config`,
-  `git config` setting a key that runs a program (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`,
-  `core.pager`, `core.editor`, `alias.*`, `filter.*`, `diff.external`, `credential.helper`, `include.path` and the
-  like, or `git config --edit`), and `crontab`, `at` and `systemctl --user enable` ("could run code later or at
+  `~/.local/share/applications`, `~/.local/share/dbus-1/services`, `~/.local/share/konsole`, `~/.gradle/init.d`,
+  `~/.config/environment.d`, `~/.config/plasma-workspace/env` and `shutdown`, `.pth` and `.py` files in the Python
+  user site, every folder in your home folder that is on `PATH` (a program there would be run in place of the real
+  one), the `hooks`, `config`, `config.worktree` and `info/attributes` of any `.git` folder (submodule and worktree
+  folders inside it included), `git config` setting a key that runs a program (`core.hooksPath`, `core.fsmonitor`,
+  `core.sshCommand`, `core.gitProxy`, `core.pager`, `core.editor`, `alias.*`, `filter.*`, `diff.external`,
+  `difftool.*.cmd`, `mergetool.*.cmd`, `submodule.*.update`, `trailer.*.command`, `protocol.ext.allow`,
+  `remote.*.uploadpack`, `remote.*.receivepack`, `credential.helper`, `include.path` and the like, or
+  `git config --edit`), and `crontab`, `at` and `systemctl --user enable` ("could run code later or at
   login").
 - **Reading a secret file**, with the read tool or a command that names it (`cat ~/.ssh/id_ed25519`,
   `cd ~/.ssh && cat id_rsa`): `~/.ssh/id_*`, `~/.aws/credentials`, `~/.config/gh/hosts.yml`, `~/.netrc`,
