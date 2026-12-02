@@ -71,22 +71,36 @@ folder, the Python user site's `.pth` and `.py` files and its top-level packages
 changed `__init__.py`), the `hooks`, `info/attributes` and program settings in
 `config` of every git folder in reach (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.gitProxy`,
 `alias.*`, `filter.*`, `difftool.*.cmd`, `remote.*.uploadpack`, `include.path` and the like, read with
-`git config --list`, which runs nothing). Repositories nested in the project are found without looking inside
-`node_modules`, `.venv`, `venv`, `__pycache__`, `.git` or any folder with more than 2,000 entries; a `.git` folder
-there still asks when something is written to it. That is the baseline. It only moves when you keep a change or when
+`git config --list`, which runs nothing). Repositories nested in the project are found by one breadth-first
+search when the session starts, without looking inside `node_modules`, `.venv`, `venv`, `__pycache__`, `.git` or any
+folder with more than 2,000 entries, and stopping after 200,000 folders. The list is kept for the session; before
+each check only folders whose time changed are read again, so a repository made later (`git init`, `git clone`,
+however the path was built) is found and watched. When a folder was not searched, the Auto line in the welcome and
+`/status` says how many and that hooks in them are not watched; a `.git` folder there still asks when the model
+writes to it with a file tool or a literal path. That is the baseline. It only moves when you keep a change or when
 a write ArtyCode asked you about and you approved lands on the very name it asked about; a watched name that is now
 a link is always reported. Everything else that differs from it, whenever it happened, is reported
 after each quiet command, at the start and end of every step while a background job runs, when a request ends and
 when ArtyCode exits; a file made again after it was put back is reported again. The report lists exactly what was
 made, changed, removed or swapped for a link and asks `Keep this change? (y/N)`. No or Enter moves the new versions
 into `put-back` in ArtyCode's config folder (the last 20 are kept) and puts back what was there; yes keeps them.
-With no terminal to ask in (`-p`, piped input) the change is put back and reported. Putting back never follows a
-link: when a folder on the way is new since the baseline (a link or a folder made since), that first new piece is
-moved into `put-back` whole, as it is, so a new watched folder with thousands of files goes in one move and a link
-is moved without touching what it points at. A folder on the way that existed before but was swapped is left alone;
-a put-back that fails is shown on screen in red and asked about again at the next check, never taken in. A config
+With no terminal to ask in (`-p`, piped input) the change is put back and reported. The question says exactly what
+putting it back will move (`will move <path> aside`). Putting back never follows a link and never moves anything
+that was there before. The baseline records, for every watched place and every folder above it, whether it existed
+and which folder it was. A piece above the change is moved whole only when the baseline recorded it as missing and
+it is now a link, or it is a watched folder (so a new watched folder with thousands of files goes in one move, and a
+link is moved without touching what it points at). Otherwise only the changed file, link or folder itself is moved,
+never a folder above it. The project, the home folder, the current folder, ArtyCode's settings and any folder that
+holds one of them are never moved. A folder on the way that existed before but was swapped is left alone. A
+put-back that fails is shown on screen in red and is not taken in: it is asked about once more at the next request,
+and in between a red line at the end of each request names what is still there and says to move it by hand or keep
+it. A config
 too big to read, a folder with more than 5,000 entries, more than 5,000 Python start files or more than 32 MB of
 watched files counts as a change. A long list of changes shows the first 20.
+
+Known gap: when you approve a write to a watched file, the file is taken in as it is once the step ends. A
+background job that can already write there could swap the content between the write and the take-in, inside that
+one step, and the swapped version would not be reported.
 
 A step you approve after a question, or one a rule allows, runs outside the sandbox as before. When a quiet command
 fails with a message that looks like a sandbox block (a read-only file system, no new privileges, a hidden bus or
@@ -140,7 +154,8 @@ The checks:
   `~/.xprofile`, `~/.xsession`, `~/.xsessionrc`, `~/.pam_environment`, `~/.gitconfig`, `~/.config/git/config`,
   `~/.ssh/rc`, `~/.gnupg/gpg-agent.conf`, `~/.ssh/authorized_keys`, `~/.ssh/config`, `~/.aws/config`,
   `~/.kube/config`, `~/.npmrc`, `~/.cargo/config.toml`, `~/.gdbinit`, `~/.vimrc`, `~/.tmux.conf`,
-  `~/.docker/config.json`, `~/.config/fish`, `~/.config/autostart`,
+  `~/.docker/config.json`, `~/.config/nvim/init.lua` and `init.vim`, `~/.psqlrc`, `~/.config/konsolerc`,
+  `~/.config/pip/pip.conf`, `~/.config/fish`, `~/.config/autostart`,
   `~/.config/autostart-scripts`, `~/.config/systemd/user`, `~/.local/share/systemd/user`,
   `~/.local/share/applications`, `~/.local/share/dbus-1/services`, `~/.local/share/konsole`,
   `~/.local/share/bash-completion/completions`, `~/.gradle/init.d`,

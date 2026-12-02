@@ -7,8 +7,12 @@ import re
 import shlex
 import shutil
 import subprocess
+import stat
 import sys
 import tempfile
+import time
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 ESCALATING_PROGRAMS = {"sudo", "su", "doas", "pkexec", "run0", "sudoedit", "gksudo", "gksu", "kdesu", "kdesudo",
@@ -405,7 +409,8 @@ LATER_RUNNING_FILES = (".bashrc", ".profile", ".zshrc", ".bash_profile", ".bash_
                        ".config/git/config", ".ssh/rc", ".gnupg/gpg-agent.conf", ".zprofile", ".zshenv", ".zlogin",
                        ".ssh/authorized_keys", ".ssh/config", ".aws/config", ".kube/config", ".npmrc",
                        ".cargo/config.toml", ".cargo/config", ".gdbinit", ".config/gdb/gdbinit", ".vimrc",
-                       ".tmux.conf", ".docker/config.json")
+                       ".tmux.conf", ".docker/config.json", ".config/nvim/init.lua", ".config/nvim/init.vim", ".psqlrc",
+                       ".config/konsolerc", ".config/pip/pip.conf")
 LATER_RUNNING_FOLDERS = (".config/fish", ".config/autostart", ".config/autostart-scripts", ".config/systemd/user",
                          ".local/share/systemd/user", ".local/share/applications", ".config/environment.d",
                          ".config/plasma-workspace/env", ".config/plasma-workspace/shutdown",
@@ -424,8 +429,13 @@ GIT_FOLDER_LINK, GIT_COMMON_FILE = "gitdir:", "commondir"
 GIT_FOLDERS_ASKED = ("rev-parse", "--git-dir", "--git-common-dir")
 GIT_ASK_SECONDS = 5
 GIT_OWN_SETTINGS_ONLY = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-MAX_GIT_SEARCH_FOLDERS = 5000
+MAX_GIT_SEARCH_FOLDERS = 20000
+MAX_SEARCHED_FOLDERS = 200000
 MAX_SEARCHED_ENTRIES = 2000
+UNSURE_CHANGE_NANOSECONDS = 2_000_000_000
+SEARCH_CAPPED_NOTE = ("{count} folders in the project were not searched for git repositories (more than "
+                      f"{MAX_SEARCHED_ENTRIES:,} entries, or past {MAX_SEARCHED_FOLDERS:,} folders), so hooks in "
+                      "them are not watched")
 SKIPPED_SEARCH_FOLDERS = {"node_modules", ".venv", "venv", "__pycache__", GIT_FOLDER}
 WINDOWS_SYSTEM_VARIABLES = ("SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
                             "ProgramData")
@@ -1292,12 +1302,34 @@ def linked_git_folder(marker: Path) -> Path | None:
     return real_place(str(marker.parent / named[len(GIT_FOLDER_LINK):].strip()))
 
 
-def listed_entries(folder: str) -> list[os.DirEntry]:
+@dataclass
+class RepositorySearch:
+    root: Path
+    folders: dict = field(default_factory=dict)
+    markers: dict = field(default_factory=dict)
+    unsearched: set = field(default_factory=set)
+
+    def git_folders(self) -> list[Path]:
+        return list(dict.fromkeys(self.markers.values()))
+
+    def note(self) -> str:
+        return SEARCH_CAPPED_NOTE.format(count=len(self.unsearched)) if self.unsearched else ""
+
+
+def folder_time(folder: str) -> int | None:
+    try:
+        seen = os.stat(folder, follow_symlinks=False)
+    except OSError:
+        return None
+    return seen.st_mtime_ns if stat.S_ISDIR(seen.st_mode) else None
+
+
+def listed_entries(folder: str) -> list[os.DirEntry] | None:
     try:
         with os.scandir(folder) as found:
             return list(itertools.islice(found, MAX_SEARCHED_ENTRIES + 1))
     except OSError:
-        return []
+        return None
 
 
 def git_marker_folder(entry: os.DirEntry) -> Path | None:
@@ -1309,30 +1341,70 @@ def git_marker_folder(entry: os.DirEntry) -> Path | None:
         return None
 
 
+def is_searched_folder(entry: os.DirEntry) -> bool:
+    try:
+        return entry.name not in SKIPPED_SEARCH_FOLDERS and entry.is_dir(follow_symlinks=False)
+    except OSError:
+        return False
+
+
+def scanned_into(search: RepositorySearch, folder: str) -> list[str]:
+    search.markers.pop(folder, None)
+    search.unsearched.discard(folder)
+    changed = folder_time(folder)
+    entries = listed_entries(folder) if changed is not None else None
+    if entries is None:
+        search.folders.pop(folder, None)
+        return []
+    search.folders[folder] = (changed, time.time_ns())
+    if len(entries) > MAX_SEARCHED_ENTRIES:
+        search.unsearched.add(folder)
+        return []
+    marker = next((git_marker_folder(entry) for entry in entries if entry.name == GIT_FOLDER), None)
+    if marker is not None:
+        search.markers[folder] = marker
+    return [entry.path for entry in entries if is_searched_folder(entry) and entry.path not in search.folders]
+
+
+def searched_from(search: RepositorySearch, starts: list[str]) -> RepositorySearch:
+    waiting = deque(starts)
+    while waiting:
+        if len(search.folders) >= MAX_SEARCHED_FOLDERS:
+            search.unsearched.update(waiting)
+            break
+        waiting.extend(scanned_into(search, waiting.popleft()))
+    return search
+
+
+def searched(root: Path) -> RepositorySearch:
+    return searched_from(RepositorySearch(Path(root)), [str(root)])
+
+
+def may_have_changed(folder: str, seen: tuple[int, int]) -> bool:
+    changed, scanned = seen
+    return folder_time(folder) != changed or scanned - changed < UNSURE_CHANGE_NANOSECONDS
+
+
+def refreshed(search: RepositorySearch) -> RepositorySearch:
+    changed = [folder for folder, seen in list(search.folders.items()) if may_have_changed(folder, seen)]
+    for folder in changed:
+        searched_from(search, scanned_into(search, folder))
+    return search
+
+
 def nested_git_folders(root: Path) -> list[Path]:
-    found, waiting, visited = [], [str(root)], 0
-    while waiting and visited < MAX_GIT_SEARCH_FOLDERS:
-        entries = listed_entries(waiting.pop())
-        visited += 1
-        if len(entries) > MAX_SEARCHED_ENTRIES:
-            continue
-        for entry in entries:
-            if entry.name == GIT_FOLDER:
-                found += [folder for folder in [git_marker_folder(entry)] if folder is not None]
-            elif entry.name not in SKIPPED_SEARCH_FOLDERS and entry.is_dir(follow_symlinks=False):
-                waiting.append(entry.path)
-    return found
+    return searched(root).git_folders()
 
 
-def git_folders_in_reach(root: Path) -> list[Path]:
+def git_folders_in_reach(root: Path, search: RepositorySearch | None = None) -> list[Path]:
     asked = git_folders_asked(root) or list(git_folders(root) or ())
-    found = [*asked, *nested_git_folders(root)]
+    found = [*asked, *(search or searched(root)).git_folders()]
     found += [inner for folder in list(found) for inner in inner_git_folders(folder)]
     return list(dict.fromkeys(found))
 
 
-def git_places(root: Path) -> tuple[list[Path], list[Path]]:
-    folders = git_folders_in_reach(root)
+def git_places(root: Path, search: RepositorySearch | None = None) -> tuple[list[Path], list[Path]]:
+    folders = git_folders_in_reach(root, search)
     return [folder / GIT_HOOKS for folder in folders], [folder.joinpath(*part) for folder in folders
                                                          for part in GIT_RUNNING_PARTS]
 

@@ -156,9 +156,9 @@ def auto_writable(root: Path, home: Path) -> list[Path]:
     return unique_places([home, *admin.temporary_folders(), *project])
 
 
-def auto_read_only(root: Path, home: Path, environ) -> list[Path]:
+def auto_read_only(root: Path, home: Path, environ, repositories=None) -> list[Path]:
     own = [settings.config_dir(), Path(root) / ARTY_FOLDER]
-    hooks, files = admin.git_places(root)
+    hooks, files = admin.git_places(root, repositories)
     git = [*hooks, *(place for place in files if place.parts[-len(admin.GIT_ATTRIBUTES):] == admin.GIT_ATTRIBUTES)]
     later = [*admin.later_running_places(home), *admin.home_path_folders(home, root, environ),
              *admin.python_startup_files(home), *git]
@@ -206,7 +206,7 @@ def hiding(path: Path) -> list[str]:
     return ["--tmpfs", str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
 
 
-def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ) -> list[str]:
+def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ, repositories=None) -> list[str]:
     arguments = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev"]
     for device in auto_devices():
         arguments += ["--dev-bind-try", device, device]
@@ -220,7 +220,7 @@ def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ) ->
         arguments += ["--tmpfs", str(runtime)]
         for part in kept_runtime_parts(environ):
             arguments += ["--bind", str(part), str(part)]
-    for place in auto_read_only(root, home, environ):
+    for place in auto_read_only(root, home, environ, repositories):
         arguments += ["--ro-bind", str(place), str(place)]
     for path in auto_hidden(environ):
         arguments += hiding(path)
@@ -231,16 +231,17 @@ def auto_wrapped(workspace, arguments: list[str]) -> list[str] | None:
     box = getattr(workspace, "sandbox", None)
     if box is None or box.active or box.auto_problem():
         return None
-    return auto_arguments(shutil.which("bwrap"), box.root, shlex.join(arguments), box.home, os.environ)
+    return auto_arguments(shutil.which("bwrap"), box.root, shlex.join(arguments), box.home, os.environ,
+                          box.repositories())
 
 
-def auto_problem(root: Path, home: Path, environ=os.environ) -> str:
+def auto_problem(root: Path, home: Path, environ=os.environ, repositories=None) -> str:
     if not sys.platform.startswith("linux"):
         return AUTO_PLATFORM_PROBLEM.format(platform=sys.platform)
     bwrap = shutil.which("bwrap")
     if not bwrap:
         return "bubblewrap (bwrap) isn't installed"
-    probe = auto_arguments(bwrap, root, "true", home, environ)
+    probe = auto_arguments(bwrap, root, "true", home, environ, repositories)
     try:
         finished = subprocess.run(probe, capture_output=True, text=True, timeout=PROBE_SECONDS, errors="replace")
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -317,17 +318,26 @@ class Sandbox:
         self.active = choice.mode != OFF and not self.reason
         self.problem = self.note()
         self.auto_reason = None
+        self.repository_search = None
+
+    def repositories(self) -> admin.RepositorySearch:
+        if self.repository_search is None:
+            self.repository_search = admin.searched(self.root)
+        return self.repository_search
 
     def auto_problem(self) -> str:
         if self.auto_reason is None:
-            self.auto_reason = auto_problem(self.root, self.home)
+            self.auto_reason = auto_problem(self.root, self.home, os.environ, self.repositories())
         return self.auto_reason
 
     def auto_status(self) -> tuple[str, bool]:
         if self.active:
             return self.status(), bool(self.problem)
         problem = self.auto_problem()
-        return (AUTO_UNSANDBOXED.format(reason=problem), True) if problem else (AUTO_SANDBOXED, False)
+        if problem:
+            return AUTO_UNSANDBOXED.format(reason=problem), True
+        capped = self.repositories().note()
+        return (f"{AUTO_SANDBOXED}; {capped}", True) if capped else (AUTO_SANDBOXED, False)
 
     def note(self) -> str:
         if self.choice.mode == OFF or self.active:
@@ -369,5 +379,6 @@ class Sandbox:
             return subprocess.Popen(arguments, start_new_session=True, env=sandbox_environment(os.environ), **options)
         if not confined or self.auto_problem():
             return None
-        confining = auto_arguments(shutil.which("bwrap"), self.root, command, self.home, os.environ)
+        confining = auto_arguments(shutil.which("bwrap"), self.root, command, self.home, os.environ,
+                                   self.repositories())
         return subprocess.Popen(confining, start_new_session=True, env=auto_environment(os.environ), **options)

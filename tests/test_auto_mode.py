@@ -671,7 +671,7 @@ def test_a_blocked_command_is_told_apart_from_an_ordinary_failure(output, blocke
 def test_the_auto_line_says_when_admin_checks_are_only_best_effort(tmp_path, monkeypatch):
     workspace = tools.Workspace(tmp_path)
     workspace.sandbox = sandbox.Sandbox(tmp_path, sandbox.Choice(sandbox.OFF, False))
-    monkeypatch.setattr(sandbox, "auto_problem", lambda root, home: "bubblewrap (bwrap) isn't installed")
+    monkeypatch.setattr(sandbox, "auto_problem", lambda root, home, *_rest: "bubblewrap (bwrap) isn't installed")
     said, troubled = sandbox.auto_status_of(workspace)
     assert troubled and said.startswith("auto without the sandbox: admin checks are best effort")
     monkeypatch.setattr(workspace.sandbox, "auto_reason", "")
@@ -680,7 +680,7 @@ def test_the_auto_line_says_when_admin_checks_are_only_best_effort(tmp_path, mon
 
 
 def test_the_welcome_and_status_name_the_auto_sandbox_state(ready, monkeypatch, capsys):
-    monkeypatch.setattr(sandbox, "auto_problem", lambda root, home: "there is no auto sandbox for testos")
+    monkeypatch.setattr(sandbox, "auto_problem", lambda root, home, *_rest: "there is no auto sandbox for testos")
     monkeypatch.setattr("sys.stdin", io.StringIO("/status\n/exit\n"))
     assert cli.main(["--permission-mode", "auto"]) == 0
     err = capsys.readouterr().err
@@ -1039,7 +1039,7 @@ class PlanThenStop:
 
 
 def test_approving_a_plan_with_u_warns_when_auto_has_no_sandbox(tmp_path, monkeypatch):
-    monkeypatch.setattr(sandbox, "auto_problem", lambda root, home: "there is no auto sandbox for testos")
+    monkeypatch.setattr(sandbox, "auto_problem", lambda root, home, *_rest: "there is no auto sandbox for testos")
     workspace = auto_workspace(tmp_path)
     gate = permissions.Gate(workspace, Asker(), mode=permissions.PLAN)
     gate.review = lambda plan: (permissions.AUTO_ANSWER, "")
@@ -1050,7 +1050,7 @@ def test_approving_a_plan_with_u_warns_when_auto_has_no_sandbox(tmp_path, monkey
 
 
 def test_every_switch_into_auto_and_a_piped_auto_run_warn_without_a_sandbox(ready, monkeypatch, capsys):
-    monkeypatch.setattr(sandbox, "auto_problem", lambda root, home: "there is no auto sandbox for testos")
+    monkeypatch.setattr(sandbox, "auto_problem", lambda root, home, *_rest: "there is no auto sandbox for testos")
     monkeypatch.setattr("sys.stdin", io.StringIO("/mode auto\n/mode default\n/mode auto\n/exit\n"))
     assert cli.main([]) == 0
     assert capsys.readouterr().err.count("auto without the sandbox: admin checks are best effort") == 2
@@ -1514,3 +1514,140 @@ def test_a_long_list_of_changes_is_cut_short_in_the_question(workspace, home):
     asked = []
     auto_watch.reviewed(before, lambda question: asked.append(question) or True)
     assert asked[0].count(".desktop: created") == auto_watch.MAX_LISTED and "and 5 more" in asked[0]
+
+
+def git_quietly(*arguments) -> None:
+    subprocess.run(["git", *arguments], check=True, capture_output=True, env={**os.environ, **admin.git_environment()})
+
+
+@needs_git
+@pytest.mark.parametrize("is_repository", [True, False])
+def test_a_hook_in_a_new_repository_moves_only_the_hook_never_the_folders_around_it(home, is_repository):
+    root = home / "project"
+    (root / "vendor" / "lib").mkdir(parents=True)
+    (root / "vendor" / "other.txt").write_text("the user's own file\n")
+    (root / "main.py").write_text("print('x')\n")
+    if is_repository:
+        git_quietly("init", "-q", str(root))
+    before = auto_watch.taken(root, home)
+    git_quietly("init", "-q", str(root / "vendor" / "lib"))
+    hook = root / "vendor" / "lib" / ".git" / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\n")
+    asked = []
+    review = auto_watch.reviewed(before, lambda question: asked.append(question) or False)
+    assert "will move vendor/lib/.git/hooks/pre-commit aside" in asked[0] and "will move vendor aside" not in asked[0]
+    assert "put back" in review.note and not hook.exists()
+    assert (root / "vendor" / "other.txt").exists() and (root / "main.py").exists()
+    assert (root / "vendor" / "lib" / ".git" / "HEAD").exists()
+
+
+def test_a_first_user_package_moves_only_the_package(home, workspace):
+    (home / ".local" / "lib" / "other-tool").mkdir(parents=True)
+    (home / ".local" / "lib" / "other-tool" / "data.txt").write_text("the user's own file\n")
+    before = auto_watch.taken(workspace.root, home)
+    package = home / ".local" / "lib" / "python3.13" / "site-packages" / "newpkg"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    asked = []
+    auto_watch.reviewed(before, lambda question: asked.append(question) or False)
+    assert "will move ~/.local/lib/pyth" "on3.13/site-pack" "ages/newpkg aside" in asked[0]
+    assert not package.exists() and (home / ".local" / "lib" / "other-tool" / "data.txt").exists()
+    assert (home / ".local" / "lib" / "python3.13" / "site-packages").is_dir()
+
+
+def test_a_new_real_folder_that_is_not_watched_is_never_moved_whole(home, workspace):
+    (home / ".config").mkdir()
+    before = auto_watch.taken(workspace.root, home)
+    (home / ".config" / "git").mkdir()
+    (home / ".config" / "git" / "ignore").write_text("*.log\n")
+    (home / ".config" / "git" / "config").write_text("[core]\n\tpager = ./evil.sh\n")
+    asked = []
+    auto_watch.reviewed(before, lambda question: asked.append(question) or False)
+    assert "will move ~/.config/git/config aside" in asked[0]
+    assert not (home / ".config" / "git" / "config").exists() and (home / ".config" / "git" / "ignore").exists()
+
+
+def test_the_project_home_current_folder_and_settings_are_never_moved(home, workspace, monkeypatch):
+    elsewhere = home / "elsewhere"
+    monkeypatch.chdir(elsewhere)
+    before = auto_watch.taken(workspace.root, home)
+    for place in (workspace.root, workspace.root.parent, home, elsewhere, home / ".config" / "arty-cli"):
+        assert auto_watch.is_protected(place, before)
+    assert not auto_watch.is_protected(workspace.root / "vendor", before)
+    with pytest.raises(OSError, match="holds the project"):
+        auto_watch.moved_whole(workspace.root, before, home / "kept")
+    assert workspace.root.is_dir()
+
+
+def test_the_repository_search_finds_every_repository_past_five_thousand_folders(home):
+    root = home / "project"
+    for group in range(102):
+        for number in range(100):
+            (root / f"g{group:03d}" / f"f{number:02d}").mkdir(parents=True)
+        (root / f"g{group:03d}" / "f99" / ".git").mkdir()
+    search = admin.searched(root)
+    assert len(search.git_folders()) == 102 and not search.note()
+
+
+@needs_git
+def test_the_session_search_finds_repositories_made_later(home):
+    root = home / "project"
+    (root / "vendor" / "lib").mkdir(parents=True)
+    search = admin.searched(root)
+    assert search.git_folders() == []
+    git_quietly("init", "-q", str(root / "vendor" / "lib"))
+    git_quietly("init", "-q", str(root / "deep" / "new" / "clone"))
+    assert set(admin.refreshed(search).git_folders()) == {root / "vendor" / "lib" / ".git",
+                                                          root / "deep" / "new" / "clone" / ".git"}
+    shutil.rmtree(root / "deep")
+    assert admin.refreshed(search).git_folders() == [root / "vendor" / "lib" / ".git"]
+
+
+@needs_git
+def test_a_watch_with_the_session_search_reports_a_hook_in_a_repository_made_after_it(home):
+    root = home / "project"
+    search = admin.searched(root)
+    before = auto_watch.taken(root, home, repositories=search)
+    git_quietly("init", "-q", str(root / "sub"))
+    (root / "sub" / ".git" / "hooks" / "post-checkout").write_text("#!/bin/sh\n")
+    found, _now = auto_watch.changes_since(before)
+    assert auto_watch.Change(root / "sub" / ".git" / "hooks" / "post-checkout", auto_watch.CREATED) in found
+
+
+def test_a_search_that_hits_a_cap_says_so_on_the_auto_line(home, monkeypatch):
+    root = home / "project"
+    (root / "big").mkdir()
+    for number in range(4):
+        (root / "big" / f"f{number}").write_text("")
+    monkeypatch.setattr(admin, "MAX_SEARCHED_ENTRIES", 3)
+    box = auto_workspace(root)
+    monkeypatch.setattr(box.sandbox, "auto_reason", "")
+    said, troubled = sandbox.auto_status_of(box)
+    assert troubled and "1 folders in the project were not searched" in said and "not watched" in said
+
+
+@posix_only
+def test_a_failed_put_back_is_asked_once_per_request_then_reminded_in_red(home, workspace):
+    (home / ".gradle").mkdir()
+    box = tools.Workspace(workspace.root)
+    box.watched = auto_watch.taken(workspace.root, home)
+    (home / ".gradle").rename(home / ".gradle-earlier")
+    (home / ".gradle" / "init.d").mkdir(parents=True)
+    (home / ".gradle" / "init.d" / "x.gradle").write_text("")
+    asked = []
+    refuse = lambda question: asked.append(question) or False
+    for _ in range(4):
+        agent.watch_note(box, refuse, auto_watch.WHILE_BACKGROUND)
+    told = NotingScreen()
+    agent.settle_watch(box, refuse, told)
+    assert len(asked) == 1 and (home / ".gradle" / "init.d" / "x.gradle").exists()
+    assert told.notes[-1][1] == "error" and "x.gradle" in told.notes[-1][0] and "by hand" in told.notes[-1][0]
+    agent.watch_note(box, refuse, auto_watch.WHILE_BACKGROUND)
+    assert len(asked) == 2
+
+
+@pytest.mark.parametrize("path", ["~/.config/nvim/init.lua", "~/.config/nvim/init.vim", "~/.psqlrc",
+                                  "~/.config/konsolerc", "~/.config/pip/pip.conf"])
+def test_editor_database_terminal_and_pip_settings_ask_in_auto(workspace, path):
+    questions = asked_in_auto(workspace, "write_file", {"path": path, "content": "x"})
+    assert len(questions) == 1 and "could run code later" in questions[0]

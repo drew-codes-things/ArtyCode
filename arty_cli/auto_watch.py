@@ -3,6 +3,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field, replace
@@ -32,11 +33,17 @@ WRITING_NEW = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 LINKED_ERRORS = (errno.ELOOP, errno.ENOTDIR)
 AFTER_COMMAND = "A command in the auto sandbox changed files that can run code later:"
 WHILE_BACKGROUND = "While a background command ran in the auto sandbox, files that can run code later changed:"
-QUESTION = ("{lead}\n{changes}\nKeep this change? (y/N: no or Enter puts it back; the changed versions are kept in "
-            "{kept})")
+QUESTION = ("{lead}\n{changes}\nPutting it back:\n{moves}\nKeep this change? (y/N: no or Enter puts it back; the "
+            "changed versions are kept in {kept})")
+WILL_MOVE = "will move {path} aside"
+ONLY_MAKES_AGAIN = "moves nothing aside, it only makes the earlier versions again"
 PUT_BACK_NOTE = "\n[auto: {changes}; it was put back, the changed versions are in {kept}]"
 PROBLEM_NOTE = "\n[auto: {changes}; putting it back failed for {problems}, so it will be asked about again]"
 FAILED_NOTICE = "Putting a change back failed, so it will be asked about again: {problems}"
+STILL_THERE = ("Still not put back: {paths}. Move it away by hand to clear this, or answer y when it is asked about "
+               "again at the next request to keep it.")
+PROTECTED = ("it holds the project, the home folder, the current folder or ArtyCode's settings, so it was left "
+             "alone")
 KEPT_NOTE = "\n[auto: {changes}; the user kept the change]"
 LINKED_FOLDER = "a folder on the way is now a link, so it was left alone"
 FOLDER_MOVED = "a folder on the way was swapped, so it was left alone"
@@ -69,6 +76,7 @@ class Snapshot:
     entries: dict
     overflow: frozenset[str] = frozenset()
     folder_identities: dict = field(default_factory=dict)
+    repositories: admin.RepositorySearch | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -76,6 +84,8 @@ class Review:
     note: str
     baseline: Snapshot
     failed: str = ""
+    unsettled: frozenset = frozenset()
+    repeated: bool = False
 
 
 @dataclass
@@ -182,47 +192,66 @@ def capped_python_files(home: Path, budget: Budget) -> list[Path]:
     return found[:MAX_WATCHED_FILES]
 
 
+def identity_of(place: Path) -> tuple | None:
+    try:
+        seen = os.stat(place)
+    except OSError:
+        return None if not os.path.lexists(place) else ()
+    return seen.st_dev, seen.st_ino
+
+
 def folder_identities(places) -> dict:
     found = {}
     for place in places:
-        for folder in Path(place).parents:
+        for folder in (Path(place), *Path(place).parents):
             if str(folder) in found:
                 break
-            try:
-                seen = os.stat(folder)
-            except OSError:
-                continue
-            found[str(folder)] = (seen.st_dev, seen.st_ino)
+            found[str(folder)] = identity_of(folder)
     return found
 
 
-def snapshot_of(root: Path, home: Path, files, folders, git_files: frozenset[str], budget: Budget) -> Snapshot:
+def expected_places(home: Path) -> list[Path]:
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    return [Path(home) / ".local" / "lib" / version / "site-packages"]
+
+
+def snapshot_of(root: Path, home: Path, files, folders, git_files: frozenset[str], budget: Budget,
+                repositories: admin.RepositorySearch | None = None) -> Snapshot:
     files, folders = tuple(dict.fromkeys(files)), tuple(dict.fromkeys(folders))
+    presence = folder_identities((*files, *folders, *expected_places(home)))
     entries = entries_of(files, folders, git_files, budget)
     return Snapshot(Path(root), Path(home), files, folders, git_files, entries, frozenset(budget.overflow),
-                    folder_identities((*files, *folders)))
+                    presence, repositories)
 
 
 def config_files(places: list[Path]) -> frozenset[str]:
     return frozenset(str(place) for place in places if place.name in (admin.GIT_CONFIG, admin.GIT_WORKTREE_CONFIG))
 
 
-def taken(root: Path, home: Path | None = None, environ=os.environ) -> Snapshot:
+def current_git_places(root: Path, repositories: admin.RepositorySearch | None) -> tuple[list[Path], list[Path]]:
+    if repositories is not None:
+        admin.refreshed(repositories)
+    return admin.git_places(root, repositories)
+
+
+def taken(root: Path, home: Path | None = None, environ=os.environ,
+          repositories: admin.RepositorySearch | None = None) -> Snapshot:
     home = Path(home) if home else Path.home()
     budget = Budget(MAX_TOTAL_KEPT_BYTES)
-    hooks, git_files = admin.git_places(root)
+    hooks, git_files = current_git_places(root, repositories)
     files = (*(home / name for name in admin.LATER_RUNNING_FILES), *capped_python_files(home, budget), *git_files)
     folders = (*(home / name for name in admin.LATER_RUNNING_FOLDERS), *admin.home_path_folders(home, root, environ),
                *hooks)
-    return snapshot_of(root, home, files, folders, config_files(git_files), budget)
+    return snapshot_of(root, home, files, folders, config_files(git_files), budget, repositories)
 
 
 def taken_again(earlier: Snapshot) -> Snapshot:
     budget = Budget(MAX_TOTAL_KEPT_BYTES)
-    hooks, git_files = admin.git_places(earlier.root)
+    hooks, git_files = current_git_places(earlier.root, earlier.repositories)
     files = (*earlier.files, *capped_python_files(earlier.home, budget), *git_files)
     folders = (*earlier.folders, *hooks)
-    return snapshot_of(earlier.root, earlier.home, files, folders, earlier.git_files | config_files(git_files), budget)
+    return snapshot_of(earlier.root, earlier.home, files, folders, earlier.git_files | config_files(git_files), budget,
+                       earlier.repositories)
 
 
 def changed_settings(old: Entry | None, new: Entry | None) -> list[str]:
@@ -361,24 +390,45 @@ def restored(name: str, folder: int, entry: Entry | None) -> None:
             os.fchmod(written.fileno(), mode)
 
 
-def existed_before(place: Path, earlier: Snapshot) -> bool:
-    return str(place) in earlier.folder_identities or earlier.entries.get(str(place)) is not None
+def is_recorded_absent(place: Path, earlier: Snapshot) -> bool:
+    return str(place) in earlier.folder_identities and earlier.folder_identities[str(place)] is None
 
 
-def holds_own_settings(place: Path) -> bool:
-    return settings.config_dir().is_relative_to(place)
+def may_move_whole(place: Path, earlier: Snapshot) -> bool:
+    return os.path.islink(place) or (place in earlier.folders and is_recorded_absent(place, earlier))
+
+
+def protected_places(earlier: Snapshot) -> list[Path]:
+    places = [earlier.root, earlier.home, settings.config_dir()]
+    try:
+        places.append(Path.cwd())
+    except OSError:
+        pass
+    return places
+
+
+def is_protected(piece: Path, earlier: Snapshot) -> bool:
+    spellings = (piece, Path(os.path.realpath(piece.parent)) / piece.name)
+    return any(place.is_relative_to(spelling) for place in protected_places(earlier) for spelling in spellings)
 
 
 def first_new_piece(change: Change, earlier: Snapshot) -> Path | None:
-    for folder in reversed(change.path.parents):
-        if not existed_before(folder, earlier) and os.path.lexists(folder) and not holds_own_settings(folder):
+    for folder in (*reversed(change.path.parents), change.path):
+        if is_recorded_absent(folder, earlier) and os.path.lexists(folder) and may_move_whole(folder, earlier):
             return folder
-    if change.what == TOO_MANY and not existed_before(change.path, earlier) and os.path.lexists(change.path):
-        return change.path
     return None
 
 
+def piece_moved(change: Change, earlier: Snapshot) -> Path | None:
+    piece = first_new_piece(change, earlier)
+    if piece is not None or change.what == TOO_MANY:
+        return piece
+    return change.path if os.path.lexists(change.path) else None
+
+
 def moved_whole(piece: Path, earlier: Snapshot, kept: Path) -> None:
+    if is_protected(piece, earlier):
+        raise OSError(PROTECTED)
     folder = opened_folder(piece.parent, earlier)
     try:
         moved_aside(piece.name, folder, piece, kept)
@@ -396,6 +446,8 @@ def put_back_one(change: Change, earlier: Snapshot, kept: Path) -> Path | None:
         raise OSError(NOT_COMPARED)
     if not can_be_made_again(before):
         raise OSError(NOT_KEPT.format(kind=before.kind))
+    if is_protected(change.path, earlier):
+        raise OSError(PROTECTED)
     folder = opened_folder(change.path.parent, earlier)
     try:
         moved_aside(change.path.name, folder, change.path, kept)
@@ -409,9 +461,13 @@ def is_inside_replaced(change: Change, replaced: list[Path]) -> bool:
     return any(change.path.is_relative_to(place) for place in replaced)
 
 
+def by_depth(found: list[Change]) -> list[Change]:
+    return sorted(found, key=lambda change: len(change.path.parts))
+
+
 def put_back(found: list[Change], earlier: Snapshot, kept: Path) -> list[Change]:
     failed, replaced = [], []
-    for change in sorted(found, key=lambda change: len(change.path.parts)):
+    for change in by_depth(found):
         if is_inside_replaced(change, replaced):
             continue
         try:
@@ -422,6 +478,22 @@ def put_back(found: list[Change], earlier: Snapshot, kept: Path) -> list[Change]
         if handled is not None:
             replaced.append(handled)
     return failed
+
+
+def planned_moves(found: list[Change], earlier: Snapshot) -> list[Path]:
+    planned = []
+    for change in by_depth(found):
+        piece = None if is_inside_replaced(change, planned) else piece_moved(change, earlier)
+        if piece is not None and piece not in planned:
+            planned.append(piece)
+    return planned
+
+
+def moves_listed(found: list[Change], earlier: Snapshot) -> str:
+    planned = planned_moves(found, earlier)
+    lines = [WILL_MOVE.format(path=shown(piece, earlier.root, earlier.home)) for piece in planned[:MAX_LISTED]]
+    lines += [MORE_CHANGES.format(count=len(planned) - MAX_LISTED)] if len(planned) > MAX_LISTED else []
+    return "\n".join(f"  {line}" for line in lines or [ONLY_MAKES_AGAIN])
 
 
 def pruned(base: Path) -> None:
@@ -459,19 +531,29 @@ def with_taken_in(earlier: Snapshot, places: list[Path]) -> Snapshot:
     return with_entries_from(earlier, taken_again(earlier), places) if places else earlier
 
 
-def reviewed(earlier: Snapshot, confirm, lead: str = AFTER_COMMAND) -> Review:
+def still_there(found: list[Change], earlier: Snapshot) -> str:
+    return STILL_THERE.format(paths=", ".join(shown(change.path, earlier.root, earlier.home) for change in found))
+
+
+def reviewed(earlier: Snapshot, confirm, lead: str = AFTER_COMMAND, asked_already: frozenset = frozenset()) -> Review:
     found, now = changes_since(earlier)
     if not found:
         return Review("", earlier)
+    if frozenset(found) <= asked_already:
+        return Review("", earlier, still_there(found, earlier), frozenset(asked_already), True)
     said = summary(found, earlier.root, earlier.home)
     base = settings.config_dir() / PUT_BACK_FOLDER
-    question = QUESTION.format(lead=lead, changes=listed(found, earlier.root, earlier.home), kept=base)
+    question = QUESTION.format(lead=lead, changes=listed(found, earlier.root, earlier.home),
+                               moves=moves_listed(found, earlier), kept=base)
     if confirm(question):
         return Review(KEPT_NOTE.format(changes=said), now)
     kept = put_back_folder()
     failed = put_back(found, earlier, kept)
-    if failed:
-        problems = "; ".join(f"{shown(change.path, earlier.root, earlier.home)} ({change.what})" for change in failed)
-        return Review(PROBLEM_NOTE.format(changes=said, problems=problems), earlier,
-                      FAILED_NOTICE.format(problems=problems))
-    return Review(PUT_BACK_NOTE.format(changes=said, kept=kept), earlier)
+    if not failed:
+        return Review(PUT_BACK_NOTE.format(changes=said, kept=kept), earlier)
+    problems = "; ".join(f"{shown(change.path, earlier.root, earlier.home)} ({change.what})" for change in failed)
+    failed_paths = {change.path for change in failed}
+    unsettled = frozenset(change for change in found if change.path in failed_paths or any(
+        change.path.is_relative_to(path) for path in failed_paths))
+    return Review(PROBLEM_NOTE.format(changes=said, problems=problems), earlier, FAILED_NOTICE.format(problems=problems),
+                  unsettled)
