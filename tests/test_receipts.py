@@ -664,7 +664,7 @@ def test_a_step_that_raised_while_artycode_carried_on_gets_neutral_wording_and_i
         first.ask("deploy")
     monkeypatch.undo()
     shown = resumed(project, first.saved).terminal.err.getvalue()
-    assert "An error ended 1 step before it finished:" in shown
+    assert "An error interrupted 1 step; it may have done some, all or none of its work:" in shown
     assert "ArtyCode stopped before" not in shown and "was running when ArtyCode stopped" not in shown
 
 
@@ -741,3 +741,64 @@ def test_an_errored_step_says_it_may_have_finished_and_the_model_gets_its_own_le
     assert note.index("ArtyCode found actions that were started") < note.index("crashed one")
     assert note.index("an error ended before their result") > note.index("crashed one")
     assert note.index("an error ended before their result") < note.index("ended with an error before ArtyCode recorded")
+
+
+SECRET = "S3cretPassw0rd"
+
+
+@pytest.mark.parametrize("text", [
+    'curl -d "{\\"password\\": \\"S3cretPassw0rd\\"}" -X POST https://e.invalid',
+    'echo "{\\"api_key\\": \\"S3cretPassw0rd\\"}" > config.json',
+    '{"url": "https://e.invalid", "body": "{\\"password\\": \\"S3cretPassw0rd\\", \\"user\\": \\"a\\"}"}',
+    "export ENCRYPTION_KEY=S" "3cretPassw0rd",
+    "PRIVATE_KEY=S3cr" "etPassw0rd ./run",
+    "Server=x;AccountKey=S3cre" "tPassw0rd;EndpointSuffix=core",
+    '{"key": "S3cretPassw0rd"}',
+    "tool --client-secret S3cretPassw0rd run",
+    "gitlab-runner register --registration-token S3cretPassw0rd",
+    "app --db-password S3cretPassw0rd",
+    "az login -u me -p S3cretPassw0rd",
+    "twine upload -u me -p S3cretPassw0rd dist/*",
+    "redis-cli -h host -a S3cretPassw0rd ping",
+    "sqlcmd -S host -U me -P S3cretPassw0rd",
+    "sshpass -pS3cretPassw0rd ssh me@host",
+    "curl --proxy-user me:S3cretPassw0rd https://x",
+    "mysql -u me -p'S3cretPassw0rd two' db",
+    "sshpass -p 'S3cretPassw0rd two' ssh me@host",
+    "curl -H 'Authorization: NTLM S3cretPassw0rd' x",
+    "curl -H 'Authorization: SharedKey acct:S3cretPassw0rd' x",
+    'curl -H \'Authorization: Hawk id="a", mac="S3cretPassw0rd"\' x',
+    "echo S3cretPassw0rd | sudo -S apt update",
+    "nmcli dev wifi connect home password S3cretPassw0rd",
+    "runner gl" "rt-S3cretPassw0r" "dabcdefg",
+    "curl -X POST https://hooks.slack.com/serv" "ices/T0AAAA/B0BB" "BB/S3cretPassw0r" "d",
+])
+def test_the_remaining_shapes_from_round_five_are_hidden(text):
+    assert SECRET not in receipts.scrubbed(text)
+
+
+@pytest.mark.parametrize("text", [
+    "tool --key-file path/to/file run",
+    "sort key by name",
+    "ssh-keygen -t ed25519",
+    "tool --max-token 5 --no-pass-through",
+])
+def test_plain_key_words_and_flags_are_kept(text):
+    assert receipts.scrubbed(text) == text
+
+
+def test_a_cookie_header_hides_only_the_header_value():
+    shown = receipts.scrubbed("curl -H 'Cookie: a=S3cretPassw0rd' -X DELETE https://e.invalid/item")
+    assert SECRET not in shown and shown.endswith("' -X DELETE https://e.invalid/item")
+    plain = receipts.scrubbed("echo 'cookie: chocolate chip' >> recipes.txt && ls")
+    assert plain.endswith("' >> recipes.txt && ls")
+
+
+def test_errored_steps_use_the_interrupted_wording_and_never_ask_for_a_redo():
+    lead = receipts.errored_lead([receipts.Finding(receipts.UNCERTAIN, "x", "a", False, True)])
+    assert lead == "An error interrupted 1 step; it may have done some, all or none of its work:"
+    many = receipts.errored_lead([receipts.Finding(receipts.UNCERTAIN, "x", "a")] * 2)
+    assert many == "An error interrupted 2 steps; they may have done some, all or none of their work:"
+    unsure = receipts.ERRORED_FILE_UNSURE.format(target='"a.py"')
+    assert "may not have finished (an error interrupted it)" in unsure
+    assert "make it again" not in receipts.ERRORED_FILE_NOT_HAPPENED
