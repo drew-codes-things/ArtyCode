@@ -15,7 +15,7 @@ from arty_cli import eyes
 from arty_cli import finish
 from arty_cli import rules
 
-from arty_cli import (__version__, brain, commands, context, helpers, hooks, lint, mcp, mcp_sign_in, memory,
+from arty_cli import (__version__, agent, brain, commands, context, helpers, hooks, lint, mcp, mcp_sign_in, memory,
                       permissions, prompt_line, providers, remote, repomap, sandbox, screen, sessions, settings,
                       sign_ins, skills, speed, tools, websearch, wrap)
 from arty_cli import update, upkeep
@@ -65,8 +65,9 @@ def parse_arguments(argv):
     parser.add_argument("--model", help="model for this session, e.g. arty/qwen3:14b")
     parser.add_argument("--project", type=Path, default=None, help="project folder (default: here)")
     parser.add_argument("--permission-mode", choices=permissions.MODES, default=permissions.DEFAULT,
-                        help="how much to ask first (allow-all asks only before a command it can't read: only "
-                             "in a throwaway folder)")
+                        help="how much to ask first (auto asks only before sudo, admin tools and changes outside "
+                             "your home folder; allow-all asks only before a command it can't read: only in a "
+                             "throwaway folder)")
     parser.add_argument("--auto-edit", action="store_true", help="same as --permission-mode auto-edit")
     parser.add_argument("--remote", action="store_true",
                         help="share the chat with Arty on your phone or starfire.ai from the start (same as /remote)")
@@ -486,9 +487,14 @@ def main_session(arguments) -> int:
             return run_session(arguments, config, workspace, terminal)
         finally:
             workspace.stop_jobs()
+            agent.settle_watch(workspace, kept_by(terminal), terminal)
     except (*providers.ERRORS, settings.SettingsError) as error:
         terminal.note(str(error), "error")
         return FAILED
+
+
+def kept_by(terminal: Terminal):
+    return lambda question: terminal.ask(question, "", permissions.KEEP_OR_PUT_BACK) in permissions.AGREEING
 
 
 def brains_coding_model(client) -> str | None:
@@ -525,6 +531,7 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
                             eyes.Eyes(workspace, client))
     gate.ask = notifying(terminal.ask, loaded, terminal)
     gate.instead = terminal.instead
+    gate.notice = lambda text: terminal.note(text, "error")
     gate.review = notifying(terminal.review_plan, loaded, terminal, PLAN_APPROVAL)
     try:
         session = Session(client, workspace, gate, terminal, saved, project_trusted=trusted, extras=loaded,
@@ -535,6 +542,8 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
             terminal.note(workspace.repo_map.problem, "error")
         if once:
             tell_sandbox_state(workspace, terminal)
+        warning = sandbox.auto_warning(workspace) if gate.mode == permissions.AUTO else ""
+        terminal.tell_mode_entered(gate.mode, warning if once else "")
         session.start_hook(RESUME if saved.messages else STARTUP)
         if once and arguments.remote:
             terminal.note(REMOTE_ONLY_IN_CHAT, "error")

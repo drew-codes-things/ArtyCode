@@ -86,7 +86,7 @@ PANEL_PADDING = 1
 PANEL_LEAST_ROWS = 4
 ACCENT = "#e5383b"
 MODE_STYLES = {permissions.DEFAULT: "class:dim", permissions.AUTO_EDIT: "class:accent", permissions.PLAN: "class:accent",
-               permissions.ALLOW_ALL: "class:warning"}
+               permissions.AUTO: "class:warning", permissions.ALLOW_ALL: "class:warning"}
 STYLE = Style.from_dict({"rule": "fg:ansibrightblack", "dim": "fg:ansibrightblack", "prompt": f"fg:{ACCENT} bold",
                          "question": "bold", "selected": "reverse", "meaning": "fg:ansibrightblack",
                          "accent": f"fg:{ACCENT}", "border": "fg:ansibrightblack", "panel-border": f"fg:{ACCENT}",

@@ -1,4 +1,6 @@
 import collections
+import contextlib
+import contextvars
 import difflib
 import fnmatch
 import hashlib
@@ -172,6 +174,8 @@ class Workspace:
         self.rules = None
         self.receipts = None
         self.result_chars = DEFAULT_RESULT_CHARS
+        self.watched = None
+        self.unsettled = frozenset()
 
     def lint_note(self, path: Path, text: str) -> str:
         if self.lint is None:
@@ -934,11 +938,23 @@ def stop(process: subprocess.Popen) -> None:
             pass
 
 
+CONFINED = contextvars.ContextVar("confined", default=False)
+
+
+@contextlib.contextmanager
+def confined(wanted: bool):
+    token = CONFINED.set(wanted)
+    try:
+        yield
+    finally:
+        CONFINED.reset(token)
+
+
 def start_process(workspace, command: str) -> subprocess.Popen:
     pipes = {"cwd": workspace.root, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT,
              "stdin": subprocess.DEVNULL, "text": True, "encoding": "utf-8", "errors": "replace"}
     if workspace.sandbox is not None:
-        sandboxed = workspace.sandbox.start(command, **pipes)
+        sandboxed = workspace.sandbox.start(command, confined=CONFINED.get(), **pipes)
         if sandboxed is not None:
             return sandboxed
     arguments, options = shell_command(command)

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -14,9 +15,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import eyes, finish, rules, tools
+from arty_cli import admin, eyes, finish, rules, sandbox, settings, tools
 
 YES, NO, ALWAYS, SAVE = "y", "n", "a", "s"
+AUTO_ANSWER = "u"
 AGREEING = (YES, ALWAYS, SAVE)
 RULE_WILDCARDS = re.compile(r"([*?\[])")
 MAX_PREVIEW_CHARS = 6_000
@@ -96,12 +98,17 @@ READING_TOOLS = ("read_file", "list_files", "search", eyes.VIEW_IMAGE)
 FREE_TOOLS = ("command_output", "stop_command", "todo_write")
 EDITS = "edits"
 WEB_SEARCH = "web_search"
-DEFAULT, AUTO_EDIT, PLAN, ALLOW_ALL = "default", "auto-edit", "plan", "allow-all"
-MODES = (DEFAULT, AUTO_EDIT, PLAN, ALLOW_ALL)
+DEFAULT, AUTO_EDIT, AUTO, PLAN, ALLOW_ALL = "default", "auto-edit", "auto", "plan", "allow-all"
+MODES = (DEFAULT, AUTO_EDIT, AUTO, PLAN, ALLOW_ALL)
+QUIET_MODES = (AUTO, ALLOW_ALL)
 MODE_MEANINGS = {DEFAULT: "asks before it changes anything",
                  AUTO_EDIT: "edits without asking, asks before commands",
+                 AUTO: "asks only before sudo, admin tools and changes outside your home folder",
                  PLAN: "looks and plans, changes nothing",
                  ALLOW_ALL: "asks only before a command it can't read"}
+PLAN_MODES = {ALWAYS: AUTO_EDIT, AUTO_ANSWER: AUTO}
+AUTO_ASKS = "Asks even in auto: {reason}"
+OWN_SETTINGS_FOLDER = ".arty"
 REFUSED_LEAD = "The user didn't allow that, so it wasn't done."
 REFUSED = REFUSED_LEAD + " Don't try another way round it; say so and ask what they'd like."
 REFUSED_INSTEAD = (REFUSED_LEAD + " They said what to do instead: {said}. Do that, and don't try another way round "
@@ -208,6 +215,54 @@ FILTER_PROGRAMS = {"tail", "head", "grep", "egrep", "fgrep", "wc", "sort", "uniq
 FLAGS_ONLY_FILTERS = {"sort", "uniq"}
 SORT_WRITING_LETTERS = set("oT")
 SORT_WRITING_OPTIONS = ("--o", "--compress", "--temporary")
+HEREDOC_MARK = "<<"
+HERE_STRING = "<<<"
+TAB_STRIPPING_MARK = "-"
+DUPLICATING_INPUT = "<&"
+OUTPUT_REDIRECTION = re.compile(r"(?:&>>?|>&|<&|>>?\|?)(?:[ \t]*(\d+|-)(?=$|[\s;&|<>()]))?")
+REDIRECTION_SPACING = " \t"
+WORD_ENDS = set(";&|<>()")
+PIECE_BREAKS = set(";&|\n")
+BODY_EXPANSIONS = ("`", "$(", "$[")
+UNRESOLVABLE_TARGET = set("$`*?[{(")
+STDIN_RUNNERS = {"ssh", "at", "batch", "expect", "tclsh", "wish", "osascript", "rscript", "r", "julia", "gdb", "lldb"}
+INLINE_SCRIPT_PROGRAMS = {"awk", "gawk", "mawk", "nawk", "sed"}
+ARGUMENTS_FROM_INPUT = {"xargs", "parallel"}
+STANDARD_INPUT_FILES = {"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
+SCRIPT_FILE_OPTION = "-f"
+TEE_PROGRAM = "tee"
+READ_FILE = "read_file"
+SECRET_MARK = "secret:"
+ONE_TIME = "\0one-time"
+KEEP_OR_PUT_BACK = "\0keep-or-put-back"
+BLOCKED_QUESTION = ("Run again outside the sandbox: {command}? (it failed in the auto sandbox with a message that looks "
+                    "like a sandbox block: \"{line}\")")
+HOME_PROGRAM = "{program} is {path}"
+SSH_RESOLVE_SECONDS = 5
+SSH_USER_SETTING = "user"
+SSH_USER_CONFIG = Path(".ssh") / "config"
+SSH_INCLUDE = re.compile(r"^[ \t]*include[ \t=]+(.+)$", re.IGNORECASE | re.MULTILINE)
+SSH_MATCH_EXEC = re.compile(r"^[ \t]*match\b.*\bexec\b", re.IGNORECASE | re.MULTILINE)
+MAX_SSH_INCLUDE_DEPTH = 4
+SSH_NAMING_USER = ("-l", "-o")
+SSH_USER_NAMED = re.compile(r"^\s*user\b", re.IGNORECASE)
+UNKNOWN_USER = "\0unknown"
+LOGIN_USER_UNKNOWN = "can't tell which user {program} logs in as, because your ssh settings run a program to decide"
+SECRET_WORD = re.compile(r"[^\s;&|<>()'\"`]+")
+LISTING_TOOLS = ("search", "list_files")
+REPARSED_PROGRAMS = {"eval"}
+TRAP_PROGRAM, FIND_PROGRAM, ALIAS_PROGRAM, HASH_PROGRAM, SSH_PROGRAM = "trap", "find", "alias", "hash", "ssh"
+FIND_RUNNING = {"-exec", "-execdir", "-ok", "-okdir"}
+FIND_RUN_ENDS = {";", "+"}
+ENV_SPLITTING = ("-S", "--split-string")
+GIT_SETTING_OPTION = ("-c",)
+HASH_PATH_OPTION = ("-p",)
+MAX_EXPANSION_DEPTH = 4
+MAX_SCRIPT_BYTES = 256 * 1024
+SCRIPT_SOURCES = {"source", "."}
+SHELL_SCRIPT_READERS = {"sh", "bash", "zsh", "dash", "ksh", "busybox"}
+INLINE_CODE_OPTIONS = {"-c", "-e", "-m", "--eval", "--command", "-E", "-r"}
+SHEBANG = "#!"
 
 
 def refuse(question: str, preview: str = "", scope: str = "") -> str:
@@ -821,6 +876,387 @@ def piece_hides_programs(words: list[str]) -> bool:
     return any(hides_its_programs(word) for word in words[1:] if not word.startswith("-"))
 
 
+@dataclass
+class Redirections:
+    command: str
+    targets: list[str] = field(default_factory=list)
+    readable: bool = True
+
+
+@dataclass
+class Heredoc:
+    delimiter: str
+    quoted: bool
+    strips_tabs: bool
+
+
+def is_script_receiver(piece: str) -> bool:
+    words = words_of(piece) or piece.split()
+    if not without_settings_and_keywords(words) or STANDARD_INPUT_FILES & set(words):
+        return True
+    runs = [each for each in (words_of(run) or run.split() for run in program_runs(piece)) if each]
+    return any(runs_its_input(program_name(each[0]), each[1:]) for each in runs)
+
+
+def runs_its_input(program: str, arguments: list[str]) -> bool:
+    if program in STDIN_RUNNERS or program in ARGUMENTS_FROM_INPUT:
+        return True
+    if program in INLINE_SCRIPT_PROGRAMS and SCRIPT_FILE_OPTION in arguments:
+        return True
+    return admin.hides_a_script(program, arguments, True)
+
+
+def word_at(command: str, index: int) -> tuple[str, bool, int]:
+    while index < len(command) and command[index] in REDIRECTION_SPACING:
+        index += 1
+    text, quoted, quote = "", False, ""
+    while index < len(command):
+        character = command[index]
+        if quote:
+            if character == quote:
+                quote = ""
+            else:
+                text += character
+            index += 1
+        elif character in QUOTES:
+            quote, quoted, index = character, True, index + 1
+        elif character == "\\" and backslash_escapes():
+            text, quoted, index = text + command[index + 1:index + 2], True, index + 2
+        elif character.isspace() or character in WORD_ENDS:
+            break
+        else:
+            text, index = text + character, index + 1
+    return text, quoted and not quote, index if not quote else -1
+
+
+def heredoc_body(command: str, index: int, heredoc: Heredoc) -> tuple[str, int]:
+    lines = command[index:].split("\n")
+    for number, line in enumerate(lines):
+        shown = line.lstrip("\t") if heredoc.strips_tabs else line
+        if shown == heredoc.delimiter:
+            return "\n".join(lines[:number]), index + sum(len(each) + 1 for each in lines[:number]) + len(line)
+    return "", -1
+
+
+def body_expands(body: str) -> bool:
+    return any(mark in body for mark in BODY_EXPANSIONS)
+
+
+def without_redirections(command: str) -> Redirections:
+    if not backslash_escapes() or CARRIAGE_RETURN in command:
+        return Redirections(command, readable=False)
+    found, written, quote, index, piece_start, waiting = Redirections(""), "", "", 0, 0, []
+    while index < len(command):
+        character = command[index]
+        if quote:
+            if character == "\\" and quote == '"':
+                written, index = written + command[index:index + 2], index + 2
+                continue
+            quote = "" if character == quote else quote
+            written, index = written + character, index + 1
+            continue
+        if character == "\\":
+            written, index = written + command[index:index + 2], index + 2
+            continue
+        if character in QUOTES:
+            quote, written, index = character, written + character, index + 1
+            continue
+        if command.startswith(SUBSTITUTIONS, index) or command.startswith(HERE_STRING, index):
+            return Redirections(command, readable=False)
+        if command.startswith(HEREDOC_MARK, index):
+            if is_script_receiver(written[piece_start:]):
+                return Redirections(command, readable=False)
+            index += len(HEREDOC_MARK)
+            strips_tabs = command.startswith(TAB_STRIPPING_MARK, index)
+            delimiter, quoted, index = word_at(command, index + strips_tabs)
+            if index < 0 or not delimiter:
+                return Redirections(command, readable=False)
+            waiting.append(Heredoc(delimiter, quoted, strips_tabs))
+            continue
+        if character == "\n" and waiting:
+            index += 1
+            for heredoc in waiting:
+                body, index = heredoc_body(command, index, heredoc)
+                if index < 0 or (not heredoc.quoted and body_expands(body)):
+                    return Redirections(command, readable=False)
+            waiting, written, piece_start = [], written + "\n", len(written) + 1
+            continue
+        if character == "<" and not command.startswith(DUPLICATING_INPUT, index):
+            if is_script_receiver(written[piece_start:]):
+                return Redirections(command, readable=False)
+            target, _quoted, index = word_at(command, index + 1)
+            if index < 0 or not target or has_unresolvable_target(target):
+                return Redirections(command, readable=False)
+            continue
+        redirection = OUTPUT_REDIRECTION.match(command, index)
+        if redirection:
+            written = DESCRIPTOR_AT_END.sub(r"\1", written)
+            index = redirection.end()
+            if redirection.group(1):
+                continue
+            target, _quoted, index = word_at(command, index)
+            if index < 0 or not target or has_unresolvable_target(target):
+                return Redirections(command, readable=False)
+            found.targets.append(target)
+            continue
+        if character in PIECE_BREAKS:
+            piece_start = len(written) + 1
+        written, index = written + character, index + 1
+    if quote or waiting:
+        return Redirections(command, readable=False)
+    found.command = written
+    return found
+
+
+def has_unresolvable_target(target: str) -> bool:
+    return bool(UNRESOLVABLE_TARGET & set(target))
+
+
+def names_an_option_by_wildcard(command: str, folder: Path) -> bool:
+    return any(wildcard_names_an_option(text, folder) for _joiner, text in command_pieces(command))
+
+
+def runs_a_hidden_script(command: str, runs: list[list[str]]) -> bool:
+    piped = PIPES[0] in command
+    return any(admin.hides_a_script(program_name(words[0]), words[1:], piped) for words in runs)
+
+
+def find_runs(arguments: list[str]) -> list[str]:
+    texts, current = [], None
+    for word in arguments:
+        if word in FIND_RUNNING:
+            current = []
+        elif current is not None and word in FIND_RUN_ENDS:
+            texts.append(shlex.join(current))
+            current = None
+        elif current is not None:
+            current.append(word)
+    return texts + ([shlex.join(current)] if current else [])
+
+
+def ssh_remote_text(arguments: list[str]) -> str:
+    at = admin.ssh_destination_at(arguments)
+    remote = arguments[at + 1:]
+    return shlex.join(remote) if END_OF_OPTIONS in arguments[:at] else " ".join(remote)
+
+
+def ssh_config_texts(path: Path, depth: int = 0) -> list[str]:
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return []
+    if depth >= MAX_SSH_INCLUDE_DEPTH:
+        return [text]
+    folder = Path.home() / SSH_USER_CONFIG.parent
+    named = [word for line in SSH_INCLUDE.findall(text) for word in (words_of(line) or line.split())]
+    included = [Path(found) for word in named
+                for found in sorted(glob.glob(str(folder / os.path.expanduser(word))))]
+    return [text, *(found for place in included if place.is_file() for found in ssh_config_texts(place, depth + 1))]
+
+
+def ssh_settings_run_programs() -> bool:
+    return any(SSH_MATCH_EXEC.search(text) for text in ssh_config_texts(Path.home() / SSH_USER_CONFIG))
+
+
+def names_login_user(program: str, arguments: list[str]) -> bool:
+    options = admin.ssh_option_words(program, arguments)
+    named = admin.option_values(options, SSH_NAMING_USER[:1]) if program == admin.SSH_PROGRAM else []
+    return bool(named) or any(SSH_USER_NAMED.match(value) for value in admin.option_values(options,
+                                                                                           SSH_NAMING_USER[1:]))
+
+
+def resolved_login_user(host: str, run_shown: Callable[[list[str]], str]) -> str:
+    if "@" in host:
+        return host.split("@", 1)[0]
+    if ssh_settings_run_programs():
+        return UNKNOWN_USER
+    ssh = admin.system_program(admin.SSH_PROGRAM)
+    if not ssh:
+        return ""
+    shown = run_shown([ssh, "-G", admin.END_OF_OPTIONS, host.strip("[]")])
+    settings_shown = (line.split(None, 1) for line in shown.splitlines())
+    return next((parts[1].strip() for parts in settings_shown if len(parts) == 2 and parts[0] == SSH_USER_SETTING), "")
+
+
+def gives_login_user(program: str, arguments: list[str]) -> bool:
+    if program != admin.RSYNC_PROGRAM:
+        return names_login_user(program, arguments)
+    shells = [admin.shell_words(value) for value in admin.option_values(arguments, admin.RSYNC_SHELL_OPTIONS)]
+    return any(names_login_user(*shell) for shell in shells)
+
+
+def login_users(program: str, arguments: list[str], run_shown: Callable[[list[str]], str]) -> list[str]:
+    hosts = admin.remote_hosts(program, arguments)
+    if not hosts or gives_login_user(program, arguments):
+        return []
+    return [resolved_login_user(host, run_shown) for host in hosts]
+
+
+def plainly_shown(arguments: list[str]) -> str:
+    try:
+        shown = subprocess.run(arguments, capture_output=True, text=True, timeout=SSH_RESOLVE_SECONDS,
+                               stdin=subprocess.DEVNULL, errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return shown.stdout
+
+
+def home_programs_note(command: str) -> str:
+    home = admin.real_place(str(Path.home()))
+    notes = []
+    for words in auto_runs(command):
+        program = words[0]
+        found = shutil.which(program) if os.sep not in program else None
+        if found and admin.is_inside(admin.real_place(found), home):
+            shown = "~" + os.sep + os.path.relpath(admin.real_place(found), home)
+            notes.append(HOME_PROGRAM.format(program=program, path=shown))
+    return "; ".join(dict.fromkeys(notes))
+
+
+def secret_candidates(command: str, folder: Path) -> list[Path]:
+    words = [word.split("=", 1)[-1] for word in SECRET_WORD.findall(command)]
+    places = [admin.lexical_place(word, folder) for word in words if word]
+    found = [place for place in places if place is not None]
+    return found + [Path(match) for place in found if admin.GLOB_CHARACTERS & set(str(place))
+                    for match in glob.glob(str(place))]
+
+
+def renamed_programs(words: list[str]) -> list[str]:
+    program, arguments = program_name(words[0].lstrip("\\")), words[1:]
+    if program == ALIAS_PROGRAM:
+        return [(words_of(word.split("=", 1)[1]) or [""])[0] for word in arguments if "=" in word]
+    if program == HASH_PROGRAM:
+        return admin.option_values(arguments, HASH_PATH_OPTION)
+    if program in admin.LINK_PROGRAMS:
+        named = admin.non_options(arguments)
+        return named[:-1] or named
+    return []
+
+
+def hidden_admin_reason(runs: list[list[str]]) -> str:
+    for words in runs:
+        program, arguments = program_name(words[0].lstrip("\\")), words[1:]
+        renamed = next((name for name in map(admin.names_admin_program, renamed_programs(words)) if name), "")
+        if renamed:
+            return admin.MAY_USE.format(program=renamed)
+        coded = next((reason for reason in map(admin.code_reason, admin.inline_code(program, arguments)) if reason), "")
+        if coded:
+            return coded
+    return ""
+
+
+def hidden_texts(words: list[str]) -> list[str]:
+    program, arguments = program_name(words[0].lstrip("\\")), words[1:]
+    if program in REPARSED_PROGRAMS:
+        return [" ".join(arguments)]
+    if program == TRAP_PROGRAM:
+        return arguments[:1]
+    if program == FIND_PROGRAM:
+        return find_runs(arguments)
+    if program == admin.ENV_PROGRAM:
+        return [admin.decoded_escapes(value) for value in admin.option_values(arguments, ENV_SPLITTING)]
+    if program == admin.GIT_PROGRAM:
+        settings_given = admin.option_values(arguments, GIT_SETTING_OPTION)
+        return [value.split("=", 1)[1].lstrip("!") for value in settings_given if "=" in value]
+    if program == ALIAS_PROGRAM:
+        return [word.split("=", 1)[1] for word in arguments if "=" in word]
+    if program == HASH_PROGRAM:
+        return admin.option_values(arguments, HASH_PATH_OPTION)
+    if program in admin.LINK_PROGRAMS:
+        named = admin.non_options(arguments)
+        return named[:-1] or named
+    if program == SSH_PROGRAM:
+        remote = ssh_remote_text(arguments)
+        return [remote] if remote else []
+    return []
+
+
+def auto_runs(command: str, depth: int = 0) -> list[list[str]]:
+    runs = [words for words in (words_of(run) or run.split() for run in program_runs(command)) if words]
+    if depth >= MAX_EXPANSION_DEPTH:
+        return runs
+    found = list(runs)
+    for words in runs:
+        for text in hidden_texts(words):
+            found += auto_runs(text, depth + 1)
+    return found
+
+
+def run_words_text(runs: list[list[str]]) -> str:
+    return " ".join(" ".join(words) for words in runs)
+
+
+def script_of(words: list[str]) -> tuple[str, bool] | None:
+    words = without_settings_and_keywords(words)
+    if not words:
+        return None
+    program, arguments = program_name(words[0].lstrip("\\")), words[1:]
+    if program in SCRIPT_SOURCES or program in SHELL_SCRIPT_READERS or admin.SCRIPT_READERS.match(program):
+        if INLINE_CODE_OPTIONS & set(arguments):
+            return None
+        named = admin.non_options(arguments)
+        return (named[0], program in SCRIPT_SOURCES or program in SHELL_SCRIPT_READERS) if named else None
+    if program in WRAPPER_PROGRAMS:
+        return wrapped_script(arguments)
+    return (words[0], False) if "/" in words[0] else None
+
+
+def wrapped_script(arguments: list[str]) -> tuple[str, bool] | None:
+    for index, word in enumerate(arguments):
+        if word.startswith("-") or ENVIRONMENT_SETTING.match(word):
+            continue
+        if "/" in word:
+            return word, False
+        if PROGRAM_WORD.match(word) and not word.isdigit():
+            return script_of(arguments[index:])
+    return None
+
+
+def decoded_command(command: str) -> str:
+    return admin.without_find_placeholders(admin.with_ansi_c_decoded(admin.without_line_continuations(command)))
+
+
+def named_words(program: str, arguments: list[str]) -> list[str]:
+    return [word.split("=", 1)[-1] for word in [program, *arguments]]
+
+
+def scripts_run(command: str) -> list[tuple[str, bool]]:
+    found = (script_of(words_of(text) or text.split()) for _joiner, text in command_pieces(command))
+    return [script for script in found if script]
+
+
+def script_text(place: Path) -> str | None:
+    try:
+        if not stat.S_ISREG(place.stat().st_mode) or place.stat().st_size > MAX_SCRIPT_BYTES:
+            return None
+        content = place.read_bytes()
+    except OSError:
+        return None
+    return None if b"\0" in content else content.decode("utf-8", errors="replace")
+
+
+def without_comment_lines(content: str) -> str:
+    return "\n".join(line for line in content.splitlines() if not line.lstrip().startswith(COMMENT_MARK))
+
+
+def reads_as_shell(content: str, shell: bool) -> bool:
+    first = content.split("\n", 1)[0]
+    if not first.startswith(SHEBANG):
+        return True
+    return shell or any(program_name(word) in SHELL_SCRIPT_READERS for word in first[len(SHEBANG):].split())
+
+
+def folders_after(folders: list[Path | None], moved: str | None) -> list[Path | None]:
+    if moved == "":
+        return folders
+    if moved is None:
+        return list(dict.fromkeys([*folders, None]))
+    target = os.path.expanduser(moved)
+    reached = [Path(target) if os.path.isabs(target) else (base / target if base is not None else None)
+               for base in folders]
+    return list(dict.fromkeys([*folders, *reached]))
+
+
 def prefix_covers_an_option(rule: str, name: str, target: str) -> bool:
     parts = rule_parts(rule)
     words = words_of(target)
@@ -971,6 +1407,8 @@ class Gate:
         self.rule_file = None
         self.review = None
         self.instead = None
+        self.notice = None
+        self.approved_writes = []
 
     def refused(self) -> str:
         said = self.instead().strip().rstrip(".") if self.instead else ""
@@ -1024,7 +1462,7 @@ class Gate:
         arguments = {"path": path}
         if self.rule_refusal("read_file", arguments):
             return False
-        if self.mode == ALLOW_ALL or not self.reads_outside(arguments) or self.rule_allows("read_file", arguments):
+        if self.mode in QUIET_MODES or not self.reads_outside(arguments) or self.rule_allows("read_file", arguments):
             return True
         return self.has_read(path)
 
@@ -1156,6 +1594,7 @@ class Gate:
                                    [prefix_rule(prefix) for prefix in prefixes], scope_text(prefixes))
 
     def check(self, name: str, arguments: dict) -> str | None:
+        self.approved_writes = []
         denied = self.rule_refusal(name, arguments)
         if denied:
             return denied
@@ -1163,6 +1602,8 @@ class Gate:
             return rules.append_only_refusal(self.workspace, name, arguments)
         if self.mode == ALLOW_ALL and name == "run_command":
             return self.confirm_unreadable(str(arguments.get("command") or ""))
+        if self.mode == AUTO:
+            return self.check_auto(name, arguments)
         if self.mode == ALLOW_ALL or name in FREE_TOOLS:
             return None
         if name in tools.CHANGING_TOOLS and self.mode != PLAN and self.protects(arguments):
@@ -1199,7 +1640,7 @@ class Gate:
         denied = self.rule_refusal(name, arguments or {})
         if denied:
             return denied
-        if self.mode == ALLOW_ALL or name in self.always:
+        if self.mode in QUIET_MODES or name in self.always:
             return None
         if self.rule_allows(name, arguments or {}) and (self.mode != PLAN or read_only):
             return None
@@ -1209,7 +1650,7 @@ class Gate:
 
     def check_server(self, server: str, name: str, read_only: bool, preview: str, arguments: dict) -> str | None:
         denied = self.rule_refusal(name, arguments)
-        if denied or self.mode == ALLOW_ALL:
+        if denied or self.mode in QUIET_MODES:
             return denied
         if self.mode == PLAN and not read_only:
             return PLAN_REFUSAL
@@ -1262,9 +1703,9 @@ class Gate:
             decision, feedback = self.ask(f"Approve this plan and leave plan mode?\n{plan}", ""), ""
         else:
             decision, feedback = self.review(plan)
-        if decision not in AGREEING:
+        if decision not in AGREEING and decision not in PLAN_MODES:
             return PLAN_REJECTED + (PLAN_FEEDBACK.format(feedback=feedback) if feedback else PLAN_NO_FEEDBACK)
-        self.mode = AUTO_EDIT if decision == ALWAYS else DEFAULT
+        self.mode = PLAN_MODES.get(decision, DEFAULT)
         return PLAN_APPROVED.format(mode=self.mode)
 
     def check_search(self, query: str) -> str | None:
@@ -1282,8 +1723,8 @@ class Gate:
         return self.confirm(f"{verb} {arguments.get('path')}?", preview, remember=EDITS,
                             rule=self.rule_for(name, arguments))
 
-    def check_command(self, command: str, background: bool, folder: Path) -> str | None:
-        hidden_option = any(wildcard_names_an_option(text, folder) for _joiner, text in command_pieces(command))
+    def check_command(self, command: str, background: bool, folder: Path, note: str = "") -> str | None:
+        hidden_option = names_an_option_by_wildcard(command, folder)
         if is_read_only_command(command) and not background and not hidden_option:
             return self.check_looking(command, folder)
         if self.mode == PLAN:
@@ -1291,7 +1732,237 @@ class Gate:
         if command in self.always or (not hidden_option and self.pieces_allowed(command, folder)):
             return None
         label = "Start in the background" if background else "Run"
-        return self.confirm_command(f"{label}: {command}", command, folder)
+        return self.confirm_command(f"{label}: {command}{f' ({note})' if note else ''}", command, folder)
+
+    def check_auto(self, name: str, arguments: dict) -> str | None:
+        if name == "run_command":
+            return self.check_auto_command(str(arguments.get("command") or ""), bool(arguments.get("background")),
+                                           self.command_folder(arguments))
+        if name == READ_FILE:
+            return self.check_auto_read(str(arguments.get("path") or ""))
+        if name in LISTING_TOOLS:
+            return self.check_auto_listing(name, arguments)
+        return self.check_auto_change(name, arguments) if name in tools.CHANGING_TOOLS else None
+
+    def admin_reason_to_ask(self, command: str, folder: Path) -> str:
+        if is_read_only_command(command) and not names_an_option_by_wildcard(command, folder):
+            return ""
+        return self.admin_reason(command, folder)
+
+    def reason_to_ask(self, command: str, folder: Path) -> str:
+        return self.admin_reason_to_ask(command, folder) or self.secret_reason(command, folder)
+
+    def check_auto_command(self, command: str, background: bool, folder: Path) -> str | None:
+        if command in self.always:
+            return None
+        admin_found = self.admin_reason_to_ask(command, folder)
+        reason = admin_found or self.secret_reason(command, folder)
+        if not reason:
+            return None
+        programs = home_programs_note(command)
+        note = AUTO_ASKS.format(reason=reason) + (f"; {programs}" if programs else "")
+        if admin_found:
+            return self.check_command(command, background, folder, note)
+        label = "Start in the background" if background else "Run"
+        return self.confirm(f"{label}: {command} ({note})", remember=command)
+
+    def secret_reason(self, command: str, folder: Path) -> str:
+        decoded = decoded_command(command)
+        places = self.written_places(auto_runs(decoded), folder, named_words) + secret_candidates(decoded, folder)
+        extra = (settings.config_dir(),)
+        found = any(admin.is_secret_place(place, Path.home(), self.workspace.root, extra) for place in places)
+        return admin.SECRET if found else ""
+
+    def confirm_secret(self, place: Path, action: str, reason: str = admin.SECRET) -> str | None:
+        if SECRET_MARK + str(place) in self.always:
+            return None
+        return self.confirm(f"{action}? ({AUTO_ASKS.format(reason=reason)})", remember=SECRET_MARK + str(place))
+
+    def check_auto_read(self, path: str) -> str | None:
+        try:
+            place = self.workspace.resolve(path)
+        except (tools.ToolError, OSError, ValueError):
+            return None
+        if not admin.is_secret_place(place, Path.home(), self.workspace.root, (settings.config_dir(),)):
+            return None
+        return self.confirm_secret(place, f"Read {path}")
+
+    def check_auto_listing(self, name: str, arguments: dict) -> str | None:
+        path = str(arguments.get("path") or ".")
+        try:
+            if name == "list_files":
+                place, _rest = tools.listing_folder(self.workspace, str(arguments.get("pattern") or ""), path)
+            else:
+                place = self.workspace.resolve(path)
+        except (tools.ToolError, OSError, ValueError):
+            return None
+        if not admin.holds_secrets(place, Path.home(), self.workspace.root, (settings.config_dir(),)):
+            return None
+        verb = "Search" if name == "search" else "List files in"
+        return self.confirm_secret(place, f"{verb} {path}", admin.SECRETS_REACHED)
+
+    def confines(self, name: str, arguments: dict) -> bool:
+        if self.mode != AUTO or name != "run_command":
+            return False
+        command = str(arguments.get("command") or "")
+        return not self.admin_reason_to_ask(command, self.command_folder(arguments))
+
+    def confirm_one_time(self, question: str) -> bool:
+        return self.ask(question, "", ONE_TIME) in AGREEING
+
+    def confirm_keep(self, question: str) -> bool:
+        return self.ask(question, "", KEEP_OR_PUT_BACK) in AGREEING
+
+    def approves_outside(self, command: str, line: str) -> bool:
+        programs = home_programs_note(command)
+        question = BLOCKED_QUESTION.format(command=command, line=line) + (f" ({programs})" if programs else "")
+        return self.confirm_one_time(question)
+
+    def check_auto_change(self, name: str, arguments: dict) -> str | None:
+        try:
+            place = self.workspace.resolve(str(arguments.get("path") or ""))
+        except (tools.ToolError, OSError, ValueError):
+            return None
+        reason = admin.place_reason(place, self.workspace.root, self.own_settings())
+        if not reason:
+            return None
+        question = f"{change_verb(name, arguments)} {arguments.get('path')}? ({AUTO_ASKS.format(reason=reason)})"
+        refusal = self.confirm(question, diff_preview(self.workspace, name, arguments))
+        named = admin.lexical_place(str(arguments.get("path") or ""), self.workspace.root)
+        if refusal is None and named is not None:
+            self.approved_writes.append(named)
+        return refusal
+
+    def taken_approvals(self) -> list[Path]:
+        approved, self.approved_writes = self.approved_writes, []
+        return approved
+
+    def own_settings(self) -> list[Path]:
+        return [settings.config_dir(), self.workspace.root / OWN_SETTINGS_FOLDER]
+
+    def ssh_shown(self, arguments: list[str]) -> str:
+        return plainly_shown(sandbox.auto_wrapped(self.workspace, arguments) or arguments)
+
+    def login_reason(self, runs: list[list[str]]) -> str:
+        for words in runs:
+            program = program_name(words[0])
+            users = login_users(program, words[1:], self.ssh_shown)
+            if UNKNOWN_USER in users:
+                return LOGIN_USER_UNKNOWN.format(program=program)
+            if admin.ROOT_NAME in users:
+                return admin.ROOT_LOGIN.format(program=program)
+        return ""
+
+    def admin_reason(self, command: str, folder: Path) -> str:
+        decoded = decoded_command(command)
+        redirected = without_redirections(decoded)
+        looked_at = redirected.command if redirected.readable else decoded
+        runs = auto_runs(looked_at)
+        found = next((reason for reason in (admin.run_reason(program_name(words[0]), words[1:]) for words in runs)
+                      if reason), "")
+        if found:
+            return found
+        login = self.login_reason(runs)
+        if login:
+            return login
+        mentioned = admin.mention_reason(looked_at) or admin.mention_reason(run_words_text(runs))
+        if mentioned:
+            return mentioned
+        hidden = hidden_admin_reason(runs)
+        if hidden:
+            return hidden
+        named = admin.own_settings_named(decoded, self.own_settings(), Path.home())
+        if named:
+            return named
+        if admin.changes_places(decoded):
+            return admin.PLACES_CHANGED
+        if not redirected.readable or hides_its_programs(looked_at) or runs_a_hidden_script(looked_at, runs):
+            return admin.UNREADABLE
+        targets = [[TEE_PROGRAM, END_OF_OPTIONS, target] for target in redirected.targets]
+        written = runs + targets
+        return self.writing_reason(written, folder) or self.script_reason(looked_at, written, folder)
+
+    def written_places(self, runs: list[list[str]], folder: Path, finding) -> list[Path]:
+        folders, found = [folder], []
+        for words in runs:
+            program, arguments = program_name(words[0]), words[1:]
+            folders = folders_after(folders, admin.directory_after(program, arguments))
+            for path in finding(program, arguments):
+                found += [place for place in (admin.lexical_place(path, base) for base in folders) if place]
+        return found
+
+    def links_made(self, runs: list[list[str]], folder: Path) -> list[tuple[Path, Path | None]]:
+        folders, found = [folder], []
+        for words in runs:
+            program, arguments = program_name(words[0]), words[1:]
+            folders = folders_after(folders, admin.directory_after(program, arguments))
+            for link, source, from_link_folder in admin.links_made(program, arguments):
+                for base in folders:
+                    place = admin.lexical_place(link, base)
+                    if place is not None:
+                        found.append((place, admin.lexical_place(source, place.parent if from_link_folder else base)))
+        return found
+
+    def writing_reason(self, runs: list[list[str]], folder: Path) -> str:
+        links = self.links_made(runs, folder)
+        folders, own = [folder], self.own_settings()
+        for words in runs:
+            program, arguments = program_name(words[0]), words[1:]
+            folders = folders_after(folders, admin.directory_after(program, arguments))
+            through = links if not admin.links_made(program, arguments) else []
+            for path in admin.written_paths(program, arguments):
+                reason = self.path_reason(path, folders, links, through, own)
+                if reason:
+                    return reason
+        return ""
+
+    def path_reason(self, path: str, folders: list[Path | None], links: list[tuple[Path, Path | None]],
+                    through: list[tuple[Path, Path | None]], own: list[Path]) -> str:
+        for base in folders:
+            place = admin.lexical_place(path, base)
+            inside = place is not None and any(
+                admin.is_inside(place, link) and self.leaves_safe_places(place, link, pointed, own)
+                for link, pointed in links)
+            onto = place is not None and any(
+                admin.compared(place) == admin.compared(link) and self.leaves_safe_places(place, link, pointed, own)
+                for link, pointed in through)
+            if inside or onto:
+                return admin.NEW_LINK.format(path=path)
+            reason = admin.folder_reason(path, base, self.workspace.root, own)
+            if reason:
+                return reason
+        return ""
+
+    def leaves_safe_places(self, place: Path, link: Path, pointed: Path | None, own: list[Path]) -> bool:
+        if pointed is None:
+            return True
+        reached = Path(os.path.normpath(pointed / os.path.relpath(place, link)))
+        return bool(admin.folder_reason(str(reached), None, self.workspace.root, own))
+
+    def script_reason(self, command: str, runs: list[list[str]], folder: Path) -> str:
+        written = {admin.compared(place) for place in self.written_places(runs, folder, admin.content_written_paths)}
+        for path, shell in scripts_run(command):
+            place = admin.lexical_place(path, folder)
+            if place is None:
+                continue
+            if admin.compared(place) in written or admin.compared(place.parent / admin.ANY_FILE) in written:
+                return admin.SCRIPT_WRITTEN.format(path=path)
+            content = script_text(place)
+            if content is None:
+                continue
+            reason = self.reason_in_script(content, shell)
+            if reason:
+                return admin.IN_SCRIPT.format(reason=reason, path=path)
+        return ""
+
+    def reason_in_script(self, content: str, shell: bool) -> str:
+        own = admin.own_settings_named(content, self.own_settings(), Path.home())
+        if not reads_as_shell(content, shell):
+            return admin.mention_reason(content) or own
+        runs = auto_runs(without_comment_lines(content))
+        found = next((reason for reason in (admin.run_reason(program_name(words[0]), words[1:]) for words in runs)
+                      if reason), "")
+        return found or admin.mention_reason(content) or hidden_admin_reason(runs) or own
 
     def check_looking(self, command: str, folder: Path) -> str | None:
         if command in self.always:

@@ -167,7 +167,7 @@ arty --remote                                # chat, shared with your phone and 
 | `/resume` | Pick an earlier conversation and carry on with it |
 | `/mcp add` | Pick an online service (Notion, Linear, Sentry, Stripe and more) and sign in to it in your browser (a server that needs no sign-in is added without one); its tools work straight away. Also `arty mcp add <service>` |
 | **Esc** | Stop the running request, keeping every step that finished |
-| **Shift+Tab** | Move on to the next mode: default, auto-edit, plan, then default again |
+| **Shift+Tab** | Move on to the next mode: default, auto-edit, auto, plan, then default again |
 | **Ctrl-O** or `/last` | Everything the last step with output gave back |
 | **Ctrl-D** (on an empty line) or `/exit` | Leave |
 
@@ -180,8 +180,10 @@ Every command is in [Use](docs/usage.md#in-the-chat), and every key in
 - In the default mode every edit and command asks first, showing the diff or the command. Look-only commands such as
   `ls`, `cat`, `grep` and `git status` that stay inside the project run without a question.
 - `--permission-mode` (or `/mode`) sets how much is asked: `default`, `auto-edit` (edits inside the project without
-  asking, apart from `.arty` and `.git` folders), `plan` (look and plan only) and `allow-all` (only for a folder you
-  can throw away).
+  asking, apart from `.arty` and `.git` folders), `auto` (asks only before `sudo` and other admin steps, changes outside
+  your home folder and commands it can't read, and on Linux runs the rest in a sandbox where `/` is read-only and root
+  can't be gained; see [Auto mode](docs/permissions.md#auto-mode)), `plan` (look and plan
+  only) and `allow-all` (only for a folder you can throw away).
 - Saved rules in `settings.json` or a trusted project's `.arty/settings.json` allow or forbid tools and commands. Deny
   wins over everything.
 - A folder's own `ARTY.md`, `AGENTS.md` (also the ones in subfolders) and `.arty` files are left out until you say you trust that folder.

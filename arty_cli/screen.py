@@ -27,11 +27,14 @@ OUTCOME_MARK = "└"
 ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "n": permissions.NO, "no": permissions.NO,
            "a": permissions.ALWAYS, "always": permissions.ALWAYS}
 SAVE_ANSWERS = {"s": permissions.SAVE, "save": permissions.SAVE}
-PLAN_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "a": permissions.ALWAYS, "auto": permissions.ALWAYS,
-                "n": permissions.NO, "no": permissions.NO}
+ONE_TIME_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "n": permissions.NO, "no": permissions.NO}
+KEEP_ANSWERS = {**ONE_TIME_ANSWERS, "": permissions.NO}
+PLAN_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "a": permissions.ALWAYS, "auto-edit": permissions.ALWAYS,
+                "u": permissions.AUTO_ANSWER, "auto": permissions.AUTO_ANSWER, "n": permissions.NO, "no": permissions.NO}
 PLAN_QUESTION = "Approve the plan?"
 PLAN_CHOICES = (("y", "Yes, carry it out, asking before each change"),
                 ("a", "Yes, and make its edits without asking (auto-edit)"),
+                ("u", "Yes, and ask only before admin steps (auto)"),
                 ("n", "No, keep planning"))
 PLAN_FEEDBACK_QUESTION = "What should change? (Enter to skip) "
 YES_CHOICE = ("y", "Yes")
@@ -40,6 +43,10 @@ SAVE_CHOICE = ("s", "Yes, and save it as an allow rule for this project")
 SCOPED_ALWAYS = "Yes, and don't ask again for {scope} commands until you quit"
 SCOPED_SAVE = "Yes, and save an allow rule for {scope} commands in this project"
 NO_CHOICE = ("n", "No, and tell Arty what to do instead")
+ONE_TIME_NO_CHOICE = ("n", "No")
+KEEP_CHOICES = (("y", "Yes, keep it"), ("n", "No, put it back (Enter)"))
+NOT_ASKED = {permissions.KEEP_OR_PUT_BACK: "Put back without asking (no terminal to ask in): {question}"}
+REFUSED_NOT_ASKED = "Refused without asking (no terminal to ask in): {question}"
 INSTEAD_QUESTION = "What should Arty do instead? (Enter to just say no) "
 CHECKBOXES = {"pending": "☐", "in_progress": "☐", "done": "☑"}
 CHECKBOX_COLOURS = {"pending": "reset", "in_progress": "accent", "done": "dim"}
@@ -94,6 +101,7 @@ class Terminal:
         self.view = None
         self.measure = None
         self.last_step = self.last_output_step = None
+        self.told_mode = None
         self.start_turn()
 
     def start_turn(self) -> None:
@@ -304,18 +312,28 @@ class Terminal:
     def asked_about(self, question: str, preview: str = "", scope: str = "") -> str:
         question = view.readable(question)
         if not is_interactive() and not self.remote:
-            self.note(f"Refused without asking (no terminal to ask in): {question}", "error")
+            self.note(NOT_ASKED.get(scope, REFUSED_NOT_ASKED).format(question=question), "error")
             return permissions.NO
         self.end_line()
         if preview:
             self.show_diff(preview)
-        answers = {**ANSWERS, **SAVE_ANSWERS} if self.offers_rules else ANSWERS
-        saving = (scoped_choice(SAVE_CHOICE, SCOPED_SAVE, scope),) if self.offers_rules else ()
-        always = scoped_choice(ALWAYS_CHOICE, SCOPED_ALWAYS, scope)
-        prompt = self.show_choices(question, (YES_CHOICE, always, *saving, NO_CHOICE))
+        if scope == permissions.ONE_TIME:
+            answers, choices = ONE_TIME_ANSWERS, (YES_CHOICE, ONE_TIME_NO_CHOICE)
+        elif scope == permissions.KEEP_OR_PUT_BACK:
+            answers, choices = KEEP_ANSWERS, KEEP_CHOICES
+        else:
+            answers = {**ANSWERS, **SAVE_ANSWERS} if self.offers_rules else ANSWERS
+            saving = (scoped_choice(SAVE_CHOICE, SCOPED_SAVE, scope),) if self.offers_rules else ()
+            choices = (YES_CHOICE, scoped_choice(ALWAYS_CHOICE, SCOPED_ALWAYS, scope), *saving, NO_CHOICE)
+        prompt = self.show_choices(question, choices)
         choice, by = self.answer(prompt, answers, question, preview)
         self.answered_here = not by
         return choice
+
+    def tell_mode_entered(self, mode: str, warning: str) -> None:
+        entered, self.told_mode = mode != self.told_mode, mode
+        if entered and mode == permissions.AUTO and warning:
+            self.note(warning, "error")
 
     def instead(self) -> str:
         if not is_interactive() or not self.answered_here:

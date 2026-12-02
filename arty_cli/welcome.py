@@ -47,6 +47,9 @@ def welcome(session: Session, tips: tuple = WELCOME_TIPS) -> None:
     box = sandbox.status_of(session.workspace)
     if box:
         welcome_row(terminal, "Sandbox", box, "error" if sandbox.has_problem(session.workspace) else "reset")
+    if mode == permissions.AUTO:
+        said, troubled = sandbox.auto_status_of(session.workspace)
+        welcome_row(terminal, "Auto", said, "error" if troubled else "reset")
     if mode == permissions.ALLOW_ALL:
         terminal.note("allow-all: nothing is asked first apart from commands ArtyCode can't read. Use it only in a "
                       "folder you can throw away.", "error")
@@ -77,6 +80,9 @@ def header_details(session: Session, window: int | None) -> list[tuple[str, ...]
         details.append(("context", f"{window:,} tokens"))
     details += [("mode", f"{mode}: {permissions.MODE_MEANINGS.get(mode, '')}"),
                 ("rules", rules_summary(rules_level(session.workspace)))]
+    if mode == permissions.AUTO:
+        said, troubled = sandbox.auto_status_of(session.workspace)
+        details.append(("auto", said, "failure") if troubled else ("auto", said))
     box = sandbox.status_of(session.workspace)
     if not box:
         return details
