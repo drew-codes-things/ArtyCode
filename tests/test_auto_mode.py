@@ -1696,3 +1696,52 @@ def test_pruning_old_put_back_copies_is_said_once_on_screen(home, workspace):
     agent.settle_watch(box, lambda question: False, told)
     removed = [text for text, _colour in told.notes if "older put-back copies" in text]
     assert removed == ["Removed 6 older put-back copies; only the last 20 are kept."]
+
+
+@needs_git
+def test_bare_repository_decoys_never_hide_the_real_git_folder_inside(home):
+    root = home / "project"
+    nested = root / "nested"
+    git_quietly("init", "-q", str(nested))
+    git_quietly("init", "-q", str(nested / "deeper" / "inner"))
+    (nested / "HEAD").write_text("ref: refs/heads/main\n")
+    (nested / "objects").mkdir()
+    (nested / "refs").mkdir()
+    (nested / "objects" / "hidden").mkdir()
+    (nested / "objects" / "hidden" / ".git").mkdir()
+    search = admin.searched(root)
+    assert set(search.git_folders()) == {nested / ".git", nested, nested / "deeper" / "inner" / ".git"}
+    assert nested / ".git" / "hooks" in sandbox.auto_read_only(root, home, {"PATH": "/usr/bin"}, search)
+    before = auto_watch.taken(root, home, repositories=search)
+    (nested / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\n")
+    git_quietly("init", "-q", str(nested / "later"))
+    found, _now = auto_watch.changes_since(before)
+    assert auto_watch.Change(nested / ".git" / "hooks" / "pre-commit", auto_watch.CREATED) in found
+    assert nested / "later" / ".git" in search.git_folders()
+
+
+@pytest.mark.parametrize("head, is_bare", [("ref: refs/heads/main\n", True), ("0" * 40 + "\n", True),
+                                           ("a" * 64, True), ("not a commit\n", False), ("", False)])
+def test_a_bare_repository_needs_a_head_that_names_a_ref_or_commit(tmp_path, head, is_bare):
+    store = tmp_path / "store"
+    for folder in ("objects", "refs", "hooks"):
+        (store / folder).mkdir(parents=True)
+    (store / "HEAD").write_text(head)
+    assert admin.is_bare_repository(store) is is_bare
+
+
+@posix_only
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root can read every folder")
+def test_a_write_under_a_folder_that_cannot_be_read_still_asks_instead_of_failing(workspace, tmp_path):
+    locked = tmp_path / "locked"
+    (locked / "inner").mkdir(parents=True)
+    locked.chmod(0)
+    try:
+        questions = command_questions(workspace, f"touch {locked}/inner/x")
+        assert not admin.is_bare_repository(locked / "inner")
+    finally:
+        locked.chmod(0o700)
+    assert len(questions) == 1 and "outside your home folder" in questions[0]
+    if not os.access("/root", os.R_OK):
+        root_questions = command_questions(workspace, "touch ~root/arty-test")
+        assert len(root_questions) == 1 and "outside your home folder" in root_questions[0]

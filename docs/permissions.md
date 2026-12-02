@@ -71,15 +71,17 @@ folder, the Python user site's `.pth` and `.py` files and its top-level packages
 changed `__init__.py`), the `hooks`, `info/attributes` and program settings in
 `config` of every git folder in reach (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.gitProxy`,
 `alias.*`, `filter.*`, `difftool.*.cmd`, `remote.*.uploadpack`, `include.path` and the like, read with
-`git config --list`, which runs nothing). Repositories nested in the project are found by one breadth-first
-search when the session starts, without looking inside `node_modules`, `.venv`, `venv`, `__pycache__`, `.git` or any
-folder with more than 2,000 entries, and stopping after 200,000 folders. Bare repositories (a folder holding `HEAD`,
-`objects` and `refs`, or a `config` with `bare = true`) count as git folders too, so their `hooks` and `config` are
-read-only and watched, and writing there asks. The list is kept for the session; before each check only folders
-whose change time moved are read again (the change time can't be set back, unlike the modified time), so a repository made later (`git init`, `git clone`,
-however the path was built) is found and watched. When a folder was not searched, the Auto line in the welcome and
-`/status` says how many and that hooks in them are not watched; a `.git` folder there still asks when the model
-writes to it with a file tool or a literal path. That is the baseline. It only moves when you keep a change or when
+`git config --list`, which runs nothing). Repositories nested in the project are found by one breadth-first search
+when the session starts, without looking inside `node_modules`, `.venv`, `venv`, `__pycache__`, `.git` or any folder
+with more than 2,000 entries, and stopping after 200,000 folders. Bare repositories (a folder whose `HEAD` names a
+branch or a commit and that holds `objects` and `refs`, or a `config` with `bare = true`) count as git folders too,
+next to any `.git` folder inside them, and the search still walks into them apart from `objects`; so their `hooks`
+and `config` are read-only and watched, and writing there asks. The list is kept for the session; before each check
+only folders whose change time moved are read again (the change time can't be set back, unlike the modified time), so
+a repository made later (`git init`, `git clone`, however the path was built) is found and watched. When a folder was
+not searched, the Auto line in the welcome and `/status` says how many and that hooks in them are not watched; a
+`.git` folder there still asks when the model writes to it with a file tool or a literal path.
+That is the baseline. It only moves when you keep a change or when
 a write ArtyCode asked you about and you approved lands on the very name it asked about; a watched name that is now
 a link is always reported. Everything else that differs from it, whenever it happened, is reported
 after each quiet command, at the start and end of every step while a background job runs, when a request ends and

@@ -437,6 +437,8 @@ BARE_OBJECTS = "objects"
 BARE_REFS = "refs"
 BARE_SETTING = re.compile(rb"^\s*bare\s*=\s*true\s*$", re.IGNORECASE | re.MULTILINE)
 MAX_BARE_CONFIG_BYTES = 64 * 1024
+MAX_HEAD_BYTES = 1024
+GIT_HEAD_CONTENT = re.compile(rb"ref: \S|[0-9a-f]{40}\s*$|[0-9a-f]{64}\s*$")
 SEARCH_CAPPED_NOTE = ("{count} folders in the project were not searched for git repositories (more than "
                       f"{MAX_SEARCHED_ENTRIES:,} entries, or past {MAX_SEARCHED_FOLDERS:,} folders), so hooks in "
                       "them are not watched")
@@ -1314,7 +1316,7 @@ class RepositorySearch:
     unsearched: set = field(default_factory=set)
 
     def git_folders(self) -> list[Path]:
-        return list(dict.fromkeys(self.markers.values()))
+        return list(dict.fromkeys(folder for found in self.markers.values() for folder in found))
 
     def note(self) -> str:
         return SEARCH_CAPPED_NOTE.format(count=len(self.unsearched)) if self.unsearched else ""
@@ -1345,14 +1347,29 @@ def git_marker_folder(entry: os.DirEntry) -> Path | None:
         return None
 
 
-def is_bare_repository(folder: Path) -> bool:
-    if not (folder / GIT_HEAD_FILE).is_file():
-        return False
-    if (folder / BARE_OBJECTS).is_dir() and (folder / BARE_REFS).is_dir():
-        return True
+def small_file_start(path: Path, limit: int) -> bytes | None:
+    handle = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     try:
-        with open(folder / GIT_CONFIG, "rb") as config:
-            return bool(BARE_SETTING.search(config.read(MAX_BARE_CONFIG_BYTES)))
+        return os.read(handle, limit) if stat.S_ISREG(os.fstat(handle).st_mode) else None
+    finally:
+        os.close(handle)
+
+
+def has_git_head(folder: Path) -> bool:
+    head = small_file_start(folder / GIT_HEAD_FILE, MAX_HEAD_BYTES)
+    return head is not None and bool(GIT_HEAD_CONTENT.match(head))
+
+
+def says_bare(folder: Path) -> bool:
+    config = small_file_start(folder / GIT_CONFIG, MAX_BARE_CONFIG_BYTES)
+    return config is not None and bool(BARE_SETTING.search(config))
+
+
+def is_bare_repository(folder: Path) -> bool:
+    try:
+        if not has_git_head(folder):
+            return False
+        return ((folder / BARE_OBJECTS).is_dir() and (folder / BARE_REFS).is_dir()) or says_bare(folder)
     except OSError:
         return False
 
@@ -1376,13 +1393,14 @@ def scanned_into(search: RepositorySearch, folder: str) -> list[str]:
     if len(entries) > MAX_SEARCHED_ENTRIES:
         search.unsearched.add(folder)
         return []
-    if is_bare_repository(Path(folder)):
-        search.markers[folder] = real_place(folder)
-        return []
     marker = next((git_marker_folder(entry) for entry in entries if entry.name == GIT_FOLDER), None)
-    if marker is not None:
-        search.markers[folder] = marker
-    return [entry.path for entry in entries if is_searched_folder(entry) and entry.path not in search.folders]
+    bare = is_bare_repository(Path(folder))
+    found = [*([marker] if marker is not None else []), *([real_place(folder)] if bare else [])]
+    if found:
+        search.markers[folder] = tuple(found)
+    skipped = {BARE_OBJECTS} if bare else set()
+    return [entry.path for entry in entries
+            if is_searched_folder(entry) and entry.name not in skipped and entry.path not in search.folders]
 
 
 def searched_from(search: RepositorySearch, starts: list[str]) -> RepositorySearch:
