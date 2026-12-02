@@ -433,6 +433,10 @@ MAX_GIT_SEARCH_FOLDERS = 20000
 MAX_SEARCHED_FOLDERS = 200000
 MAX_SEARCHED_ENTRIES = 2000
 UNSURE_CHANGE_NANOSECONDS = 2_000_000_000
+BARE_OBJECTS = "objects"
+BARE_REFS = "refs"
+BARE_SETTING = re.compile(rb"^\s*bare\s*=\s*true\s*$", re.IGNORECASE | re.MULTILINE)
+MAX_BARE_CONFIG_BYTES = 64 * 1024
 SEARCH_CAPPED_NOTE = ("{count} folders in the project were not searched for git repositories (more than "
                       f"{MAX_SEARCHED_ENTRIES:,} entries, or past {MAX_SEARCHED_FOLDERS:,} folders), so hooks in "
                       "them are not watched")
@@ -1321,7 +1325,7 @@ def folder_time(folder: str) -> int | None:
         seen = os.stat(folder, follow_symlinks=False)
     except OSError:
         return None
-    return seen.st_mtime_ns if stat.S_ISDIR(seen.st_mode) else None
+    return seen.st_ctime_ns if stat.S_ISDIR(seen.st_mode) else None
 
 
 def listed_entries(folder: str) -> list[os.DirEntry] | None:
@@ -1339,6 +1343,18 @@ def git_marker_folder(entry: os.DirEntry) -> Path | None:
         return linked_git_folder(Path(entry.path)) if entry.is_file(follow_symlinks=False) else None
     except OSError:
         return None
+
+
+def is_bare_repository(folder: Path) -> bool:
+    if not (folder / GIT_HEAD_FILE).is_file():
+        return False
+    if (folder / BARE_OBJECTS).is_dir() and (folder / BARE_REFS).is_dir():
+        return True
+    try:
+        with open(folder / GIT_CONFIG, "rb") as config:
+            return bool(BARE_SETTING.search(config.read(MAX_BARE_CONFIG_BYTES)))
+    except OSError:
+        return False
 
 
 def is_searched_folder(entry: os.DirEntry) -> bool:
@@ -1359,6 +1375,9 @@ def scanned_into(search: RepositorySearch, folder: str) -> list[str]:
     search.folders[folder] = (changed, time.time_ns())
     if len(entries) > MAX_SEARCHED_ENTRIES:
         search.unsearched.add(folder)
+        return []
+    if is_bare_repository(Path(folder)):
+        search.markers[folder] = real_place(folder)
         return []
     marker = next((git_marker_folder(entry) for entry in entries if entry.name == GIT_FOLDER), None)
     if marker is not None:
@@ -1420,6 +1439,9 @@ def is_git_running_part(parts: tuple[str, ...]) -> bool:
 def runs_in_git(place: Path, root: Path | None) -> bool:
     parts = compared(place).parts
     if any(is_git_running_part(parts[index + 1:]) for index, part in enumerate(parts) if part == GIT_FOLDER):
+        return True
+    if any(is_git_running_part(parts[len(folder.parts):]) for folder in Path(place).parents
+           if is_bare_repository(folder)):
         return True
     if root is None:
         return False

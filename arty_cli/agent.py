@@ -421,8 +421,10 @@ def watch_review(workspace, confirm, lead: str, warn=None) -> auto_watch.Review 
     workspace.unsettled = review.unsettled
     keeps_watching = has_running_jobs(workspace) or bool(review.failed)
     workspace.watched = review.baseline if keeps_watching else None
-    if review.failed and not review.repeated and warn is not None:
-        warn(review.failed)
+    if warn is not None:
+        for notice in (review.pruned, review.failed if not review.repeated else ""):
+            if notice:
+                warn(notice)
     return review
 
 

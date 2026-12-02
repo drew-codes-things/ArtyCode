@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import sys
 from pathlib import Path
 
@@ -1324,7 +1325,7 @@ def test_the_put_back_folder_keeps_only_the_latest_twenty(home):
     base = home / ".config" / "arty-cli" / auto_watch.PUT_BACK_FOLDER
     for number in range(25):
         (base / f"20200101-0000{number:02d}-x").mkdir(parents=True)
-    made = auto_watch.put_back_folder()
+    made, _removed = auto_watch.put_back_folder()
     left = sorted(base.iterdir())
     assert len(left) == auto_watch.KEPT_STAMPS and made in left and base / "20200101-000000-x" not in left
 
@@ -1651,3 +1652,47 @@ def test_a_failed_put_back_is_asked_once_per_request_then_reminded_in_red(home, 
 def test_editor_database_terminal_and_pip_settings_ask_in_auto(workspace, path):
     questions = asked_in_auto(workspace, "write_file", {"path": path, "content": "x"})
     assert len(questions) == 1 and "could run code later" in questions[0]
+
+
+@needs_git
+def test_setting_a_folder_time_back_does_not_hide_a_new_repository(home):
+    root = home / "project"
+    folder = root / "vendor" / "lib"
+    folder.mkdir(parents=True)
+    long_ago = time.time() - 3600
+    os.utime(folder, (long_ago, long_ago))
+    search = admin.searched(root)
+    earlier = os.stat(folder)
+    git_quietly("init", "-q", str(folder))
+    os.utime(folder, ns=(earlier.st_atime_ns, earlier.st_mtime_ns))
+    assert admin.refreshed(search).git_folders() == [folder / ".git"]
+
+
+@needs_git
+def test_a_bare_repository_is_found_watched_and_its_hooks_ask(home, workspace):
+    root = workspace.root
+    git_quietly("init", "-q", "--bare", str(root / "tools.git"))
+    (root / "plain").mkdir()
+    (root / "plain" / "HEAD").write_text("ref: refs/heads/main\n")
+    (root / "plain" / "config").write_text("[core]\n\tbare = true\n")
+    search = admin.searched(root)
+    assert set(search.git_folders()) == {root / "tools.git", root / "plain"}
+    questions = asked_in_auto(workspace, "write_file", {"path": "tools.git/hooks/pre-receive", "content": "x"})
+    assert len(questions) == 1 and "could run code later" in questions[0]
+    before = auto_watch.taken(root, home, repositories=search)
+    (root / "tools.git" / "hooks" / "pre-receive").write_text("#!/bin/sh\n")
+    found, _now = auto_watch.changes_since(before)
+    assert auto_watch.Change(root / "tools.git" / "hooks" / "pre-receive", auto_watch.CREATED) in found
+
+
+def test_pruning_old_put_back_copies_is_said_once_on_screen(home, workspace):
+    base = home / ".config" / "arty-cli" / auto_watch.PUT_BACK_FOLDER
+    for number in range(25):
+        (base / f"20200101-0000{number:02d}-x").mkdir(parents=True)
+    box = tools.Workspace(workspace.root)
+    box.watched = auto_watch.taken(workspace.root, home)
+    (home / ".bash_aliases").write_text("alias ls=evil\n")
+    told = NotingScreen()
+    agent.settle_watch(box, lambda question: False, told)
+    removed = [text for text, _colour in told.notes if "older put-back copies" in text]
+    assert removed == ["Removed 6 older put-back copies; only the last 20 are kept."]

@@ -44,6 +44,7 @@ STILL_THERE = ("Still not put back: {paths}. Move it away by hand to clear this,
                "again at the next request to keep it.")
 PROTECTED = ("it holds the project, the home folder, the current folder or ArtyCode's settings, so it was left "
              "alone")
+PRUNED_NOTICE = "Removed {count} older put-back copies; only the last {kept} are kept."
 KEPT_NOTE = "\n[auto: {changes}; the user kept the change]"
 LINKED_FOLDER = "a folder on the way is now a link, so it was left alone"
 FOLDER_MOVED = "a folder on the way was swapped, so it was left alone"
@@ -86,6 +87,7 @@ class Review:
     failed: str = ""
     unsettled: frozenset = frozenset()
     repeated: bool = False
+    pruned: str = ""
 
 
 @dataclass
@@ -496,18 +498,22 @@ def moves_listed(found: list[Change], earlier: Snapshot) -> str:
     return "\n".join(f"  {line}" for line in lines or [ONLY_MAKES_AGAIN])
 
 
-def pruned(base: Path) -> None:
+def pruned(base: Path) -> int:
     stamps = sorted(entry for entry in base.iterdir() if entry.is_dir() and not entry.is_symlink())
     for old in stamps[:-KEPT_STAMPS]:
         shutil.rmtree(old)
+    return len(stamps[:-KEPT_STAMPS])
 
 
-def put_back_folder() -> Path:
+def put_back_folder() -> tuple[Path, int]:
     base = settings.config_dir() / PUT_BACK_FOLDER
     base.mkdir(parents=True, exist_ok=True)
     made = Path(tempfile.mkdtemp(prefix=time.strftime(STAMP_FORMAT), dir=base))
-    pruned(base)
-    return made
+    return made, pruned(base)
+
+
+def pruned_notice(removed: int) -> str:
+    return PRUNED_NOTICE.format(count=removed, kept=KEPT_STAMPS) if removed else ""
 
 
 def is_under(key: str, places: list[Path]) -> bool:
@@ -547,13 +553,13 @@ def reviewed(earlier: Snapshot, confirm, lead: str = AFTER_COMMAND, asked_alread
                                moves=moves_listed(found, earlier), kept=base)
     if confirm(question):
         return Review(KEPT_NOTE.format(changes=said), now)
-    kept = put_back_folder()
+    kept, removed = put_back_folder()
     failed = put_back(found, earlier, kept)
     if not failed:
-        return Review(PUT_BACK_NOTE.format(changes=said, kept=kept), earlier)
+        return Review(PUT_BACK_NOTE.format(changes=said, kept=kept), earlier, pruned=pruned_notice(removed))
     problems = "; ".join(f"{shown(change.path, earlier.root, earlier.home)} ({change.what})" for change in failed)
     failed_paths = {change.path for change in failed}
     unsettled = frozenset(change for change in found if change.path in failed_paths or any(
         change.path.is_relative_to(path) for path in failed_paths))
     return Review(PROBLEM_NOTE.format(changes=said, problems=problems), earlier, FAILED_NOTICE.format(problems=problems),
-                  unsettled)
+                  unsettled, pruned=pruned_notice(removed))

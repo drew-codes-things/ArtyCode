@@ -73,8 +73,10 @@ changed `__init__.py`), the `hooks`, `info/attributes` and program settings in
 `alias.*`, `filter.*`, `difftool.*.cmd`, `remote.*.uploadpack`, `include.path` and the like, read with
 `git config --list`, which runs nothing). Repositories nested in the project are found by one breadth-first
 search when the session starts, without looking inside `node_modules`, `.venv`, `venv`, `__pycache__`, `.git` or any
-folder with more than 2,000 entries, and stopping after 200,000 folders. The list is kept for the session; before
-each check only folders whose time changed are read again, so a repository made later (`git init`, `git clone`,
+folder with more than 2,000 entries, and stopping after 200,000 folders. Bare repositories (a folder holding `HEAD`,
+`objects` and `refs`, or a `config` with `bare = true`) count as git folders too, so their `hooks` and `config` are
+read-only and watched, and writing there asks. The list is kept for the session; before each check only folders
+whose change time moved are read again (the change time can't be set back, unlike the modified time), so a repository made later (`git init`, `git clone`,
 however the path was built) is found and watched. When a folder was not searched, the Auto line in the welcome and
 `/status` says how many and that hooks in them are not watched; a `.git` folder there still asks when the model
 writes to it with a file tool or a literal path. That is the baseline. It only moves when you keep a change or when
@@ -83,7 +85,8 @@ a link is always reported. Everything else that differs from it, whenever it hap
 after each quiet command, at the start and end of every step while a background job runs, when a request ends and
 when ArtyCode exits; a file made again after it was put back is reported again. The report lists exactly what was
 made, changed, removed or swapped for a link and asks `Keep this change? (y/N)`. No or Enter moves the new versions
-into `put-back` in ArtyCode's config folder (the last 20 are kept) and puts back what was there; yes keeps them.
+into `put-back` in ArtyCode's config folder (the last 20 are kept, and a line on screen says when older copies are
+removed) and puts back what was there; yes keeps them.
 With no terminal to ask in (`-p`, piped input) the change is put back and reported. The question says exactly what
 putting it back will move (`will move <path> aside`). Putting back never follows a link and never moves anything
 that was there before. The baseline records, for every watched place and every folder above it, whether it existed
@@ -98,9 +101,20 @@ it. A config
 too big to read, a folder with more than 5,000 entries, more than 5,000 Python start files or more than 32 MB of
 watched files counts as a change. A long list of changes shows the first 20.
 
-Known gap: when you approve a write to a watched file, the file is taken in as it is once the step ends. A
-background job that can already write there could swap the content between the write and the take-in, inside that
-one step, and the swapped version would not be reported.
+Known limits of auto mode:
+
+- Without bubblewrap (Windows, macOS, or Linux without `bwrap`) quiet commands are not confined. The admin checks and
+  the static checks on what a command names are then best effort, and the Auto line says so in red.
+- Inside the auto sandbox your files stay readable, secret files included (only secret-looking variables are left
+  out), and the network stays on, so a quiet command could read a file and send it somewhere.
+- The list of places in your home folder that run code later is long but not complete; a program that reads its own
+  start file from somewhere not listed here is not watched.
+- The repository search does not look inside `node_modules`, `.venv`, `venv` or `__pycache__`, nor in folders it
+  reports as not searched; a repository made there is not watched, although writing to a literal `.git` path there
+  still asks.
+- When you approve a write to a watched file, the file is taken in as it is once the step ends. A background job
+  that can already write there could swap the content between the write and the take-in, inside that one step, and
+  the swapped version would not be reported.
 
 A step you approve after a question, or one a rule allows, runs outside the sandbox as before. When a quiet command
 fails with a message that looks like a sandbox block (a read-only file system, no new privileges, a hidden bus or
