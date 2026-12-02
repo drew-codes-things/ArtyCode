@@ -67,19 +67,26 @@ operating system holds the line and the checks below only decide what to ask abo
   with `&` is stopped when it finishes, and the model is told to start servers with `background: true` instead.
 
 Before the first quiet command ArtyCode notes the files that run code later, the `PATH` folders in your home
-folder, the Python user site's `.pth` and `.py` files, the `hooks`, `info/attributes` and program settings in
+folder, the Python user site's `.pth` and `.py` files and its top-level packages (a new package folder or a
+changed `__init__.py`), the `hooks`, `info/attributes` and program settings in
 `config` of every git folder in reach (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.gitProxy`,
 `alias.*`, `filter.*`, `difftool.*.cmd`, `remote.*.uploadpack`, `include.path` and the like, read with
-`git config --list`, which runs nothing). That is the baseline. It only moves when you keep a change or when a step
-you approved writes the file it named. Everything else that differs from it, whenever it happened, is reported
+`git config --list`, which runs nothing). Repositories nested in the project are found without looking inside
+`node_modules`, `.venv`, `venv`, `__pycache__`, `.git` or any folder with more than 2,000 entries; a `.git` folder
+there still asks when something is written to it. That is the baseline. It only moves when you keep a change or when
+a write ArtyCode asked you about and you approved lands on the very name it asked about; a watched name that is now
+a link is always reported. Everything else that differs from it, whenever it happened, is reported
 after each quiet command, at the start and end of every step while a background job runs, when a request ends and
 when ArtyCode exits; a file made again after it was put back is reported again. The report lists exactly what was
 made, changed, removed or swapped for a link and asks `Keep this change? (y/N)`. No or Enter moves the new versions
 into `put-back` in ArtyCode's config folder (the last 20 are kept) and puts back what was there; yes keeps them.
 With no terminal to ask in (`-p`, piped input) the change is put back and reported. Putting back never follows a
-link: a folder on the way that is now a link, or was swapped, is left alone and reported. A config too big to read,
-a folder with more than 5,000 entries, more than 5,000 Python start files or more than 32 MB of watched files counts
-as a change.
+link: when a folder on the way is new since the baseline (a link or a folder made since), that first new piece is
+moved into `put-back` whole, as it is, so a new watched folder with thousands of files goes in one move and a link
+is moved without touching what it points at. A folder on the way that existed before but was swapped is left alone;
+a put-back that fails is shown on screen in red and asked about again at the next check, never taken in. A config
+too big to read, a folder with more than 5,000 entries, more than 5,000 Python start files or more than 32 MB of
+watched files counts as a change. A long list of changes shows the first 20.
 
 A step you approve after a question, or one a rule allows, runs outside the sandbox as before. When a quiet command
 fails with a message that looks like a sandbox block (a read-only file system, no new privileges, a hidden bus or
@@ -132,15 +139,18 @@ The checks:
   `~/.bash_aliases`, `~/.bash_completion`, `~/.bash_logout`, `~/.zshrc`, `~/.zprofile`, `~/.zshenv`, `~/.zlogin`,
   `~/.xprofile`, `~/.xsession`, `~/.xsessionrc`, `~/.pam_environment`, `~/.gitconfig`, `~/.config/git/config`,
   `~/.ssh/rc`, `~/.gnupg/gpg-agent.conf`, `~/.ssh/authorized_keys`, `~/.ssh/config`, `~/.aws/config`,
-  `~/.kube/config`, `~/.npmrc`, `~/.cargo/config.toml`, `~/.gdbinit`, `~/.config/fish`, `~/.config/autostart`,
+  `~/.kube/config`, `~/.npmrc`, `~/.cargo/config.toml`, `~/.gdbinit`, `~/.vimrc`, `~/.tmux.conf`,
+  `~/.docker/config.json`, `~/.config/fish`, `~/.config/autostart`,
   `~/.config/autostart-scripts`, `~/.config/systemd/user`, `~/.local/share/systemd/user`,
-  `~/.local/share/applications`, `~/.local/share/dbus-1/services`, `~/.local/share/konsole`, `~/.gradle/init.d`,
-  `~/.config/environment.d`, `~/.config/plasma-workspace/env` and `shutdown`, `.pth` and `.py` files in the Python
-  user site, every folder in your home folder that is on `PATH` (a program there would be run in place of the real
+  `~/.local/share/applications`, `~/.local/share/dbus-1/services`, `~/.local/share/konsole`,
+  `~/.local/share/bash-completion/completions`, `~/.gradle/init.d`,
+  `~/.config/environment.d`, `~/.config/plasma-workspace/env` and `shutdown`, `.pth` and `.py` files and a package's
+  `__init__.py` in the Python user site, every folder in your home folder that is on `PATH` (a program there would be run in place of the real
   one), the `hooks`, `config`, `config.worktree` and `info/attributes` of any `.git` folder (submodule and worktree
   folders inside it included), `git config` setting a key that runs a program (`core.hooksPath`, `core.fsmonitor`,
   `core.sshCommand`, `core.gitProxy`, `core.pager`, `core.editor`, `alias.*`, `filter.*`, `diff.external`,
-  `difftool.*.cmd`, `mergetool.*.cmd`, `submodule.*.update`, `trailer.*.command`, `protocol.ext.allow`,
+  `difftool.*.cmd`, `mergetool.*.cmd`, `mergetool.*.path`, `sendemail.sendmailCmd`, `imap.tunnel`, `browser.*.cmd`,
+  `submodule.*.update`, `trailer.*.command`, `protocol.ext.allow`,
   `remote.*.uploadpack`, `remote.*.receivepack`, `credential.helper`, `include.path` and the like, or
   `git config --edit`), and `crontab`, `at` and `systemctl --user enable` ("could run code later or at
   login").

@@ -531,6 +531,7 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
                             eyes.Eyes(workspace, client))
     gate.ask = notifying(terminal.ask, loaded, terminal)
     gate.instead = terminal.instead
+    gate.notice = lambda text: terminal.note(text, "error")
     gate.review = notifying(terminal.review_plan, loaded, terminal, PLAN_APPROVAL)
     try:
         session = Session(client, workspace, gate, terminal, saved, project_trusted=trusted, extras=loaded,

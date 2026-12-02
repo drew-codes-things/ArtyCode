@@ -15,6 +15,8 @@ MAX_FOLDER_ENTRIES = 5000
 MAX_WATCHED_FILES = 5000
 MAX_TOTAL_KEPT_BYTES = 32 * 1024 * 1024
 KEPT_STAMPS = 20
+MAX_LISTED = 20
+MORE_CHANGES = "and {count} more"
 GIT_LIST_SECONDS = 5
 GIT_LISTING = ("config", "--file", "-", "--list", "--null")
 HOOK_SAMPLE = ".sample"
@@ -33,7 +35,8 @@ WHILE_BACKGROUND = "While a background command ran in the auto sandbox, files th
 QUESTION = ("{lead}\n{changes}\nKeep this change? (y/N: no or Enter puts it back; the changed versions are kept in "
             "{kept})")
 PUT_BACK_NOTE = "\n[auto: {changes}; it was put back, the changed versions are in {kept}]"
-PROBLEM_NOTE = "\n[auto: {changes}; putting it back failed for {problems}, so that part was left as it is]"
+PROBLEM_NOTE = "\n[auto: {changes}; putting it back failed for {problems}, so it will be asked about again]"
+FAILED_NOTICE = "Putting a change back failed, so it will be asked about again: {problems}"
 KEPT_NOTE = "\n[auto: {changes}; the user kept the change]"
 LINKED_FOLDER = "a folder on the way is now a link, so it was left alone"
 FOLDER_MOVED = "a folder on the way was swapped, so it was left alone"
@@ -72,6 +75,7 @@ class Snapshot:
 class Review:
     note: str
     baseline: Snapshot
+    failed: str = ""
 
 
 @dataclass
@@ -166,8 +170,13 @@ def entries_of(files, folders, git_files: frozenset[str], budget: Budget) -> dic
     return entries
 
 
+def python_places(home: Path) -> list[Path]:
+    packages = admin.python_packages(home)
+    return [*admin.python_startup_files(home), *packages, *(folder / admin.PYTHON_PACKAGE_START for folder in packages)]
+
+
 def capped_python_files(home: Path, budget: Budget) -> list[Path]:
-    found = admin.python_startup_files(home)
+    found = python_places(home)
     if len(found) > MAX_WATCHED_FILES:
         budget.overflow.update(str(site) for site in admin.python_user_sites(home))
     return found[:MAX_WATCHED_FILES]
@@ -237,13 +246,13 @@ def git_config_change(old: Entry | None, new: Entry | None) -> str:
     return TOO_BIG
 
 
-def change_of(old: Entry | None, new: Entry | None, is_git_config: bool) -> str:
+def change_of(old: Entry | None, new: Entry | None, is_git_config: bool, is_named: bool = False) -> str:
     if old == new:
         return ""
     if is_git_config:
         return git_config_change(old, new)
     if old is None:
-        return "" if new.kind == FOLDER else CREATED
+        return CREATED if is_named or new.kind != FOLDER else ""
     if new is None:
         return REMOVED
     if old.kind != new.kind or old.target != new.target:
@@ -256,8 +265,9 @@ def change_of(old: Entry | None, new: Entry | None, is_git_config: bool) -> str:
 def changes_since(earlier: Snapshot) -> tuple[list[Change], Snapshot]:
     now = taken_again(earlier)
     found = [Change(Path(place), TOO_MANY) for place in sorted(now.overflow)]
+    named = {str(place) for place in now.files}
     for key in sorted(set(earlier.entries) | set(now.entries)):
-        what = change_of(earlier.entries.get(key), now.entries.get(key), key in now.git_files)
+        what = change_of(earlier.entries.get(key), now.entries.get(key), key in now.git_files, key in named)
         if what:
             found.append(Change(Path(key), what))
     return found, now
@@ -271,13 +281,18 @@ def shown(path: Path, root: Path, home: Path) -> str:
     return str(path)
 
 
+def more_line(found: list[Change]) -> list[str]:
+    return [MORE_CHANGES.format(count=len(found) - MAX_LISTED)] if len(found) > MAX_LISTED else []
+
+
 def listed(found: list[Change], root: Path, home: Path) -> str:
-    return "\n".join(f"  {shown(change.path, root, home)}: {change.what}" for change in found)
+    lines = [f"  {shown(change.path, root, home)}: {change.what}" for change in found[:MAX_LISTED]]
+    return "\n".join(lines + [f"  {line}" for line in more_line(found)])
 
 
 def summary(found: list[Change], root: Path, home: Path) -> str:
-    return "changed files that can run code later (" + ", ".join(
-        f"{shown(change.path, root, home)} {change.what}" for change in found) + ")"
+    parts = [f"{shown(change.path, root, home)} {change.what}" for change in found[:MAX_LISTED]]
+    return "changed files that can run code later (" + ", ".join(parts + more_line(found)) + ")"
 
 
 def opened_folder(folder: Path, earlier: Snapshot) -> int:
@@ -346,7 +361,36 @@ def restored(name: str, folder: int, entry: Entry | None) -> None:
             os.fchmod(written.fileno(), mode)
 
 
-def put_back_one(change: Change, earlier: Snapshot, kept: Path) -> None:
+def existed_before(place: Path, earlier: Snapshot) -> bool:
+    return str(place) in earlier.folder_identities or earlier.entries.get(str(place)) is not None
+
+
+def holds_own_settings(place: Path) -> bool:
+    return settings.config_dir().is_relative_to(place)
+
+
+def first_new_piece(change: Change, earlier: Snapshot) -> Path | None:
+    for folder in reversed(change.path.parents):
+        if not existed_before(folder, earlier) and os.path.lexists(folder) and not holds_own_settings(folder):
+            return folder
+    if change.what == TOO_MANY and not existed_before(change.path, earlier) and os.path.lexists(change.path):
+        return change.path
+    return None
+
+
+def moved_whole(piece: Path, earlier: Snapshot, kept: Path) -> None:
+    folder = opened_folder(piece.parent, earlier)
+    try:
+        moved_aside(piece.name, folder, piece, kept)
+    finally:
+        os.close(folder)
+
+
+def put_back_one(change: Change, earlier: Snapshot, kept: Path) -> Path | None:
+    piece = first_new_piece(change, earlier)
+    if piece is not None:
+        moved_whole(piece, earlier, kept)
+        return piece
     before = earlier.entries.get(str(change.path))
     if change.what == TOO_MANY:
         raise OSError(NOT_COMPARED)
@@ -358,10 +402,11 @@ def put_back_one(change: Change, earlier: Snapshot, kept: Path) -> None:
         restored(change.path.name, folder, before)
     finally:
         os.close(folder)
+    return change.path if before is None or before.kind != FOLDER else None
 
 
 def is_inside_replaced(change: Change, replaced: list[Path]) -> bool:
-    return any(change.path != place and change.path.is_relative_to(place) for place in replaced)
+    return any(change.path.is_relative_to(place) for place in replaced)
 
 
 def put_back(found: list[Change], earlier: Snapshot, kept: Path) -> list[Change]:
@@ -369,13 +414,13 @@ def put_back(found: list[Change], earlier: Snapshot, kept: Path) -> list[Change]
     for change in sorted(found, key=lambda change: len(change.path.parts)):
         if is_inside_replaced(change, replaced):
             continue
-        before = earlier.entries.get(str(change.path))
-        if before is None or before.kind != FOLDER:
-            replaced.append(change.path)
         try:
-            put_back_one(change, earlier, kept)
+            handled = put_back_one(change, earlier, kept)
         except OSError as error:
             failed.append(Change(change.path, str(error.strerror or error)))
+            continue
+        if handled is not None:
+            replaced.append(handled)
     return failed
 
 
@@ -394,12 +439,19 @@ def put_back_folder() -> Path:
 
 
 def is_under(key: str, places: list[Path]) -> bool:
-    return any(Path(key).is_relative_to(place) or admin.real_place(key).is_relative_to(place) for place in places)
+    return any(Path(key).is_relative_to(place) for place in places)
+
+
+def is_taken_in(key: str, entry: Entry | None, places: list[Path]) -> bool:
+    return is_under(key, places) and (entry is None or entry.kind != LINK)
 
 
 def with_entries_from(earlier: Snapshot, now: Snapshot, places: list[Path]) -> Snapshot:
-    entries = {key: entry for key, entry in earlier.entries.items() if not is_under(key, places)}
-    entries.update({key: entry for key, entry in now.entries.items() if is_under(key, places)})
+    keys = set(earlier.entries) | set(now.entries)
+    entries = {key: earlier.entries[key] for key in keys
+               if key in earlier.entries and not is_taken_in(key, now.entries.get(key), places)}
+    entries.update({key: now.entries[key] for key in keys
+                    if key in now.entries and is_taken_in(key, now.entries[key], places)})
     return replace(earlier, entries=entries)
 
 
@@ -420,6 +472,6 @@ def reviewed(earlier: Snapshot, confirm, lead: str = AFTER_COMMAND) -> Review:
     failed = put_back(found, earlier, kept)
     if failed:
         problems = "; ".join(f"{shown(change.path, earlier.root, earlier.home)} ({change.what})" for change in failed)
-        left = with_entries_from(earlier, now, [change.path for change in failed])
-        return Review(PROBLEM_NOTE.format(changes=said, problems=problems), left)
+        return Review(PROBLEM_NOTE.format(changes=said, problems=problems), earlier,
+                      FAILED_NOTICE.format(problems=problems))
     return Review(PUT_BACK_NOTE.format(changes=said, kept=kept), earlier)

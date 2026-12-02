@@ -1,6 +1,7 @@
 import fnmatch
 import getpass
 import glob
+import itertools
 import os
 import re
 import shlex
@@ -345,7 +346,8 @@ GIT_RUNNING_SETTINGS = re.compile(r"^(core\.(hookspath|fsmonitor|sshcommand|page
                                   r"include\.path|includeif\..+\.path|pager\..+|sequence\.editor|gpg(\..+)?\.program|"
                                   r"merge\..+\.driver|(diff|merge)tool\..+\.cmd|interactive\.difffilter|"
                                   r"submodule\..+\.update|gpg\.ssh\.defaultkeycommand|trailer\..+\.(command|cmd)|"
-                                  r"tar\..+\.command|protocol\.(ext\.)?allow|remote\..+\.(uploadpack|receivepack))$",
+                                  r"tar\..+\.command|protocol\.(ext\.)?allow|remote\..+\.(uploadpack|receivepack)|"
+                                  r"mergetool\..+\.path|sendemail\.sendmailcmd|imap\.tunnel|browser\..+\.cmd)$",
                                   re.IGNORECASE)
 LN_PROGRAM = "ln"
 LINK_PROGRAMS = {LN_PROGRAM, "mklink"}
@@ -402,13 +404,17 @@ LATER_RUNNING_FILES = (".bashrc", ".profile", ".zshrc", ".bash_profile", ".bash_
                        ".bash_completion", ".xprofile", ".xsession", ".xsessionrc", ".pam_environment", ".gitconfig",
                        ".config/git/config", ".ssh/rc", ".gnupg/gpg-agent.conf", ".zprofile", ".zshenv", ".zlogin",
                        ".ssh/authorized_keys", ".ssh/config", ".aws/config", ".kube/config", ".npmrc",
-                       ".cargo/config.toml", ".cargo/config", ".gdbinit", ".config/gdb/gdbinit")
+                       ".cargo/config.toml", ".cargo/config", ".gdbinit", ".config/gdb/gdbinit", ".vimrc",
+                       ".tmux.conf", ".docker/config.json")
 LATER_RUNNING_FOLDERS = (".config/fish", ".config/autostart", ".config/autostart-scripts", ".config/systemd/user",
                          ".local/share/systemd/user", ".local/share/applications", ".config/environment.d",
                          ".config/plasma-workspace/env", ".config/plasma-workspace/shutdown",
-                         ".local/share/dbus-1/services", ".gradle/init.d", ".local/share/konsole")
+                         ".local/share/dbus-1/services", ".gradle/init.d", ".local/share/konsole",
+                         ".local/share/bash-completion/completions")
 PYTHON_USER_SITES = ".local/lib/python*/site-packages"
 PYTHON_STARTUP_FILES = ("*.pth", "*.py")
+PYTHON_PACKAGE_START = "__init__.py"
+PYTHON_NOT_PACKAGES = ("__pycache__", "*.dist-info", "*.egg-info")
 GIT_HOOKS, GIT_CONFIG, GIT_WORKTREE_CONFIG = "hooks", "config", "config.worktree"
 GIT_ATTRIBUTES = ("info", "attributes")
 GIT_RUNNING_PARTS = ((GIT_CONFIG,), (GIT_WORKTREE_CONFIG,), GIT_ATTRIBUTES)
@@ -418,7 +424,9 @@ GIT_FOLDER_LINK, GIT_COMMON_FILE = "gitdir:", "commondir"
 GIT_FOLDERS_ASKED = ("rev-parse", "--git-dir", "--git-common-dir")
 GIT_ASK_SECONDS = 5
 GIT_OWN_SETTINGS_ONLY = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-MAX_GIT_SEARCH_FOLDERS = 20000
+MAX_GIT_SEARCH_FOLDERS = 5000
+MAX_SEARCHED_ENTRIES = 2000
+SKIPPED_SEARCH_FOLDERS = {"node_modules", ".venv", "venv", "__pycache__", GIT_FOLDER}
 WINDOWS_SYSTEM_VARIABLES = ("SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
                             "ProgramData")
 
@@ -1188,14 +1196,27 @@ def python_startup_files(home: Path) -> list[Path]:
             for place in sorted(site.glob(pattern))]
 
 
+def is_python_package(folder: Path) -> bool:
+    return folder.is_dir() and not any(fnmatch.fnmatch(folder.name, pattern) for pattern in PYTHON_NOT_PACKAGES)
+
+
+def python_packages(home: Path) -> list[Path]:
+    return [folder for site in python_user_sites(home) for folder in sorted(site.iterdir()) if is_python_package(folder)]
+
+
 def is_python_startup_file(place: Path, home: Path) -> bool:
     home_place = real_place(str(home))
     if not is_inside(place, home_place):
         return False
     relative = PurePosixPath(Path(os.path.relpath(place, home_place)).as_posix())
+    if is_user_site(relative.parent):
+        return any(fnmatch.fnmatch(relative.name, pattern) for pattern in PYTHON_STARTUP_FILES)
+    return relative.name == PYTHON_PACKAGE_START and is_user_site(relative.parent.parent)
+
+
+def is_user_site(relative: PurePosixPath) -> bool:
     site = PurePosixPath(PYTHON_USER_SITES)
-    return (len(relative.parent.parts) == len(site.parts) and fnmatch.fnmatch(relative.parent.as_posix(), str(site))
-            and any(fnmatch.fnmatch(relative.name, pattern) for pattern in PYTHON_STARTUP_FILES))
+    return len(relative.parts) == len(site.parts) and fnmatch.fnmatch(relative.as_posix(), str(site))
 
 
 def git_folders(root: Path) -> tuple[Path, Path] | None:
@@ -1271,18 +1292,35 @@ def linked_git_folder(marker: Path) -> Path | None:
     return real_place(str(marker.parent / named[len(GIT_FOLDER_LINK):].strip()))
 
 
+def listed_entries(folder: str) -> list[os.DirEntry]:
+    try:
+        with os.scandir(folder) as found:
+            return list(itertools.islice(found, MAX_SEARCHED_ENTRIES + 1))
+    except OSError:
+        return []
+
+
+def git_marker_folder(entry: os.DirEntry) -> Path | None:
+    try:
+        if entry.is_dir(follow_symlinks=False):
+            return real_place(entry.path)
+        return linked_git_folder(Path(entry.path)) if entry.is_file(follow_symlinks=False) else None
+    except OSError:
+        return None
+
+
 def nested_git_folders(root: Path) -> list[Path]:
-    found, visited = [], 0
-    for current, folders, _files in os.walk(root):
+    found, waiting, visited = [], [str(root)], 0
+    while waiting and visited < MAX_GIT_SEARCH_FOLDERS:
+        entries = listed_entries(waiting.pop())
         visited += 1
-        if visited > MAX_GIT_SEARCH_FOLDERS:
-            break
-        marker = Path(current) / GIT_FOLDER
-        if marker.is_dir() and not marker.is_symlink():
-            found.append(real_place(str(marker)))
-        elif marker.is_file():
-            found += [folder for folder in [linked_git_folder(marker)] if folder is not None]
-        folders[:] = [name for name in folders if name != GIT_FOLDER]
+        if len(entries) > MAX_SEARCHED_ENTRIES:
+            continue
+        for entry in entries:
+            if entry.name == GIT_FOLDER:
+                found += [folder for folder in [git_marker_folder(entry)] if folder is not None]
+            elif entry.name not in SKIPPED_SEARCH_FOLDERS and entry.is_dir(follow_symlinks=False):
+                waiting.append(entry.path)
     return found
 
 

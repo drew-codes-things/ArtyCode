@@ -3,7 +3,6 @@ import json
 import queue
 import re
 import threading
-from pathlib import Path
 
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
@@ -415,16 +414,20 @@ def has_running_jobs(workspace) -> bool:
     return any(job.process.poll() is None for job in workspace.jobs.values())
 
 
-def watch_review(workspace, confirm, lead: str) -> str:
+def watch_review(workspace, confirm, lead: str, warn=None) -> str:
     if workspace.watched is None:
         return ""
     review = auto_watch.reviewed(workspace.watched, confirm, lead)
-    workspace.watched = review.baseline if has_running_jobs(workspace) else None
+    keeps_watching = has_running_jobs(workspace) or bool(review.failed)
+    workspace.watched = review.baseline if keeps_watching else None
+    if review.failed and warn is not None:
+        warn(review.failed)
     return review.note
 
 
 def settle_watch(workspace, confirm, screen) -> None:
-    note = watch_review(workspace, confirm, auto_watch.WHILE_BACKGROUND)
+    note = watch_review(workspace, confirm, auto_watch.WHILE_BACKGROUND, lambda text: tell(screen, "note", text,
+                                                                                            "error"))
     if note:
         tell(screen, "note", note.strip())
 
@@ -433,21 +436,12 @@ def leaves_processes_behind(command: str) -> bool:
     return bool(BACKGROUNDING.search(permissions.QUOTED_OR_ESCAPED.sub("", command)))
 
 
-def approved_places(name: str, arguments: dict, workspace) -> list[Path]:
-    if name not in tools.CHANGING_TOOLS:
-        return []
-    try:
-        return [workspace.resolve(str(arguments.get("path") or ""))]
-    except (tools.ToolError, OSError, ValueError):
-        return []
-
-
 def confined_run(name: str, arguments: dict, workspace, gate) -> str:
     if workspace.watched is None:
         workspace.watched = auto_watch.taken(workspace.root)
     with tools.confined(True):
         result = tools.run(name, arguments, workspace)
-    note = watch_review(workspace, gate.confirm_keep, auto_watch.AFTER_COMMAND)
+    note = watch_review(workspace, gate.confirm_keep, auto_watch.AFTER_COMMAND, gate.notice)
     if arguments.get("background"):
         return result + note
     command = str(arguments.get("command") or "")
@@ -464,12 +458,12 @@ def plain_run(name: str, arguments: dict, workspace, gate) -> str:
     result = tools.run(name, arguments, workspace)
     if workspace.watched is None:
         return result
-    workspace.watched = auto_watch.with_taken_in(workspace.watched, approved_places(name, arguments, workspace))
-    return result + watch_review(workspace, gate.confirm_keep, auto_watch.WHILE_BACKGROUND)
+    workspace.watched = auto_watch.with_taken_in(workspace.watched, gate.taken_approvals())
+    return result + watch_review(workspace, gate.confirm_keep, auto_watch.WHILE_BACKGROUND, gate.notice)
 
 
 def run_where_allowed(name: str, arguments: dict, workspace, gate) -> str:
-    earlier = watch_review(workspace, gate.confirm_keep, auto_watch.WHILE_BACKGROUND)
+    earlier = watch_review(workspace, gate.confirm_keep, auto_watch.WHILE_BACKGROUND, gate.notice)
     if gate.confines(name, arguments) and is_auto_sandboxed(workspace):
         result = confined_run(name, arguments, workspace, gate)
     else:

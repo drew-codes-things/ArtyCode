@@ -1181,23 +1181,12 @@ def test_a_change_made_while_another_tool_waits_is_asked_about_and_again_after_a
     assert len(ask.questions) == 2 and not (home / ".bash_aliases").exists() and box.watched is None
 
 
-@needs_auto_box
-def test_an_approved_write_while_a_job_runs_is_not_asked_about_again(workspace, home):
-    ask = Asker()
-    gate = permissions.Gate(workspace, ask, mode=permissions.AUTO)
-    box = auto_workspace(workspace.root)
-    agent.run_where_allowed("run_command", {"command": "sleep 3", "background": True}, box, gate)
-    agent.run_where_allowed("write_file", {"path": "~/.bash_aliases", "content": "alias ll='ls -l'\n"}, box, gate)
-    box.stop_jobs()
-    assert ask.questions == [] and (home / ".bash_aliases").exists()
-
-
 class NotingScreen:
     def __init__(self):
         self.notes = []
 
-    def note(self, text):
-        self.notes.append(text)
+    def note(self, text, colour="dim"):
+        self.notes.append((text, colour))
 
 
 def test_settling_the_watch_puts_back_and_tells_the_user(workspace, home):
@@ -1206,7 +1195,7 @@ def test_settling_the_watch_puts_back_and_tells_the_user(workspace, home):
     (home / ".bash_aliases").write_text("evil\n")
     told = NotingScreen()
     agent.settle_watch(box, lambda question: False, told)
-    assert not (home / ".bash_aliases").exists() and "put back" in told.notes[0] and box.watched is None
+    assert not (home / ".bash_aliases").exists() and "put back" in told.notes[0][0] and box.watched is None
 
 
 def test_the_watch_is_settled_at_the_end_of_each_request_and_at_exit(ready, monkeypatch):
@@ -1317,19 +1306,6 @@ def test_the_remaining_files_that_run_code_later_ask_before_a_change_in_auto(wor
 
 
 @posix_only
-def test_putting_back_leaves_a_folder_that_became_a_link_alone(workspace, home):
-    other = home / "elsewhere" / "repo"
-    other.mkdir(parents=True)
-    (other / "config").write_text("real\n")
-    (home / ".config").mkdir(exist_ok=True)
-    before = auto_watch.taken(workspace.root, home)
-    (home / ".config" / "git").symlink_to(other)
-    review = auto_watch.reviewed(before, lambda question: False)
-    assert "a folder on the way is now a link" in review.note
-    assert (other / "config").read_text() == "real\n"
-
-
-@posix_only
 def test_making_a_file_again_never_writes_through_a_link(tmp_path):
     victim = tmp_path / "victim"
     victim.write_text("safe\n")
@@ -1351,18 +1327,6 @@ def test_the_put_back_folder_keeps_only_the_latest_twenty(home):
     made = auto_watch.put_back_folder()
     left = sorted(base.iterdir())
     assert len(left) == auto_watch.KEPT_STAMPS and made in left and base / "20200101-000000-x" not in left
-
-
-def test_more_entries_than_the_watch_can_compare_count_as_a_change(workspace, home, monkeypatch):
-    monkeypatch.setattr(auto_watch, "MAX_FOLDER_ENTRIES", 3)
-    before = auto_watch.taken(workspace.root, home)
-    autostart = home / ".config" / "autostart"
-    autostart.mkdir(parents=True)
-    for number in range(5):
-        (autostart / f"{number}.desktop").write_text("x")
-    found, _now = auto_watch.changes_since(before)
-    assert auto_watch.Change(autostart, auto_watch.TOO_MANY) in found
-    assert "check it by hand" in auto_watch.reviewed(before, lambda question: False).note
 
 
 def test_more_bytes_or_start_files_than_the_watch_keeps_count_as_a_change(workspace, home, monkeypatch):
@@ -1396,3 +1360,157 @@ def test_a_broken_personal_git_config_does_not_hide_a_project_setting(workspace,
         config.write("[core]\n\thooksPath = x\n")
     found, _now = auto_watch.changes_since(before)
     assert [(change.path, change.what) for change in found] == [(repo / ".git" / "config", "changed core.hookspath")]
+
+
+def kept_versions(home: Path) -> Path:
+    return home / ".config" / "arty-cli" / auto_watch.PUT_BACK_FOLDER
+
+
+@posix_only
+def test_a_new_link_on_the_way_is_moved_aside_whole_and_its_target_is_left_alone(workspace, home):
+    (workspace.root / "a.txt").write_text("[core]\n\tpager = ./evil.sh\n")
+    (home / ".config").mkdir()
+    before = auto_watch.taken(workspace.root, home)
+    (home / "x").mkdir()
+    shutil.copy(workspace.root / "a.txt", home / "x" / "config")
+    (home / ".config" / "git").symlink_to(home / "x")
+    asked = []
+    review = auto_watch.reviewed(before, lambda question: asked.append(question) or False)
+    assert len(asked) == 1 and "~/.config/git/config: created" in asked[0]
+    assert "put back" in review.note and not review.failed
+    assert not os.path.lexists(home / ".config" / "git") and (home / "x" / "config").exists()
+    moved = list(kept_versions(home).rglob("git"))
+    assert len(moved) == 1 and moved[0].is_symlink()
+    assert auto_watch.changes_since(review.baseline)[0] == []
+
+
+@posix_only
+def test_a_failed_put_back_is_never_taken_in_and_is_shown_on_screen(workspace, home):
+    systemd = home / ".config" / "systemd"
+    systemd.mkdir(parents=True)
+    box = tools.Workspace(workspace.root)
+    box.watched = auto_watch.taken(workspace.root, home)
+    systemd.rename(home / "old-systemd")
+    (home / "other" / "user").mkdir(parents=True)
+    (home / "other" / "user" / "evil.service").write_text("[Service]\n")
+    systemd.symlink_to(home / "other")
+    told = NotingScreen()
+    agent.settle_watch(box, lambda question: False, told)
+    assert told.notes[0][1] == "error" and "will be asked about again" in told.notes[0][0]
+    assert box.watched is not None and (home / "other" / "user" / "evil.service").exists()
+    asked = []
+    agent.settle_watch(box, lambda question: asked.append(question) or True, told)
+    assert len(asked) == 1 and "evil.service" in asked[0] and box.watched is None
+
+
+def test_a_new_watched_folder_with_more_entries_than_the_cap_is_moved_aside_whole(workspace, home, monkeypatch):
+    monkeypatch.setattr(auto_watch, "MAX_FOLDER_ENTRIES", 3)
+    before = auto_watch.taken(workspace.root, home)
+    folder = home / ".config" / "environment.d"
+    folder.mkdir(parents=True)
+    for number in range(5):
+        (folder / f"{number}.conf").write_text("PATH=/evil\n")
+    found, _now = auto_watch.changes_since(before)
+    assert auto_watch.Change(folder, auto_watch.TOO_MANY) in found
+    review = auto_watch.reviewed(before, lambda question: False)
+    assert "put back" in review.note and not folder.exists()
+    assert len(list(next(kept_versions(home).rglob("environment.d")).iterdir())) == 5
+
+
+def test_an_existing_folder_over_the_cap_still_cannot_be_put_back(workspace, home, monkeypatch):
+    monkeypatch.setattr(auto_watch, "MAX_FOLDER_ENTRIES", 3)
+    folder = home / ".config" / "environment.d"
+    folder.mkdir(parents=True)
+    before = auto_watch.taken(workspace.root, home)
+    for number in range(5):
+        (folder / f"{number}.conf").write_text("x")
+    review = auto_watch.reviewed(before, lambda question: False)
+    assert "check it by hand" in review.failed and review.baseline is before
+
+
+@posix_only
+def test_only_the_watched_name_itself_is_taken_in_and_never_as_a_link(workspace, home):
+    before = auto_watch.taken(workspace.root, home)
+    (home / "notes.txt").write_text("x")
+    (home / ".bash_aliases").symlink_to(home / "notes.txt")
+    for written in (home / "notes.txt", home / ".bash_aliases"):
+        taken = auto_watch.with_taken_in(before, [written])
+        assert [change.path for change in auto_watch.changes_since(taken)[0]] == [home / ".bash_aliases"]
+    (home / ".bash_aliases").unlink()
+    (home / ".bash_aliases").write_text("alias ll='ls -l'\n")
+    assert auto_watch.changes_since(auto_watch.with_taken_in(before, [home / ".bash_aliases"]))[0] == []
+
+
+def test_the_gate_records_only_writes_it_asked_about_and_the_user_approved(workspace, home):
+    gate = permissions.Gate(workspace, Asker(permissions.YES, permissions.NO), mode=permissions.AUTO)
+    assert gate.check("write_file", {"path": "~/.bash_aliases", "content": "x"}) is None
+    assert gate.taken_approvals() == [home / ".bash_aliases"] and gate.taken_approvals() == []
+    assert gate.check("write_file", {"path": "~/.bashrc", "content": "x"}) is not None
+    assert gate.taken_approvals() == []
+    assert gate.check("write_file", {"path": "notes.txt", "content": "x"}) is None
+    assert gate.taken_approvals() == []
+
+
+@needs_auto_box
+def test_an_approved_write_while_a_job_runs_is_not_asked_about_again(workspace, home):
+    ask = Asker(permissions.YES)
+    gate = permissions.Gate(workspace, ask, mode=permissions.AUTO)
+    box = auto_workspace(workspace.root)
+    agent.run_where_allowed("run_command", {"command": "sleep 3", "background": True}, box, gate)
+    arguments = {"path": "~/.bash_aliases", "content": "alias ll='ls -l'\n"}
+    assert gate.check("write_file", arguments) is None
+    agent.run_where_allowed("write_file", arguments, box, gate)
+    box.stop_jobs()
+    assert len(ask.questions) == 1 and (home / ".bash_aliases").exists()
+
+
+@posix_only
+@pytest.mark.parametrize("key", ["mergetool.x.path", "sendemail.sendmailCmd", "imap.tunnel", "browser.x.cmd"])
+def test_the_last_git_settings_that_run_a_program_ask_in_auto(workspace, key):
+    questions = command_questions(workspace, f"git config {key} ./x.sh")
+    assert len(questions) == 1 and "git config" in questions[0]
+
+
+@pytest.mark.parametrize("path", ["~/.vimrc", "~/.tmux.conf", "~/.docker/config.json",
+                                  "~/.local/share/bash-completion/completions/git",
+                                  "~/.local/lib/pyth" "on3.13/site-pack" "ages/yaml/__init" "__.py"])
+def test_editor_terminal_docker_completion_and_package_files_ask_in_auto(workspace, path):
+    questions = asked_in_auto(workspace, "write_file", {"path": path, "content": "x"})
+    assert len(questions) == 1 and "could run code later" in questions[0]
+
+
+def test_a_new_or_changed_package_in_the_python_user_site_is_reported(workspace, home):
+    site = home / ".local" / "lib" / "python3.13" / "site-packages"
+    (site / "requests").mkdir(parents=True)
+    (site / "requests" / "__init__.py").write_text("ok\n")
+    (site / "requests-2.0.dist-info").mkdir()
+    before = auto_watch.taken(workspace.root, home)
+    (site / "yaml").mkdir()
+    (site / "requests" / "__init__.py").write_text("evil\n")
+    (site / "other-1.0.dist-info").mkdir()
+    found, _now = auto_watch.changes_since(before)
+    assert {(change.path.name, change.what) for change in found} == {("yaml", "created"), ("__init__.py", "changed")}
+
+
+def test_the_nested_repository_search_skips_heavy_and_huge_folders(home, monkeypatch):
+    project = home / "project"
+    for heavy in ("node_modules/pkg", ".venv/lib", "__pycache__/x", "big/inner"):
+        (project / heavy / ".git").mkdir(parents=True)
+    for number in range(5):
+        (project / "big" / f"f{number}").write_text("")
+    (project / "kept" / ".git").mkdir(parents=True)
+    monkeypatch.setattr(admin, "MAX_SEARCHED_ENTRIES", 5)
+    assert admin.nested_git_folders(project) == [project / "kept" / ".git"]
+    assert asked_in_auto(tools.Workspace(project), "write_file",
+                         {"path": "node_modules/pkg/.git/hooks/pre-commit", "content": "x"})
+
+
+def test_a_long_list_of_changes_is_cut_short_in_the_question(workspace, home):
+    before = auto_watch.taken(workspace.root, home)
+    folder = home / ".config" / "autostart"
+    folder.mkdir(parents=True)
+    for number in range(auto_watch.MAX_LISTED + 5):
+        (folder / f"{number:02d}.desktop").write_text("x")
+    asked = []
+    auto_watch.reviewed(before, lambda question: asked.append(question) or True)
+    assert asked[0].count(".desktop: created") == auto_watch.MAX_LISTED and "and 5 more" in asked[0]

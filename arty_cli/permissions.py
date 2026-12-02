@@ -1407,6 +1407,8 @@ class Gate:
         self.rule_file = None
         self.review = None
         self.instead = None
+        self.notice = None
+        self.approved_writes = []
 
     def refused(self) -> str:
         said = self.instead().strip().rstrip(".") if self.instead else ""
@@ -1592,6 +1594,7 @@ class Gate:
                                    [prefix_rule(prefix) for prefix in prefixes], scope_text(prefixes))
 
     def check(self, name: str, arguments: dict) -> str | None:
+        self.approved_writes = []
         denied = self.rule_refusal(name, arguments)
         if denied:
             return denied
@@ -1824,7 +1827,15 @@ class Gate:
         if not reason:
             return None
         question = f"{change_verb(name, arguments)} {arguments.get('path')}? ({AUTO_ASKS.format(reason=reason)})"
-        return self.confirm(question, diff_preview(self.workspace, name, arguments))
+        refusal = self.confirm(question, diff_preview(self.workspace, name, arguments))
+        named = admin.lexical_place(str(arguments.get("path") or ""), self.workspace.root)
+        if refusal is None and named is not None:
+            self.approved_writes.append(named)
+        return refusal
+
+    def taken_approvals(self) -> list[Path]:
+        approved, self.approved_writes = self.approved_writes, []
+        return approved
 
     def own_settings(self) -> list[Path]:
         return [settings.config_dir(), self.workspace.root / OWN_SETTINGS_FOLDER]
