@@ -39,6 +39,12 @@ GIT_VALUE = (r"(?:\"(?:[^\"\\\r\n]|\\.)*\"|'(?:[^'\\\r\n]|\\.)*'|"
 AUTH_SCHEMES = "bearer|basic|token|bot|ssws|negotiate|apikey|jwt|splunk|ntlm|sharedkey|sharedkeylite|hawk"
 WHOLE_HEADER_SCHEMES = "digest|hawk|sharedkey(?:lite)?|ntlm"
 NON_SECRET_NAME = re.compile(r"(?:max|min|num|total)[-_]?tokens?|tokens?[-_]?(?:budget|limit|count|usage|length)s?", re.I)
+KEY_NAMES_THAT_ARE_NOT_SECRETS = re.compile(
+    r"(?:primary|public|foreign|partition|sort|hash|range|cache|shard)[-_]?key|key[-_]?(?:id|file|name|type|path|size|length)",
+    re.I)
+NAME_ENDS_IN_KEY = re.compile(r"(?:^|[-_])key$|[a-z0-9]Key$", re.I)
+CODE_VALUE = re.compile(r"[{.\[]\S*|true|false|none|null|[a-z][a-z0-9]*(?:_[a-z0-9]+)+", re.I)
+MAX_IDENTIFIER_VALUE_CHARS = 32
 CAMEL_CASE_WORD = re.compile(r"[A-Z][a-z]+(?:[A-Z][a-z]+)+")
 FILE_PATH = re.compile(r"[\w.-]+(?:/[\w.-]+)+\.[A-Za-z]{1,5}")
 KEY_NAME = re.compile(r"-*([\w-]+)")
@@ -48,8 +54,10 @@ DIGEST_AUTH_IN_DOUBLE_QUOTES = re.compile(rf"(\"\s{{0,3}}authorization[\"']?\s{{
                                           r"(?:\\.|[^\"\\\r\n|;&])+", re.I)
 KEYED_SECRET = re.compile(rf"\b({NAME}(?:{'|'.join(SECRET_WORDS)}){NAME}(?:\\*[\"'])?\s{{0,3}}[:=]\s{{0,3}}"
                           rf"(?:(?:{AUTH_SCHEMES})[ \t]+(?!-))?)(?:{QUOTED_OR_BARE})", re.I)
-KEYED_FLAG = re.compile(r"(--(?:[\w-]+-)?(?:password|passwd|pass|passphrase|token|secret|api-?key|access-?key|"
-                        r"secret-?key|account-?key|private-?key|auth|credential|oauth2-bearer)[ =]+)\S+", re.I)
+VALUELESS_FLAG_PREFIXES = "no|skip|ask|with|prompt|disable|enable|require"
+KEYED_FLAG = re.compile(rf"(--(?!(?:{VALUELESS_FLAG_PREFIXES})-)(?:\w+-)*(?:password|passwd|pass|passphrase|token|secret|"
+                        r"api-?key|access-?key|secret-?key|account-?key|private-?key|auth|credential|oauth2-bearer)"
+                        r"[ =]+)(?![-<])\S+", re.I)
 HTTPIE_BASIC = re.compile(r"(\b(?:https?|xh)(?=\s)[^\n|;&]{0,200}?\s(?:-a|--auth)[ =]+[^\s:]{0,64}:)\S+")
 HTTPIE_TOKEN = re.compile(r"(\s-A[ =]*(?:bearer|jwt)\b[^\n|;&]{0,200}?\s(?:-a|--auth)[ =]+)\S+")
 ATTACHED_PASSWORD_FLAG = re.compile(rf"(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n|;&]{{0,200}}?\s-p)(?=\S){QUOTED_OR_BARE}")
@@ -64,7 +72,10 @@ PIPED_PASSWORD = re.compile(r"(\b(?:echo|printf)\s+(?:-\w+\s+)*)(?:\"[^\"]*\"|'[
 NMCLI_PASSWORD = re.compile(rf"(\bnmcli\b[^\n|;&]{{0,200}}?\spassword\s+){QUOTED_OR_BARE}")
 SLACK_WEBHOOK = re.compile(r"(\bhooks\.slack\.com/services/)[^\s\"']+")
 URL_PASSWORD = re.compile(r"(\b[a-z][a-z0-9+.-]{0,20}://[^\s/@:]{0,64}:)[^\s/]+(?=@[^\s@/]+)", re.I)
-COOKIE_LINE = re.compile(r"(\b(?:set-)?cookie\s{0,3}:\s{0,3})[^\r\n'\"]{1,500}", re.I)
+COOKIE_HEADER = r"(?:set-)?cookie\s{0,3}:\s{0,3}"
+COOKIE_LINES = (re.compile(rf"('\s{{0,3}}{COOKIE_HEADER})[^\r\n']{{1,500}}", re.I),
+                re.compile(rf"(\"\s{{0,3}}{COOKIE_HEADER})(?:\\.|[^\"\\\r\n]){{1,500}}", re.I),
+                re.compile(rf"((?<![\"'])\b{COOKIE_HEADER})[^\r\n]{{1,500}}", re.I))
 SECRET_QUERY = re.compile(r"([?&](?:key|token|secret|password|passwd|api[_-]?key|access[_-]?token|auth|sig|signature)=)"
                           r"[^&\s\"']+", re.I)
 BEARER_SECRET = re.compile(r"\b(bearer|basic)(\s{1,3})([A-Za-z0-9._~+/=-]{12,})", re.I)
@@ -152,7 +163,18 @@ def keep_token_count_names(found) -> str:
     name = KEY_NAME.match(found.group(1))
     if name and NON_SECRET_NAME.fullmatch(name.group(1)):
         return found.group(0)
+    if name and is_plain_key_use(name.group(1), found.group(0)[len(found.group(1)):]):
+        return found.group(0)
     return keep_group(found)
+
+
+def is_plain_key_use(name: str, value: str) -> bool:
+    if KEY_NAMES_THAT_ARE_NOT_SECRETS.fullmatch(name):
+        return True
+    if not NAME_ENDS_IN_KEY.search(name):
+        return False
+    bare = value.strip("\"'\\")
+    return len(bare) <= MAX_IDENTIFIER_VALUE_CHARS and bool(CODE_VALUE.fullmatch(bare))
 
 
 def is_plain_identifier_or_path(value: str) -> bool:
@@ -194,7 +216,7 @@ def scrubbed(text: str, keep_git_hashes: bool = False) -> str:
         text = pattern.sub(keep_token_count_names, text)
     for pattern in (HTTPIE_TOKEN, HTTPIE_BASIC, ATTACHED_PASSWORD_FLAG, SPACED_PASSWORD_FLAG, CURL_USER,
                     GH_SECRET_BODY, SPACED_AWS_SECRET, PIPED_PASSWORD, NMCLI_PASSWORD, SLACK_WEBHOOK, GIT_CONFIG_SECRET,
-                    COOKIE_LINE, SECRET_QUERY):
+                    *COOKIE_LINES, SECRET_QUERY):
         text = pattern.sub(keep_group, text)
     text = URL_PASSWORD.sub(keep_group, text)
     text = BEARER_SECRET.sub(hide_bearer_value, text)

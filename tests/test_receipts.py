@@ -802,3 +802,61 @@ def test_errored_steps_use_the_interrupted_wording_and_never_ask_for_a_redo():
     unsure = receipts.ERRORED_FILE_UNSURE.format(target='"a.py"')
     assert "may not have finished (an error interrupted it)" in unsure
     assert "make it again" not in receipts.ERRORED_FILE_NOT_HAPPENED
+
+
+@pytest.mark.parametrize("text", [
+    "curl -H 'Cookie: a=\"x\"; session=S3cretPassw0rd' -X DELETE https://e.invalid/item",
+    'Set-Cookie: pref="dark"; sid=S3cretPassw0rd',
+    'curl -H "Cookie: a=\\"x\\"; session=S3cretPassw0rd" https://e.invalid',
+])
+def test_a_cookie_value_that_holds_a_quote_is_hidden_to_the_end_of_the_header(text):
+    assert SECRET not in receipts.scrubbed(text)
+
+
+def test_a_quoted_cookie_header_leaves_the_rest_of_the_command():
+    shown = receipts.scrubbed("curl -H 'Cookie: a=\"x\"; session=S3cretPassw0rd' -X DELETE https://e.invalid/item")
+    assert shown.endswith("' -X DELETE https://e.invalid/item")
+
+
+def test_long_runs_of_dashes_are_scrubbed_fast():
+    started = time.monotonic()
+    for text in ("-" * 4_000, "--" + "a-" * 2_000, "--" + "-a" * 2_000, "--" + "a" * 3_000 + "-" * 900):
+        receipts.scrubbed(text)
+    assert time.monotonic() - started < 0.2
+
+
+@pytest.mark.parametrize("command", [
+    "ansible-playbook --ask-pass --ask-become-pass site.yml",
+    "ansible-playbook --ask-vault-pass site.yml -i inventory",
+    "gh auth login --with-token < token.txt",
+    "tool --no-auth --verbose && tool --skip-auth start",
+    "pg_dump --no-password db",
+    "mysql --skip-password -u root",
+    "tool --token --verbose run",
+    "tool --token <secrets.txt run",
+])
+def test_flags_without_a_value_do_not_hide_the_next_argument(command):
+    assert receipts.scrubbed(command) == command
+
+
+@pytest.mark.parametrize("command", [
+    "grep primary_key=True models.py",
+    "sed -i 's/id = Auto(primary_key=True)/x/' models.py",
+    "terraform output public_key=ssh-ed25519",
+    "export KEY_ID=ABC123",
+    "tool --key-file=/etc/app/server.key run",
+    "jq '.[] | {key: .name, value: .id}'",
+    "sed -i 's/key={i}/key={item.id}/' src/List.jsx",
+    "echo '{\"key\": \"user_id\", \"value\": 5}'",
+])
+def test_plain_uses_of_key_names_are_kept(command):
+    assert receipts.scrubbed(command) == command
+
+
+@pytest.mark.parametrize("text", [
+    '{"key": "kqzvmxwplrtyhbnfgdsaceuo"}',
+    '{"key": "S3cretPassw0rd"}',
+    "export ENCRYPTION_KEY=S" "3cretPassw0rd",
+])
+def test_a_key_with_a_random_looking_value_is_still_hidden(text):
+    assert SECRET not in receipts.scrubbed(text) and "kqzvmxwplrtyhbn" not in receipts.scrubbed(text)
