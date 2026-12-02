@@ -55,6 +55,7 @@ TITLE_ROW_FROM_END = 3
 TAGLINE_ROW_FROM_END = 2
 TAGLINE = "coding"
 DETAIL_LABEL_GAP = 2
+WRAPPED_LABELS = frozenset({"mode", "rules", "sandbox"})
 FENCE = re.compile(r"^\s*(```+|~~~+)\s*([\w+#.-]*)")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 RULE_LINE = re.compile(r"^\s*([-*_])(\s*\1){2,}\s*$")
@@ -143,7 +144,7 @@ def logo_for(width: int) -> tuple[str, ...]:
     return ()
 
 
-def header(title: str, version: str, details: list[tuple[str, str]], width: int, theme: Theme) -> list[str]:
+def header(title: str, version: str, details: list[tuple[str, ...]], width: int, theme: Theme) -> list[str]:
     named = f"{title} {version}"
     painted_name = f"{theme.paint(title, 'bold')} {theme.paint(version, 'dim')}"
     logo = logo_for(width)
@@ -174,11 +175,22 @@ def logo_lines(logo: tuple[str, ...], named: str, painted_name: str, width: int,
     return lines
 
 
-def detail_lines(details: list[tuple[str, str]], width: int, theme: Theme) -> list[str]:
-    label_width = max((len(label) for label, _value in details), default=0) + DETAIL_LABEL_GAP
+def detail_lines(details: list[tuple[str, ...]], width: int, theme: Theme) -> list[str]:
+    label_width = max((len(item[0]) for item in details), default=0) + DETAIL_LABEL_GAP
     room = width - len(HEADER_INDENT) - label_width
-    return [HEADER_INDENT + theme.paint(label.ljust(label_width), "dim") + clipped(value, room)
-            for label, value in details]
+    hang = " " * (len(HEADER_INDENT) + label_width)
+    lines = []
+    for label, value, *role in details:
+        pieces = wrapped_value(value, room) if label in WRAPPED_LABELS else [clipped(value, room)]
+        painted = [theme.paint(piece, *role) for piece in pieces]
+        lines.append(HEADER_INDENT + theme.paint(label.ljust(label_width), "dim") + painted[0])
+        lines.extend(hang + piece for piece in painted[1:])
+    return lines
+
+
+def wrapped_value(value: str, room: int) -> list[str]:
+    pieces = wrap.wrapped_line(" ".join(value.split()), max(room, 1), "") or [""]
+    return [clipped(piece, room) for piece in pieces]
 
 
 def user_block(text: str, width: int, theme: Theme) -> list[str]:

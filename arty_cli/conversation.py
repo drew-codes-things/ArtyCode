@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -7,7 +8,7 @@ from arty_cli import extras as extras_module
 from arty_cli import rules
 
 from arty_cli import (agent, brain, context, memory, mentions, models, offering, prompts, providers, prune, remote,
-                      settings, skills, tools)
+                      settings, skills, speed, tools)
 from arty_cli.screen import ERROR_MARK
 
 NOTE_MARK = "#"
@@ -43,6 +44,15 @@ NO_SUMMARY = "The model didn't send a summary, so the conversation was kept as i
 SUMMARY_REQUEST = ("Summarise this conversation for yourself so the work can carry on with only the summary: what "
                    "the user wants, decisions made, files changed and how, commands run and their results, and "
                    "what is left to do. Be specific with file paths. Plain text, no tools.")
+SCOPED_LEAD = "(You are now working in a folder with its own notes; follow them for files under it:)"
+NEW_NOTE_NOTICE = ("New rules file found at {path}; it was not loaded. It will be shown for approval next time "
+                   "ArtyCode starts here.")
+CHANGED_NOTE_NOTICE = ("The rules file {path} changed since it was approved; it was not loaded. It will be shown for "
+                       "approval next time ArtyCode starts here.")
+TOO_BIG_NOTICE = ("This folder is too big to search for rules files, so {path} was not loaded. Only notes found in "
+                  "the first {limit:,} folders can be approved.")
+UNUSABLE_SAVED_PATH = "Ignored a saved rules file that can't be used: {path!r}."
+FOLLOWING_NOTE = "Following {path} for files under {folder}/"
 TODO_MARKS = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}
 SUMMARY_LEADS = (COMPACTED_LEAD, SUMMARY_LEAD, SUMMARY_HEADING, NO_SUMMARY_LEAD)
 
@@ -83,6 +93,28 @@ def stopped_note(done: list[str]) -> str:
 
 
 @dataclass(frozen=True)
+class ScopedLoad:
+    digest: str
+    files: tuple[Path, ...]
+
+    def stored(self) -> dict:
+        return {"digest": self.digest, "files": [str(path) for path in self.files]}
+
+
+def digest_of(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def is_scoped_message(message: dict) -> bool:
+    content = message.get("content")
+    return message.get("role") == "user" and isinstance(content, str) and content.startswith(SCOPED_LEAD)
+
+
+def scoped_loads_from(stored: list[dict]) -> list[ScopedLoad]:
+    return [ScopedLoad(item["digest"], tuple(Path(path) for path in item["files"])) for item in stored]
+
+
+@dataclass(frozen=True)
 class Turn:
     index: int
     checkpoints: int
@@ -95,7 +127,8 @@ def changes_after(count: int) -> str:
 
 
 class Conversation:
-    def __init__(self, client, workspace, gate, terminal, saved, project_trusted=True, extras=None):
+    def __init__(self, client, workspace, gate, terminal, saved, project_trusted=True, extras=None,
+                 approved_notes=None, search_was_cut=False):
         self.client = client
         self.extras = extras or extras_module.NONE
         self.workspace = workspace
@@ -114,6 +147,12 @@ class Conversation:
         self.remote = None
         self.remote_name = ""
         self.situational = set()
+        self.touched: set[Path] = set()
+        self.scoped_seen: set[Path] = set()
+        self.scoped_active: list[Path] = []
+        self.scoped_loads: list[ScopedLoad] = []
+        self.search_was_cut = search_was_cut
+        self.known_notes = {Path(path): digest for path, digest in (approved_notes or {}).items()}
         self.notice_situational_tools("")
         self.messages = self.restored(saved)
 
@@ -121,9 +160,87 @@ class Conversation:
         self.workspace.todos = list(getattr(saved, "todos", None) or [])
         self.workspace.checkpoints = list(getattr(saved, "checkpoints", None) or [])
         kept = list(saved.messages or [])
+        self.scoped_loads = scoped_loads_from(list(getattr(saved, "scoped_loads", None) or []))
+        self.scoped_from(kept)
         if not kept:
             return self.fresh()
         return self.fresh() + kept[1:] if kept[0].get("role") == "system" else self.fresh() + kept
+
+    def usable_saved_files(self, load: ScopedLoad, content: str) -> tuple[Path, ...]:
+        usable = []
+        for path in load.files:
+            if memory.is_inside(self.workspace.root, path) and f"Notes from {path} " in content:
+                usable.append(path)
+            else:
+                self.terminal.note(UNUSABLE_SAVED_PATH.format(path=str(path)), "error")
+        return tuple(usable)
+
+    def scoped_from(self, messages: list[dict]) -> None:
+        contents = {digest_of(message["content"]): message["content"] for message in messages if is_scoped_message(message)}
+        self.scoped_loads = [ScopedLoad(load.digest, self.usable_saved_files(load, contents[load.digest]))
+                             for load in self.scoped_loads if load.digest in contents]
+        self.scoped_active = [path for load in self.scoped_loads for path in load.files]
+        self.scoped_seen = {path.resolve() for path in self.scoped_active}
+
+    def forget_scoped(self) -> None:
+        self.scoped_seen, self.scoped_active, self.scoped_loads = set(), [], []
+
+    def paths_in_steps(self) -> set[Path]:
+        found = set()
+        for step in (step for step in prune.steps_of(self.messages) if step.path()):
+            try:
+                found.add(self.workspace.resolve(step.path()))
+            except (tools.ToolError, OSError, ValueError):
+                continue
+        return found
+
+    def new_scoped_notes(self) -> list[Path]:
+        self.touched |= self.paths_in_steps()
+        already = {path.resolve() for path in memory.memory_files(self.workspace, self.personal)} | self.scoped_seen
+        wanted = memory.scoped_note_files(self.workspace.root, self.touched)
+        fresh = [path for path in wanted if path.resolve() not in already]
+        self.scoped_seen |= {path.resolve() for path in fresh}
+        return fresh
+
+    def is_approved_note(self, read: memory.NoteRead) -> bool:
+        return bool(read.digest) and self.known_notes.get(read.path.resolve()) == read.digest
+
+    def tell_unapproved(self, read: memory.NoteRead) -> None:
+        shown = self.workspace.shown(read.path)
+        if self.search_was_cut and read.path.resolve() not in self.known_notes:
+            self.terminal.note(TOO_BIG_NOTICE.format(path=shown, limit=memory.MAX_SCANNED_FOLDERS), "error")
+            return
+        lead = CHANGED_NOTE_NOTICE if read.path.resolve() in self.known_notes else NEW_NOTE_NOTICE
+        self.terminal.note(lead.format(path=shown), "error")
+
+    def approved_reads(self, found: list[Path]) -> list[memory.NoteRead]:
+        approved = []
+        for read in (memory.read_note(path) for path in found):
+            if read.problem:
+                self.terminal.note(read.problem, "error")
+            elif self.is_approved_note(read):
+                approved.append(read)
+            else:
+                self.tell_unapproved(read)
+        return approved
+
+    def load_scoped_notes(self) -> None:
+        if not self.project_trusted:
+            return
+        read = memory.scoped_instructions(self.workspace, self.approved_reads(self.new_scoped_notes()))
+        if not read.text:
+            return
+        content = f"{SCOPED_LEAD}\n{read.text}"
+        self.scoped_active += list(read.loaded)
+        self.scoped_loads.append(ScopedLoad(digest_of(content), read.loaded))
+        self.messages.append({"role": "user", "content": content})
+        for path in read.loaded:
+            folder = path.parent.relative_to(self.workspace.root).as_posix()
+            self.terminal.note(FOLLOWING_NOTE.format(path=self.workspace.shown(path), folder=folder))
+
+    def after_round(self) -> None:
+        self.load_scoped_notes()
+        self.remember()
 
     def fresh(self) -> list[dict]:
         notes = memory.instructions(self.workspace, self.personal, self.project_trusted)
@@ -144,10 +261,14 @@ class Conversation:
 
     def remember(self) -> None:
         self.saved.save(self.messages, self.client.model, todos=self.workspace.todos,
-                        checkpoints=self.workspace.checkpoints)
+                        checkpoints=self.workspace.checkpoints,
+                        scoped_loads=[load.stored() for load in self.scoped_loads])
 
     def offered(self) -> list[dict]:
         return agent.offered_definitions(self.extras, self.situational)
+
+    def sent_definitions(self) -> list[dict]:
+        return self.offered() + agent.planning_definitions(self.gate)
 
     def notice_situational_tools(self, request: str) -> None:
         if set(offering.SITUATIONAL_TOOLS) <= self.situational:
@@ -155,7 +276,7 @@ class Conversation:
         self.situational |= offering.wanted_tools(self.workspace.root, request)
 
     def compact_limit(self) -> int:
-        return context.compact_limit(self.client, self.offered())
+        return context.compact_limit(self.client, self.sent_definitions())
 
     def refresh_budget(self) -> None:
         self.workspace.result_chars = context.result_chars(self.compact_limit(), self.client)
@@ -192,7 +313,9 @@ class Conversation:
         if allowed is None:
             return False
         self.turn_start, self.compacted_in_turn = len(self.messages), False
+        speed.begin_turn(self.client)
         self.refresh_budget()
+        self.touched |= {path for _name, path in mentions.mentioned_files(allowed, self.workspace)}
         content = mentions.expand(allowed, self.workspace)
         self.messages.append({"role": "user", "content": content})
         self.turns.append(Turn(self.turn_start, len(self.workspace.checkpoints), text, content))
@@ -203,8 +326,8 @@ class Conversation:
             with self.running(remote.IN_TURN), self.terminal.interruptible():
                 agent.run_turn(self.messages, self.client, self.workspace, self.gate, self.terminal, done=self.done,
                                squeeze=self.squeeze, extras=self.extras, steer=self.steering_messages,
-                               on_round=self.remember,
-                               offered=self.offered() + agent.planning_definitions(self.gate))
+                               on_round=self.after_round,
+                               offered=self.sent_definitions())
         except KeyboardInterrupt:
             self.abandon_turn(self.done, (self.remote.stop_reason() if self.remote else "") or "Stopped.")
             return False
@@ -301,6 +424,8 @@ class Conversation:
         turn = turns[number - 1]
         self.files_back_to(turn.checkpoints)
         del self.messages[turn.index:]
+        self.scoped_from(self.messages)
+        self.touched = self.paths_in_steps()
         self.turns = turns[:number - 1]
         self.remember()
         self.terminal.note(f"Went back to before request {number}. You asked: {turn.text}", "green")
@@ -337,6 +462,8 @@ class Conversation:
     def clear(self) -> None:
         self.messages = self.fresh()
         self.turns = []
+        self.touched = set()
+        self.forget_scoped()
         self.start_hook(CLEAR)
         self.terminal.note("Fresh conversation.")
 
@@ -458,6 +585,7 @@ class Conversation:
         parts = (COMPACTED_LEAD, summary, self.work_so_far(), self.carried_state(messages))
         carry_on = "\n\n".join(part for part in parts if part)
         messages[:] = self.fresh() + [{"role": "user", "content": carry_on}]
+        self.forget_scoped()
         self.turns = []
         self.turn_start, self.compacted_in_turn = len(messages) - 1, True
         self.remember()
@@ -474,6 +602,7 @@ class Conversation:
         summary = self.summary_of(self.messages, instructions)
         self.messages = self.fresh() + [{"role": "user", "content": f"{SUMMARY_LEAD}\n{summary}"},
                                         {"role": "assistant", "content": SUMMARY_ACK}]
+        self.forget_scoped()
         self.turns = []
         self.remember()
         self.tell_remote(remote.compacted_event(summary, SUMMARY_LEADS))

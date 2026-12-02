@@ -5,12 +5,13 @@ import json
 import re
 import secrets
 import socket
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from urllib.parse import quote_plus, urlparse
 
-from arty_cli import __version__, retry
+from arty_cli import __version__, capabilities, retry, speed
 from arty_cli import settings as settings_module
 
 CONNECT_SECONDS = 3
@@ -46,6 +47,7 @@ OFFERED_MODELS = "/models"
 CODING_MARK = "coding"
 CONTEXT_MARK = "context_tokens"
 REPLY_MARK = "reply_tokens"
+SETTINGS_ORIGIN, BRAIN_ORIGIN = "settings", "brain"
 LATEST_TAG = ":latest"
 SKIPPED_GROUPS = "browser,screen,windows,computer,documents"
 DATA_PREFIX = "data: "
@@ -344,7 +346,7 @@ def reasoning_in(delta: dict) -> str:
     return "".join(delta[field] for field in REASONING_FIELDS if isinstance(delta.get(field), str))
 
 
-def read_reply(lines, on_text, on_thinking=None) -> dict:
+def read_reply(lines, on_text, on_thinking=None, on_token=None) -> dict:
     content, calls, finished, usage, held = [], {}, False, None, ""
     for line in lines:
         if not line.startswith(DATA_PREFIX):
@@ -368,6 +370,8 @@ def read_reply(lines, on_text, on_thinking=None) -> dict:
         usage = chunk.get("usage") if isinstance(chunk.get("usage"), dict) else usage
         finished = finished or bool(choice.get("finish_reason"))
         delta = choice.get("delta") or {}
+        if on_token and (delta.get("content") or reasoning_in(delta) or delta.get("tool_calls")):
+            on_token()
         if on_thinking and reasoning_in(delta):
             on_thinking(reasoning_in(delta))
         if delta.get("content"):
@@ -402,6 +406,11 @@ def arty_model_about(entry: dict) -> str:
     if entry.get("available") is not False:
         return about
     return f"{about.removeprefix(BRAIN_OFFLINE_LEAD)} {OFFLINE_MARK}".strip()
+
+
+def model_facts(entry: dict) -> capabilities.ModelFacts:
+    label = str(entry.get("label") or "") or brain_label(entry)
+    return capabilities.facts_of(entry, label)
 
 
 def joined_call(earlier: dict, piece: dict) -> dict:
@@ -471,6 +480,9 @@ class Brain:
         self.reached = ""
         self.on_thinking = None
         self.sized_models: list[dict] | None = None
+        self.listed_facts: dict[str, capabilities.ModelFacts] = {}
+        self.requests: list[speed.Request] = []
+        self.clock = time.monotonic
 
     def address(self) -> str:
         return self.route.url if self.route else ""
@@ -544,9 +556,27 @@ class Brain:
         for entry in self.model_entries(DOWNLOADED_MODELS) + self.model_entries(OFFERED_MODELS):
             entries.setdefault(str(entry.get("id", "")), entry)
         marks_coding = any(CODING_MARK in entry for entry in entries.values())
-        return [(model, arty_model_about(entry)) for model, entry in entries.items()
-                if is_arty_model(model) and (entry.get(CODING_MARK) is True or not marks_coding
-                                             or model.startswith(REMOTE_MODEL_PREFIX))]
+        shown = {model: entry for model, entry in entries.items()
+                 if is_arty_model(model) and (entry.get(CODING_MARK) is True or not marks_coding
+                                              or model.startswith(REMOTE_MODEL_PREFIX))}
+        self.listed_facts = {model: model_facts(entry) for model, entry in shown.items()}
+        return [(model, arty_model_about(entry)) for model, entry in shown.items()]
+
+    def listed_model_facts(self) -> dict[str, capabilities.ModelFacts]:
+        return dict(self.listed_facts)
+
+    def facts_for_current(self) -> capabilities.ModelFacts | None:
+        if is_outside_model(self.model):
+            return None
+        if self.model in self.listed_facts:
+            return self.listed_facts[self.model]
+        self.reported_size(CONTEXT_MARK)
+        found = [model_facts(entry) for entry in self.sized_models or []
+                 if is_same_model(str(entry.get("id", "")), self.model)]
+        return found[0] if found else None
+
+    def start_turn(self) -> None:
+        self.requests.clear()
 
     def coding_model(self) -> str | None:
         try:
@@ -612,6 +642,11 @@ class Brain:
     def reply_tokens(self) -> int | None:
         return self.reported_size(REPLY_MARK)
 
+    def context_origin(self) -> str:
+        if settings_module.positive_number(self.settings, "context_tokens"):
+            return SETTINGS_ORIGIN
+        return BRAIN_ORIGIN if self.reported_size(CONTEXT_MARK) else ""
+
     def reported_size(self, mark: str) -> int | None:
         if is_outside_model(self.model):
             return None
@@ -626,11 +661,21 @@ class Brain:
         return own[0] if own else min(sizes, default=None)
 
     def streamed_reply(self, route: Route, body: dict, on_text) -> dict:
+        timing = speed.Request(started_at=self.clock())
+
+        def note_first_token() -> None:
+            if timing.first_token_seconds is None:
+                timing.first_token_seconds = self.clock() - timing.started_at
+
         with patient_opener().open(self.request(route, body), timeout=CHAT_CONNECT_SECONDS) as response:
             if "html" in (response.headers.get("Content-Type") or ""):
                 raise BrainError("The remote address answered with a web page: Cloudflare Access turned the "
                                  "request away. Check access_client_id and access_client_secret.")
-            return read_reply(decoded_lines(response), on_text, self.on_thinking)
+            reply = read_reply(decoded_lines(response), on_text, self.on_thinking, note_first_token)
+        timing.total_seconds = self.clock() - timing.started_at
+        timing.usage = reply.get("usage")
+        self.requests.append(timing)
+        return reply
 
     def answered_once(self, body: dict, on_text) -> dict:
         if is_outside_model(self.model):

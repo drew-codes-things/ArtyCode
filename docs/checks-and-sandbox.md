@@ -45,3 +45,7 @@ without it; `"sandbox": "required"` refuses commands instead. A trusted project'
 the sandbox on or make it required, never off, and can't turn the network on. Helpers' commands and the ones you type
 after `!` run in the sandbox too; hooks, MCP servers, the headless browser for `screenshot` and the checks after
 edits don't.
+
+The welcome screen and `/status` show a Sandbox line: `off`, `on`, `required`, `on, but fell back` (switched on, but it
+can't run here, so commands run without it) or `required, but can't run here` (commands are refused), with the reason
+when there is one.

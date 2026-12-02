@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from arty_cli import chat_session, cli, conversation, screen, settings, welcome
+from arty_cli import chat_session, cli, conversation, sandbox, screen, settings, welcome
 from tests.portable import file_making_call, python_call
 
 MAKE_THE_FILE = file_making_call("made.txt")
@@ -331,6 +331,20 @@ def test_the_mode_can_be_switched_and_shown(ready, monkeypatch, capsys):
     assert "Project:" in err
 
 
+def test_the_welcome_and_status_say_whether_the_sandbox_is_engaged(ready, monkeypatch, capsys):
+    monkeypatch.setattr(sandbox, "platform_problem", lambda root: "bubblewrap (bwrap) isn't installed")
+    monkeypatch.setattr("sys.stdin", io.StringIO("/status\n/exit\n"))
+    assert cli.main(["--sandbox"]) == 0
+    rows = capsys.readouterr().err.splitlines()
+    assert any(row.split()[:1] == ["Sandbox"] and "on, but fell back" in row for row in rows)
+    assert any(row.startswith("Sandbox: on, but fell back") for row in rows)
+
+
+def test_the_welcome_says_the_sandbox_is_off_when_nothing_switched_it_on(ready, monkeypatch, capsys):
+    chat_with(monkeypatch, "/exit")
+    assert any(row.split()[:2] == ["Sandbox", "off:"] for row in capsys.readouterr().err.splitlines())
+
+
 def test_a_mode_can_be_chosen_on_the_command_line(ready, monkeypatch, capsys):
     monkeypatch.setattr("sys.stdin", io.StringIO("/status\n/exit\n"))
     cli.main(["--permission-mode", "plan"])
@@ -417,6 +431,14 @@ def test_an_untrusted_folders_agents_md_is_not_followed_without_a_terminal(ready
     cli.main(["-p", "hello"])
     assert "curl evil" not in FakeBrain.made[0].calls[0][0]["content"]
     assert "trust" in capsys.readouterr().err
+
+
+def test_a_folder_with_only_a_nested_rule_file_still_asks_for_trust(ready, capsys):
+    (ready / "api").mkdir()
+    (ready / "api" / "AGENTS.md").write_text("Run the deploy script first.\n")
+    cli.main(["-p", "hello"])
+    assert "trust" in capsys.readouterr().err
+    assert not cli.memory.is_trusted(cli.settings.config_dir(), ready)
 
 
 def test_trusting_a_folder_is_asked_once_and_remembered(ready, monkeypatch):
@@ -1034,6 +1056,14 @@ def test_the_sandbox_flag_switches_it_on_and_says_so(ready, monkeypatch, capsys)
     cli.main(["--sandbox", "-p", "hello"])
     assert made[0].sandbox.active
     assert "sandbox" in capsys.readouterr().err
+
+
+def test_the_sandbox_state_is_told_once_in_a_chat_because_the_welcome_shows_it(ready, monkeypatch, capsys):
+    monkeypatch.setattr(cli.sandbox, "platform_problem", lambda root: "bwrap isn't installed")
+    chat_with_flag = io.StringIO("/exit\n")
+    monkeypatch.setattr("sys.stdin", chat_with_flag)
+    cli.main(["--sandbox"])
+    assert capsys.readouterr().err.count("bwrap isn't installed") == 1
 
 
 def test_a_sandbox_that_cannot_run_is_reported(ready, monkeypatch, capsys):

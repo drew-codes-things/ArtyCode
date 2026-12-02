@@ -160,8 +160,9 @@ arty --remote                                # chat, shared with your phone and 
 | `@path` | Attach a file with numbered lines, as if Arty had read it (so it can edit it at once); pictures go to the model's vision |
 | `!command` | Run a command yourself; the model sees the output |
 | `/undo` | Put back the last file change Arty made (again for the one before); a file Arty created is removed. Refused if the file changed again since |
-| `/model` | A numbered list of every model downloaded on your Arty brain, then the `outside/` models of an OpenAI-compatible server when one is logged in. The current one is marked with ●. Typing `/model` already shows them all in the menu. The list is fetched once and kept for a minute |
+| `/model` | A numbered list of every model downloaded on your Arty brain, with small tags such as `[vision · tools · 32K]`, then the `outside/` models of an OpenAI-compatible server when one is logged in. The current one is marked with ●. Typing `/model` already shows them all in the menu. The list is fetched once and kept for a minute |
 | `/init` | Look through the project and write `ARTY.md` (notes read every session) |
+| `/context` | The model, its context limit, what fills the context, and how long the last turn spent reading the prompt, writing and waiting for the first token (`not reported` where the brain doesn't say) |
 | `?` or `/help` | The commands and keys, in short groups (your own commands last) |
 | `/resume` | Pick an earlier conversation and carry on with it |
 | `/mcp add` | Pick an online service (Notion, Linear, Sentry, Stripe and more) and sign in to it in your browser (a server that needs no sign-in is added without one); its tools work straight away. Also `arty mcp add <service>` |
@@ -183,9 +184,10 @@ Every command is in [Use](docs/usage.md#in-the-chat), and every key in
   can throw away).
 - Saved rules in `settings.json` or a trusted project's `.arty/settings.json` allow or forbid tools and commands. Deny
   wins over everything.
-- A folder's own `ARTY.md`, `AGENTS.md` and `.arty` files are left out until you say you trust that folder.
+- A folder's own `ARTY.md`, `AGENTS.md` (also the ones in subfolders) and `.arty` files are left out until you say you trust that folder.
 - `--sandbox` also runs every command in a sandbox (bubblewrap on Linux, an AppContainer on Windows) where secrets in
-  your home folder are hidden and there is no network unless you allow it.
+  your home folder are hidden and there is no network unless you allow it. The welcome and `/status` say whether it is
+  off, on, required, or switched on but unable to run here.
 
 Details: [Permissions](docs/permissions.md) and
 [Checks after edits, project map and sandbox](docs/checks-and-sandbox.md).

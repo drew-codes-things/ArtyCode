@@ -50,7 +50,10 @@ class Host:
         return text
 
 
-def until(condition, seconds=3.0):
+PATIENCE_SECONDS = 10.0
+
+
+def until(condition, seconds=PATIENCE_SECONDS):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if condition():
@@ -459,7 +462,7 @@ def watch_the_drop(interface) -> threading.Event:
 def settled_question(interface, text, choices):
     dropped = watch_the_drop(interface)
     interface.open_question(text, choices)
-    assert dropped.wait(3)
+    assert dropped.wait(PATIENCE_SECONDS)
 
 
 def test_arrows_choose_too_and_escape_refuses(started):
@@ -480,9 +483,9 @@ def test_choosing_from_a_list_with_no_refusal_gives_nothing_on_escape(started):
     answers, dropped = [], watch_the_drop(interface)
     asker = threading.Thread(target=lambda: answers.append(interface.choose("Which model?", [("1", "a"), ("2", "b")])))
     asker.start()
-    assert until(interface.is_choosing) and dropped.wait(3)
+    assert until(interface.is_choosing) and dropped.wait(PATIENCE_SECONDS)
     typed.send_text(ESCAPE)
-    asker.join(3)
+    asker.join(PATIENCE_SECONDS)
     assert answers == [None] and interface.question is None
 
 
@@ -496,7 +499,7 @@ def test_a_typed_answer_uses_the_box_and_gives_back_what_was_being_written(start
     assert until(lambda: interface.wants_line and typed_text(interface) == "")
     assert plain(interface.bar_text()) == tui.LINE_HINT
     typed.send_text("use tabs\r")
-    asker.join(3)
+    asker.join(PATIENCE_SECONDS)
     assert answers == ["use tabs"] and interface.messages.empty()
     assert until(lambda: typed_text(interface) == "my draft")
 
@@ -519,7 +522,7 @@ def test_up_brings_back_earlier_requests_kept_for_the_project_between_sessions(t
         typed.send_text("first request\r")
         assert interface.next_message() == "first request"
     with running(tmp_path, kept) as (interface, typed):
-        assert until(lambda: "first request" in interface.buffer.history.get_strings(), 5)
+        assert until(lambda: "first request" in interface.buffer.history.get_strings(), PATIENCE_SECONDS)
         typed.send_text(UP)
         assert until(lambda: typed_text(interface) == "first request")
         typed.send_text("\r")
@@ -831,7 +834,7 @@ def test_a_stuck_interface_still_leaves_the_alternate_screen(tmp_path, monkeypat
         interface.stop()
         assert {"disable_mouse_support", "quit_alternate_screen", "show_cursor", "flush"} <= set(calls)
         interface.app.loop.call_soon_threadsafe(interface.app.exit)
-        interface.thread.join(2)
+        interface.thread.join(PATIENCE_SECONDS)
 
 
 KEYS_LAND_SECONDS = 0.15

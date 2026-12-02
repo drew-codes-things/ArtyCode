@@ -1,9 +1,22 @@
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 PLACEHOLDER = "$ARGUMENTS"
 COMMAND_FOLDER = "commands"
 PROJECT_COMMANDS = Path(".arty") / COMMAND_FOLDER
+BUILT_IN_SOURCE = "built in"
+REVIEW_COMMAND = "/review"
+REVIEW_FILE = "REVIEW.md"
+GIT_SECONDS = 10
+MAX_CHECKLIST_CHARS = 8_000
+LOCAL_DEFAULT_BRANCHES = ("main", "master")
+LOCAL_REFS = "refs/heads/"
+REMOTE_REFS = "refs/remotes/"
+REMOTE_DEFAULT_REF = "refs/remotes/origin/HEAD"
+CHECKLIST_LEAD = ("This project's review checklist follows. It was read from {file} on {branch} ({commit}), not from "
+                  "the working tree, so the changes under review can't edit it. Check the changes against it too:")
+CHECKLIST_CUT = "(The checklist was cut here to keep the prompt short.)"
 BUILT_IN = {
     "/init": (
         "Look through this project (its layout, build and test commands, code style, anything surprising) and write "
@@ -39,8 +52,50 @@ def from_folder(folder: Path, source: str) -> dict[str, Command]:
 
 
 def find(workspace, personal_folder: Path, include_project: bool = True) -> dict[str, Command]:
-    found = {name: Command(name, template, "built in") for name, template in BUILT_IN.items()}
+    found = {name: Command(name, template, BUILT_IN_SOURCE) for name, template in BUILT_IN.items()}
     found.update(from_folder(Path(personal_folder) / COMMAND_FOLDER, "yours"))
     if include_project:
         found.update(from_folder(workspace.root / PROJECT_COMMANDS, "this project"))
     return found
+
+
+def git_output(root: Path, *words: str) -> str | None:
+    try:
+        finished = subprocess.run(["git", *words], cwd=root, capture_output=True, text=True, errors="replace",
+                                  timeout=GIT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return finished.stdout.strip() if finished.returncode == 0 else None
+
+
+def short_branch(ref: str) -> str:
+    return ref.removeprefix(LOCAL_REFS).removeprefix(REMOTE_REFS)
+
+
+def default_branch(root: Path) -> str | None:
+    remote_default = git_output(root, "symbolic-ref", REMOTE_DEFAULT_REF)
+    if remote_default and remote_default.startswith(REMOTE_REFS):
+        return remote_default
+    return next((f"{LOCAL_REFS}{name}" for name in LOCAL_DEFAULT_BRANCHES
+                 if git_output(root, "rev-parse", "--verify", "--quiet", f"{LOCAL_REFS}{name}")), None)
+
+
+def review_checklist(root: Path) -> str:
+    branch = default_branch(root)
+    text = git_output(root, "show", f"{branch}:{REVIEW_FILE}") if branch else None
+    commit = git_output(root, "rev-parse", "--short", branch) if text else None
+    if not text or not commit:
+        return ""
+    cut = f"\n{CHECKLIST_CUT}" if len(text) > MAX_CHECKLIST_CHARS else ""
+    lead = CHECKLIST_LEAD.format(file=REVIEW_FILE, branch=short_branch(branch), commit=commit)
+    return f"{lead}\n\n{text[:MAX_CHECKLIST_CHARS]}{cut}"
+
+
+def prompt_for(command: Command, workspace, include_project: bool, arguments: str) -> str:
+    is_built_in_review = command.name == REVIEW_COMMAND and command.source == BUILT_IN_SOURCE
+    checklist = review_checklist(workspace.root) if is_built_in_review and include_project else ""
+    if not checklist:
+        return command.prompt(arguments)
+    if PLACEHOLDER in command.template:
+        return f"{command.prompt(arguments)}\n\n{checklist}"
+    return f"{command.prompt('')}\n\n{checklist}" + (f"\n\n{arguments.strip()}" if arguments.strip() else "")

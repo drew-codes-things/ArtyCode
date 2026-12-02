@@ -13,6 +13,9 @@ SMALLEST_SHARE = 0.25
 RESULT_SHARE = 0.25
 SMALLEST_RESULT_CHARS = 2_000
 CUT_RESULT_SHARE = 0.9
+REPORTED_ORIGIN = "brain"
+ORIGIN_WORDS = {"settings": "set in your settings", REPORTED_ORIGIN: "reported by Arty's brain"}
+GUESSED_ORIGIN = "a guess, because nothing reported it"
 
 
 class ContextRoom(NamedTuple):
@@ -57,6 +60,14 @@ def reported_number(client, name: str) -> int | None:
     reported = getattr(client, name, None)
     found = reported() if callable(reported) else None
     return found if isinstance(found, int) and not isinstance(found, bool) and found > 0 else None
+
+
+def window_origin(client) -> str:
+    asking = getattr(client, "context_origin", None)
+    origin = asking() if callable(asking) else ""
+    if origin in ORIGIN_WORDS:
+        return ORIGIN_WORDS[origin]
+    return ORIGIN_WORDS[REPORTED_ORIGIN] if reported_number(client, "context_tokens") else GUESSED_ORIGIN
 
 
 def window_tokens(client) -> int:

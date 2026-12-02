@@ -3,7 +3,7 @@ import shlex
 import sys
 from pathlib import Path, PureWindowsPath
 
-from arty_cli import __version__, context, look, memory, permissions, providers, rules
+from arty_cli import __version__, context, look, memory, permissions, providers, rules, sandbox
 from arty_cli.chat_session import Session, rules_level
 from arty_cli.screen import Terminal
 
@@ -44,6 +44,9 @@ def welcome(session: Session, tips: tuple = WELCOME_TIPS) -> None:
     welcome_row(terminal, "Mode", f"{mode}: {permissions.MODE_MEANINGS.get(mode, '')} (Shift+Tab to change)")
     level = rules_level(session.workspace)
     welcome_row(terminal, "Rules", f"{level}: {rules.MEANINGS[level]} (/rules to change)")
+    box = sandbox.status_of(session.workspace)
+    if box:
+        welcome_row(terminal, "Sandbox", box, "error" if sandbox.has_problem(session.workspace) else "reset")
     if mode == permissions.ALLOW_ALL:
         terminal.note("allow-all: nothing is asked first apart from commands ArtyCode can't read. Use it only in a "
                       "folder you can throw away.", "error")
@@ -67,19 +70,23 @@ def context_window(session: Session) -> int | None:
         return None
 
 
-def header_details(session: Session, window: int | None) -> list[tuple[str, str]]:
+def header_details(session: Session, window: int | None) -> list[tuple[str, ...]]:
     mode = session.gate.mode
     details = [("model", session.client.model), ("folder", shown_folder(session.workspace.root, Path.home()))]
     if window:
         details.append(("context", f"{window:,} tokens"))
-    return details + [("mode", f"{mode}: {permissions.MODE_MEANINGS.get(mode, '')}"),
-                      ("rules", rules_summary(rules_level(session.workspace)))]
+    details += [("mode", f"{mode}: {permissions.MODE_MEANINGS.get(mode, '')}"),
+                ("rules", rules_summary(rules_level(session.workspace)))]
+    box = sandbox.status_of(session.workspace)
+    if not box:
+        return details
+    return details + [("sandbox", box, "failure")] if sandbox.has_problem(session.workspace) else details + [("sandbox", box)]
 
 
 def details_now(session: Session):
     windows = {}
 
-    def current() -> list[tuple[str, str]]:
+    def current() -> list[tuple[str, ...]]:
         model = session.client.model
         if model not in windows:
             windows[model] = context_window(session)

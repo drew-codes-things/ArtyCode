@@ -123,7 +123,9 @@ Worked for 12s · 6 steps · ↓ 2.1k tokens
 - **The box** has a border and a placeholder, and grows as you type several lines. Under it the footer shows the mode,
   `? for shortcuts`, and on the right the model, the git branch, the tokens used out of the point where the
   conversation gets summarised (`2.0k / 19.6k`) and how much is left before that happens; on a narrow window the
-  extras drop away first.
+  extras drop away first. After a turn that was slow mostly because the model had to read a lot of new prompt, it also
+  says so, for example `slow: 9.0k new tokens read` (it goes at the next request, and is the first thing to drop when
+  the window is narrow; `/context` has the numbers).
 - **Shortcuts.** `?` in an empty box opens a panel of keys under it; Enter there shows `/help`, Esc or `?` closes it,
   and typing anything else closes it and keeps what you typed.
 - **Typing while Arty works.** The box is always live. Enter while a request runs queues your message (shown as
