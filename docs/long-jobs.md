@@ -31,7 +31,7 @@ in a `git` command is kept so you can tell which commit it was, unless it sits i
 file like the saved conversation. Looking-only steps leave nothing. A step that fails with an error is closed in the receipt at once. A step you stop with Esc or Ctrl-C
 is marked stopped and, like one cut off by a crash, a power cut, a killed terminal or an unexpected error, is listed
 when you resume that conversation, and says what it found. Steps you stopped are listed under their own calm line,
-"Earlier you stopped N steps before they finished"; steps cut off by a crash get their own line after a blank line, "ArtyCode stopped before N steps finished". A step that raised an error while ArtyCode carried on is listed under "An error ended N steps before they finished" and is described as not finished. For a file change it compares the file with its fingerprints and says that the
+"Earlier you stopped N steps before they finished"; steps cut off by a crash get their own line after a blank line, "ArtyCode stopped before N steps finished". A step that raised an error while ArtyCode carried on is listed under "An error ended N steps before they finished" and is described as having ended with an error before its result was recorded, with some, all or none of its work done. For a file change it compares the file with its fingerprints and says that the
 change did happen, did not happen, or may or may not have happened (the file matches neither); for a step you stopped
 it words this as the file's present state ("the file is exactly as it was before the change") and never asks for a
 redo. A command or a server call can't be checked, so it is marked uncertain and is never run again by itself: the model

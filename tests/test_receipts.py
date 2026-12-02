@@ -271,7 +271,7 @@ def test_a_command_cut_off_by_anything_but_the_user_is_still_reported_at_resume(
     assert records[1]["reason"] == type(error).__name__
     assert len(session.workspace.receipts.unfinished()) == 1
     shown = resumed(project, session.saved).terminal.err.getvalue()
-    expected = "was running when ArtyCode stopped" if isinstance(error, SystemExit) else "did not finish (an error stopped it)"
+    expected = "was running when ArtyCode stopped" if isinstance(error, SystemExit) else "ended with an error before ArtyCode recorded its result"
     assert expected in shown and "You stopped" not in shown
 
 
@@ -672,3 +672,72 @@ def test_the_lead_is_dim_when_every_step_under_it_did_not_happen():
     calm = receipts.Finding(receipts.DID_NOT_HAPPEN, "calm", "a", False, True)
     loud = receipts.Finding(receipts.UNCERTAIN, "loud", "b", False, True)
     assert receipts.lead_colour([calm]) == "dim" and receipts.lead_colour([calm, loud]) == "error"
+
+
+@pytest.mark.parametrize("text, hidden", [
+    ("export AWS_SESSION_TOKE" "N=S3cretPassw0rd", "S3cretPassw0rd"),
+    ("aws configure set aws_session_token S3cretPassw0rd", "S3cretPassw0rd"),
+    ("curl -H 'X-Session-Token: S3cretPassw0rd' https://x", "S3cretPassw0rd"),
+    ("ADMIN_TOKEN=S3cr" "etPassw0rd ./run", "S3cretPassw0rd"),
+    ("DIGITALOCEAN_TOK" "EN=S3cretPassw0r" "d doctl ls", "S3cretPassw0rd"),
+    ('{"login_token": "S3cretPassw0rd"}', "S3cretPassw0rd"),
+    ('{"session_token": "S3cretPassw0rd"}', "S3cretPassw0rd"),
+    ("curl -d '{\"max_tokens\": 100}' -u admin:S3cretPassw0rd https://api.example", "S3cretPassw0rd"),
+    ("curl -H 'X-Token-Count: 5' -u admin:S3cretPassw0rd https://api.example", "S3cretPassw0rd"),
+    ("mysql -u app -e 'select num_tokens from t' -pS3cretPassw0rd", "S3cretPassw0rd"),
+])
+def test_a_token_count_word_nearby_does_not_switch_hiding_off(text, hidden):
+    assert hidden not in receipts.scrubbed(text)
+
+
+def test_token_count_flags_themselves_are_kept():
+    plain = "model --max-tokens=4096 --num_tokens 5 --token-limit 9 --total-tokens=7"
+    assert receipts.scrubbed(plain) == plain
+
+
+@pytest.mark.parametrize("text", [
+    "echo 'Basic AuthenticationHandler is used'",
+    "echo 'the bearer TokenRefresher class'",
+    "grep -rn basic tests/test_v2_api.py",
+])
+def test_the_word_after_basic_or_bearer_is_kept_when_it_is_a_class_name_or_a_path(text):
+    assert receipts.scrubbed(text) == text
+
+
+@pytest.mark.parametrize("text", [
+    "run a-ODAzNTExMTAyMj" "Q2Nzg5MTI.l31iEl" ".2hpChYgCfrL1spN" "xnyVmihA-2O7",
+    "run BOT_ODAzNTExMTAy" "MjQ2Nzg5MTI.l31i" "El.2hpChYgCfrL1s" "pNxnyVmihA-2O7",
+    "run ODAzNTExMTAyMjQ2" "Nzg5MTI.l31iEl.2" "hpChYgCfrL1spNxn" "yVmihA-2O7",
+])
+def test_a_discord_token_glued_to_a_word_is_hidden(text):
+    shown = receipts.scrubbed(text)
+    assert "l31iEl" not in shown and "ODAzNTEx" not in shown
+
+
+@pytest.mark.parametrize("text, hidden, kept", [
+    ('curl -H "Authorization: Digest username=\\"a\\", response=\\"d41d8cd98f00b204\\"" https://x/status -o out.json && ls',
+     "d41d8cd98f00b204", "https://x/status -o out.json && ls"),
+    ("git config github.token ab\\ Zq7u8jzPde0IgxLd6Gnc && make", "Zq7u8jzPde0IgxLd6Gnc", "&& make"),
+    ("auth: token\nname: production", "token", "name: production"),
+    ("http --auth-type=bearer --auth Zq7u8jzPde0IgxLd6Gnc example.invalid", "Zq7u8jzPde0IgxLd6Gnc", "--auth "),
+    ("http -a admin:S3cretPassw0rd example.invalid", "S3cretPassw0rd", "admin:"),
+    ("curl -H 'Authorization: JWT Zq7u8jzPde0IgxLd6Gnc' x", "Zq7u8jzPde0IgxLd6Gnc", "curl -H"),
+    ("curl -H 'Authorization: Splunk Zq7u8jzPde0IgxLd6Gnc' x", "Zq7u8jzPde0IgxLd6Gnc", "curl -H"),
+    ("git config credential.username me && git config credential.useHttpPath true", "", "credential.username me"),
+])
+def test_the_small_scrubber_cases_from_round_four(text, hidden, kept):
+    shown = receipts.scrubbed(text)
+    assert (not hidden or hidden not in shown) and kept in shown
+    if "useHttpPath" in text:
+        assert "useHttpPath true" in shown
+
+
+def test_an_errored_step_says_it_may_have_finished_and_the_model_gets_its_own_lead():
+    errored = receipts.finding_for({"id": "a", "tool": "run_command", "target": "make deploy", "errored": True})
+    assert "ended with an error before ArtyCode recorded its result" in errored.text
+    assert "some, all or none of its work" in errored.text and "did not finish" not in errored.text
+    crashed = receipts.Finding(receipts.UNCERTAIN, "crashed one", "b")
+    note = receipts.note_for_model([errored, crashed])
+    assert note.index("ArtyCode found actions that were started") < note.index("crashed one")
+    assert note.index("an error ended before their result") > note.index("crashed one")
+    assert note.index("an error ended before their result") < note.index("ended with an error before ArtyCode recorded")
