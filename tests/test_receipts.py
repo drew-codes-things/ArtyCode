@@ -860,3 +860,60 @@ def test_plain_uses_of_key_names_are_kept(command):
 ])
 def test_a_key_with_a_random_looking_value_is_still_hidden(text):
     assert SECRET not in receipts.scrubbed(text) and "kqzvmxwplrtyhbn" not in receipts.scrubbed(text)
+
+
+def random_secrets(seed: int, count: int) -> list[str]:
+    import base64
+    import random
+    generator = random.Random(seed)
+    found = []
+    for size in (12, 16):
+        for _ in range(count):
+            raw = bytes(generator.randrange(256) for _ in range(size))
+            found.append(base64.urlsafe_b64encode(raw).decode().rstrip("="))
+    alphabet = "ABCDEFGHIJKLMNOP" "QRSTUVWXYZabcdef" "ghijklmnopqrstuv" "wxyz0123456789_"
+    found += ["".join(generator.choice(alphabet) for _ in range(20)) for _ in range(count)]
+    return [secret for secret in found if not secret.startswith("--")]
+
+
+@pytest.mark.parametrize("template", [
+    "API_KEY={secret} ./run",
+    "export SECRET_KEY={secret}",
+    "tool --api-key {secret} run",
+    '{{"apiKey": "{secret}"}}',
+])
+def test_random_secrets_after_key_names_are_always_hidden(template):
+    for secret in random_secrets(7, 300):
+        assert secret not in receipts.scrubbed(template.format(secret=secret)), secret
+
+
+@pytest.mark.parametrize("text, secret", [
+    ("API_KEY=my_secre" "t_value_2024", "my_secret_value_2024"),
+    ("API_KEY=true_secret_value", "true_secret_value"),
+    ("DJANGO_SECRET_KE" "Y=change_me_in_p" "rod_8842", "change_me_in_prod_8842"),
+    ("RAZORPAY_KEY=rzp" "_test_abcdEFGH12" "34", "abcdEFGH1234"),
+    ("API_KEY=.Xy7abcd", ".Xy7abcd"),
+    ("API_KEY=[Xy7abcd]", "Xy7abcd"),
+    ("API_KEY={Xy7abcd}", "Xy7abcd"),
+    ("tool --enable-token S3cretPassw0rd run", "S3cretPassw0rd"),
+    ("tool --require-password S3cretPassw0rd run", "S3cretPassw0rd"),
+    ("tool --with-password S3cretPassw0rd run", "S3cretPassw0rd"),
+    ("tool --password -S3cretPassw0rd run", "S3cretPassw0rd"),
+    ("tool --token -S3cretPassw0rd run", "S3cretPassw0rd"),
+    ("cache_key=S3cret" "Passw0rd hash_key=S3cretPassw0rd", "S3cretPassw0rd"),
+])
+def test_secrets_that_looked_like_code_are_hidden(text, secret):
+    assert secret not in receipts.scrubbed(text)
+
+
+@pytest.mark.parametrize("command", [
+    "gh auth login --with-token < token.txt",
+    "tool --token --verbose run",
+    "grep primary_key=True models.py",
+    "sed -i 's/key={i}/key={item.id}/' src/List.jsx",
+    "jq '.[] | {key: .name, value: .id}'",
+    "echo '{\"key\": \"user_id\", \"value\": 5}'",
+    "tool --max-tokens 512",
+])
+def test_the_kept_cases_are_still_kept_after_the_stricter_key_rule(command):
+    assert receipts.scrubbed(command) == command
