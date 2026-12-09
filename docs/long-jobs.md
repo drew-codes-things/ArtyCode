@@ -71,7 +71,7 @@ instead of waiting forever; send it again once the brain is back.
 ## Long conversations
 
 The conversation size is estimated in tokens (about 3.5 characters each until the brain reports a real count: when its `usage.prompt_tokens` shows a prompt was bigger than estimated, the estimate is raised to match for the rest of the session, and a prompt within 10% of the window is noted on screen). The room kept for the reply is the `reply_tokens` the brain's model list reports for the model in use (the smallest listed when that model isn't there), or 2,048 tokens. When it no longer leaves room in the model's context
-window (`context_tokens` if set, otherwise the size the brain reports for the model in use, then the smallest it lists, otherwise 12288 tokens) for the tool list and a full reply, older
+window (`context_tokens` if set, otherwise the `context_length` ArtyEngine reports for the model in use (with its `context_origin`: `request`, `setting`, `model`, `auto` or `default`), otherwise the size the brain reports for the model in use, then the smallest it lists, otherwise 12288 tokens) for the tool list and a full reply, older
 results are hidden first, with no model call, once the conversation passes 90% of that room: each becomes one line
 naming the step and what it showed (`[Hidden to save room: run_command pytest -q (3 failed, 9 passed, exit code 1).
 ...]`). Earlier reads of the same lines of a file that was read again or changed since go first, then all but the
