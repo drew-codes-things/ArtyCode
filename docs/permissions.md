@@ -37,17 +37,25 @@ The footer, the prompt and `/status` show `auto` and `allow-all` in the warning 
 
 ### Auto mode
 
-In `auto` ArtyCode runs commands and edits files without asking. The only exception is a command that needs elevated
-rights (sudo, administrator rights and the like, listed below), which asks exactly as in the default mode, with the
+In `auto` ArtyCode runs commands and edits files without asking. The only exceptions are a command that needs elevated
+rights (sudo, administrator rights and the like) and a change to ArtyCode's own permission settings, which ask exactly as in the default mode, with the
 reason added to the question (`Run: sudo apt install curl? (Asks even in auto: uses sudo)`). Nothing else asks: not a
 write outside the project or your home folder, not a system tool such as `apt`, `systemctl`, `docker` or `mount` (which
-simply fail without elevation, so nothing is gained), not a secret file or `.env`, not ArtyCode's own settings, not a
+simply fail without elevation, so nothing is gained), not a secret file or `.env`, not a
 file that runs code later (`~/.bashrc`, git hooks and the like), not a command ArtyCode can't read. Deny rules and hooks
 still apply, as do folder trust and the files ArtyCode keeps append-only; MCP tools, web fetches and searches run
 without a question. In `default`, `auto-edit`, `plan` and `allow-all` nothing changed.
 
 What asks in auto:
 
+- **Changes to ArtyCode's own settings**: any write, edit or command that changes the project's `.arty` folder or
+  ArtyCode's config folder, which hold the permission rules (allow and deny lists), the hooks and the permission mode.
+  That covers the edit and write tools, `>`, `>>`, `tee`, `sed -i`, `cp` or `mv` over them, `rm`, `ln`, `dd of=`,
+  `curl -o`, `git -C .arty ...`, inline code such as `python3 -c "open('.arty/settings.json','w')"`, and a path built
+  with a wildcard or in other letters (`.ar*/settings.json`, `.ARTY`). Reading them is free: the read tool, `search`,
+  and look-only commands such as `cat`, `grep`, `head` and `ls` (a command that is not look-only and merely names the
+  folder, such as `cp .arty/settings.json backup`, asks). Without this a model that was fed hostile text could grant
+  itself anything.
 - **Running as another user or as administrator**, anywhere in the command: after `|`, `&&`, `;` or `||`, inside
   `bash -c` or `sh -c`, behind `env`, `xargs`, `nohup`, `timeout`, `nice`, `command`, `exec`, `time` and the other
   programs that start another, behind a path (`/usr/bin/sudo`) or a quote or backslash, in `$( )` or backticks, in the
@@ -56,6 +64,13 @@ What asks in auto:
   'BEGIN{system("sudo ...")}'`), and behind a name made with `alias`, `hash -p` or `ln -s`. That is `sudo`, `sudo-rs`,
   `su`, `doas`, `pkexec`, `run0`, `sudoedit`, `gksudo`, `gksu`, `kdesu`, `kdesudo`, `pfexec`, `please`, `ksu`,
   `runuser`, `sg`, `newgrp` and the like, and `osascript` with `with administrator privileges` on macOS.
+- **Root-equivalent routes**: `docker`, `podman` or `nerdctl` `run` or `create` with `--privileged`, `--pid=host`,
+  `--cap-add=SYS_ADMIN` (or `ALL`), or the host's root folder mounted (`-v /:/host`, `--volume=/:/host`,
+  `--mount type=bind,source=/,...`); `ssh`, `scp`, `sftp` and `rsync` as root (`root@host`, `-l root`, `-o User=root`,
+  also behind `bash -c` or `env`); and `curl` or `wget` downloading a file that the same command then runs
+  (`curl -O .../i.sh && sh i.sh`, `wget ...; bash i.sh`, `source i.sh`, `. i.sh`, `./i.sh`). A container option
+  after the image name is read the same way, so `docker run alpine echo --privileged` asks too, and a download that
+  is only read or fed to a program (`curl -O x.json && python3 tool.py x.json`) does not.
 - **On Windows**: `runas`, `gsudo`, `sudo` for Windows, `psexec`, `nsudo`, `Start-Process -Verb RunAs` (in any letters,
   through `saps` or `start`, with `-Verb:RunAs`, with quotes, or inside `powershell -Command "..."` and
   `-EncodedCommand`, which is decoded), a `.Verb = "runas"` property; `reg add`, `reg delete` and the PowerShell
@@ -128,12 +143,12 @@ stand between the model and your computer.
 
 Known limits of auto mode:
 
-- The elevation checks read the command, not what a program does by itself: a `make install` target, a downloaded
-  script (`curl -O .../i.sh && sh i.sh`), an installer that raises its own UAC prompt, or a program that calls `sudo`
+- The elevation checks read the command, not what a program does by itself: a `make install` target, a script
+  downloaded in an earlier command, an installer that raises its own UAC prompt, or a program that calls `sudo`
   on its own is not seen through. Without `sudo`, your system still refuses a normal user's writes to its own folders,
   and Windows still raises its own UAC prompt.
-- `docker run --privileged -v /:/host ...`, a `docker` group member's other routes to root, and `ssh root@localhost`
-  are not treated as elevation.
+- Other routes to root through the `docker` group (a container started with some other option, a socket mounted
+  into it) are not treated as elevation.
 - A program named through something other than a plain variable, substitution or wildcard (an `eval` of a string
   built from pieces, a program name read from a file) is not caught.
 - Without bubblewrap (Windows, macOS, or Linux without `bwrap`) commands are not confined.
@@ -143,9 +158,8 @@ Known limits of auto mode:
   hidden.
 - The list of places in your home folder that run code later is long but not complete; a program that reads its own
   start file from somewhere not listed here is not watched.
-- Inside the sandbox, `.arty/settings.json` and ArtyCode's config folder are read-only, but the file tools and a
-  command that runs outside the sandbox can change them without a question in auto, including permission rules and
-  hooks.
+- A program that edits ArtyCode's settings without the command naming them (a script that builds the path itself)
+  is not seen through; inside the auto sandbox the settings folders are read-only, which stops it.
 
 With no terminal to ask in (`-p` or piped input) an elevation is refused and the rest runs.
 

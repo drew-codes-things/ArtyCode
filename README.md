@@ -181,7 +181,7 @@ Every command is in [Use](docs/usage.md#in-the-chat), and every key in
   `ls`, `cat`, `grep` and `git status` that stay inside the project run without a question.
 - `--permission-mode` (or `/mode`) sets how much is asked: `default`, `auto-edit` (edits inside the project without
   asking, apart from `.arty` and `.git` folders), `auto` (runs commands and edits files without asking, and asks only before a
-  command that needs elevated rights: `sudo`, `doas`, `pkexec`, `su` and the like, and on Windows `runas`, `gsudo`,
+  command that needs elevated rights or changes ArtyCode's own settings: `sudo`, `doas`, `pkexec`, `su` and the like, and on Windows `runas`, `gsudo`,
   `Start-Process -Verb RunAs` and changes under `Program Files`, `Windows` or `HKLM`; on Linux it runs the rest in a
   sandbox where `/` is read-only and root can't be gained; see [Auto mode](docs/permissions.md#auto-mode)), `plan` (look and plan
   only) and `allow-all` (only for a folder you can throw away).
