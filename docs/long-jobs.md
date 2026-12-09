@@ -52,6 +52,24 @@ sent at most twice per request, the second time only if fewer tests fail than th
 not for a request you stopped. Set `finish_check` to `off` in the config file (or `ARTY_CLI_FINISH_CHECK=off`) to
 turn it off.
 
+Claim receipts: ArtyCode keeps a log of every step in the session (the tool, its file, command, address or query, and
+whether it worked: a result that starts with `Error`, a refusal, a step you stopped or a command with a non-zero exit
+code counts as not working). When the model finishes, each claim in its reply is matched to the exact step that backs
+it, and a dim `Receipt:` line under the reply names that step. A claim that a file was changed (a change verb before
+the file name, or a file listed under `Changed:`) needs a change to that same file that worked, or a command that worked
+and names it; a change that worked on another file does not count, so in a two-file edit where one write failed, only
+the written file is backed. A claim that tests pass shows the test command, its exit code, its scope (the files, `-k`
+or `-t` selections it ran, or the whole suite) and its counts; it is not backed when that run failed, ran before the
+last file change, ran only part of the suite while the reply says all tests pass, skipped tests that the reply calls
+all passing or names as passing, or shows another number passed than the reply says. A claim that it searched, looked
+up, fetched or read a page, ran a quoted command or installed something needs that kind of step to have worked (a
+quoted command needs to have run to the end, whatever its exit code). Sentences that say something failed, was not done
+or will be done next are not claims. When a claim has no receipt, the model is sent back once per request with each
+such claim and the step it found (a dim `Receipt check:` line shows it), and asked to correct its report; a claim still
+without a receipt after that is shown as a red `No receipt:` line. Plan mode replies are not checked. The claims are
+found by wording, so a claim phrased in a way ArtyCode doesn't recognise gets no receipt and is not checked. The same
+`finish_check` setting turns this off.
+
 Test runs are also compared within a request. When files were changed since the best run of the same test command so
 far and the new run is worse (it fails where that run passed, by its exit code, so runners without counts such as
 `go test` are understood; or, both failing, tests no longer run at all, as when a test file stops importing, or fewer

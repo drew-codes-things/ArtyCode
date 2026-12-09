@@ -6,8 +6,8 @@ import threading
 
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
-from arty_cli import (auto_watch, checks, context, finish, hooks, offering, permissions, prune, receipts, remote,
-                      sandbox, tools)
+from arty_cli import (auto_watch, checks, claims, context, finish, hooks, offering, permissions, prune, receipts,
+                      remote, sandbox, tools)
 
 STUCK_REPEATS = 3
 BACKGROUNDING = re.compile(r"(?<![&>|<])&(?![&>])")
@@ -96,6 +96,7 @@ MAX_OUTPUT_LINE_CHARS = 72
 EXIT_CODE = re.compile(r"\[exit code (-?\d+)\]")
 ERROR_LEAD = "Error"
 SAID_NO = "Not done: you said no"
+STOPPED_PART_WAY = "stopped part way"
 COUNTED_RESULTS = {"search": ("match", "matches"), "list_files": ("file", "files")}
 NOTHING_FOUND_LEADS = ("No matches", "No files")
 HELPER_ROLE = ("You are a helper inside ArtyCode, called by the main agent for one job. Do it with your tools, then "
@@ -490,12 +491,15 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
     try:
         refusal = reason_not_to_run(name, arguments, workspace, gate, extras, decision, reason)
     except (tools.ToolError, OSError, ValueError) as error:
+        claims.record(workspace, name, arguments, f"Error: {error}", ran=False)
         return f"Error: {error}"
     if refusal:
+        claims.record(workspace, name, arguments, refusal, ran=False)
         return refusal
     if extras.handles(name):
         result = receipts.around(workspace, extras.may_change_things(name), name, arguments,
                                  lambda: extras.run(name, arguments))
+        claims.record(workspace, name, arguments, result)
         if extras.may_change_things(name):
             done.append(activity_line(name, arguments))
         return result
@@ -509,9 +513,11 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
         result = receipts.around(workspace, gate.changes_things(name, arguments), name, arguments,
                                  lambda: run_where_allowed(name, arguments, workspace, gate))
     except KeyboardInterrupt:
+        claims.record(workspace, name, arguments, STOPPED_PART_WAY, ran=False)
         if recorded:
-            done.append(f"{activity_line(name, arguments)} (stopped part way)")
+            done.append(f"{activity_line(name, arguments)} ({STOPPED_PART_WAY})")
         raise
+    claims.record(workspace, name, arguments, result)
     worse = finish.record(workspace, name, arguments, result)
     if recorded and (name == "run_command" or not result.startswith("Error")):
         done.append(done_line(name, arguments, result))
@@ -818,6 +824,7 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
     if stop_hooks:
         checks.start_turn(workspace)
         finish.start_request(workspace)
+        claims.start_request(workspace)
     done = [] if done is None else done
     helpers = Helpers(brain, workspace, gate, screen, extras)
     request, since_anchor = request_of(messages), 0
@@ -854,6 +861,8 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
             if stop_hooks and finish.sent_back(workspace, gate.mode == permissions.PLAN, messages, screen):
                 continue
             if stop_hooks and checks.sent_back(workspace, messages, content, screen):
+                continue
+            if stop_hooks and claims.sent_back(workspace, gate.mode == permissions.PLAN, messages, content, screen):
                 continue
             if stop_hooks and asked_to_carry_on(messages, extras, screen, continued):
                 continued += 1

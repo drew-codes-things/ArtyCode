@@ -1534,6 +1534,15 @@ def test_the_finish_check_follows_the_settings(ready, monkeypatch):
     assert made[0].finish_check.enabled is False
 
 
+def test_the_claim_check_is_on_by_default_and_follows_the_finish_check_setting(ready, monkeypatch):
+    made = started_workspaces(monkeypatch)
+    cli.main(["-p", "hello"])
+    monkeypatch.setattr(cli.settings, "load", lambda *a, **k: settings.Settings(base_url="http://b/v1", api_key="k",
+                                                                              finish_check="off"))
+    cli.main(["-p", "hello"])
+    assert [workspace.claim_check.enabled for workspace in made] == [True, False]
+
+
 def test_plain_mode_never_writes_terminal_sequences_from_a_command_or_the_model(monkeypatch):
     clipboard = "\x1b]52;c;cHduZWQ=\x07"
     out, err = io.StringIO(), io.StringIO()
