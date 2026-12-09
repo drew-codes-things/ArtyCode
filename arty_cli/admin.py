@@ -1513,6 +1513,10 @@ def is_own_setting(place: Path, own_settings: list[Path]) -> bool:
     return any(folded(place).is_relative_to(folded(real_place(str(folder)))) for folder in own_settings)
 
 
+def place_reason_of_own_settings(place: Path, own_settings: list[Path]) -> str:
+    return OWN_SETTINGS.format(path=place) if is_own_setting(place, own_settings) else ""
+
+
 def runs_later(place: Path, home: Path, project: Path | None = None) -> bool:
     files = [real_place(str(Path(home) / name)) for name in LATER_RUNNING_FILES]
     folders = [real_place(str(Path(home) / name)) for name in LATER_RUNNING_FOLDERS]
@@ -1523,7 +1527,7 @@ def runs_later(place: Path, home: Path, project: Path | None = None) -> bool:
 
 
 def place_reason(place: Path, project: Path, own_settings: list[Path]) -> str:
-    if is_own_setting(place, own_settings):
+    if place_reason_of_own_settings(place, own_settings):
         return OWN_SETTINGS.format(path=place)
     if runs_later(place, Path.home(), project):
         return LATER_PLACE.format(path=place)

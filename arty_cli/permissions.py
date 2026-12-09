@@ -104,7 +104,7 @@ MODES = (DEFAULT, AUTO_EDIT, AUTO, PLAN, ALLOW_ALL)
 QUIET_MODES = (AUTO, ALLOW_ALL)
 MODE_MEANINGS = {DEFAULT: "asks before it changes anything",
                  AUTO_EDIT: "edits without asking, asks before commands",
-                 AUTO: "asks only before a command that needs sudo or administrator rights",
+                 AUTO: "asks only before sudo, administrator rights or a change to its own settings",
                  PLAN: "looks and plans, changes nothing",
                  ALLOW_ALL: "asks only before a command it can't read"}
 PLAN_MODES = {ALWAYS: AUTO_EDIT, AUTO_ANSWER: AUTO}
@@ -1258,7 +1258,7 @@ def script_of(words: list[str]) -> tuple[str, bool] | None:
     words = without_settings_and_keywords(words)
     if not words:
         return None
-    program, arguments = program_name(words[0].lstrip("\\")), words[1:]
+    program, arguments = (words[0] if words[0] in SCRIPT_SOURCES else program_name(words[0].lstrip("\\"))), words[1:]
     if program in SCRIPT_SOURCES or program in SHELL_SCRIPT_READERS or admin.SCRIPT_READERS.match(program):
         if INLINE_CODE_OPTIONS & set(arguments):
             return None
@@ -1855,7 +1855,7 @@ class Gate:
             place = self.workspace.resolve(str(arguments.get("path") or ""))
         except (tools.ToolError, OSError, ValueError):
             return None
-        reason = elevation.place_reason(str(place))
+        reason = elevation.place_reason(str(place)) or admin.place_reason_of_own_settings(place, self.own_settings())
         if not reason:
             return None
         question = f"{change_verb(name, arguments)} {arguments.get('path')}? ({AUTO_ASKS.format(reason=reason)})"
@@ -1894,7 +1894,8 @@ class Gate:
         written = runs + targets
         found = (elevation_in_runs(written) or elevation_in_runs(raw_runs(looked_at))
                  or elevation.escalation_in_text(looked_at) or hidden_elevation_reason(runs)
-                 or self.elevation_in_scripts(looked_at, written, folder))
+                 or self.elevation_in_scripts(looked_at, written, folder)
+                 or self.own_settings_reason(decoded, written))
         if found:
             return found
         if depth < MAX_ELEVATION_DEPTH:
@@ -1909,12 +1910,23 @@ class Gate:
         hides_program = redirected.readable and names_a_program_by_variable(looked_at)
         return elevation.UNKNOWN_PROGRAM if hides_program else ""
 
+    def is_written_here(self, place: Path, written: set[Path]) -> bool:
+        return admin.compared(place) in written or (
+            not place.exists() and admin.compared(place.parent / admin.ANY_FILE) in written)
+
+    def own_settings_reason(self, command: str, runs: list[list[str]]) -> str:
+        if all(program_name(words[0]) in READ_ONLY_PROGRAMS and not option_runs_or_writes(words) for words in runs):
+            return ""
+        return admin.own_settings_named(command, self.own_settings(), Path.home())
+
     def elevation_in_scripts(self, command: str, runs: list[list[str]], folder: Path) -> str:
         written = {admin.compared(place) for place in self.written_places(runs, folder, admin.content_written_paths)}
+        downloads = any(program_name(words[0]) in elevation.DOWNLOADING_PROGRAMS for words in runs)
         for path, shell in scripts_run(command):
             place = admin.lexical_place(path, folder)
-            if place is not None and admin.compared(place) in written and elevation.mentions_elevation_loosely(command):
-                return admin.SCRIPT_WRITTEN.format(path=path)
+            if place is not None and self.is_written_here(place, written) and (
+                    downloads or elevation.mentions_elevation_loosely(command)):
+                return (elevation.DOWNLOADED_AND_RUN if downloads else admin.SCRIPT_WRITTEN).format(path=path)
             content = script_text(place) if place is not None else None
             reason = self.elevation_in_script(content, shell) if content is not None else ""
             if reason:

@@ -66,7 +66,7 @@ def parse_arguments(argv):
     parser.add_argument("--project", type=Path, default=None, help="project folder (default: here)")
     parser.add_argument("--permission-mode", choices=permissions.MODES, default=permissions.DEFAULT,
                         help="how much to ask first (auto asks only before sudo, runas and other commands that need "
-                             "elevated rights; allow-all asks only before a command it can't read: only in a "
+                             "elevated rights, or changes to its own settings; allow-all asks only before a command it can't read: only in a "
                              "throwaway folder)")
     parser.add_argument("--auto-edit", action="store_true", help="same as --permission-mode auto-edit")
     parser.add_argument("--remote", action="store_true",
