@@ -7,6 +7,7 @@ DESCRIPTION_PARTS = {"all tools": ("tools", True), "chat only, no tools": ("tool
                      "sees images": ("vision", True), "thinks when needed": ("thinking", True)}
 FLAG_NAMES = ("tools", "vision", "audio", "thinking")
 WINDOW_FIELDS = ("context_tokens", "context_length")
+ENGINE_ORIGINS = ("request", "setting", "model", "auto", "default")
 
 
 @dataclass(frozen=True)
@@ -51,8 +52,17 @@ def flags_of(entry: dict) -> dict:
     return {**flags_from_description(str(entry.get("description") or "")), **stated}
 
 
+def engine_origin_of(entry: dict) -> str:
+    origin = entry.get("context_origin")
+    return origin if origin in ENGINE_ORIGINS and is_token_count(entry.get("context_length")) else ""
+
+
+def engine_window(entry: dict) -> int | None:
+    return entry["context_length"] if engine_origin_of(entry) else None
+
+
 def window_of(entry: dict) -> int | None:
-    return next((entry[name] for name in WINDOW_FIELDS if is_token_count(entry.get(name))), None)
+    return engine_window(entry) or next((entry[name] for name in WINDOW_FIELDS if is_token_count(entry.get(name))), None)
 
 
 def facts_of(entry: dict, label: str = "") -> ModelFacts:

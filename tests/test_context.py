@@ -1,3 +1,5 @@
+import pytest
+
 from arty_cli import context
 
 
@@ -74,3 +76,20 @@ def test_context_room_reports_the_share_left_before_summarising():
     assert context.ContextRoom(8_400, 19_600).left_percent == 57
     assert context.ContextRoom(0, 19_600).left_percent == 100
     assert context.ContextRoom(30_000, 19_600).left_percent == 0
+
+
+@pytest.mark.parametrize("origin, words", [
+    ("engine-auto", "worked out by ArtyEngine from the free memory"),
+    ("engine-request", "asked of ArtyEngine in the request"),
+    ("engine-setting", "set for this model in ArtyEngine"),
+    ("engine-model", "the model's own num_ctx in ArtyEngine"),
+    ("engine-default", "ArtyEngine's default, because it could not read the free memory"),
+])
+def test_the_window_origin_names_what_the_engine_did(origin, words):
+    class Engine:
+        def context_tokens(self):
+            return 30208
+
+        def context_origin(self):
+            return origin
+    assert context.window_origin(Engine()) == words

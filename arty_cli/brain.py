@@ -48,6 +48,7 @@ CODING_MARK = "coding"
 CONTEXT_MARK = "context_tokens"
 REPLY_MARK = "reply_tokens"
 SETTINGS_ORIGIN, BRAIN_ORIGIN = "settings", "brain"
+ENGINE_ORIGIN_PREFIX = "engine-"
 LATEST_TAG = ":latest"
 SKIPPED_GROUPS = "browser,screen,windows,computer,documents"
 DATA_PREFIX = "data: "
@@ -408,6 +409,12 @@ def arty_model_about(entry: dict) -> str:
     return f"{about.removeprefix(BRAIN_OFFLINE_LEAD)} {OFFLINE_MARK}".strip()
 
 
+def size_of(entry: dict, mark: str):
+    if mark == CONTEXT_MARK:
+        return capabilities.engine_window(entry) or entry.get(mark)
+    return entry.get(mark)
+
+
 def model_facts(entry: dict) -> capabilities.ModelFacts:
     label = str(entry.get("label") or "") or brain_label(entry)
     return capabilities.facts_of(entry, label)
@@ -645,7 +652,15 @@ class Brain:
     def context_origin(self) -> str:
         if settings_module.positive_number(self.settings, "context_tokens"):
             return SETTINGS_ORIGIN
-        return BRAIN_ORIGIN if self.reported_size(CONTEXT_MARK) else ""
+        if not self.reported_size(CONTEXT_MARK):
+            return ""
+        engine = self.engine_context_origin()
+        return f"{ENGINE_ORIGIN_PREFIX}{engine}" if engine else BRAIN_ORIGIN
+
+    def engine_context_origin(self) -> str:
+        own = [capabilities.engine_origin_of(entry) for entry in self.sized_models or []
+               if is_same_model(str(entry.get("id", "")), self.model)]
+        return own[0] if own else ""
 
     def reported_size(self, mark: str) -> int | None:
         if is_outside_model(self.model):
@@ -655,9 +670,9 @@ class Brain:
                 self.sized_models = self.model_entries(DOWNLOADED_MODELS, QUICK_LIST_SECONDS)
             except BrainError:
                 return None
-        sizes = [entry.get(mark) for entry in self.sized_models if is_token_count(entry.get(mark))]
-        own = [entry.get(mark) for entry in self.sized_models
-               if is_same_model(str(entry.get("id", "")), self.model) and is_token_count(entry.get(mark))]
+        sizes = [size_of(entry, mark) for entry in self.sized_models if is_token_count(size_of(entry, mark))]
+        own = [size_of(entry, mark) for entry in self.sized_models
+               if is_same_model(str(entry.get("id", "")), self.model) and is_token_count(size_of(entry, mark))]
         return own[0] if own else min(sizes, default=None)
 
     def streamed_reply(self, route: Route, body: dict, on_text) -> dict:

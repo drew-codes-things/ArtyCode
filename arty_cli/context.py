@@ -14,7 +14,12 @@ RESULT_SHARE = 0.25
 SMALLEST_RESULT_CHARS = 2_000
 CUT_RESULT_SHARE = 0.9
 REPORTED_ORIGIN = "brain"
-ORIGIN_WORDS = {"settings": "set in your settings", REPORTED_ORIGIN: "reported by Arty's brain"}
+ORIGIN_WORDS = {"settings": "set in your settings", REPORTED_ORIGIN: "reported by Arty's brain",
+                "engine-auto": "worked out by ArtyEngine from the free memory",
+                "engine-request": "asked of ArtyEngine in the request",
+                "engine-setting": "set for this model in ArtyEngine",
+                "engine-model": "the model's own num_ctx in ArtyEngine",
+                "engine-default": "ArtyEngine's default, because it could not read the free memory"}
 GUESSED_ORIGIN = "a guess, because nothing reported it"
 
 

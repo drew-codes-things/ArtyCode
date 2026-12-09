@@ -122,3 +122,10 @@ def test_a_limit_set_in_settings_is_named_as_such(project):
                                                context_tokens=16000))
         session = session_for(project, client)
         assert "Context limit: 16,000 tokens (set in your settings)" in context_view.lines(session)
+
+
+def test_a_window_the_engine_reports_beats_the_brain_s_for_the_tag():
+    entry = {"id": "arty/x", "context_tokens": 24576, "context_length": 30208, "context_origin": "auto"}
+    assert capabilities.facts_of(entry).context_tokens == 30208
+    assert capabilities.facts_of({**entry, "context_origin": "guess"}).context_tokens == 24576
+    assert capabilities.engine_origin_of(entry) == "auto" and capabilities.engine_origin_of({"context_length": 4096}) == ""
