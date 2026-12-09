@@ -65,8 +65,8 @@ def parse_arguments(argv):
     parser.add_argument("--model", help="model for this session, e.g. arty/qwen3:14b")
     parser.add_argument("--project", type=Path, default=None, help="project folder (default: here)")
     parser.add_argument("--permission-mode", choices=permissions.MODES, default=permissions.DEFAULT,
-                        help="how much to ask first (auto asks only before sudo, admin tools and changes outside "
-                             "your home folder; allow-all asks only before a command it can't read: only in a "
+                        help="how much to ask first (auto asks only before sudo, runas and other commands that need "
+                             "elevated rights; allow-all asks only before a command it can't read: only in a "
                              "throwaway folder)")
     parser.add_argument("--auto-edit", action="store_true", help="same as --permission-mode auto-edit")
     parser.add_argument("--remote", action="store_true",
@@ -560,6 +560,8 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
             say_how_to_resume(session)
         return 0
     finally:
+        if gate.mode == permissions.AUTO:
+            agent.settle_watch(workspace, gate.confirm_keep, terminal)
         for problem in loaded.close():
             terminal.note(problem, "error")
 

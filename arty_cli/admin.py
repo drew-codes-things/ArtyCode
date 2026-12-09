@@ -256,8 +256,6 @@ SYSTEM_BUS = "talks to system services over D-Bus ({program})"
 CAPABILITIES = "changes file capabilities ({program})"
 LATER = "could run code later or at login ({program})"
 LATER_PLACE = "could run code later or at login: {path}"
-SECRET = "reads a secret file"
-SECRETS_REACHED = "may read secret files"
 NEW_LINK = "writes through a link this command makes: {path}"
 PLACES_CHANGED = "changes HOME, PWD or CDPATH, so ArtyCode can't tell the folder"
 SCRIPT_WRITTEN = "runs a script this command writes: {path}"
@@ -379,9 +377,6 @@ SECRET_HOME_FILES = (".netrc", ".git-credentials", ".npmrc", ".pypirc", ".arty-a
                      ".zsh_history", ".python_history", ".psql_history", ".mysql_history", ".node_repl_history",
                      ".local/share/fish/fish_history")
 SECRET_HOME_PATTERNS = (".config/*chrome*", "*.jks", "*.keystore", "*.p12", "*.pfx", "*.pem", "*.key")
-SECRET_FILES_AT_HOME = (".aws/credentials", ".config/gh/hosts.yml", ".netrc", ".docker/config.json")
-SECRET_PATTERNS_AT_HOME = (".ssh/id_*",)
-ENVIRONMENT_FILE = re.compile(r"^\.env(\..+)?$")
 ANSI_C_STRING = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.DOTALL)
 ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}|c.|.)", re.DOTALL)
 SIMPLE_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f",
@@ -960,10 +955,10 @@ def is_run_by_the_code(code: str, found: re.Match) -> bool:
     return found.group(0).startswith(PERL_RUBY_RUNNING) or bool(RUNNING_CALL.search(code, 0, found.start()))
 
 
-def code_reason(code: str) -> str:
+def code_reason(code: str, naming=names_admin_program) -> str:
     for found in STRING_LITERAL.finditer(code):
         words = next(group for group in found.groups() if group is not None).split()
-        named = names_admin_program(words[0]) if words else ""
+        named = naming(words[0]) if words else ""
         if named and starts_a_command(code, found, words) and is_run_by_the_code(code, found):
             return MAY_USE.format(program=named)
     return ""
@@ -1625,32 +1620,3 @@ def own_settings_named(command: str, own_settings: list[Path], home: Path) -> st
         if named or glob_names(text, folder.name):
             return NAMES_OWN_SETTINGS.format(name=named or folder.name)
     return ""
-
-
-def matches_pattern_start(relative: PurePosixPath, pattern: str) -> bool:
-    size = len(PurePosixPath(pattern).parts)
-    return len(relative.parts) >= size and fnmatch.fnmatch(PurePosixPath(*relative.parts[:size]).as_posix(), pattern)
-
-
-def is_secret_place(place: Path, home: Path, project: Path, extra: tuple = ()) -> bool:
-    home, place = real_place(str(home)), real_place(str(place))
-    if any(is_within(place, real_place(str(path))) for path in extra):
-        return True
-    if ENVIRONMENT_FILE.match(place.name) and not place.is_relative_to(real_place(str(project))):
-        return True
-    if not place.is_relative_to(home):
-        return False
-    relative = PurePosixPath(place.relative_to(home).as_posix())
-    if relative.as_posix() in SECRET_FILES_AT_HOME + SECRET_HOME_FILES:
-        return True
-    if any(relative.is_relative_to(folder) for folder in SECRET_HOME_FOLDERS):
-        return True
-    return any(matches_pattern_start(relative, pattern) for pattern in SECRET_PATTERNS_AT_HOME + SECRET_HOME_PATTERNS)
-
-
-def holds_secrets(place: Path, home: Path, project: Path, extra: tuple = ()) -> bool:
-    if is_secret_place(place, home, project, extra):
-        return True
-    home_place, place = real_place(str(home)), real_place(str(place))
-    named = [home_place / name for name in SECRET_HOME_FOLDERS + SECRET_HOME_FILES + SECRET_FILES_AT_HOME]
-    return any(is_within(found, place) for found in [*named, *(real_place(str(path)) for path in extra)])

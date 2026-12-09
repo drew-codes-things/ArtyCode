@@ -38,7 +38,7 @@ STATUS_FELL_BACK = "on, but fell back: {reason}, so commands run without the san
 STATUS_REFUSING = "required, but can't run here: {reason}, so commands are refused"
 AUTO_SANDBOXED = ("commands run in the auto sandbox: your home, temp and project folders are writable, "
                   "the rest is read-only and admin rights can't be gained")
-AUTO_UNSANDBOXED = "auto without the sandbox: admin checks are best effort ({reason})"
+AUTO_UNSANDBOXED = "auto without the sandbox: elevation checks are best effort ({reason})"
 AUTO_PLATFORM_PROBLEM = "there is no auto sandbox for {platform}"
 BLOCKED_NOTE = ("it failed in the auto sandbox with a message that looks like a sandbox block, and the user did not run "
                 "it outside the sandbox")
@@ -49,6 +49,7 @@ BLOCKED_SIGNS = ("Read-only file system", "no new privileges", "must be setuid r
                  "Failed to connect to system scope bus", "Failed to connect to user scope bus",
                  "Error connecting to the udisks daemon", "Could not connect: No such file or directory",
                  "mkstemp: Permission denied", "Cannot connect to the Docker daemon", "Cannot connect to Podman")
+ELEVATION_SIGNS = ("no new privileges", "must be setuid root")
 EXIT_CODE_LINE = re.compile(r"\n\[exit code (-?\d+)\]$")
 ADMIN_SOCKETS = ("/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket", "/run/docker.sock",
                  "/var/run/docker.sock", "/run/podman", "/run/containerd", "/run/libvirt", "/var/run/libvirt",
@@ -249,6 +250,10 @@ def auto_problem(root: Path, home: Path, environ=os.environ, repositories=None) 
     if finished.returncode != 0:
         return f"bwrap failed: {(finished.stderr.strip() or f'exit code {finished.returncode}')[:200]}"
     return ""
+
+
+def blocks_elevation(line: str) -> bool:
+    return any(sign in line for sign in ELEVATION_SIGNS)
 
 
 def blocked_line(result: str) -> str:

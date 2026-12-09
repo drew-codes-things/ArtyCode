@@ -45,7 +45,7 @@ STILL_THERE = ("Still not put back: {paths}. Move it away by hand to clear this,
 PROTECTED = ("it holds the project, the home folder, the current folder or ArtyCode's settings, so it was left "
              "alone")
 PRUNED_NOTICE = "Removed {count} older put-back copies; only the last {kept} are kept."
-KEPT_NOTE = "\n[auto: {changes}; the user kept the change]"
+KEPT_NOTE = "\n[auto: {changes}; kept]"
 LINKED_FOLDER = "a folder on the way is now a link, so it was left alone"
 FOLDER_MOVED = "a folder on the way was swapped, so it was left alone"
 NOT_KEPT = "the earlier {kind} was not kept, so it can't be made again"
