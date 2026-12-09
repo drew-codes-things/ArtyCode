@@ -646,17 +646,24 @@ def test_a_model_the_brain_labels_shows_its_label():
     assert listed["arty/odd:1b"] == ""
 
 
-ENGINE_LISTING = {"data": [{"id": "arty/qwen3:14b", "context_tokens": 24576, "context_length": 30208, "context_origin": "auto"},
+ENGINE_LISTING = {"data": [{"id": "arty/qwen3:14b", "context_tokens": 24576, "context_length": 20480, "context_origin": "auto"},
                            {"id": "arty/big-35b:latest", "context_tokens": 49152}]}
 
 
 def test_the_engine_s_own_context_length_is_used_and_its_origin_shown():
     with serving([(200, json.dumps(ENGINE_LISTING))], "application/json") as (url, recorder):
         client = brain.Brain(settings.Settings(remote_url=url, api_key="k", model="arty/qwen3:14b"))
-        assert (client.context_tokens(), client.context_origin()) == (30208, "engine-auto")
+        assert (client.context_tokens(), client.context_origin()) == (20480, "engine-auto")
         client.model = "arty/big-35b:latest"
         assert (client.context_tokens(), client.context_origin()) == (49152, "brain")
     assert len(recorder.requests) == 1
+
+
+def test_the_window_never_goes_past_the_brain_s_own():
+    entry = {"id": "arty/qwen3:14b", "context_tokens": 24576, "context_length": 65536, "context_origin": "request"}
+    with serving([(200, json.dumps({"data": [entry]}))], "application/json") as (url, _recorder):
+        client = brain.Brain(settings.Settings(remote_url=url, api_key="k", model="arty/qwen3:14b"))
+        assert (client.context_tokens(), client.context_origin()) == (24576, "brain")
 
 
 def test_a_context_setting_still_beats_what_the_engine_reports():
@@ -666,11 +673,12 @@ def test_a_context_setting_still_beats_what_the_engine_reports():
 
 
 @pytest.mark.parametrize("entry", [
-    {"id": "arty/qwen3:14b", "context_tokens": 24576, "context_length": 30208},
-    {"id": "arty/qwen3:14b", "context_tokens": 24576, "context_length": 30208, "context_origin": "guess"},
+    {"id": "arty/qwen3:14b", "context_tokens": 24576, "context_length": 20480},
+    {"id": "arty/qwen3:14b", "context_tokens": 24576, "context_length": 20480, "context_origin": "guess"},
     {"id": "arty/qwen3:14b", "context_tokens": 24576, "context_length": 0, "context_origin": "auto"},
     {"id": "arty/qwen3:14b", "context_tokens": 24576, "context_length": True, "context_origin": "auto"},
-], ids=["no_origin", "unknown_origin", "zero_length", "boolean_length"])
+    {"id": "arty/qwen3:14b", "context_tokens": 24576, "context_length": 10 ** 9, "context_origin": "auto"},
+], ids=["no_origin", "unknown_origin", "zero_length", "boolean_length", "absurd_length"])
 def test_an_engine_that_does_not_report_a_usable_origin_leaves_the_brain_window(entry):
     with serving([(200, json.dumps({"data": [entry]}))], "application/json") as (url, _recorder):
         client = brain.Brain(settings.Settings(remote_url=url, api_key="k", model="arty/qwen3:14b"))
@@ -682,3 +690,37 @@ def test_an_engine_that_reports_only_a_length_and_origin_still_sizes_the_window(
     with serving([(200, json.dumps({"data": [entry]}))], "application/json") as (url, _recorder):
         client = brain.Brain(settings.Settings(remote_url=url, api_key="k", model="arty/qwen3:14b"))
         assert (client.context_tokens(), client.context_origin()) == (20480, "engine-request")
+
+
+def test_another_model_s_engine_size_never_becomes_the_window_of_a_model_not_listed():
+    listing = {"data": [{"id": "arty/embed:latest", "context_length": 512, "context_origin": "model"},
+                        {"id": "arty/qwen3:14b", "context_tokens": 24576}]}
+    with serving([(200, json.dumps(listing))], "application/json") as (url, _recorder):
+        client = brain.Brain(settings.Settings(remote_url=url, api_key="k", model="arty/unlisted:1b"))
+        assert client.context_tokens() == 24576
+
+
+def test_the_size_is_asked_again_after_it_goes_stale_and_when_the_list_is_fetched():
+    first = {"data": [{"id": "arty/qwen3:14b", "context_tokens": 24576, "context_length": 20480, "context_origin": "auto"}]}
+    second = {"data": [{"id": "arty/qwen3:14b", "context_tokens": 24576, "context_length": 8192, "context_origin": "request"}]}
+    with serving([(200, json.dumps(first)), (200, json.dumps(second))], "application/json") as (url, recorder):
+        client = brain.Brain(settings.Settings(remote_url=url, api_key="k", model="arty/qwen3:14b"))
+        now = [0.0]
+        client.clock = lambda: now[0]
+        assert client.context_tokens() == 20480
+        now[0] = brain.SIZE_REFRESH_SECONDS - 1
+        assert client.context_tokens() == 20480 and len(recorder.requests) == 1
+        now[0] = brain.SIZE_REFRESH_SECONDS + 1
+        assert (client.context_tokens(), client.context_origin()) == (8192, "engine-request")
+        assert len(recorder.requests) == 2
+
+
+def test_a_stale_size_is_kept_when_the_refresh_fails():
+    first = {"data": [{"id": "arty/qwen3:14b", "context_tokens": 24576}]}
+    with serving([(200, json.dumps(first)), (500, json.dumps({"error": "down"}))], "application/json") as (url, _recorder):
+        client = brain.Brain(settings.Settings(remote_url=url, api_key="k", model="arty/qwen3:14b"))
+        now = [0.0]
+        client.clock = lambda: now[0]
+        assert client.context_tokens() == 24576
+        now[0] = brain.SIZE_REFRESH_SECONDS + 1
+        assert client.context_tokens() == 24576

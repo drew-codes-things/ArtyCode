@@ -83,7 +83,7 @@ def test_context_room_reports_the_share_left_before_summarising():
     ("engine-request", "asked of ArtyEngine in the request"),
     ("engine-setting", "set for this model in ArtyEngine"),
     ("engine-model", "the model's own num_ctx in ArtyEngine"),
-    ("engine-default", "ArtyEngine's default, because it could not read the free memory"),
+    ("engine-default", "ArtyEngine's default_ctx"),
 ])
 def test_the_window_origin_names_what_the_engine_did(origin, words):
     class Engine:

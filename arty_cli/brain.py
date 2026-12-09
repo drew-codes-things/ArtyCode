@@ -49,6 +49,7 @@ CONTEXT_MARK = "context_tokens"
 REPLY_MARK = "reply_tokens"
 SETTINGS_ORIGIN, BRAIN_ORIGIN = "settings", "brain"
 ENGINE_ORIGIN_PREFIX = "engine-"
+SIZE_REFRESH_SECONDS = 60.0
 LATEST_TAG = ":latest"
 SKIPPED_GROUPS = "browser,screen,windows,computer,documents"
 DATA_PREFIX = "data: "
@@ -410,6 +411,10 @@ def arty_model_about(entry: dict) -> str:
 
 
 def size_of(entry: dict, mark: str):
+    return entry.get(mark)
+
+
+def own_size_of(entry: dict, mark: str):
     if mark == CONTEXT_MARK:
         return capabilities.engine_window(entry) or entry.get(mark)
     return entry.get(mark)
@@ -474,7 +479,7 @@ def is_same_model(listed: str, model: str) -> bool:
 
 
 def is_token_count(value) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+    return capabilities.is_token_count(value)
 
 
 class Brain:
@@ -487,6 +492,7 @@ class Brain:
         self.reached = ""
         self.on_thinking = None
         self.sized_models: list[dict] | None = None
+        self.sized_at = 0.0
         self.listed_facts: dict[str, capabilities.ModelFacts] = {}
         self.requests: list[speed.Request] = []
         self.clock = time.monotonic
@@ -560,7 +566,9 @@ class Brain:
 
     def arty_models(self) -> list[tuple[str, str]]:
         entries = {}
-        for entry in self.model_entries(DOWNLOADED_MODELS) + self.model_entries(OFFERED_MODELS):
+        downloaded = self.model_entries(DOWNLOADED_MODELS)
+        self.sized_models, self.sized_at = downloaded, self.clock()
+        for entry in downloaded + self.model_entries(OFFERED_MODELS):
             entries.setdefault(str(entry.get("id", "")), entry)
         marks_coding = any(CODING_MARK in entry for entry in entries.values())
         shown = {model: entry for model, entry in entries.items()
@@ -659,20 +667,22 @@ class Brain:
 
     def engine_context_origin(self) -> str:
         own = [capabilities.engine_origin_of(entry) for entry in self.sized_models or []
-               if is_same_model(str(entry.get("id", "")), self.model)]
+               if is_same_model(str(entry.get("id", "")), self.model) and capabilities.engine_window_is_the_limit(entry)]
         return own[0] if own else ""
 
     def reported_size(self, mark: str) -> int | None:
         if is_outside_model(self.model):
             return None
-        if self.sized_models is None:
+        if self.sized_models is None or self.clock() - self.sized_at > SIZE_REFRESH_SECONDS:
             try:
                 self.sized_models = self.model_entries(DOWNLOADED_MODELS, QUICK_LIST_SECONDS)
+                self.sized_at = self.clock()
             except BrainError:
-                return None
+                if self.sized_models is None:
+                    return None
         sizes = [size_of(entry, mark) for entry in self.sized_models if is_token_count(size_of(entry, mark))]
-        own = [size_of(entry, mark) for entry in self.sized_models
-               if is_same_model(str(entry.get("id", "")), self.model) and is_token_count(size_of(entry, mark))]
+        own = [own_size_of(entry, mark) for entry in self.sized_models
+               if is_same_model(str(entry.get("id", "")), self.model) and is_token_count(own_size_of(entry, mark))]
         return own[0] if own else min(sizes, default=None)
 
     def streamed_reply(self, route: Route, body: dict, on_text) -> dict:

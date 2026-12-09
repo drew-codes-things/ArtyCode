@@ -8,6 +8,7 @@ DESCRIPTION_PARTS = {"all tools": ("tools", True), "chat only, no tools": ("tool
 FLAG_NAMES = ("tools", "vision", "audio", "thinking")
 WINDOW_FIELDS = ("context_tokens", "context_length")
 ENGINE_ORIGINS = ("request", "setting", "model", "auto", "default")
+MOST_WINDOW_TOKENS = 2_097_152
 
 
 @dataclass(frozen=True)
@@ -39,7 +40,7 @@ def window_tag(tokens: int | None) -> str:
 
 
 def is_token_count(value) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+    return isinstance(value, int) and not isinstance(value, bool) and 0 < value <= MOST_WINDOW_TOKENS
 
 
 def flags_from_description(description: str) -> dict:
@@ -58,7 +59,14 @@ def engine_origin_of(entry: dict) -> str:
 
 
 def engine_window(entry: dict) -> int | None:
-    return entry["context_length"] if engine_origin_of(entry) else None
+    if not engine_origin_of(entry):
+        return None
+    brain_window = entry.get("context_tokens")
+    return min(entry["context_length"], brain_window) if is_token_count(brain_window) else entry["context_length"]
+
+
+def engine_window_is_the_limit(entry: dict) -> bool:
+    return bool(engine_origin_of(entry)) and engine_window(entry) == entry["context_length"]
 
 
 def window_of(entry: dict) -> int | None:

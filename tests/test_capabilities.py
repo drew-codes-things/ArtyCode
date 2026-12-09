@@ -124,8 +124,15 @@ def test_a_limit_set_in_settings_is_named_as_such(project):
         assert "Context limit: 16,000 tokens (set in your settings)" in context_view.lines(session)
 
 
-def test_a_window_the_engine_reports_beats_the_brain_s_for_the_tag():
-    entry = {"id": "arty/x", "context_tokens": 24576, "context_length": 30208, "context_origin": "auto"}
-    assert capabilities.facts_of(entry).context_tokens == 30208
+def test_a_window_the_engine_reports_below_the_brain_s_is_the_tag_and_never_above_it():
+    entry = {"id": "arty/x", "context_tokens": 24576, "context_length": 20480, "context_origin": "auto"}
+    assert capabilities.facts_of(entry).context_tokens == 20480
+    assert capabilities.facts_of({**entry, "context_length": 30208}).context_tokens == 24576
     assert capabilities.facts_of({**entry, "context_origin": "guess"}).context_tokens == 24576
     assert capabilities.engine_origin_of(entry) == "auto" and capabilities.engine_origin_of({"context_length": 4096}) == ""
+    assert capabilities.engine_window_is_the_limit(entry) and not capabilities.engine_window_is_the_limit({**entry, "context_length": 30208})
+
+
+def test_a_token_count_has_an_upper_bound():
+    assert capabilities.is_token_count(capabilities.MOST_WINDOW_TOKENS)
+    assert not capabilities.is_token_count(capabilities.MOST_WINDOW_TOKENS + 1) and not capabilities.is_token_count(True)

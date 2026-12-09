@@ -19,7 +19,7 @@ ORIGIN_WORDS = {"settings": "set in your settings", REPORTED_ORIGIN: "reported b
                 "engine-request": "asked of ArtyEngine in the request",
                 "engine-setting": "set for this model in ArtyEngine",
                 "engine-model": "the model's own num_ctx in ArtyEngine",
-                "engine-default": "ArtyEngine's default, because it could not read the free memory"}
+                "engine-default": "ArtyEngine's default_ctx"}
 GUESSED_ORIGIN = "a guess, because nothing reported it"
 
 
