@@ -1,5 +1,6 @@
 import fnmatch
 import logging
+import ntpath
 import posixpath
 import re
 import threading
@@ -805,18 +806,47 @@ PIP_PROGRAM = re.compile(r"^pip\d*(?:\.\d+)?$")
 Step = tuple[str, str, list[str], set[str], str]
 
 
+def next_word_is_the_value(word: str) -> bool:
+    if word in PRIVILEGE_VALUE_FLAGS:
+        return True
+    if word.startswith("--"):
+        return False
+    letters = word[1:]
+    first_value_letter = next((position for position, letter in enumerate(letters) if letter in PRIVILEGE_VALUE_LETTERS), None)
+    return first_value_letter is not None and first_value_letter == len(letters) - 1
+
+
 def without_privilege(words: list[str]) -> list[str]:
     if not words or finish.bare_program(words[0]) not in PRIVILEGE_PROGRAMS:
         return words
     index = 1
     while index < len(words) and words[index].startswith("-"):
         word = words[index]
-        takes_a_value = word in PRIVILEGE_VALUE_FLAGS or (not word.startswith("--") and len(word) > 2 and word[-1] in PRIVILEGE_VALUE_LETTERS)
-        index += 2 if takes_a_value else 1
+        index += 1 + next_word_is_the_value(word)
     return finish.without_launchers(words[index:])
 
 
 UNKNOWN_FOLDER = None
+
+
+WINDOWS_DRIVE = re.compile(r"^[a-z]:(?:[\\/]|$)", re.IGNORECASE)
+WINDOWS_SHELL_DRIVE_SWITCH = "/d"
+
+
+def looks_like_a_windows_path(path: str) -> bool:
+    return bool(WINDOWS_DRIVE.match(path)) or path.startswith(("\\\\", "//"))
+
+
+def windows_folder_after(cwd: str, value: str, root: str):
+    joined = ntpath.normpath(ntpath.join(cwd.replace("/", "\\"), value)).lower()
+    base = ntpath.normpath(root).lower().rstrip("\\")
+    if looks_like_a_windows_path(joined):
+        if not base or not (joined == base or joined.startswith(base + "\\")):
+            return UNKNOWN_FOLDER
+        joined = ntpath.normpath(joined[len(base):].lstrip("\\") or ".")
+    if joined.startswith("\\") or joined == ".." or joined.startswith("..\\"):
+        return UNKNOWN_FOLDER
+    return "" if joined == "." else joined.replace("\\", "/")
 
 
 def folder_after(cwd, value: str, root: str):
@@ -825,6 +855,8 @@ def folder_after(cwd, value: str, root: str):
     value = value.lower()
     if value.startswith("~"):
         return UNKNOWN_FOLDER
+    if looks_like_a_windows_path(value) or looks_like_a_windows_path(root):
+        return windows_folder_after(cwd, value, root)
     joined = posixpath.normpath(posixpath.join(cwd, value))
     if joined.startswith("/"):
         base = root.lower().rstrip("/")
@@ -835,6 +867,13 @@ def folder_after(cwd, value: str, root: str):
     if joined == ".." or joined.startswith("../"):
         return UNKNOWN_FOLDER
     return "" if joined == "." else joined
+
+
+def folder_named_by_cd(words: list[str], root: str) -> str:
+    targets = words[1:]
+    if len(targets) > 1 and targets[0].lower() == WINDOWS_SHELL_DRIVE_SWITCH and (looks_like_a_windows_path(targets[1]) or looks_like_a_windows_path(root)):
+        targets = targets[1:]
+    return targets[0] if targets else ""
 
 
 def folder_and_plain_words(words: list[str], cwd, root: str, program: str):
@@ -871,7 +910,7 @@ def install_steps(command: str, root: str = "") -> list[Step]:
             continue
         program = "pip" if PIP_PROGRAM.match(finish.bare_program(words[0])) else finish.bare_program(words[0])
         if program == "cd":
-            cwd = folder_after(cwd, words[1] if len(words) > 1 else "", root)
+            cwd = folder_after(cwd, folder_named_by_cd(words, root), root)
             continue
         folder, plain, flags = folder_and_plain_words(words, cwd, root, program)
         simulating = program.startswith("apt") and "-s" in flags

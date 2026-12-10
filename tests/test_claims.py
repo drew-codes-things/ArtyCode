@@ -1182,3 +1182,71 @@ def test_commit_summaries_with_a_detached_head_or_a_plus_in_the_branch_name_are_
     for summary in ("[detached HEAD a1b2c3d] add tests", "[feature/x+y a1b2c3d] add tests", "[main (root-commit) a1b2c3d] first"):
         known = claims.conversation_text([{"role": "tool", "content": summary + "\n 1 file changed"}])
         assert claims_found("Commit a1b2c3d: updated src/calc.py and added tests.", known) == [("file", "src/calc.py")], summary
+
+
+WINDOWS_ROOT = "C:\\Users\\me\\proj"
+
+
+def backed_manifest(command, name, root):
+    return claims.is_written_by(command, name, root)
+
+
+def test_a_windows_absolute_cd_to_the_root_backs_the_root_manifest():
+    for command in (f"cd {WINDOWS_ROOT} && npm i lodash", "cd C:\\Users\\me\\proj && npm i lodash"):
+        assert backed_manifest(command, "package.json", WINDOWS_ROOT), command
+        assert not backed_manifest(command, "web/package.json", WINDOWS_ROOT), command
+
+
+def test_a_windows_absolute_cd_to_a_subfolder_backs_that_folders_manifest_only():
+    command = "cd C:\\Users\\me\\proj\\web && npm i lodash"
+    assert backed_manifest(command, "web\\package.json", WINDOWS_ROOT)
+    assert backed_manifest(command, "web/package.json", WINDOWS_ROOT)
+    assert not backed_manifest(command, "package.json", WINDOWS_ROOT)
+
+
+def test_a_windows_cd_with_forward_slashes_is_mapped_to_the_root():
+    assert backed_manifest("cd C:/Users/me/proj && npm i lodash", "package.json", WINDOWS_ROOT)
+    assert backed_manifest("cd C:/Users/me/proj/web && npm i lodash", "web/package.json", WINDOWS_ROOT)
+
+
+def test_a_windows_cd_matches_the_drive_and_folders_case_insensitively():
+    assert backed_manifest("cd c:\\users\\ME\\Proj && npm i lodash", "package.json", WINDOWS_ROOT)
+    assert backed_manifest("cd C:\\USERS\\me\\proj\\Web && npm i lodash", "web/package.json", WINDOWS_ROOT)
+    assert not backed_manifest("cd c:\\users\\ME\\Proj\\Web && npm i lodash", "package.json", WINDOWS_ROOT)
+
+
+def test_cd_slash_d_with_a_windows_path_is_mapped_to_the_root():
+    assert backed_manifest("cd /d C:\\Users\\me\\proj && npm i lodash", "package.json", WINDOWS_ROOT)
+    assert backed_manifest("cd /D C:\\Users\\me\\proj\\web && npm i lodash", "web/package.json", WINDOWS_ROOT)
+    assert not backed_manifest("cd /d C:\\Users\\me\\proj\\web && npm i lodash", "package.json", WINDOWS_ROOT)
+
+
+def test_a_windows_unc_root_and_unc_cd_are_mapped():
+    root = "\\\\server\\share\\proj"
+    assert backed_manifest("cd \\\\server\\share\\proj && npm i lodash", "package.json", root)
+    assert backed_manifest("cd \\\\SERVER\\share\\proj\\web && npm i lodash", "web/package.json", root)
+    assert not backed_manifest("cd \\\\server\\share\\proj\\web && npm i lodash", "package.json", root)
+
+
+def test_a_windows_folder_outside_the_root_stays_unknown_and_backs_by_name_only():
+    for command in ("cd C:\\Users\\other && npm i lodash", "cd D:\\proj && npm i lodash", "cd C:\\Users\\me\\proj2 && npm i lodash",
+                    "cd C:\\Users\\me\\proj\\.. && npm i lodash", "cd \\\\server\\share && npm i lodash"):
+        steps = claims.install_steps(command, WINDOWS_ROOT)
+        assert [step[4] for step in steps] == [claims.UNKNOWN_FOLDER], command
+        assert backed_manifest(command, "web/package.json", WINDOWS_ROOT), command
+
+
+def test_a_windows_drive_path_against_a_posix_root_is_unknown():
+    steps = claims.install_steps("cd C:\\Users\\me\\proj && npm i lodash", "/home/me/proj")
+    assert [step[4] for step in steps] == [claims.UNKNOWN_FOLDER]
+
+
+def test_a_posix_root_keeps_its_case_folding_and_slash_handling():
+    assert backed_manifest("cd /Home/Me/Proj/Web && npm i lodash", "web/package.json", "/home/me/proj")
+    assert not backed_manifest("cd /home/me/proj/web && npm i lodash", "package.json", "/home/me/proj")
+
+
+def test_sudo_with_the_user_attached_to_the_flag_still_backs_the_install(tmp_path):
+    for command in ("sudo -uroot apt install x", "sudo -u root apt install x", "sudo -Hu root apt install x", "sudo -nuroot apt install x"):
+        actions = logged(tmp_path, ("run_command", {"command": command}, "done\n[exit code 0]"))
+        assert verdicts("I installed it.", actions) == [("action", "install", True)], command
