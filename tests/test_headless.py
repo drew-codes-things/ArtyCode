@@ -128,6 +128,14 @@ def test_a_browser_that_stops_at_once_is_reported_and_its_profile_removed(tmp_pa
     assert list((temporary / headless.RUNTIME_BROWSER_FOLDER).iterdir()) == []
 
 
+def test_a_long_browser_log_keeps_its_first_and_last_lines(tmp_path):
+    log = tmp_path / "browser.log"
+    log.write_text("No usable sandbox!\n" + "x" * 5000 + "\nlast line")
+    excerpt = headless.log_excerpt(log)
+    assert excerpt.startswith("No usable sandbox!") and excerpt.endswith("last line")
+    assert len(excerpt) < 2 * headless.LOG_EXCERPT_CHARS + 20
+
+
 @needs_posix_programs
 def test_a_browser_that_never_gets_ready_is_stopped(tmp_path, monkeypatch):
     program = fake_program(tmp_path / "bin", "chrome", "import time\ntime.sleep(60)\n")

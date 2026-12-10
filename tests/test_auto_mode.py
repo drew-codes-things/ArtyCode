@@ -716,6 +716,8 @@ def test_a_project_in_a_system_folder_is_not_made_writable_by_the_auto_profile(t
     ("touch: cannot touch 'x': Read-only file system\n\n[exit code 1]", True),
     ("sudo: The \"no new privileges\" flag is set\n\n[exit code 1]", True),
     ("Failed to connect to system scope bus via local transport\n\n[exit code 1]", True),
+    ("ln: failed to create symbolic link '/home/me/.local/bin/arty': Already exists\n\n[exit code 1]", True),
+    ("ln: failed to create symbolic link 'arty': File exists\n\n[exit code 1]", False),
     ("Read-only file system mentioned but fine\n\n[exit code 0]", False),
     ("ordinary failure\n\n[exit code 2]", False),
 ])

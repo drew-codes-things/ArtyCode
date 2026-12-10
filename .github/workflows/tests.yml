@@ -22,5 +22,7 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/pip install -e . pytest
+      - name: Let Chromium use its sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run the tests
         run: .venv/bin/python -m pytest -q tests

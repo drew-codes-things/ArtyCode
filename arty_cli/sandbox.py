@@ -57,6 +57,7 @@ BLOCKED_SIGNS = ("Read-only file system", "Device or resource busy", "no new pri
                  "mkstemp: Permission denied", "Cannot connect to the Docker daemon", "Cannot connect to Podman",
                  "cannot open display", "Can't open display", "could not connect to display",
                  "Failed to connect to Wayland display", "no $DISPLAY environment variable")
+LINK_NOT_REPLACED = re.compile(r"failed to create symbolic link '[^']+': Already exists")
 EXIT_CODE_LINE = re.compile(r"\n\[exit code (-?\d+)\]$")
 MISSING_WRITE_PLACE = re.compile(r"ENOENT: no such file or directory, (?:mkdir|open) '(/[^']+)'")
 ADMIN_SOCKETS = ("/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket", "/run/docker.sock",
@@ -412,7 +413,7 @@ def is_read_only_home_place(path: str, home: Path, binds: list[tuple[Path, str]]
 
 
 def is_blocked(line: str, home: Path | None, binds: list[tuple[Path, str]]) -> bool:
-    if any(sign in line for sign in BLOCKED_SIGNS):
+    if any(sign in line for sign in BLOCKED_SIGNS) or LINK_NOT_REPLACED.search(line):
         return True
     missing = MISSING_WRITE_PLACE.search(line)
     return bool(missing and home is not None and is_read_only_home_place(missing.group(1), home, binds))
