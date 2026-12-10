@@ -1215,10 +1215,9 @@ def test_a_windows_cd_matches_the_drive_and_folders_case_insensitively():
     assert not backed_manifest("cd c:\\users\\ME\\Proj\\Web && npm i lodash", "package.json", WINDOWS_ROOT)
 
 
-def test_cd_slash_d_with_a_windows_path_is_mapped_to_the_root():
-    assert backed_manifest("cd /d C:\\Users\\me\\proj && npm i lodash", "package.json", WINDOWS_ROOT)
-    assert backed_manifest("cd /D C:\\Users\\me\\proj\\web && npm i lodash", "web/package.json", WINDOWS_ROOT)
-    assert not backed_manifest("cd /d C:\\Users\\me\\proj\\web && npm i lodash", "package.json", WINDOWS_ROOT)
+def test_cd_slash_d_is_an_unknown_folder_because_powershell_rejects_it():
+    for command in ("cd /d C:\\Users\\me\\proj\\web && npm i lodash", "cd /D web && npm i lodash"):
+        assert [step[4] for step in claims.install_steps(command, WINDOWS_ROOT)] == [claims.UNKNOWN_FOLDER], command
 
 
 def test_a_windows_unc_root_and_unc_cd_are_mapped():
@@ -1248,5 +1247,43 @@ def test_a_posix_root_keeps_its_case_folding_and_slash_handling():
 
 def test_sudo_with_the_user_attached_to_the_flag_still_backs_the_install(tmp_path):
     for command in ("sudo -uroot apt install x", "sudo -u root apt install x", "sudo -Hu root apt install x", "sudo -nuroot apt install x"):
+        actions = logged(tmp_path, ("run_command", {"command": command}, "done\n[exit code 0]"))
+        assert verdicts("I installed it.", actions) == [("action", "install", True)], command
+
+
+def folders_of(command, root=WINDOWS_ROOT):
+    return [step[4] for step in claims.install_steps(command, root)]
+
+
+def test_powershell_folder_commands_change_the_install_folder():
+    for program in ("Set-Location", "set-location", "sl", "chdir", "pushd", "Push-Location", "cd"):
+        assert folders_of(f"{program} C:\\Users\\me\\proj\\web; npm i lodash") == ["web"], program
+    for flag in ("-Path", "-LiteralPath", "-path"):
+        assert folders_of(f"cd {flag} C:\\Users\\me\\proj\\web; npm i lodash") == ["web"], flag
+        assert folders_of(f"Set-Location {flag} web; npm i lodash") == ["web"], flag
+
+
+def test_cd_without_a_space_is_cd_dot_dot():
+    assert folders_of("cd C:\\Users\\me\\proj\\web; cd..; npm i lodash") == [""]
+    assert folders_of("cd C:\\Users\\me\\proj; cd..; npm i lodash") == [claims.UNKNOWN_FOLDER]
+
+
+def test_popd_pop_location_variables_and_drive_relative_folders_are_unknown():
+    unknown = [claims.UNKNOWN_FOLDER]
+    for command in ("pushd web; popd; npm i lodash", "Push-Location web; Pop-Location; npm i lodash",
+                    "cd $env:USERPROFILE\\proj; npm i lodash", "cd $PROJECT; npm i lodash", "Set-Location $dir; npm i lodash",
+                    "cd C:web; npm i lodash", "cd C:; npm i lodash"):
+        assert folders_of(command) == unknown, command
+
+
+def test_posix_cd_with_a_dollar_variable_or_popd_is_unknown(tmp_path):
+    for command in ("cd $HOME/proj && npm i lodash", "pushd web && popd && npm i lodash"):
+        assert folders_of(command, "/home/me/proj") == [claims.UNKNOWN_FOLDER], command
+
+
+def test_more_sudo_and_doas_value_flags_do_not_swallow_the_program(tmp_path):
+    for command in ("sudo -T 10 apt install x", "sudo -R / apt install x", "sudo -c cls apt install x", "sudo -C 3 apt install x",
+                    "sudo -h host apt install x", "sudo -p prompt apt install x", "sudo -r role apt install x", "sudo -t type apt install x",
+                    "doas -a style apt install x", "sudo --command-timeout 10 apt install x", "sudo --chroot / apt install x"):
         actions = logged(tmp_path, ("run_command", {"command": command}, "done\n[exit code 0]"))
         assert verdicts("I installed it.", actions) == [("action", "install", True)], command

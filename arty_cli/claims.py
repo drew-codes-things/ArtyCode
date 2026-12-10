@@ -798,9 +798,9 @@ def might_write(command: str, path: str) -> bool:
 
 
 PRIVILEGE_PROGRAMS = {"sudo", "doas"}
-PRIVILEGE_VALUE_FLAGS = {"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D", "--user", "--group", "--chdir", "--host",
+PRIVILEGE_VALUE_FLAGS = {"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D", "-T", "-R", "-c", "-a", "--user", "--group", "--chdir", "--host", "--command-timeout", "--chroot",
                          "--prompt", "--other-user", "--role", "--type", "--close-from"}
-PRIVILEGE_VALUE_LETTERS = "ugChpUrtD"
+PRIVILEGE_VALUE_LETTERS = "ugChpUrtDTRca"
 FOLDER_FLAGS = {"--prefix", "-w", "--workspace", "--filter", "-F", "-C", "--cwd", "--dir"}
 PIP_PROGRAM = re.compile(r"^pip\d*(?:\.\d+)?$")
 Step = tuple[str, str, list[str], set[str], str]
@@ -830,7 +830,10 @@ UNKNOWN_FOLDER = None
 
 
 WINDOWS_DRIVE = re.compile(r"^[a-z]:(?:[\\/]|$)", re.IGNORECASE)
-WINDOWS_SHELL_DRIVE_SWITCH = "/d"
+CD_PROGRAMS = {"cd", "chdir", "set-location", "sl", "pushd", "push-location"}
+CD_PATH_FLAGS = {"-path", "-literalpath"}
+POP_PROGRAMS = {"popd", "pop-location"}
+DRIVE_RELATIVE = re.compile(r"^[a-z]:(?![\\/])", re.IGNORECASE)
 
 
 def looks_like_a_windows_path(path: str) -> bool:
@@ -853,7 +856,7 @@ def folder_after(cwd, value: str, root: str):
     if cwd is UNKNOWN_FOLDER or not value or value == "-":
         return UNKNOWN_FOLDER
     value = value.lower()
-    if value.startswith("~"):
+    if value.startswith("~") or is_a_folder_the_checker_cannot_follow(value):
         return UNKNOWN_FOLDER
     if looks_like_a_windows_path(value) or looks_like_a_windows_path(root):
         return windows_folder_after(cwd, value, root)
@@ -869,11 +872,13 @@ def folder_after(cwd, value: str, root: str):
     return "" if joined == "." else joined
 
 
-def folder_named_by_cd(words: list[str], root: str) -> str:
-    targets = words[1:]
-    if len(targets) > 1 and targets[0].lower() == WINDOWS_SHELL_DRIVE_SWITCH and (looks_like_a_windows_path(targets[1]) or looks_like_a_windows_path(root)):
-        targets = targets[1:]
+def folder_named_by_cd(words: list[str]) -> str:
+    targets = [word for word in words[1:] if word.lower() not in CD_PATH_FLAGS]
     return targets[0] if targets else ""
+
+
+def is_a_folder_the_checker_cannot_follow(value: str) -> bool:
+    return "$" in value or bool(DRIVE_RELATIVE.match(value))
 
 
 def folder_and_plain_words(words: list[str], cwd, root: str, program: str):
@@ -909,8 +914,14 @@ def install_steps(command: str, root: str = "") -> list[Step]:
             steps += install_steps(script, root)
             continue
         program = "pip" if PIP_PROGRAM.match(finish.bare_program(words[0])) else finish.bare_program(words[0])
-        if program == "cd":
-            cwd = folder_after(cwd, folder_named_by_cd(words, root), root)
+        if program == "cd..":
+            cwd = folder_after(cwd, "..", root)
+            continue
+        if program in POP_PROGRAMS:
+            cwd = UNKNOWN_FOLDER
+            continue
+        if program in CD_PROGRAMS:
+            cwd = folder_after(cwd, folder_named_by_cd(words), root)
             continue
         folder, plain, flags = folder_and_plain_words(words, cwd, root, program)
         simulating = program.startswith("apt") and "-s" in flags
