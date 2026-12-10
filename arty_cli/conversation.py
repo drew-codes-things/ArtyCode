@@ -184,7 +184,7 @@ class Conversation:
 
     def adopt_saved_boundaries(self, journal) -> None:
         effective = journal.boundary_count() if journal is not None else 0
-        reflected = getattr(self.saved, "boundaries", None)
+        reflected = self.saved.boundaries
         if reflected is not None and reflected < effective:
             journal.mark_restore(reflected)
             effective = reflected
@@ -439,9 +439,9 @@ class Conversation:
     def mark_history_boundary(self, kept_messages: list | None = None) -> None:
         journal = getattr(self.workspace, "receipts", None)
         if journal is not None:
-            self.boundaries += 1
             kept = 0 if kept_messages is None else saved_calls_in(kept_messages)
-            journal.mark_boundary(kept, saved_calls_in(self.messages))
+            if journal.mark_boundary(kept, saved_calls_in(self.messages)):
+                self.boundaries += 1
 
     def abandon_turn(self, done: list[str], reason: str) -> None:
         self.tell_remote({"type": "error", "text": reason})

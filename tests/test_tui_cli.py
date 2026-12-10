@@ -91,7 +91,7 @@ def session_for(tmp_path, out=None, err=None):
     gate = permissions.Gate(workspace, terminal.ask)
 
     class Saved:
-        messages, id, model = [], "s1", ""
+        messages, id, model, boundaries = [], "s1", "", None
 
         def save(self, messages, model, **kept):
             pass

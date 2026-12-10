@@ -36,13 +36,24 @@ EXPORT_FILE = "arty-replay-{stamp}.json"
 EXPORT_STAMP = "%Y%m%d-%H%M%S-%f"
 SESSION_STEM = re.compile(r"^(?P<stem>[^.]+)(?:\.json|\.receipts\.jsonl)$")
 VALUE = r"(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)"
+VALUE_AT = re.compile(VALUE)
 ENV_ASSIGNMENT = re.compile(r"(?<![\w./=-])((?:export[ \t]+)?[A-Z][A-Z0-9_]+[ \t]*=[ \t]*)" + VALUE)
-ENV_TAKING_TOOLS = "docker|podman|nerdctl|env|kubectl|compose"
-ENV_FLAG = re.compile(rf"(\b(?:{ENV_TAKING_TOOLS})\b[^\n|;&]{{0,300}}?(?:--env[= ]|(?<![\w-])-e[ \t]*)[A-Za-z_][A-Za-z0-9_]*=)" + VALUE)
-SECRET_KEY_WORDS = "salt|hmac|pepper|private[_-]?key|signing[_-]?key"
-SECRETISH_KEY = re.compile(rf"(?<![\w.-])([\"']?(?:[A-Za-z0-9]+[_.-])*(?:{SECRET_KEY_WORDS})(?:[_.-][A-Za-z0-9]+)*[\"']?"
-                           r"[ \t]*[:=][ \t]*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s,}]+)", re.I)
-STUB_EXIT_CODE = re.compile(r"exit code (-?\d+)\)\. Do it again")
+ENV_ATTACHED_FLAG = re.compile(r"((?<![\w-])(?:--env=|-e(?=[A-Za-z_]))[A-Za-z_][A-Za-z0-9_]*=)" + VALUE)
+ENV_TAKING_TOOLS = "docker|podman|nerdctl|env|kubectl|compose|apptainer|singularity|buildah|systemd-run"
+ENV_TOOL = re.compile(rf"(?<![\w-])(?:{ENV_TAKING_TOOLS})(?![\w-])")
+ENV_SPACED_FLAG = re.compile(r"(?:--env[ \t]+|--setenv[ \t=]+|(?<![\w-])-[eE][ \t]*)[A-Za-z_][A-Za-z0-9_]*=")
+COMMAND_BREAK = re.compile(r"[\n|;&]")
+SECRET_WORDS = frozenset(("salt", "hmac", "pepper"))
+SECRET_WORD_PAIRS = frozenset((("private", "key"), ("signing", "key")))
+JOINED_SECRET_WORDS = frozenset(("privatekey", "signingkey"))
+JOINED_SECRET_ENDINGS = ("salt", "hmac", "pepper")
+ORDINARY_WORDS = frozenset(("basalt",))
+KEY_SEPARATORS = re.compile(r"[_.-]+")
+KEY_WORD_PARTS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+KEYED_VALUE = re.compile(r"(?<![\w.-])([\"']?([\w.-]+)[\"']?[ \t]*[:=][ \t]*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s,}]+)")
+STUB_SUFFIX = ". Do it again if you need it.]"
+STUB_EXIT_CODE = re.compile(r", exit code (-?\d+)\)" + re.escape(STUB_SUFFIX) + r"\Z")
+STUB_TIMED_OUT = f" ({tools.STOPPED_LEAD}"
 PROGRAM_LEADS = (checks.FINISH_LEAD, claims.NOTE_LEAD, finish.WORSE_LEAD, agent.STOP_HOOK_LEAD,
                  agent.SUBAGENT_STOP_LEAD, agent.NOTHING_CHANGED_YET, agent.STUCK_NOTE, agent.STUCK_FAILING_NOTE,
                  agent.ANCHOR_LEAD, conversation.STEER_LEAD, conversation.SCOPED_LEAD, conversation.START_CONTEXT_LEAD,
@@ -125,11 +136,54 @@ class RawTurn:
     steps: list
 
 
+def is_secret_word(word: str) -> bool:
+    if word in SECRET_WORDS or word in JOINED_SECRET_WORDS:
+        return True
+    return word not in ORDINARY_WORDS and (word.endswith(JOINED_SECRET_ENDINGS) or word.startswith("hmac"))
+
+
+def is_secret_key_name(name: str) -> bool:
+    for piece in KEY_SEPARATORS.split(name):
+        words = [word.lower() for word in KEY_WORD_PARTS.findall(piece)]
+        if any(is_secret_word(word) for word in words):
+            return True
+        if any(pair in SECRET_WORD_PAIRS for pair in zip(words, words[1:])):
+            return True
+    return False
+
+
+def hide_secret_key_value(found) -> str:
+    return found.group(1) + receipts.HIDDEN if is_secret_key_name(found.group(2)) else found.group(0)
+
+
+def hide_tool_env_values(text: str) -> str:
+    result, position, covered = [], 0, 0
+    for tool in ENV_TOOL.finditer(text):
+        if tool.start() < covered:
+            continue
+        line_break = COMMAND_BREAK.search(text, tool.end())
+        stop = line_break.start() if line_break else len(text)
+        cursor = tool.start()
+        while True:
+            flag = ENV_SPACED_FLAG.search(text, cursor, stop)
+            value = VALUE_AT.match(text, flag.end()) if flag else None
+            if flag is None:
+                break
+            if value is None:
+                cursor = flag.end()
+                continue
+            result += [text[position:flag.end()], receipts.HIDDEN]
+            position = cursor = value.end()
+        covered = max(stop, position)
+    return "".join(result) + text[position:] if result else text
+
+
 def redacted(text) -> str:
     cleaned = receipts.scrubbed(str(text))
-    for pattern in (ENV_FLAG, ENV_ASSIGNMENT, SECRETISH_KEY):
-        cleaned = pattern.sub(lambda found: found.group(1) + receipts.HIDDEN, cleaned)
-    return cleaned
+    cleaned = ENV_ATTACHED_FLAG.sub(lambda found: found.group(1) + receipts.HIDDEN, cleaned)
+    cleaned = hide_tool_env_values(cleaned)
+    cleaned = ENV_ASSIGNMENT.sub(lambda found: found.group(1) + receipts.HIDDEN, cleaned)
+    return KEYED_VALUE.sub(hide_secret_key_value, cleaned)
 
 
 def one_line(text, limit: int) -> str:
@@ -219,7 +273,12 @@ def journal_events(records: list[dict]) -> tuple:
             boundaries.append({"count": len(entries), "kept": whole_number(record.get("kept")),
                                "calls": whole_number(record.get("calls")), "time": number_of(record.get("time"))})
         elif kind == receipts.RESTORE:
-            boundaries = boundaries[:whole_number(record.get("to"))]
+            kept_boundaries = whole_number(record.get("to"))
+            if len(boundaries) > kept_boundaries:
+                dropped_from = boundaries[kept_boundaries]["count"]
+                for entry in entries[dropped_from:]:
+                    entry["dropped"] = True
+            boundaries = boundaries[:kept_boundaries]
         elif kind == receipts.STARTED:
             entry = {"start": record, "end": None, "settled": None, "seq": len(entries)}
             by_id[record["id"]] = entry
@@ -276,13 +335,14 @@ def current_target(tool, target) -> object:
     return receipts.summarised(target, receipts.COMMAND_CHARS, keeps_hashes)
 
 
-def entry_key(entry: dict, roots: tuple) -> tuple:
+def entry_keys(entry: dict, roots: tuple) -> tuple:
     start = entry["start"]
     tool = start.get("tool")
     if tool in tools.CHANGING_TOOLS:
         found = path_keys(text_field(start, "path"), roots)
-        return tool, found[0] if found else None
-    return tool, current_target(tool, start.get("target"))
+        return ((tool, found[0] if found else None),)
+    stored = start.get("target")
+    return tuple(dict.fromkeys(((tool, stored), (tool, current_target(tool, stored)))))
 
 
 def kept_before(boundary: dict | None, json_time: float) -> int:
@@ -324,21 +384,32 @@ def attach_journal(turns: list[RawTurn], entries: list[dict], roots: tuple, boun
     for entry in entries:
         allowed = (counted_range(entry["seq"], boundaries, reflected) if reflected is not None
                    else uncounted_range(entry["seq"], boundaries, json_time))
-        queue = queues.get(entry_key(entry, roots))
-        if allowed is None or queue is None:
+        candidates = entry_queues(queues, entry, roots)
+        if allowed is None or entry.get("dropped") or not candidates:
             leftovers.append(entry)
             continue
         lower, upper = allowed
         cursor = max(cursor, lower)
-        while queue and (queue[0] < cursor or flat[queue[0]].journal is not None):
-            queue.popleft()
-        if not queue or queue[0] >= upper:
+        found = next_step(candidates, flat, cursor, upper)
+        if found is None:
             leftovers.append(entry)
             continue
-        found = queue.popleft()
         flat[found].journal = entry
         cursor = found + 1
     return leftovers
+
+
+def entry_queues(queues: dict, entry: dict, roots: tuple) -> list:
+    return [queues[key] for key in entry_keys(entry, roots) if key in queues]
+
+
+def next_step(candidates: list, flat: list, cursor: int, upper) -> int | None:
+    for queue in candidates:
+        while queue and (queue[0] < cursor or flat[queue[0]].journal is not None):
+            queue.popleft()
+        if queue and queue[0] < upper:
+            return queue.popleft()
+    return None
 
 
 def journal_state(entry: dict | None) -> str:
@@ -358,10 +429,11 @@ def is_quiet_command(step: RawStep) -> bool:
 
 
 def step_from_stub(step: RawStep) -> tuple:
-    codes = STUB_EXIT_CODE.findall(step.result)
-    exit_code = int(codes[-1]) if codes else None
+    ended = STUB_EXIT_CODE.search(step.result)
+    exit_code = int(ended.group(1)) if ended else None
     journal_failed = journal_state(step.journal) == STEP_FAILED if step.journal is not None else False
-    failed = exit_code != 0 if exit_code is not None else journal_failed
+    timed_out = step.tool == claims.COMMAND_TOOL and STUB_TIMED_OUT in step.result
+    failed = exit_code != 0 if exit_code is not None else journal_failed or timed_out
     return (STEP_FAILED if failed else FINISHED), exit_code, RESULT_HIDDEN, "", None
 
 

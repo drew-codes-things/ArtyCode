@@ -89,8 +89,10 @@ NETRC_PASSWORD = re.compile(r"(\b(?:machine\s+\S+|default)\s+(?:(?:login|account
 HTML_INPUT = re.compile(r"<input\b[^>]*>", re.I)
 HTML_SECRET_NAME = re.compile(r"\b(?:name\s*=\s*\\*[\"']?[\w-]*(?:pass|secret|token|pwd)|type\s*=\s*\\*[\"']?password)", re.I)
 HTML_VALUE = re.compile(r"(\bvalue\s*=\s*)(?:\\+\"[^\"\\]*\\+\"|\"[^\"]*\"|'[^']*'|[^\s>]+)", re.I)
-MIN_TOKEN_USER_CHARS = 20
-URL_TOKEN_USERINFO = re.compile(rf"(\b[a-z][a-z0-9+.-]{{0,20}}://)([^\s/@:]{{{MIN_TOKEN_USER_CHARS},}})(?=@)", re.I)
+MIN_RANDOM_USER_CHARS = 12
+MIN_PLAIN_USER_CHARS = 20
+URL_TOKEN_USERINFO = re.compile(rf"(\b[a-z][a-z0-9+.-]{{0,20}}://)([^\s/@:]{{{MIN_RANDOM_USER_CHARS},}})(?=@)", re.I)
+BASE64_FIRST_LINE = re.compile(r"[A-Za-z0-9+/=]+[ \t]*")
 BASE64_LINE = re.compile(r"[A-Za-z0-9+/=]{16,}[ \t]*")
 LONE_KEY_END_LINE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 BEARER_SECRET = re.compile(r"\b(bearer|basic)(\s{1,3})([A-Za-z0-9._~+/=-]{12,})", re.I)
@@ -225,17 +227,21 @@ def hide_discord_token(found) -> str:
 
 def hide_token_user(found) -> str:
     user = found.group(2)
-    looks_like_token = bool(re.search(r"[A-Za-z]", user) and re.search(r"\d", user))
-    return found.group(1) + (HIDDEN if looks_like_token else user)
+    has_letters_and_digits = bool(re.search(r"[A-Za-z]", user) and re.search(r"\d", user))
+    has_both_cases = bool(re.search(r"[a-z]", user) and re.search(r"[A-Z]", user))
+    is_long = len(user) >= MIN_PLAIN_USER_CHARS
+    return found.group(1) + (HIDDEN if has_letters_and_digits or has_both_cases or is_long else user)
 
 
 def base64_lines_above(text: str, end: int) -> int:
     start = end
+    line_pattern = BASE64_FIRST_LINE
     while start > 0 and text[start - 1] == "\n":
         line_start = text.rfind("\n", 0, start - 1) + 1
-        if not BASE64_LINE.fullmatch(text[line_start:start - 1]):
+        if not line_pattern.fullmatch(text[line_start:start - 1]):
             break
         start = line_start
+        line_pattern = BASE64_LINE
     return start
 
 
@@ -342,11 +348,13 @@ class Journal:
             finally:
                 os.close(descriptor)
 
-    def append_quietly(self, record: dict) -> None:
+    def append_quietly(self, record: dict) -> bool:
         try:
             self.append(record)
         except OSError as error:
             self.complain(WRITE_FAILED.format(error=error))
+            return False
+        return True
 
     def records(self) -> list[dict]:
         try:
@@ -379,9 +387,9 @@ class Journal:
     def stop(self, number: str, error: BaseException) -> None:
         self.append_quietly({"id": number, "step": STOPPED, "reason": type(error).__name__})
 
-    def mark_boundary(self, kept: int, calls: int) -> None:
-        self.append_quietly({"id": uuid.uuid4().hex[:RECEIPT_ID_CHARS], "step": BOUNDARY, "kept": kept, "calls": calls,
-                             "time": time.time()})
+    def mark_boundary(self, kept: int, calls: int) -> bool:
+        return self.append_quietly({"id": uuid.uuid4().hex[:RECEIPT_ID_CHARS], "step": BOUNDARY, "kept": kept,
+                                    "calls": calls, "time": time.time()})
 
     def mark_restore(self, boundaries: int) -> None:
         self.append_quietly({"id": uuid.uuid4().hex[:RECEIPT_ID_CHARS], "step": RESTORE, "to": boundaries})
