@@ -58,7 +58,7 @@ class FakeInterface:
     def close_question(self):
         self.question = None
 
-    def choose(self, text, choices):
+    def choose(self, text, choices, searchable=False, start=None):
         self.open_question(text, choices)
         self.close_question()
         return self.answers.pop(0) if self.answers else None

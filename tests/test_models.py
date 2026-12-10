@@ -517,8 +517,9 @@ class Picker:
     def __init__(self, answer=None):
         self.answer, self.asked = answer, []
 
-    def choose(self, text, choices):
+    def choose(self, text, choices, searchable=False, start=None):
         self.asked.append((text, list(choices)))
+        self.options = (searchable, start)
         return self.answer
 
 
@@ -591,6 +592,20 @@ def test_picking_in_the_list_switches_and_remembers_the_model(tmp_path, monkeypa
                                                 answer="2")
     session.command("/model")
     assert client.model == "own/Paint" and "Model: own/Paint" in terminal.err.getvalue()
+
+
+def test_the_picker_opens_searchable_on_the_current_model(tmp_path, monkeypatch):
+    session, client, terminal = picking_session(tmp_path, monkeypatch, [("arty/qwen3:14b", ""), ("own/Paint", "")])
+    client.model = "own/Paint"
+    session.command("/model")
+    assert terminal.console.options == (True, "2")
+
+
+def test_cancelling_the_picker_changes_nothing(tmp_path, monkeypatch):
+    session, client, _terminal = picking_session(tmp_path, monkeypatch, [("arty/qwen3:14b", ""), ("own/Paint", "")])
+    before = client.model
+    session.command("/model")
+    assert client.model == before
 
 
 def test_the_menu_list_is_the_cached_one_with_the_current_model_marked(tmp_path, monkeypatch):

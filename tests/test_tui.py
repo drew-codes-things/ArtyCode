@@ -913,3 +913,164 @@ def test_text_between_the_zero_width_marks_never_reaches_the_terminal_raw():
     rows = tui.screen_rows("\x01\x1b]52;c;cHduZWQ=\x07\x02ok", 80)
     assert all("ZeroWidthEscape" not in style and "\x1b" not in text for row in rows for style, text in row)
     assert rows_text(rows) == ["ok"]
+
+
+HOME, END, BACKSPACE = "\x1b[H", "\x1b[F", "\x7f"
+MODEL_CHOICES = [("1", "arty/qwen3:14b  14B"), ("2", "arty/big-35b  35B"), ("3", "own/Paint  coder"),
+                 ("4", "own/Sketch  helper")]
+
+
+def open_model_picker(interface, start="2"):
+    dropped = watch_the_drop(interface)
+    interface.open_question("Model: arty/big-35b. Switch to which?", MODEL_CHOICES, searchable=True, start=start)
+    assert dropped.wait(PATIENCE_SECONDS)
+    interface.test_clock.advance(tui.ANSWER_PAUSE_SECONDS)
+
+
+def question_lines(interface):
+    return plain(interface.question_text()).split("\n")
+
+
+def shown_choice_rows(interface):
+    return [line for line in question_lines(interface) if re.search(r"(arty/|own/|model-)", line)
+            and not line.lstrip("│ ").startswith(("Model:", "Filter:"))]
+
+
+def highlighted(interface):
+    return [row for row in shown_choice_rows(interface) if tui.POINTER in row]
+
+
+def settle_keys(typed, text):
+    typed.send_text(text)
+    time.sleep(0.2)
+
+
+def test_the_model_picker_starts_on_the_current_model_marked_with_a_pointer(started):
+    interface, _typed = started
+    open_model_picker(interface)
+    marked = highlighted(interface)
+    assert len(marked) == 1 and "arty/big-35b" in marked[0]
+
+
+def test_down_and_up_move_the_highlight_and_enter_picks_it(started):
+    interface, typed = started
+    open_model_picker(interface)
+    settle_keys(typed, DOWN + DOWN + UP + "\r")
+    assert interface.wait_answer(3) == "3"
+
+
+def test_j_and_k_move_like_the_arrows(started):
+    interface, typed = started
+    open_model_picker(interface)
+    settle_keys(typed, "jjk\r")
+    assert interface.wait_answer(3) == "3"
+
+
+def test_home_and_end_jump_to_the_first_and_last_model(started):
+    interface, typed = started
+    open_model_picker(interface)
+    settle_keys(typed, END + "\r")
+    assert interface.wait_answer(3) == "4"
+    interface.close_question()
+    open_model_picker(interface)
+    settle_keys(typed, HOME + "\r")
+    assert interface.wait_answer(3) == "1"
+
+
+def test_moving_past_either_end_wraps_round(started):
+    interface, typed = started
+    open_model_picker(interface, start="4")
+    settle_keys(typed, DOWN + "\r")
+    assert interface.wait_answer(3) == "1"
+    interface.close_question()
+    open_model_picker(interface, start="1")
+    settle_keys(typed, UP + "\r")
+    assert interface.wait_answer(3) == "4"
+
+
+def test_typing_filters_the_list_and_enter_picks_the_first_match(started):
+    interface, typed = started
+    open_model_picker(interface)
+    settle_keys(typed, "own/")
+    assert [row for row in highlighted(interface)] and len(shown_choice_rows(interface)) == 2
+    settle_keys(typed, "ske")
+    assert len(shown_choice_rows(interface)) == 1
+    settle_keys(typed, "\r")
+    assert interface.wait_answer(3) == "4"
+
+
+def test_typing_fast_is_not_dropped_as_typed_ahead_text(started):
+    interface, typed = started
+    open_model_picker(interface)
+    typed.send_text("paint")
+    assert until(lambda: interface.question.typed_filter == "paint")
+
+
+def test_backspace_widens_the_filter_again(started):
+    interface, typed = started
+    open_model_picker(interface)
+    settle_keys(typed, "paintx")
+    assert shown_choice_rows(interface) == []
+    settle_keys(typed, BACKSPACE)
+    assert len(shown_choice_rows(interface)) == 1
+
+
+def test_enter_with_nothing_matching_picks_nothing(started):
+    interface, typed = started
+    open_model_picker(interface)
+    settle_keys(typed, "zzz\r")
+    assert interface.wait_answer(0.3) is None
+
+
+def test_j_k_and_q_are_filter_letters_once_a_filter_has_begun(started):
+    interface, typed = started
+    open_model_picker(interface)
+    settle_keys(typed, "own/sk")
+    assert interface.question.typed_filter == "own/sk"
+
+
+def test_q_and_escape_cancel_without_choosing(started):
+    interface, typed = started
+    open_model_picker(interface)
+    settle_keys(typed, "q")
+    assert interface.wait_answer(3) == ""
+    interface.close_question()
+    open_model_picker(interface)
+    settle_keys(typed, ESCAPE)
+    assert interface.wait_answer(3) == ""
+
+
+def test_control_c_cancels_the_picker(started):
+    interface, typed = started
+    open_model_picker(interface)
+    settle_keys(typed, CTRL_C)
+    assert interface.wait_answer(3) == ""
+    assert interface.interrupted == []
+
+
+def test_a_small_window_shows_fewer_rows_and_scrolls_to_keep_the_highlight_in_view(started, monkeypatch):
+    interface, typed = started
+    many = [(str(number), f"model-{number}") for number in range(1, 31)]
+    monkeypatch.setattr(interface, "choice_rows", lambda: 3)
+    dropped = watch_the_drop(interface)
+    interface.open_question("Pick", many, searchable=True, start="1")
+    assert dropped.wait(PATIENCE_SECONDS)
+    interface.test_clock.advance(tui.ANSWER_PAUSE_SECONDS)
+    assert len(shown_choice_rows(interface)) == 3
+    settle_keys(typed, END)
+    rows = shown_choice_rows(interface)
+    assert len(rows) == 3 and "model-30" in rows[-1] and tui.POINTER in rows[-1]
+
+
+def test_the_other_questions_still_take_letters_and_do_not_filter(started):
+    interface, typed = started
+    settled_question(interface, "Run: pytest -q", CHOICES)
+    interface.test_clock.advance(tui.ANSWER_PAUSE_SECONDS)
+    typed.send_text("a\r")
+    assert interface.wait_answer(3) == "a"
+
+
+def test_the_picker_hint_tells_about_typing_to_filter(started):
+    interface, _typed = started
+    open_model_picker(interface)
+    assert "type to filter" in plain(interface.bar_text())

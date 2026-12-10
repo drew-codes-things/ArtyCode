@@ -469,7 +469,10 @@ class Session(Conversation):
     def pick_model(self, listed: models.Choices) -> None:
         offered = [(str(number), models.picker_text(choice, self.client.model))
                    for number, choice in enumerate(listed.listed, 1)]
-        picked = self.terminal.console.choose(f"Model: {self.client.model}. Switch to which?", offered)
+        current = next((str(number) for number, choice in enumerate(listed.listed, 1)
+                        if choice.model == self.client.model), None)
+        picked = self.terminal.console.choose(f"Model: {self.client.model}. Switch to which?", offered,
+                                              searchable=True, start=current)
         if picked:
             self.change_model(picked)
 

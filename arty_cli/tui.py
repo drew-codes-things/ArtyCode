@@ -40,6 +40,8 @@ MOST_PATHS = 50
 MODEL_WAIT_SECONDS = 5.0
 MENU_ROWS = 8
 CHOICE_ROWS = 10
+CHOICE_FRAME_ROWS = 10
+LEAST_CHOICE_ROWS = 3
 REFRESH_SECONDS = 0.15
 POLL_SECONDS = 0.2
 START_SECONDS = 5.0
@@ -68,6 +70,12 @@ SHORTCUTS_HINT = "  enter for every command (/help) · esc or ? to close"
 PLACEHOLDER = "Ask Arty to fix, explain or build something"
 SHORT_PLACEHOLDER = "Ask Arty anything"
 SHORT_CHOICE_HINT = "  ↑↓ · enter to confirm · esc to refuse"
+SEARCH_HINT = "  ↑↓ or j k to move · home end · type to filter · enter to switch · esc or q to cancel"
+SHORT_SEARCH_HINT = "  ↑↓ · type to filter · enter · esc"
+FILTER_LABEL = "Filter: "
+NOTHING_MATCHES = "  nothing matches; backspace to widen the filter"
+CHOICE_MOVES = {"j": 1, "k": -1}
+CANCEL_LETTER = "q"
 SHORT_SHORTCUTS_HINT = "  enter for /help · esc to close"
 CHOICE_HANG = 4
 SHORTEST_LABEL = 16
@@ -193,11 +201,23 @@ class Question:
     opened_at: float = 0.0
     selected: int | None = None
     heeding: bool = False
+    searchable: bool = False
+    typed_filter: str = ""
     answer: str | None = None
     answered: threading.Event = field(default_factory=threading.Event)
 
     def keys(self) -> list[str]:
         return [key for key, _meaning in self.choices]
+
+    def shown(self) -> list[int]:
+        wanted = self.typed_filter.lower()
+        return [index for index, (key, meaning) in enumerate(self.choices) if wanted in f"{key} {meaning}".lower()]
+
+    def refilter(self, typed_filter: str) -> None:
+        self.typed_filter = typed_filter
+        shown = self.shown()
+        if self.selected not in shown:
+            self.selected = shown[0] if shown else None
 
     def settle(self, answer: str) -> None:
         self.answer = answer
@@ -601,6 +621,10 @@ class Interface:
         keys.add("up", filter=asking)(lambda event: self.heeds_key() and self.move_choice(-1))
         keys.add("down", filter=asking)(lambda event: self.heeds_key() and self.move_choice(1))
         keys.add("enter", filter=asking)(lambda event: self.heeds_key() and self.confirm_choice())
+        keys.add("home", filter=asking)(lambda event: self.heeds_key() and self.jump_choice(first=True))
+        keys.add("end", filter=asking)(lambda event: self.heeds_key() and self.jump_choice(first=False))
+        keys.add("backspace", filter=asking)(lambda event: self.heeds_key() and self.erase_filter())
+        keys.add("c-h", filter=asking)(lambda event: self.heeds_key() and self.erase_filter())
         keys.add(Keys.Any, filter=asking)(lambda event: self.heeds_key() and self.pick_choice(event.data))
         return keys
 
@@ -783,6 +807,8 @@ class Interface:
         if question is None:
             return False
         settled = now - question.opened_at >= ANSWER_PAUSE_SECONDS
+        if question.searchable:
+            return settled
         paused = self.last_key_at is None or now - self.last_key_at >= ANSWER_PAUSE_SECONDS
         question.heeding = settled and (question.heeding or paused)
         return question.heeding
@@ -791,12 +817,39 @@ class Interface:
         question = self.question
         if question is None or not question.choices:
             return
-        start = -1 if step > 0 else 0
-        question.selected = ((start if question.selected is None else question.selected) + step) % len(question.choices)
+        shown = question.shown()
+        if not shown:
+            return
+        if question.selected not in shown:
+            question.selected = shown[0] if step > 0 else shown[-1]
+            return
+        question.selected = shown[(shown.index(question.selected) + step) % len(shown)]
+
+    def jump_choice(self, first: bool) -> None:
+        question = self.question
+        shown = question.shown() if question is not None else []
+        if shown:
+            question.selected = shown[0] if first else shown[-1]
+
+    def erase_filter(self) -> None:
+        question = self.question
+        if question is not None and question.searchable:
+            question.refilter(question.typed_filter[:-1])
+
+    def search_choice(self, question: Question, typed: str) -> None:
+        if not question.typed_filter and typed == CANCEL_LETTER:
+            self.refuse()
+        elif not question.typed_filter and typed in CHOICE_MOVES:
+            self.move_choice(CHOICE_MOVES[typed])
+        elif typed.isprintable():
+            question.refilter(question.typed_filter + typed)
 
     def pick_choice(self, typed: str) -> None:
         question = self.question
         if question is None:
+            return
+        if question.searchable:
+            self.search_choice(question, typed)
             return
         if typed.lower() in question.keys():
             question.selected = question.keys().index(typed.lower())
@@ -805,7 +858,7 @@ class Interface:
 
     def confirm_choice(self) -> None:
         question = self.question
-        if question is not None and question.choices and question.selected is not None:
+        if question is not None and question.choices and question.selected in question.shown():
             question.settle(question.keys()[question.selected])
 
     def answer_line(self, text: str) -> None:
@@ -816,8 +869,10 @@ class Interface:
         if question is not None:
             question.settle(text)
 
-    def open_question(self, text: str, choices) -> None:
-        self.question = Question(text, list(choices), opened_at=self.clock())
+    def open_question(self, text: str, choices, searchable: bool = False, start: str | None = None) -> None:
+        self.question = Question(text, list(choices), opened_at=self.clock(), searchable=searchable)
+        if start is not None and start in self.question.keys():
+            self.question.selected = self.question.keys().index(start)
         self.in_loop(self.drop_typed_ahead)
         self.transcript.follow()
         self.redraw()
@@ -844,8 +899,8 @@ class Interface:
         self.question = None
         self.redraw()
 
-    def choose(self, text: str, choices) -> str | None:
-        self.open_question(text, choices)
+    def choose(self, text: str, choices, searchable: bool = False, start: str | None = None) -> str | None:
+        self.open_question(text, choices, searchable, start)
         try:
             return self.wait_answer() or None
         finally:
@@ -922,6 +977,11 @@ class Interface:
             return max(self.app.output.get_size().columns - 1, 1)
         return wrap.room()
 
+    def choice_rows(self) -> int:
+        if self.app is not None and self.app.is_running:
+            return min(CHOICE_ROWS, max(self.app.output.get_size().rows - CHOICE_FRAME_ROWS, LEAST_CHOICE_ROWS))
+        return CHOICE_ROWS
+
     def prompt_text(self):
         return [("", " "), ("class:prompt", prompt_line.PROMPT_MARK)]
 
@@ -961,7 +1021,13 @@ class Interface:
         inner = max(width - 2 - 2 * PANEL_PADDING, 1)
         body = [[("class:question", line)] for line in wrap.wrapped_line(question.text, inner)]
         body.append([])
-        for index in window_around(question.selected or 0, len(question.choices), CHOICE_ROWS):
+        if question.searchable:
+            body.append([("class:dim", f"{FILTER_LABEL}{question.typed_filter}")])
+        shown = question.shown()
+        if question.searchable and not shown:
+            body.append([("class:dim", NOTHING_MATCHES)])
+        position = shown.index(question.selected) if question.selected in shown else 0
+        for index in (shown[place] for place in window_around(position, len(shown), self.choice_rows())):
             key, meaning = question.choices[index]
             chosen = index == question.selected
             choice = f"{POINTER if chosen else ' '} {key}  {meaning}"
@@ -991,6 +1057,8 @@ class Interface:
             return [("class:dim", QUIT_HINT)]
         if self.wants_line:
             return [("class:dim", LINE_HINT)]
+        if self.question is not None and self.question.searchable:
+            return [("class:dim", fitted_hint(SEARCH_HINT, SHORT_SEARCH_HINT, room))]
         if self.question is not None:
             return [("class:dim", fitted_hint(CHOICE_HINT, SHORT_CHOICE_HINT, room))]
         if self.shortcuts_open:
