@@ -1,7 +1,6 @@
 import glob
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -22,6 +21,7 @@ SECRET_PATTERNS = admin.SECRET_HOME_PATTERNS
 GIT_FOLDER = admin.GIT_FOLDER
 PROTECTED_GIT_PARTS = ("config", "config.worktree", "hooks", "info")
 ARTY_FOLDER = ".arty"
+CONFIG_FOLDER = ".config"
 LINUX_ISOLATION = ["--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session"]
 SESSION_VARIABLES = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "DBUS_SESSION_BUS_ADDRESS", "GPG_AGENT_INFO")
 SECRET_NAME = re.compile(r"(^|_)(KEYS?|TOKENS?|SECRETS?|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|AUTH|COOKIE)(_|$)"
@@ -36,8 +36,8 @@ STATUS_ON = "on: commands run in a sandbox, only the project folder is writable,
 STATUS_REQUIRED = "required: commands only run in the sandbox, only the project folder is writable, {network}"
 STATUS_FELL_BACK = "on, but fell back: {reason}, so commands run without the sandbox"
 STATUS_REFUSING = "required, but can't run here: {reason}, so commands are refused"
-AUTO_SANDBOXED = ("commands run in the auto sandbox: your home, temp and project folders are writable, "
-                  "the rest is read-only and admin rights can't be gained")
+AUTO_SANDBOXED = ("commands run in the auto sandbox: your home, temp and project folders are writable apart from "
+                  "ArtyCode's own settings, the rest is read-only and admin rights can't be gained")
 AUTO_UNSANDBOXED = "auto without the sandbox: elevation checks are best effort ({reason})"
 AUTO_PLATFORM_PROBLEM = "there is no auto sandbox for {platform}"
 BLOCKED_NOTE = ("it failed in the auto sandbox with a message that looks like a sandbox block, and the user did not run "
@@ -49,7 +49,6 @@ BLOCKED_SIGNS = ("Read-only file system", "no new privileges", "must be setuid r
                  "Failed to connect to system scope bus", "Failed to connect to user scope bus",
                  "Error connecting to the udisks daemon", "Could not connect: No such file or directory",
                  "mkstemp: Permission denied", "Cannot connect to the Docker daemon", "Cannot connect to Podman")
-ELEVATION_SIGNS = ("no new privileges", "must be setuid root")
 EXIT_CODE_LINE = re.compile(r"\n\[exit code (-?\d+)\]$")
 ADMIN_SOCKETS = ("/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket", "/run/docker.sock",
                  "/var/run/docker.sock", "/run/podman", "/run/containerd", "/run/libvirt", "/var/run/libvirt",
@@ -157,13 +156,32 @@ def auto_writable(root: Path, home: Path) -> list[Path]:
     return unique_places([home, *admin.temporary_folders(), *project])
 
 
-def auto_read_only(root: Path, home: Path, environ, repositories=None) -> list[Path]:
-    own = [settings.config_dir(), Path(root) / ARTY_FOLDER]
-    hooks, files = admin.git_places(root, repositories)
-    git = [*hooks, *(place for place in files if place.parts[-len(admin.GIT_ATTRIBUTES):] == admin.GIT_ATTRIBUTES)]
-    later = [*admin.later_running_places(home), *admin.home_path_folders(home, root, environ),
-             *admin.python_startup_files(home), *git]
-    return unique_places([*own, *later])
+def made(place: Path) -> bool:
+    try:
+        place.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+    return True
+
+
+def own_settings_folders(root: Path, home: Path, environ) -> list[Path]:
+    named = [settings.config_dir(os.environ), settings.config_dir(environ),
+             Path(home) / CONFIG_FOLDER / settings.APP_FOLDER, Path(root) / ARTY_FOLDER]
+    return unique_places([place for place in named if made(place)])
+
+
+def holding_folder(place: Path, writable: list[Path]) -> Path | None:
+    holders = [folder for folder in writable if place != folder and place.is_relative_to(folder)]
+    return max(holders, key=lambda folder: len(folder.parts), default=None)
+
+
+def pinned_folders(places: list[Path], writable: list[Path]) -> list[Path]:
+    found = []
+    for place in places:
+        holder = holding_folder(place, writable)
+        if holder is not None:
+            found += [parent for parent in place.parents if parent != holder and parent.is_relative_to(holder)]
+    return sorted(dict.fromkeys(found), key=lambda folder: len(folder.parts))
 
 
 def auto_environment(environ) -> dict:
@@ -207,42 +225,38 @@ def hiding(path: Path) -> list[str]:
     return ["--tmpfs", str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
 
 
-def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ, repositories=None) -> list[str]:
+def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ) -> list[str]:
     arguments = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev"]
     for device in auto_devices():
         arguments += ["--dev-bind-try", device, device]
     arguments += ["--proc", "/proc", "--tmpfs", str(RUN_FOLDER)]
     for place in resolver_places():
         arguments += ["--ro-bind", str(place), str(place)]
-    for place in auto_writable(root, home):
+    writable = auto_writable(root, home)
+    for place in writable:
         arguments += ["--bind", str(place), str(place)]
     runtime = runtime_folder(environ)
     if runtime.is_dir():
         arguments += ["--tmpfs", str(runtime)]
         for part in kept_runtime_parts(environ):
             arguments += ["--bind", str(part), str(part)]
-    for place in auto_read_only(root, home, environ, repositories):
+    own = own_settings_folders(root, home, environ)
+    for place in pinned_folders(own, writable):
+        arguments += ["--bind", str(place), str(place)]
+    for place in own:
         arguments += ["--ro-bind", str(place), str(place)]
     for path in auto_hidden(environ):
         arguments += hiding(path)
     return arguments + LINUX_ISOLATION + ["--chdir", str(root), LINUX_SHELL, "-c", command]
 
 
-def auto_wrapped(workspace, arguments: list[str]) -> list[str] | None:
-    box = getattr(workspace, "sandbox", None)
-    if box is None or box.active or box.auto_problem():
-        return None
-    return auto_arguments(shutil.which("bwrap"), box.root, shlex.join(arguments), box.home, os.environ,
-                          box.repositories())
-
-
-def auto_problem(root: Path, home: Path, environ=os.environ, repositories=None) -> str:
+def auto_problem(root: Path, home: Path, environ=os.environ) -> str:
     if not sys.platform.startswith("linux"):
         return AUTO_PLATFORM_PROBLEM.format(platform=sys.platform)
     bwrap = shutil.which("bwrap")
     if not bwrap:
         return "bubblewrap (bwrap) isn't installed"
-    probe = auto_arguments(bwrap, root, "true", home, environ, repositories)
+    probe = auto_arguments(bwrap, root, "true", home, environ)
     try:
         finished = subprocess.run(probe, capture_output=True, text=True, timeout=PROBE_SECONDS, errors="replace")
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -250,10 +264,6 @@ def auto_problem(root: Path, home: Path, environ=os.environ, repositories=None) 
     if finished.returncode != 0:
         return f"bwrap failed: {(finished.stderr.strip() or f'exit code {finished.returncode}')[:200]}"
     return ""
-
-
-def blocks_elevation(line: str) -> bool:
-    return any(sign in line for sign in ELEVATION_SIGNS)
 
 
 def blocked_line(result: str) -> str:
@@ -332,7 +342,7 @@ class Sandbox:
 
     def auto_problem(self) -> str:
         if self.auto_reason is None:
-            self.auto_reason = auto_problem(self.root, self.home, os.environ, self.repositories())
+            self.auto_reason = auto_problem(self.root, self.home, os.environ)
         return self.auto_reason
 
     def auto_status(self) -> tuple[str, bool]:
@@ -384,6 +394,5 @@ class Sandbox:
             return subprocess.Popen(arguments, start_new_session=True, env=sandbox_environment(os.environ), **options)
         if not confined or self.auto_problem():
             return None
-        confining = auto_arguments(shutil.which("bwrap"), self.root, command, self.home, os.environ,
-                                   self.repositories())
+        confining = auto_arguments(shutil.which("bwrap"), self.root, command, self.home, os.environ)
         return subprocess.Popen(confining, start_new_session=True, env=auto_environment(os.environ), **options)

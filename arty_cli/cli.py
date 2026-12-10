@@ -494,7 +494,8 @@ def main_session(arguments) -> int:
 
 
 def kept_by(terminal: Terminal):
-    return lambda question: terminal.ask(question, "", permissions.KEEP_OR_PUT_BACK) in permissions.AGREEING
+    return lambda question, elevating=False: (terminal.ask(question, "", permissions.KEEP_OR_PUT_BACK)
+                                               in permissions.AGREEING)
 
 
 def brains_coding_model(client) -> str | None:
@@ -561,6 +562,7 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
         return 0
     finally:
         if gate.mode == permissions.AUTO:
+            workspace.stop_jobs()
             agent.settle_watch(workspace, gate.confirm_keep, terminal)
         for problem in loaded.close():
             terminal.note(problem, "error")

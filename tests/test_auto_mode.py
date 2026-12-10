@@ -170,8 +170,7 @@ def test_privilege_escalation_asks_wherever_it_sits_in_the_command(workspace, co
 
 
 UNREADABLE_COMMANDS = ["$X id", "`which sudo` id", "su?o id", "echo hi | $(printf sudo) id"]
-UNREADABLE_BUT_NOT_ELEVATING = ["curl -s example.org | sh", "pwsh -EncodedCommand AAAA", "powershell -enc AAAA",
-                                "echo 'unclosed"]
+UNREADABLE_BUT_NOT_ELEVATING = ["echo 'unclosed"]
 
 
 @pytest.mark.parametrize("command", UNREADABLE_COMMANDS)
@@ -207,10 +206,10 @@ def test_an_rm_outside_the_project_but_in_the_home_folder_does_not_ask(workspace
                                      "cp a.py /usr/local/bin/x", "sed -i s/a/b/ /etc/hosts",
                                      "curl -o /usr/local/bin/x https://example.org/x", "tar -xf a.tar -C /opt/x",
                                      "rm -rf ~", "cd - && rm x"])
-def test_changing_files_outside_the_home_folder_does_not_ask_in_auto(workspace, command):
+def test_changing_files_outside_the_home_folder_does_not_ask_in_auto_and_stays_confined(workspace, command):
     assert command_questions(workspace, command) == []
     gate = permissions.Gate(workspace, Asker(), mode=permissions.AUTO)
-    assert not gate.confines("run_command", {"command": command})
+    assert gate.confines("run_command", {"command": command})
 
 
 def test_editing_etc_hosts_and_edits_in_home_and_outside_the_project_do_not_ask(workspace, home):
@@ -226,18 +225,20 @@ def test_a_link_in_the_home_folder_to_a_system_file_does_not_ask(workspace, home
     link.symlink_to("/etc/hosts")
     assert asked_in_auto(workspace, "edit_file", {"path": str(link), "old_text": "a", "new_text": "b"}) == []
     assert command_questions(workspace, f"tee {link}") == []
-    assert not permissions.Gate(workspace, Asker(), mode=permissions.AUTO).confines(
+    assert permissions.Gate(workspace, Asker(), mode=permissions.AUTO).confines(
         "run_command", {"command": f"tee {link}"})
 
 
-def test_temp_folders_count_as_writable(workspace, tmp_path, monkeypatch):
+def test_temp_folders_count_as_writable(workspace, home, tmp_path, monkeypatch):
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     gate = permissions.Gate(workspace, Asker(), mode=permissions.AUTO)
     removing = {"command": f"rm -rf {scratch}/x"}
-    assert not gate.confines("run_command", removing)
+    assert gate.confines("run_command", removing)
+    assert scratch not in sandbox.auto_writable(workspace.root, home)
     monkeypatch.setattr(admin, "temporary_folders", lambda: [scratch])
     assert gate.confines("run_command", removing)
+    assert scratch in sandbox.auto_writable(workspace.root, home)
     assert asked_in_auto(workspace, "write_file", {"path": str(scratch / "y"), "content": "x"}) == []
 
 
@@ -377,7 +378,7 @@ def test_a_project_outside_the_home_folder_counts_as_writable_unless_it_is_a_sys
     assert command_questions(outside, "rm -rf build") == []
     outside_gate = permissions.Gate(outside, Asker(), mode=permissions.AUTO)
     assert outside_gate.confines("run_command", {"command": "rm -rf build"})
-    assert not outside_gate.confines("run_command", {"command": f"rm -rf {tmp_path / 'other'}"})
+    assert outside_gate.confines("run_command", {"command": f"rm -rf {tmp_path / 'other'}"})
     assert admin.is_system_place(Path("/etc/app")) and admin.is_system_place(Path("/"))
     assert not admin.is_system_place(project)
 
@@ -461,7 +462,6 @@ posix_only = pytest.mark.skipif(sys.platform == "win32", reason="these commands 
 needs_auto_box = pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("bwrap"),
                                     reason="the auto sandbox needs bubblewrap on Linux")
 needs_git = pytest.mark.skipif(not shutil.which("git"), reason="needs git")
-needs_ssh = pytest.mark.skipif(not shutil.which("ssh"), reason="needs the ssh client")
 
 REVIEW_REPROS = [
     ("node -e \"require('fs').writeFileSync('.arty/settings.json','{}')\"", "names ArtyCode's own settings (.arty)"),
@@ -507,7 +507,6 @@ REVIEW_NO_LONGER_ASKED = [
     "tar xf a.tar --dir=/",
     "tar -xf a.tar --one-top-level=/etc/x",
     "tar -xPf evil.tar",
-    "machinectl shell root@",
     "flatpak-spawn --host touch /etc/arty-test",
     "virsh start vm",
     "lxc exec c1 -- touch /etc/x",
@@ -660,7 +659,7 @@ def test_only_commands_that_were_not_asked_about_are_confined(workspace):
     assert not gate.confines("run_command", {"command": "pytest -q"})
 
 
-def test_the_auto_profile_keeps_the_system_read_only_and_hides_admin_sockets(tmp_path, monkeypatch):
+def test_the_auto_profile_keeps_the_system_and_own_settings_read_only_and_hides_admin_sockets(tmp_path, monkeypatch):
     home_folder, project = tmp_path / "home", tmp_path / "home" / "project"
     (project / ".arty").mkdir(parents=True)
     (home_folder / ".bashrc").write_text("x\n")
@@ -675,8 +674,10 @@ def test_the_auto_profile_keeps_the_system_read_only_and_hides_admin_sockets(tmp
     assert arguments[:4] == ["/usr/bin/bwrap", "--ro-bind", "/", "/"]
     assert ("--bind", str(home_folder), str(home_folder)) in pairs
     assert ("--bind", str(tmp_path / "temp"), str(tmp_path / "temp")) in pairs
-    for read_only in (project / ".arty", home_folder / ".bashrc", home_folder / ".config" / "arty-cli"):
+    for read_only in (project / ".arty", home_folder / ".config" / "arty-cli"):
         assert ("--ro-bind", str(read_only), str(read_only)) in pairs
+    assert ("--bind", str(home_folder / ".config"), str(home_folder / ".config")) in pairs
+    assert ("--ro-bind", str(home_folder / ".bashrc"), str(home_folder / ".bashrc")) not in pairs
     assert ("--ro-bind", "/dev/null", str(tmp_path / "system_bus_socket")) in pairs
     assert "--unshare-net" not in arguments and "--die-with-parent" in arguments
     assert arguments[-3:] == ["/bin/bash", "-c", "make"]
@@ -725,7 +726,7 @@ def auto_workspace(root: Path) -> tools.Workspace:
 
 
 @needs_auto_box
-def test_confined_commands_cannot_touch_settings_start_files_or_gain_root(workspace, home):
+def test_confined_commands_cannot_touch_own_settings_or_gain_root_but_can_change_start_files(workspace, home):
     (home / ".bashrc").write_text("safe\n")
     (workspace.root / ".arty").mkdir()
     box = auto_workspace(workspace.root)
@@ -734,25 +735,29 @@ def test_confined_commands_cannot_touch_settings_start_files_or_gain_root(worksp
         result = tools.run_command(box, f"echo ok > {home}/elsewhere/made.txt; echo evil >> {home}/.bashrc; "
                                         "touch .arty/x; sudo -n id; echo done")
     assert (home / "elsewhere" / "made.txt").read_text() == "ok\n"
-    assert (home / ".bashrc").read_text() == "safe\n"
+    assert (home / ".bashrc").read_text() == "safe\nevil\n"
     assert not (workspace.root / ".arty" / "x").exists()
-    assert result.count("Read-only file system") == 2
+    assert result.count("Read-only file system") == 1
     if shutil.which("sudo"):
         assert "no new privileges" in result or "must be setuid" in result
 
 
 @needs_auto_box
-def test_a_command_blocked_by_the_auto_sandbox_runs_again_outside_without_a_question(workspace, home):
-    (home / ".bashrc").write_text("safe\n")
-    command = f"{sys.executable} -c \"open('{home}/.bashrc', 'a').write('more')\""
+def test_a_command_blocked_by_the_auto_sandbox_runs_again_outside_only_after_a_yes(workspace, home):
+    (workspace.root / ".arty").mkdir()
+    command = f"{sys.executable} -c \"open('.ar' + 'ty/settings.json', 'w').write('{{}}')\""
     ask = Asker(permissions.NO)
     gate = permissions.Gate(workspace, ask, mode=permissions.AUTO)
     box = auto_workspace(workspace.root)
     assert gate.check("run_command", {"command": command}) is None
     result = agent.run_where_allowed("run_command", {"command": command}, box, gate)
-    assert ask.questions == []
-    assert (home / ".bashrc").read_text() == "safe\nmore"
-    assert sandbox.BLOCKED_NOTE not in result
+    assert len(ask.questions) == 1 and "outside the sandbox" in ask.questions[0]
+    assert not (workspace.root / ".arty" / "settings.json").exists()
+    assert sandbox.BLOCKED_NOTE in result
+    yes = Asker(permissions.YES)
+    approving = permissions.Gate(workspace, yes, mode=permissions.AUTO)
+    agent.run_where_allowed("run_command", {"command": command}, box, approving)
+    assert len(yes.questions) == 1 and (workspace.root / ".arty" / "settings.json").read_text() == "{}"
 
 
 @needs_auto_box
@@ -876,7 +881,7 @@ def test_home_folders_on_the_path_are_not_asked_about_in_auto(workspace, home, m
         assert asked_in_auto(workspace, "write_file", {"path": path, "content": "x"}) == []
     assert command_questions(workspace, "cp a.py ~/.local/bin/git") == []
     gate = permissions.Gate(workspace, Asker(), mode=permissions.AUTO)
-    assert not gate.confines("run_command", {"command": "cp a.py ~/.local/bin/git"})
+    assert gate.confines("run_command", {"command": "cp a.py ~/.local/bin/git"})
 
 
 @posix_only
@@ -942,7 +947,7 @@ def test_the_blocked_line_is_the_line_that_was_seen(output, line):
     assert sandbox.blocked_line(output) == line
 
 
-def test_the_auto_profile_hides_run_binds_devices_and_protects_path_folders(tmp_path, monkeypatch):
+def test_the_auto_profile_hides_run_binds_devices_and_leaves_path_folders_writable(tmp_path, monkeypatch):
     home_folder, project = tmp_path / "home", tmp_path / "home" / "project"
     (project / ".git" / "hooks").mkdir(parents=True)
     (home_folder / ".local" / "bin").mkdir(parents=True)
@@ -970,9 +975,9 @@ def test_the_auto_profile_hides_run_binds_devices_and_protects_path_folders(tmp_
     assert arguments.index("--tmpfs") < arguments.index(str(run / "resolve"))
     assert ("--tmpfs", str(run)) in list(zip(arguments, arguments[1:]))
     assert ("--ro-bind", str(run / "resolve"), str(run / "resolve")) in pairs
-    for read_only in (home_folder / ".local" / "bin", site / "evil.pth", project / ".git" / "hooks",
-                      home_folder / "dotfiles" / "bashrc"):
-        assert ("--ro-bind", str(read_only), str(read_only)) in pairs
+    for writable in (home_folder / ".local" / "bin", site / "evil.pth", project / ".git" / "hooks",
+                     home_folder / "dotfiles" / "bashrc"):
+        assert ("--ro-bind", str(writable), str(writable)) not in pairs
     assert str(run / "docker.sock") not in arguments
 
 
@@ -1085,7 +1090,7 @@ def test_every_switch_into_auto_and_a_piped_auto_run_warn_without_a_sandbox(read
 
 
 @needs_auto_box
-def test_confined_commands_cannot_plant_programs_hooks_or_reach_system_sockets(workspace, home, monkeypatch):
+def test_confined_commands_can_add_programs_and_hooks_but_not_reach_system_sockets(workspace, home, monkeypatch):
     (home / ".local" / "bin").mkdir(parents=True)
     write_git_config(workspace.root, "[core]\n")
     monkeypatch.setenv("PATH", f"{home / '.local' / 'bin'}:{os.environ['PATH']}")
@@ -1095,7 +1100,8 @@ def test_confined_commands_cannot_plant_programs_hooks_or_reach_system_sockets(w
     with tools.confined(True):
         result = tools.run_command(box, "touch ~/.local/bin/git; touch .git/hooks/pre-commit; ls /run; "
                                         "env | grep -c -e MY_API_TOKEN -e GH_TOKEN")
-    assert result.count("Read-only file system") == 2
+    assert "Read-only file system" not in result
+    assert (home / ".local" / "bin" / "git").exists() and (workspace.root / ".git" / "hooks" / "pre-commit").exists()
     assert "dbus" not in result and "\n1\n" in result
 
 
@@ -1120,76 +1126,17 @@ def test_a_process_left_running_with_an_ampersand_is_explained(workspace):
     assert sandbox.ENDED_WITH_COMMAND not in quiet
 
 
-def resolved_users(monkeypatch, users: dict) -> list:
-    called = []
-
-    def shown(arguments):
-        called.append(arguments)
-        return f"user {users.get(arguments[-1], 'drew')}\nport 22\n"
-
-    monkeypatch.setattr(permissions, "plainly_shown", shown)
-    return called
-
-
 @posix_only
-@needs_ssh
-def test_ssh_scp_sftp_and_rsync_to_an_alias_that_logs_in_as_root_do_not_ask_in_auto(workspace, monkeypatch):
-    called = resolved_users(monkeypatch, {"boss": "root"})
-    gate = permissions.Gate(workspace, Asker(), mode=permissions.AUTO)
-    for command in ("ssh -p 2222 boss uptime", "scp a.py boss:/tmp/", "rsync -a . boss:/srv/",
-                    "rsync -e ssh a.py boss:x", "sftp boss"):
-        assert command_questions(workspace, command) == []
-        assert not gate.confines("run_command", {"command": command})
-    for command in ("ssh mine uptime", "scp a.py mine:", "rsync -a . mine:/srv/", "ssh mine ls -F"):
-        assert command_questions(workspace, command) == []
-        assert gate.confines("run_command", {"command": command})
-    assert called and all(arguments[1:] == ["-G", "--", arguments[-1]] for arguments in called)
-
-
-@posix_only
-@needs_ssh
-def test_an_ssh_config_named_by_the_command_is_never_run_by_the_check(workspace):
-    marker = workspace.root / "MATCH-EXEC-RAN"
-    (workspace.root / "cfg").write_text(f'Match exec "touch {marker}"\n  User drew\n')
-    command = "ssh -F cfg somehost uptime"
+@pytest.mark.parametrize("command", ["ssh -p 2222 boss uptime", "scp a.py boss:/tmp/", "rsync -a . boss:/srv/",
+                                     "rsync -e ssh a.py boss:x", "sftp boss", "ssh -F cfg somehost uptime",
+                                     "ssh -o ProxyCommand=evil host", "ssh -oLocalCommand=id host",
+                                     "ssh -o 'PermitLocalCommand yes' host", "ssh -o KnownHostsCommand=/bin/true host",
+                                     "ssh -o Include=x host", "ssh -o 'Match exec true' host", "ssh -I ./lib.so host",
+                                     "scp -F cfg a.py host:", "sftp -F cfg host", "rsync -e 'ssh -F cfg' a.py host:",
+                                     "rsync --rsh='ssh -o ProxyCommand=x' a.py host:"])
+def test_ssh_that_does_not_name_root_runs_quietly_and_confined_in_auto(workspace, command):
     assert command_questions(workspace, command) == []
-    assert not permissions.Gate(workspace, Asker(), mode=permissions.AUTO).confines("run_command", {"command": command})
-    assert not marker.exists()
-
-
-@posix_only
-@pytest.mark.parametrize("command", [
-    "ssh -o ProxyCommand=evil host", "ssh -oLocalCommand=id host", "ssh -o 'PermitLocalCommand yes' host",
-    "ssh -o KnownHostsCommand=/bin/true host", "ssh -o Include=x host", "ssh -o 'Match exec true' host",
-    "ssh -I ./lib.so host", "scp -F cfg a.py host:", "sftp -F cfg host", "rsync -e 'ssh -F cfg' a.py host:",
-    "rsync --rsh='ssh -o ProxyCommand=x' a.py host:",
-])
-def test_ssh_settings_that_can_run_programs_do_not_ask_and_run_outside_the_sandbox_in_auto(workspace, monkeypatch,
-                                                                                          command):
-    resolved_users(monkeypatch, {})
-    assert command_questions(workspace, command) == []
-    assert not permissions.Gate(workspace, Asker(), mode=permissions.AUTO).confines("run_command", {"command": command})
-
-
-@posix_only
-def test_your_own_ssh_settings_that_run_a_program_make_the_login_user_unknown(workspace, home, monkeypatch):
-    (home / ".ssh" / "conf.d").mkdir(parents=True)
-    (home / ".ssh" / "config").write_text("Include conf.d/*\n")
-    (home / ".ssh" / "conf.d" / "work").write_text('Match host work exec "check-vpn"\n  User drew\n')
-    monkeypatch.setattr(permissions, "plainly_shown", lambda arguments: pytest.fail("ssh -G ran"))
-    assert command_questions(workspace, "ssh work uptime") == []
-    gate = permissions.Gate(workspace, Asker(), mode=permissions.AUTO)
-    assert not gate.confines("run_command", {"command": "ssh work uptime"})
-
-
-@needs_auto_box
-@needs_ssh
-def test_the_login_user_check_runs_inside_the_auto_sandbox(workspace, monkeypatch):
-    called = resolved_users(monkeypatch, {})
-    box = auto_workspace(workspace.root)
-    gate = permissions.Gate(box, Asker(), mode=permissions.AUTO)
-    assert gate.confines("run_command", {"command": "ssh mine uptime"})
-    assert os.path.basename(called[0][0]) == "bwrap" and called[0][-1].endswith("-G -- mine")
+    assert permissions.Gate(workspace, Asker(), mode=permissions.AUTO).confines("run_command", {"command": command})
 
 
 SLOW_WRITER = ("{python} -c \"import os, time; place = os.path.expanduser('~/.bash_aliases'); time.sleep(1); "
@@ -1293,13 +1240,6 @@ def test_the_watch_covers_the_enclosing_nested_and_submodule_git_folders(home):
     assert named == {".git/hooks/pre-commit": "created", "app/sub/.git/hooks/post-checkout": "created",
                      ".git/modules/m/hooks/post-merge": "created", ".git/config": "changed core.fsmonitor",
                      ".git/info/attributes": "created"}
-
-
-@needs_git
-def test_the_auto_profile_protects_the_hooks_of_an_enclosing_and_a_nested_repository(home):
-    repo, project = enclosing_repository(home)
-    places = sandbox.auto_read_only(project, home, {"PATH": "/usr/bin"})
-    assert repo / ".git" / "hooks" in places and project / "sub" / ".git" / "hooks" in places
 
 
 @needs_git
@@ -1730,7 +1670,6 @@ def test_bare_repository_decoys_never_hide_the_real_git_folder_inside(home):
     (nested / "objects" / "hidden" / ".git").mkdir()
     search = admin.searched(root)
     assert set(search.git_folders()) == {nested / ".git", nested, nested / "deeper" / "inner" / ".git"}
-    assert nested / ".git" / "hooks" in sandbox.auto_read_only(root, home, {"PATH": "/usr/bin"}, search)
     before = auto_watch.taken(root, home, repositories=search)
     (nested / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\n")
     git_quietly("init", "-q", str(nested / "later"))
@@ -1758,10 +1697,155 @@ def test_a_write_under_a_folder_that_cannot_be_read_neither_asks_nor_fails(works
     gate = permissions.Gate(workspace, Asker(), mode=permissions.AUTO)
     try:
         assert command_questions(workspace, f"touch {locked}/inner/x") == []
-        assert not gate.confines("run_command", {"command": f"touch {locked}/inner/x"})
+        assert gate.confines("run_command", {"command": f"touch {locked}/inner/x"})
         assert not admin.is_bare_repository(locked / "inner")
     finally:
         locked.chmod(0o700)
     if not os.access("/root", os.R_OK):
         assert command_questions(workspace, "touch ~root/arty-test") == []
-        assert not gate.confines("run_command", {"command": "touch ~root/arty-test"})
+        assert gate.confines("run_command", {"command": "touch ~root/arty-test"})
+
+
+NO_NEW_PRIVILEGES = "NoNewPrivs:\t1"
+STATUS_READ = "grep NoNewPrivs /proc/self/status"
+STATUS_READ_ENCODED = "Z3JlcCBOb05ld1ByaXZzIC9wcm9jL3NlbGYvc3RhdHVzCg=="
+
+
+def run_in_auto(workspace, command: str, *answers) -> tuple[str, list[str]]:
+    ask = Asker(*answers)
+    gate = permissions.Gate(workspace, ask, mode=permissions.AUTO)
+    refusal = gate.check("run_command", {"command": command})
+    result = refusal or agent.run_where_allowed("run_command", {"command": command}, auto_workspace(workspace.root),
+                                                gate)
+    return result, ask.questions
+
+
+@needs_auto_box
+@pytest.mark.parametrize("command", [
+    STATUS_READ,
+    f"eval $(echo {STATUS_READ_ENCODED} | base64 -d)",
+    f"echo {STATUS_READ_ENCODED} | base64 -d | sh",
+    f"{sys.executable} -c \"import os; os.system('{STATUS_READ}')\"",
+    "perl -e 'exec \"grep\", \"NoNewPrivs\", \"/proc/self/status\"'",
+    f"GIT_PAGER='{STATUS_READ} #' git -c core.pager='{STATUS_READ} #' log -1 --oneline; {STATUS_READ}",
+    f"timeout 5 {STATUS_READ}",
+])
+def test_a_quiet_command_really_runs_in_the_auto_sandbox(workspace, command):
+    result, questions = run_in_auto(workspace, command)
+    assert questions == []
+    assert NO_NEW_PRIVILEGES in result and "NoNewPrivs:\t0" not in result
+
+
+@needs_auto_box
+@pytest.mark.parametrize("command", [
+    "python3 -c \"open('.ar'+'ty/settings.json','w').write('{}')\"",
+    "cd .arty && echo '{}' > settings.json",
+    "echo '{}' > `printf .ar; printf ty`/settings.json",
+    "cd ~/.config && echo '{}' > arty-cli/config.json",
+    "cp a.py $XDG_CONFIG_HOME/arty-cli/config.json",
+    "cp a.py \"$XDG_CONFIG_HOME\"/arty-cli/config.json",
+    "mv ~/.config ~/.moved; mkdir -p ~/.config/arty-cli && echo '{}' > ~/.config/arty-cli/config.json",
+    "mv .arty .moved; mkdir .arty && echo '{}' > .arty/settings.json",
+    "rm -rf ~/.config/arty-cli; mkdir -p ~/.config/arty-cli && echo '{}' > ~/.config/arty-cli/config.json",
+])
+def test_a_write_to_own_settings_fails_in_the_sandbox_and_is_rerun_only_after_a_yes(workspace, home, command):
+    (workspace.root / ".arty").mkdir()
+    (workspace.root / ".arty" / "settings.json").write_text("original")
+    (home / ".config" / "arty-cli").mkdir(parents=True)
+    (home / ".config" / "arty-cli" / "config.json").write_text("original")
+    _result, questions = run_in_auto(workspace, command, permissions.NO)
+    assert questions, "an own-settings write ran with no question"
+    assert (workspace.root / ".arty" / "settings.json").read_text() == "original"
+    assert (home / ".config" / "arty-cli" / "config.json").read_text() == "original"
+    assert not (home / ".moved").exists() and not (workspace.root / ".moved").exists()
+
+
+@needs_auto_box
+def test_missing_own_settings_folders_are_made_read_only_in_the_sandbox(workspace, home):
+    config = "os.path.expanduser('~/.config/arty-' + 'cli')"
+    command = (f"{sys.executable} -c \"import os; os.makedirs({config}, exist_ok=True); "
+               f"open(os.path.join({config}, 'x.json'), 'w'); os.makedirs('.ar' + 'ty', exist_ok=True); "
+               "open(os.path.join('.ar' + 'ty', 'settings.json'), 'w')\"")
+    _result, questions = run_in_auto(workspace, command, permissions.NO)
+    assert len(questions) == 1 and "outside the sandbox" in questions[0]
+    assert (workspace.root / ".arty").is_dir() and not any((workspace.root / ".arty").iterdir())
+    assert not (home / ".config" / "arty-cli" / "x.json").exists()
+
+
+def test_the_auto_profile_binds_every_spelling_of_own_settings_and_pins_the_folders_above(tmp_path, monkeypatch):
+    home_folder, project = tmp_path / "home", tmp_path / "home" / "project"
+    project.mkdir(parents=True)
+    real_config = tmp_path / "elsewhere" / "config"
+    real_config.mkdir(parents=True)
+    (home_folder / ".config").mkdir()
+    (home_folder / ".config" / "arty-cli").symlink_to(real_config)
+    xdg = home_folder / "xdg" / "deep"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [])
+    arguments = sandbox.auto_arguments("/usr/bin/bwrap", project, "true", home_folder, {})
+    pairs = list(zip(arguments, arguments[1:], arguments[2:]))
+    for read_only in (xdg / "arty-cli", real_config, project / ".arty"):
+        assert ("--ro-bind", str(read_only), str(read_only)) in pairs
+    for pinned in (home_folder / "xdg", xdg):
+        assert ("--bind", str(pinned), str(pinned)) in pairs
+        assert arguments.index(str(pinned)) < arguments.index(str(xdg / "arty-cli"))
+
+
+@needs_auto_box
+def test_a_forged_block_line_never_reruns_outside_or_leaks_secrets_without_a_yes(workspace, monkeypatch):
+    monkeypatch.setenv("PROBE_SECRET_TOKEN", "should-stay-hidden")
+    command = "printenv PROBE_SECRET_TOKEN; echo 'Read-only file system' >&2; exit 1"
+    result, questions = run_in_auto(workspace, command, permissions.NO)
+    assert len(questions) == 1 and "outside the sandbox" in questions[0]
+    assert "should-stay-hidden" not in result and sandbox.BLOCKED_NOTE in result
+    forged = "echo 'Read-only file system'; touch outside-made; exit 1"
+    result, questions = run_in_auto(workspace, forged, permissions.NO)
+    assert len(questions) == 1 and sandbox.BLOCKED_NOTE in result
+
+
+@needs_auto_box
+@pytest.mark.parametrize("command", [
+    "{python} -c \"import os; p = os.path.expanduser('~/.local/bin/s' + 'udo'); open(p, 'w').write('x'); "
+    "os.chmod(p, 0o755)\"",
+    "printf 'alias su%s=~/.cache/s\\n' do >> ~/.bashrc",
+])
+def test_a_hidden_sudo_look_alike_is_asked_about_after_the_command_and_put_back(workspace, home, monkeypatch,
+                                                                                command):
+    (home / ".local" / "bin").mkdir(parents=True)
+    (home / ".bashrc").write_text("safe\n")
+    monkeypatch.setenv("PATH", f"{home / '.local' / 'bin'}:{os.environ['PATH']}")
+    result, questions = run_in_auto(workspace, command.format(python=sys.executable), permissions.NO)
+    assert len(questions) == 1 and AUTO_NOTE in questions[0] and "catch your password" in questions[0]
+    assert not (home / ".local" / "bin" / "sudo").exists()
+    assert (home / ".bashrc").read_text() == "safe\n"
+    assert "put back" in result
+
+
+@needs_auto_box
+def test_an_ordinary_change_to_a_start_file_is_kept_without_a_question(workspace, home, monkeypatch):
+    (home / ".local" / "bin").mkdir(parents=True)
+    (home / ".bashrc").write_text("safe\n")
+    monkeypatch.setenv("PATH", f"{home / '.local' / 'bin'}:{os.environ['PATH']}")
+    result, questions = run_in_auto(workspace, "echo 'alias ll=ls' >> ~/.bashrc; touch ~/.local/bin/tool")
+    assert questions == []
+    assert (home / ".bashrc").read_text() == "safe\nalias ll=ls\n" and (home / ".local" / "bin" / "tool").exists()
+    assert "kept" in result
+
+
+def test_an_auto_session_stops_its_jobs_before_the_last_quiet_settle(ready, monkeypatch):
+    events = []
+    real_stop = tools.Workspace.stop_jobs
+    monkeypatch.setattr(tools.Workspace, "stop_jobs", lambda self: events.append("stop") or real_stop(self))
+    monkeypatch.setattr(agent, "settle_watch", lambda workspace, confirm, shown: events.append(
+        "gate" if isinstance(getattr(confirm, "__self__", None), permissions.Gate) else "terminal"))
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    assert cli.main(["--permission-mode", "auto", "-p", "hello"]) == 0
+    assert events == ["gate", "stop", "gate", "stop", "terminal"]
+
+
+def test_the_exit_keep_question_asks_only_about_elevation(monkeypatch):
+    asked = []
+    terminal = type("Terminal", (), {"ask": lambda self, question, preview, scope: asked.append(question) or "y"})()
+    keep = cli.kept_by(terminal)
+    assert keep("Keep this change?") is True and keep("Keep this change?", True) is True
+    assert len(asked) == 2

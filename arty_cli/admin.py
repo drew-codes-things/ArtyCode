@@ -228,9 +228,6 @@ SSH_RUNNING_SETTINGS = {"proxycommand", "localcommand", "permitlocalcommand", "m
 SSH_SETTING_NAME = re.compile(r"^\s*([A-Za-z0-9]+)")
 RSYNC_SHELL_OPTIONS = ("-e", "--rsh")
 END_OF_OPTIONS = "--"
-REMOTE_OPERAND = re.compile(r"^((?:[^@/:\s]+@)?(?:[^@/:\s\[]+|\[[^\]]+\])):(?!:)")
-REMOTE_ADDRESS = re.compile(r"^(?:scp|sftp|ssh)://((?:[^@/:\s]+@)?(?:[^@/:\s\[]+|\[[^\]]+\]))(?::\d+)?(?:/|$)")
-SFTP_DESTINATION = re.compile(r"^((?:[^@/:\s]+@)?(?:[^@/:\s\[]+|\[[^\]]+\]))(?::|$)")
 LOGIN_NAME_OPTION, ROOT_NAME = "-l", "root"
 REG_PROGRAM = "reg"
 REG_CHANGING = {"add", "delete", "import", "restore", "load", "unload", "copy"}
@@ -256,8 +253,6 @@ SYSTEM_BUS = "talks to system services over D-Bus ({program})"
 CAPABILITIES = "changes file capabilities ({program})"
 LATER = "could run code later or at login ({program})"
 LATER_PLACE = "could run code later or at login: {path}"
-NEW_LINK = "writes through a link this command makes: {path}"
-PLACES_CHANGED = "changes HOME, PWD or CDPATH, so ArtyCode can't tell the folder"
 SCRIPT_WRITTEN = "runs a script this command writes: {path}"
 IN_SCRIPT = "{reason} (in {path})"
 MAY_USE = "may use {program}"
@@ -278,7 +273,6 @@ WINDOWS_FEATURES = "changes Windows features or system settings ({program})"
 SYSTEM_SETTINGS = "changes system settings ({program})"
 OUTSIDE_HOME = "changes files outside your home folder: {path}"
 WHOLE_FOLDER = "changes the whole of {path}"
-UNKNOWN_FOLDER = "changes files where ArtyCode can't tell the folder: {path}"
 DEVICE = "writes to a device: {path}"
 OWN_SETTINGS = "changes ArtyCode's own settings: {path}"
 NAMES_OWN_SETTINGS = "names ArtyCode's own settings ({name})"
@@ -353,9 +347,6 @@ GIT_RUNNING_SETTINGS = re.compile(r"^(core\.(hookspath|fsmonitor|sshcommand|page
                                   re.IGNORECASE)
 LN_PROGRAM = "ln"
 LINK_PROGRAMS = {LN_PROGRAM, "mklink"}
-LINKING_COPY_OPTIONS = ("-s", "--symbolic-link", "-l", "--link")
-SYMBOLIC_LINK_OPTIONS = ("-s", "--symbolic")
-RELATIVE_LINK_OPTIONS = ("-r", "--relative")
 MODE_ONLY_PROGRAMS = {"chmod", "chgrp", "chattr", "setfacl", "touch", "icacls", "cacls", "attrib", "set-acl"}
 CP_PROGRAM, ENV_PROGRAM = "cp", "env"
 TAR_CREATING_LETTERS = set("cru")
@@ -363,9 +354,6 @@ TAR_CREATING_OPTIONS = {"--create", "--append", "--update"}
 CHANGE_DIRECTORY = {"cd", "chdir", "pushd", "set-location", "sl"}
 UNKNOWN_DIRECTORY_WORDS = {"-"}
 POPD, PUSHD, HOME_MARK = "popd", "pushd", "~"
-FOLDER_UNKNOWN_MARK = "%"
-UNKNOWN_TILDES = ("~+", "~-")
-PLACE_VARIABLES = re.compile(r"(?<![\w$])(?:HOME|PWD|OLDPWD|CDPATH)\+?=")
 OWN_PROJECT_FOLDER = ".arty"
 SECRET_HOME_FOLDERS = (".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config/arty-cli", ".config/Arty",
                        ".config/gh", ".password-store", ".local/share/keyrings", ".config/gcloud", ".config/rclone",
@@ -844,23 +832,6 @@ def ssh_settings_reason(program: str, arguments: list[str]) -> str:
     return OWN_SSH_SETTINGS.format(program=program) if gives_running_ssh_settings(program, arguments) else ""
 
 
-def remote_operand_host(word: str) -> str:
-    found = REMOTE_ADDRESS.match(word) or REMOTE_OPERAND.match(word)
-    return found.group(1) if found else ""
-
-
-def remote_hosts(program: str, arguments: list[str]) -> list[str]:
-    if program in (SSH_PROGRAM, SFTP_PROGRAM):
-        at = ssh_destination_at(arguments, program)
-        named = arguments[at:at + 1]
-        found = (REMOTE_ADDRESS.match(word) or SFTP_DESTINATION.match(word) for word in named)
-        return [match.group(1) for match in found if match]
-    if program not in (SCP_PROGRAM, RSYNC_PROGRAM, SSHFS_PROGRAM):
-        return []
-    found = (remote_operand_host(word) for word in arguments if not word.startswith("-"))
-    return [host for host in found if host]
-
-
 def git_subcommand_at(arguments: list[str]) -> int:
     skipping = False
     for index, word in enumerate(arguments):
@@ -1144,30 +1115,6 @@ def written_paths(program: str, arguments: list[str]) -> list[str]:
     return found
 
 
-def points_from_link_folder(program: str, arguments: list[str]) -> bool:
-    if program not in LINK_PROGRAMS:
-        return False
-    symbolic = program != LN_PROGRAM or uses_option(arguments, SYMBOLIC_LINK_OPTIONS)
-    return symbolic and not uses_option(arguments, RELATIVE_LINK_OPTIONS)
-
-
-def links_made(program: str, arguments: list[str]) -> list[tuple[str, str, bool]]:
-    makes_links = program in LINK_PROGRAMS or (program == CP_PROGRAM and uses_option(arguments, LINKING_COPY_OPTIONS))
-    if not makes_links:
-        return []
-    from_link_folder = points_from_link_folder(program, arguments)
-    words = non_options(arguments)
-    folders = option_values(arguments, TARGET_DIRECTORY_OPTIONS)
-    if folders:
-        return [(os.path.join(folders[0], os.path.basename(word.rstrip("/"))), word, from_link_folder) for word in words]
-    if len(words) == 1:
-        return [(os.path.basename(words[0].rstrip("/")), words[0], from_link_folder)]
-    sources, target = words[:-1], words[-1]
-    whole = [(target, sources[0], from_link_folder)] if len(sources) == 1 else []
-    return whole + [(os.path.join(target, os.path.basename(word.rstrip("/"))), word, from_link_folder)
-                    for word in sources]
-
-
 def content_written_paths(program: str, arguments: list[str]) -> list[str]:
     return [] if program in MODE_ONLY_PROGRAMS else written_paths(program, arguments)
 
@@ -1184,10 +1131,6 @@ def directory_after(program: str, arguments: list[str]) -> str | None:
     if UNKNOWN_DIRECTORY_WORDS & set(arguments) or (not target and program == PUSHD):
         return None
     return target or HOME_MARK
-
-
-def later_running_places(home: Path) -> list[Path]:
-    return [Path(home) / name for name in LATER_RUNNING_FILES + LATER_RUNNING_FOLDERS]
 
 
 def home_path_folders(home: Path, project: Path, environ=os.environ) -> list[Path]:
@@ -1543,15 +1486,6 @@ def place_reason(place: Path, project: Path, own_settings: list[Path]) -> str:
     return OUTSIDE_HOME.format(path=place)
 
 
-def folder_reason(path: str, folder: Path | None, project: Path, own_settings: list[Path]) -> str:
-    expanded = os.path.expanduser(path)
-    unknown_tilde = path.startswith(UNKNOWN_TILDES)
-    if FOLDER_UNKNOWN_MARK in path or unknown_tilde or (folder is None and not os.path.isabs(expanded)):
-        return UNKNOWN_FOLDER.format(path=path)
-    place = real_place(expanded if os.path.isabs(expanded) else str(Path(folder) / expanded))
-    return place_reason(place, project, own_settings)
-
-
 def lexical_place(path: str, folder: Path | None) -> Path | None:
     expanded = os.path.expanduser(path)
     if os.path.isabs(expanded):
@@ -1589,10 +1523,6 @@ def shlex_quoted(text: str) -> str:
 
 def flattened(command: str) -> str:
     return QUOTING.sub("", without_line_continuations(command))
-
-
-def changes_places(command: str) -> bool:
-    return bool(PLACE_VARIABLES.search(flattened(command)))
 
 
 def setting_spellings(folder: Path, home: Path) -> list[str]:
