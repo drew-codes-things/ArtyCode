@@ -1,9 +1,8 @@
-import shutil
 import subprocess
 import sys
 import threading
 
-from arty_cli import settings
+from arty_cli import admin, settings
 
 DESKTOP_PROGRAM = "notify-send"
 APP_NAME = "ArtyCode"
@@ -15,11 +14,12 @@ def wanted(config) -> bool:
     return not isinstance(config, settings.Settings) or settings.is_on(config, "notify")
 
 
-def desktop_command(title: str, text: str, platform: str = sys.platform, find=shutil.which) -> list[str] | None:
+def desktop_command(title: str, text: str, platform: str = sys.platform,
+                    find=admin.system_program) -> list[str] | None:
     if not platform.startswith(LINUX):
         return None
     program = find(DESKTOP_PROGRAM)
-    if program is None:
+    if not program:
         return None
     return [program, f"--app-name={APP_NAME}", title, text[:MOST_NOTICE_CHARS]]
 

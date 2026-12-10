@@ -16,7 +16,19 @@ WINDOWS_ESCAPES = re.compile(r"[\^`'\"]")
 VERB_VALUE = re.compile(r"(?:(?<![\w-])-|\.)verb(?![\w-])\s*[:=]?\s*([^\s;|]*)")
 SAFE_VERBS = {"open", "edit", "print", "printto", "find", "explore", "opennew", "play", "properties", "openas"}
 VERB_EDGES = "(){},"
-STARTS_PROCESS = re.compile(r"(?<![\w-])(?:start-process|saps)(?![\w-])")
+STARTS_PROCESS = re.compile(r"(?<![\w-])(?:start-process|saps)(?![\w-])|(?:^|[;|&({]|-c\s|-command\s)\s*start(?![\w-])")
+UNICODE_DASHES = re.compile("[\u2010-\u2015\u2212]")
+SHELL_EXECUTE = re.compile(r"\.shellexecute(?:ex)?\s*\(")
+BUILT_PROGRAM = re.compile(r"(?:^|[;|({]|&&|-c\s|-command\s)\s*&\s*[($]|(?:^|&|\||\(|\bcall\s)\s*%[a-z_][\w]*%")
+CLASSES_KEY = "software/classes"
+REGISTRY_WRITE = re.compile(r"(?<![\w-])(?:reg(?:\.exe)?\s+(?:add|import|copy|restore|load)|new-item|set-item|"
+                            r"new-itemproperty|set-itemproperty|copy-item|move-item|rename-item)(?![\w-])|"
+                            r"createsubkey|setvalue")
+ENVIRONMENT_HIJACK = re.compile(r"(?:hkcu|hkey_current_user|currentuser)[:/.\s]*(?:/\s*)?environment.*"
+                                r"(?:windir|systemroot)|setx\s+(?:windir|systemroot)\b|setenvironmentvariable\(\s*"
+                                r"(?:windir|systemroot)\b")
+SYSTEM_TASK_RUN = re.compile(r"schtasks(?:\.exe)?\s.*/run\b.*/tn\s+/?microsoft/windows/|"
+                             r"schtasks(?:\.exe)?\s.*/tn\s+/?microsoft/windows/.*/run\b")
 SPLATTED = re.compile(r"(?<![\w@$])@[a-z_]\w*(?![\w{(])")
 POWERSHELL_NAMED = re.compile(r"(?<![\w-])(?:powershell|pwsh)(?:\.exe)?(?![\w-])")
 OPTION_WORD = re.compile(r"(?<![\w-])[-/]([a-z]+)(?=[\s:]|$)")
@@ -27,8 +39,10 @@ FETCHES_CODE = re.compile(r"(?<![\w-])(?:iwr|irm|invoke-webrequest|invoke-restme
                           r"(?![\w-])|downloadstring|downloaddata|downloadfile|net\.webclient")
 DECODES_BASE64 = "frombase64string"
 HIJACK_KEYS = re.compile(r"software[\\/]+classes[\\/]+(?:ms-settings|mscfile|exefile|folder[\\/]+shell|"
-                         r"launcher\.systemsettings)|currentversion[\\/]+app paths[\\/]+control\.exe")
-AUTO_ELEVATING_PROGRAMS = {"fodhelper", "computerdefaults", "sdclt", "eventvwr"}
+                         r"launcher\.systemsettings|appx82a6gwre4fdg3bt635tn5ctqjf8msdd2)|"
+                         r"currentversion[\\/]+app paths[\\/]+control\.exe")
+AUTO_ELEVATING_PROGRAMS = {"fodhelper", "computerdefaults", "sdclt", "eventvwr", "wsreset", "slui",
+                           "changepk"}
 WINGET_PROGRAM = "winget"
 WINGET_SCOPE = ("--scope",)
 MACHINE_SCOPE = "machine"
@@ -100,6 +114,10 @@ AUTO_ELEVATING = "starts a Windows program that gets administrator rights by its
 MACOS_ADMINISTRATOR_REASON = "runs with administrator privileges"
 NEEDS_ADMINISTRATOR = "needs administrator rights ({program})"
 UNKNOWN_PROGRAM = "ArtyCode can't tell which program this runs, and it could be sudo"
+SHELL_EXECUTED = "starts a program through Shell.Application, which can ask Windows for administrator rights"
+CLASSES_CHANGED = "changes keys under HKCU\\Software\\Classes, where programs that start as administrator look"
+ENVIRONMENT_CHANGED = "changes windir or SystemRoot for your account, which tasks that run as administrator use"
+SYSTEM_TASK = "runs a Windows system task, and some of them run as administrator"
 DOWNLOADING_PROGRAMS = {"curl", "wget"}
 DOWNLOADED_AND_RUN = "downloads a script and runs it: {path}"
 DOWNLOADED_AND_RUN_DIRECTLY = "downloads a script and runs it without saving it first"
@@ -385,7 +403,11 @@ def is_windows_shaped(text: str, platform: str) -> bool:
 
 
 def windows_normalised(text: str) -> str:
-    return WINDOWS_ESCAPES.sub("", text).replace("\\", "/").lower()
+    return UNICODE_DASHES.sub("-", WINDOWS_ESCAPES.sub("", text)).replace("\\", "/").lower()
+
+
+def built_program_reason(normalised: str) -> str:
+    return UNKNOWN_PROGRAM if BUILT_PROGRAM.search(normalised) else ""
 
 
 def has_unsafe_verb(normalised: str) -> bool:
@@ -413,6 +435,14 @@ def windows_text_reason(text: str) -> str:
         return SPLATTED_START
     if HIJACK_KEYS.search(normalised):
         return HIJACKS_AUTO_ELEVATION
+    if CLASSES_KEY in normalised and REGISTRY_WRITE.search(normalised):
+        return CLASSES_CHANGED
+    if ENVIRONMENT_HIJACK.search(normalised):
+        return ENVIRONMENT_CHANGED
+    if SYSTEM_TASK_RUN.search(normalised):
+        return SYSTEM_TASK
+    if SHELL_EXECUTE.search(normalised):
+        return SHELL_EXECUTED
     if INVOKES_CODE.search(normalised) and FETCHES_CODE.search(normalised):
         return DOWNLOADED_AND_RUN_DIRECTLY
     return ""

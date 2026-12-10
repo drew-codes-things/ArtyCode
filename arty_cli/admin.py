@@ -5,7 +5,6 @@ import itertools
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import stat
 import sys
@@ -228,6 +227,10 @@ SSH_RUNNING_SETTINGS = {"proxycommand", "localcommand", "permitlocalcommand", "m
 SSH_SETTING_NAME = re.compile(r"^\s*([A-Za-z0-9]+)")
 RSYNC_SHELL_OPTIONS = ("-e", "--rsh")
 END_OF_OPTIONS = "--"
+REMOTE_OPERAND = re.compile(r"^((?:[^@/:\s]+@)?(?:[^@/:\s\[]+|\[[^\]]+\])):(?!:)")
+REMOTE_ADDRESS = re.compile(r"^(?:scp|sftp|ssh)://((?:[^@/:\s]+@)?(?:[^@/:\s\[]+|\[[^\]]+\]))(?::\d+)?(?:/|$)")
+SFTP_DESTINATION = re.compile(r"^((?:[^@/:\s]+@)?(?:[^@/:\s\[]+|\[[^\]]+\]))(?::|$)")
+WINDOWS_PROGRAM_EXTENSIONS = ".COM;.EXE;.BAT;.CMD"
 LOGIN_NAME_OPTION, ROOT_NAME = "-l", "root"
 REG_PROGRAM = "reg"
 REG_CHANGING = {"add", "delete", "import", "restore", "load", "unload", "copy"}
@@ -393,7 +396,8 @@ LATER_RUNNING_FILES = (".bashrc", ".profile", ".zshrc", ".bash_profile", ".bash_
                        ".ssh/authorized_keys", ".ssh/config", ".aws/config", ".kube/config", ".npmrc",
                        ".cargo/config.toml", ".cargo/config", ".gdbinit", ".config/gdb/gdbinit", ".vimrc",
                        ".tmux.conf", ".docker/config.json", ".config/nvim/init.lua", ".config/nvim/init.vim", ".psqlrc",
-                       ".config/konsolerc", ".config/pip/pip.conf")
+                       ".config/konsolerc", ".config/pip/pip.conf", ".ssh/environment", ".ssh/authorized_keys2",
+                       ".gnupg/gpg.conf", ".gnupg/scdaemon.conf", ".gnupg/dirmngr.conf")
 LATER_RUNNING_FOLDERS = (".config/fish", ".config/autostart", ".config/autostart-scripts", ".config/systemd/user",
                          ".local/share/systemd/user", ".local/share/applications", ".config/environment.d",
                          ".config/plasma-workspace/env", ".config/plasma-workspace/shutdown",
@@ -832,6 +836,23 @@ def ssh_settings_reason(program: str, arguments: list[str]) -> str:
     return OWN_SSH_SETTINGS.format(program=program) if gives_running_ssh_settings(program, arguments) else ""
 
 
+def remote_operand_host(word: str) -> str:
+    found = REMOTE_ADDRESS.match(word) or REMOTE_OPERAND.match(word)
+    return found.group(1) if found else ""
+
+
+def remote_hosts(program: str, arguments: list[str]) -> list[str]:
+    if program in (SSH_PROGRAM, SFTP_PROGRAM):
+        at = ssh_destination_at(arguments, program)
+        named = arguments[at:at + 1]
+        found = (REMOTE_ADDRESS.match(word) or SFTP_DESTINATION.match(word) for word in named)
+        return [match.group(1) for match in found if match]
+    if program not in (SCP_PROGRAM, RSYNC_PROGRAM, SSHFS_PROGRAM):
+        return []
+    found = (remote_operand_host(word) for word in arguments if not word.startswith("-"))
+    return [host for host in found if host]
+
+
 def git_subcommand_at(arguments: list[str]) -> int:
     skipping = False
     for index, word in enumerate(arguments):
@@ -1191,11 +1212,31 @@ def git_folders(root: Path) -> tuple[Path, Path] | None:
     return real_place(str(own)), real_place(str(common))
 
 
+def own_program_folder() -> list[str]:
+    return [str(Path(sys.executable).parent)] if sys.prefix != sys.base_prefix else []
+
+
 def system_program(name: str, environ=os.environ) -> str:
-    home = real_place(str(Path.home()))
+    writable = [real_place(str(Path.home())), *temporary_folders()]
     entries = [entry for entry in environ.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)]
-    outside_home = [entry for entry in entries if not is_within(real_place(entry), home)]
-    return shutil.which(name, path=os.pathsep.join(outside_home)) or ""
+    trusted = [entry for entry in entries if not any(is_within(real_place(entry), place) for place in writable)]
+    return program_in(name, [*trusted, *own_program_folder()], environ)
+
+
+def program_names(name: str, environ=os.environ) -> list[str]:
+    if sys.platform != "win32" or os.path.splitext(name)[1]:
+        return [name]
+    extensions = [extension for extension in environ.get("PATHEXT", WINDOWS_PROGRAM_EXTENSIONS).split(";") if extension]
+    return [name, *(name + extension.lower() for extension in extensions)]
+
+
+def program_in(name: str, folders: list[str], environ=os.environ) -> str:
+    for folder in folders:
+        for candidate in program_names(name, environ):
+            path = os.path.join(folder, candidate)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return ""
 
 
 def git_environment(environ=os.environ) -> dict:

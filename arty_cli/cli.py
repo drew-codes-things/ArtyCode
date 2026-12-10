@@ -521,13 +521,13 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
         gate.rule_file = project_rule_file(workspace, terminal)
     for problem in problems:
         terminal.note(problem, "error")
+    choice = sandbox.chosen(settings.config_dir(), workspace.root, trusted, arguments.sandbox)
+    workspace.sandbox = sandbox.Sandbox(workspace.root, choice, secret_paths=(settings.config_dir(),))
     if lint.wanted(settings.config_dir(), workspace.root, trusted):
-        workspace.lint = lint.Checker(workspace.root)
+        workspace.lint = lint.Checker(workspace.root, confine=workspace.sandbox.confined_program)
     if repomap.wanted(settings.config_dir(), workspace.root, trusted):
         workspace.repo_map = repomap.RepoMap(workspace.root, settings.config_dir() / REPO_MAP_FOLDER)
     workspace.rules = rules.Rules(rules.chosen(settings.config_dir(), workspace.root, trusted, arguments.rules))
-    choice = sandbox.chosen(settings.config_dir(), workspace.root, trusted, arguments.sandbox)
-    workspace.sandbox = sandbox.Sandbox(workspace.root, choice, secret_paths=(settings.config_dir(),))
     loaded = session_extras(workspace, trusted, terminal, chosen_search(client, config, terminal),
                             eyes.Eyes(workspace, client))
     gate.ask = notifying(terminal.ask, loaded, terminal)

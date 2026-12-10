@@ -452,6 +452,7 @@ def leaves_processes_behind(command: str) -> bool:
 
 def confined_run(name: str, arguments: dict, workspace, gate) -> str:
     if workspace.watched is None:
+        workspace.sandbox.prepare_auto()
         workspace.watched = auto_watch.taken(workspace.root, repositories=workspace.sandbox.repositories())
     with tools.confined(True):
         result = tools.run(name, arguments, workspace)

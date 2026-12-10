@@ -2,6 +2,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from arty_cli import admin
+
 PLACEHOLDER = "$ARGUMENTS"
 COMMAND_FOLDER = "commands"
 PROJECT_COMMANDS = Path(".arty") / COMMAND_FOLDER
@@ -61,7 +63,10 @@ def find(workspace, personal_folder: Path, include_project: bool = True) -> dict
 
 def git_output(root: Path, *words: str) -> str | None:
     try:
-        finished = subprocess.run(["git", *words], cwd=root, capture_output=True, text=True, errors="replace",
+        git = admin.system_program(admin.GIT_PROGRAM)
+        if not git:
+            return None
+        finished = subprocess.run([git, *words], cwd=root, capture_output=True, text=True, errors="replace",
                                   timeout=GIT_SECONDS)
     except (OSError, subprocess.TimeoutExpired):
         return None

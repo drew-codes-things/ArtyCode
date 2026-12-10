@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import admin, elevation, eyes, finish, rules, settings, tools
+from arty_cli import admin, elevation, eyes, finish, rules, sandbox, settings, tools
 
 YES, NO, ALWAYS, SAVE = "y", "n", "a", "s"
 AUTO_ANSWER = "u"
@@ -234,6 +234,18 @@ SCRIPT_FILE_OPTION = "-f"
 TEE_PROGRAM = "tee"
 ONE_TIME = "\0one-time"
 KEEP_OR_PUT_BACK = "\0keep-or-put-back"
+UNSANDBOXED_COMMAND = "auto without the sandbox: only look-only commands run without a question"
+UNSANDBOXED_CHANGE = "auto without the sandbox asks before changes outside the project"
+SSH_RESOLVE_SECONDS = 5
+SSH_USER_SETTING = "user"
+SSH_USER_CONFIG = Path(".ssh") / "config"
+SSH_INCLUDE = re.compile(r"^[ \t]*include[ \t=]+(.+)$", re.IGNORECASE | re.MULTILINE)
+SSH_MATCH_EXEC = re.compile(r"^[ \t]*match\b.*\bexec\b", re.IGNORECASE | re.MULTILINE)
+MAX_SSH_INCLUDE_DEPTH = 4
+SSH_NAMING_USER = ("-l", "-o")
+SSH_USER_NAMED = re.compile(r"^\s*user\b", re.IGNORECASE)
+UNKNOWN_USER = "\0unknown"
+LOGIN_USER_UNKNOWN = "can't tell which user {program} logs in as, because your ssh settings run a program to decide"
 BLOCKED_QUESTION = ("Run again outside the sandbox: {command}? (it failed in the auto sandbox with a message that looks "
                     "like a sandbox block: \"{line}\")")
 HOME_PROGRAM = "{program} is {path}"
@@ -734,8 +746,11 @@ def with_tilde_expanded(path: str, folder) -> str:
 
 
 def git_settings_run_programs(root) -> bool:
+    git = admin.system_program(admin.GIT_PROGRAM)
+    if not git:
+        return True
     try:
-        listed = subprocess.run(["git", "config", "--list", "--show-scope", "--includes"], cwd=root, text=True,
+        listed = subprocess.run([git, "config", "--list", "--show-scope", "--includes"], cwd=root, text=True,
                                 capture_output=True, timeout=GIT_CONFIG_SECONDS, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return True
@@ -1034,6 +1049,67 @@ def ssh_remote_text(arguments: list[str]) -> str:
     return shlex.join(remote) if END_OF_OPTIONS in arguments[:at] else " ".join(remote)
 
 
+def ssh_config_texts(path: Path, depth: int = 0) -> list[str]:
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return []
+    if depth >= MAX_SSH_INCLUDE_DEPTH:
+        return [text]
+    folder = Path.home() / SSH_USER_CONFIG.parent
+    named = [word for line in SSH_INCLUDE.findall(text) for word in (words_of(line) or line.split())]
+    included = [Path(found) for word in named
+                for found in sorted(glob.glob(str(folder / os.path.expanduser(word))))]
+    return [text, *(found for place in included if place.is_file() for found in ssh_config_texts(place, depth + 1))]
+
+
+def ssh_settings_run_programs() -> bool:
+    return any(SSH_MATCH_EXEC.search(text) for text in ssh_config_texts(Path.home() / SSH_USER_CONFIG))
+
+
+def names_login_user(program: str, arguments: list[str]) -> bool:
+    options = admin.ssh_option_words(program, arguments)
+    named = admin.option_values(options, SSH_NAMING_USER[:1]) if program == admin.SSH_PROGRAM else []
+    return bool(named) or any(SSH_USER_NAMED.match(value) for value in admin.option_values(options,
+                                                                                           SSH_NAMING_USER[1:]))
+
+
+def resolved_login_user(host: str, run_shown: Callable[[list[str]], str]) -> str:
+    if "@" in host:
+        return host.split("@", 1)[0]
+    if ssh_settings_run_programs():
+        return UNKNOWN_USER
+    ssh = admin.system_program(admin.SSH_PROGRAM)
+    if not ssh:
+        return ""
+    shown = run_shown([ssh, "-G", admin.END_OF_OPTIONS, host.strip("[]")])
+    settings_shown = (line.split(None, 1) for line in shown.splitlines())
+    return next((parts[1].strip() for parts in settings_shown if len(parts) == 2 and parts[0] == SSH_USER_SETTING), "")
+
+
+def gives_login_user(program: str, arguments: list[str]) -> bool:
+    if program != admin.RSYNC_PROGRAM:
+        return names_login_user(program, arguments)
+    shells = [admin.shell_words(value) for value in admin.option_values(arguments, admin.RSYNC_SHELL_OPTIONS)]
+    return any(names_login_user(*shell) for shell in shells)
+
+
+def login_users(program: str, arguments: list[str], run_shown: Callable[[list[str]], str]) -> list[str]:
+    hosts = admin.remote_hosts(program, arguments)
+    if not hosts or gives_login_user(program, arguments):
+        return []
+    return [resolved_login_user(host, run_shown) for host in hosts]
+
+
+def plainly_shown(arguments: list[str]) -> str:
+    try:
+        shown = subprocess.run(arguments, capture_output=True, text=True, timeout=SSH_RESOLVE_SECONDS,
+                               stdin=subprocess.DEVNULL, errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return shown.stdout
+
+
 def home_programs_note(command: str) -> str:
     home = admin.real_place(str(Path.home()))
     notes = []
@@ -1104,7 +1180,8 @@ def windows_elevation_reason(text: str) -> str:
     named = next((name for name in (elevation.names_elevating_program(words[0]) for words in runs) if name), "")
     if named:
         return admin.USES.format(program=named)
-    return elevation_in_runs(runs) or elevation.windows_text_reason(text)
+    return (elevation_in_runs(runs) or elevation.windows_text_reason(text)
+            or elevation.built_program_reason(normalised))
 
 
 def raw_runs(command: str) -> list[list[str]]:
@@ -1742,10 +1819,30 @@ class Gate:
             return None
         reason = self.elevation_reason_to_ask(command, folder)
         if not reason:
-            return None
+            return self.check_unsandboxed_command(command, background, folder)
         programs = home_programs_note(command)
         note = AUTO_ASKS.format(reason=reason) + (f"; {programs}" if programs else "")
         return self.check_command(command, background, folder, note)
+
+    def auto_sandboxed(self) -> bool:
+        box = getattr(self.workspace, "sandbox", None)
+        return box is not None and (box.active or not box.auto_problem())
+
+    def check_unsandboxed_command(self, command: str, background: bool, folder: Path) -> str | None:
+        if self.auto_sandboxed():
+            return None
+        if is_read_only_command(command) and not background and not names_an_option_by_wildcard(command, folder):
+            return None
+        return self.check_command(command, background, folder, UNSANDBOXED_COMMAND)
+
+    def later_place_reason(self, place: Path) -> str:
+        private = [Path.home() / name for name in sandbox.PRIVATE_FOLDERS]
+        runs_later = admin.runs_later(place, Path.home(), self.workspace.root)
+        return admin.LATER_PLACE.format(path=place) if runs_later or admin.is_own_setting(place, private) else ""
+
+    def unsandboxed_place_reason(self, place: Path) -> str:
+        inside = admin.is_within(place, admin.real_place(str(self.workspace.root)))
+        return "" if inside or self.auto_sandboxed() else UNSANDBOXED_CHANGE
 
     def confines(self, name: str, arguments: dict) -> bool:
         if self.mode != AUTO or name != "run_command":
@@ -1771,7 +1868,8 @@ class Gate:
             place = self.workspace.resolve(str(arguments.get("path") or ""))
         except (tools.ToolError, OSError, ValueError):
             return None
-        reason = elevation.place_reason(str(place)) or admin.place_reason_of_own_settings(place, self.own_settings())
+        reason = (elevation.place_reason(str(place)) or admin.place_reason_of_own_settings(place, self.own_settings())
+                  or self.later_place_reason(place) or self.unsandboxed_place_reason(place))
         if not reason:
             return None
         question = f"{change_verb(name, arguments)} {arguments.get('path')}? ({AUTO_ASKS.format(reason=reason)})"
@@ -1786,7 +1884,9 @@ class Gate:
         return approved
 
     def own_settings(self) -> list[Path]:
-        return [settings.config_dir(), self.workspace.root / OWN_SETTINGS_FOLDER]
+        root = self.workspace.root
+        installed = sandbox.install_places(root, sandbox.auto_writable(root, Path.home()))
+        return [settings.config_dir(), root / OWN_SETTINGS_FOLDER, *installed]
 
 
 
@@ -1801,7 +1901,8 @@ class Gate:
                  or elevation.escalation_in_text(looked_at) or windows_elevation_reason(looked_at)
                  or elevation.download_reason(looked_at) or hidden_elevation_reason(runs)
                  or self.elevation_in_scripts(looked_at, written, folder)
-                 or self.own_settings_reason(decoded, written) or self.shim_reason(decoded, written, folder))
+                 or self.own_settings_reason(decoded, written) or self.shim_reason(decoded, written, folder)
+                 or self.login_reason(runs))
         if found:
             return found
         if depth < MAX_ELEVATION_DEPTH:
@@ -1827,6 +1928,16 @@ class Gate:
         if all(program_name(words[0]) in READ_ONLY_PROGRAMS and not option_runs_or_writes(words) for words in runs):
             return ""
         return admin.own_settings_named(command, self.own_settings(), Path.home())
+
+    def login_reason(self, runs: list[list[str]]) -> str:
+        for words in runs:
+            program = program_name(words[0])
+            users = login_users(program, words[1:], plainly_shown)
+            if UNKNOWN_USER in users:
+                return LOGIN_USER_UNKNOWN.format(program=program)
+            if admin.ROOT_NAME in users:
+                return admin.ROOT_LOGIN.format(program=program)
+        return ""
 
     def shim_reason(self, command: str, runs: list[list[str]], folder: Path) -> str:
         places = self.written_places(runs, folder, admin.written_paths)

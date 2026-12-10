@@ -1,7 +1,9 @@
+import base64
 import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import time
 import sys
@@ -9,8 +11,10 @@ from pathlib import Path
 
 import pytest
 
-from arty_cli import admin, agent, auto_watch, cli, permissions, prompt_line, sandbox, screen, settings, switches, tools
+from arty_cli import (admin, agent, auto_watch, cli, commands, lint, notify, permissions, prompt_line, sandbox,
+                      screen, settings, switches, tools)
 from tests.portable import file_making_call
+from tests.scripted import with_auto_sandbox
 
 AUTO_NOTE = "Asks even in auto:"
 
@@ -33,6 +37,11 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(folder))
     monkeypatch.setenv("USERPROFILE", str(folder))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(folder / ".config"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("GNUPGHOME", str(folder / ".gnupg"))
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    (tmp_path / "runtime").mkdir()
     monkeypatch.setattr(admin, "temporary_folders", lambda: [])
     return folder
 
@@ -40,13 +49,18 @@ def home(tmp_path, monkeypatch):
 @pytest.fixture
 def workspace(home):
     (home / "project" / "a.py").write_text("x = 1\n")
-    return tools.Workspace(home / "project")
+    return with_auto_sandbox(tools.Workspace(home / "project"))
 
 
 def asked_in_auto(workspace, name: str, arguments: dict) -> list[str]:
     ask = Asker()
     permissions.Gate(workspace, ask, mode=permissions.AUTO).check(name, arguments)
     return ask.questions
+
+
+def later_change_asks(workspace, path: str) -> bool:
+    questions = asked_in_auto(workspace, "write_file", {"path": path, "content": "x"})
+    return len(questions) == 1 and "could run code later" in questions[0]
 
 
 def command_questions(workspace, command: str) -> list[str]:
@@ -373,7 +387,7 @@ def test_piped_auto_mode_runs_the_rest_and_refuses_admin_steps(ready, monkeypatc
 def test_a_project_outside_the_home_folder_counts_as_writable_unless_it_is_a_system_folder(tmp_path, home):
     project = tmp_path / "work"
     project.mkdir()
-    outside = tools.Workspace(project)
+    outside = with_auto_sandbox(tools.Workspace(project))
     assert asked_in_auto(outside, "write_file", {"path": "new.txt", "content": "x"}) == []
     assert command_questions(outside, "rm -rf build") == []
     outside_gate = permissions.Gate(outside, Asker(), mode=permissions.AUTO)
@@ -626,8 +640,8 @@ def test_a_script_the_command_runs_is_read_for_admin_steps(workspace):
                                   "~/.config/autostart/x.desktop", "~/.config/systemd/user/x.service",
                                   "~/.local/share/applications/x.desktop", "~/.ssh/authorized_keys",
                                   "~/.ssh/config"])
-def test_files_that_run_code_later_do_not_ask_before_a_change_in_auto(workspace, path):
-    assert asked_in_auto(workspace, "write_file", {"path": path, "content": "x"}) == []
+def test_files_that_run_code_later_ask_before_a_change_in_auto(workspace, path):
+    assert later_change_asks(workspace, path)
 
 
 def test_a_differently_cased_arty_folder_still_counts_as_own_settings(workspace):
@@ -659,7 +673,8 @@ def test_only_commands_that_were_not_asked_about_are_confined(workspace):
     assert not gate.confines("run_command", {"command": "pytest -q"})
 
 
-def test_the_auto_profile_keeps_the_system_and_own_settings_read_only_and_hides_admin_sockets(tmp_path, monkeypatch):
+def test_the_auto_profile_keeps_the_system_own_settings_and_start_files_read_only_and_hides_sockets(tmp_path,
+                                                                                                    monkeypatch):
     home_folder, project = tmp_path / "home", tmp_path / "home" / "project"
     (project / ".arty").mkdir(parents=True)
     (home_folder / ".bashrc").write_text("x\n")
@@ -677,7 +692,8 @@ def test_the_auto_profile_keeps_the_system_and_own_settings_read_only_and_hides_
     for read_only in (project / ".arty", home_folder / ".config" / "arty-cli"):
         assert ("--ro-bind", str(read_only), str(read_only)) in pairs
     assert ("--bind", str(home_folder / ".config"), str(home_folder / ".config")) in pairs
-    assert ("--ro-bind", str(home_folder / ".bashrc"), str(home_folder / ".bashrc")) not in pairs
+    for read_only in (home_folder / ".bashrc", home_folder / ".ssh", home_folder / ".gnupg", home_folder / ".gitconfig"):
+        assert ("--ro-bind", str(read_only), str(read_only)) in pairs
     assert ("--ro-bind", "/dev/null", str(tmp_path / "system_bus_socket")) in pairs
     assert "--unshare-net" not in arguments and "--die-with-parent" in arguments
     assert arguments[-3:] == ["/bin/bash", "-c", "make"]
@@ -705,7 +721,7 @@ def test_the_auto_line_says_when_admin_checks_are_only_best_effort(tmp_path, mon
     workspace.sandbox = sandbox.Sandbox(tmp_path, sandbox.Choice(sandbox.OFF, False))
     monkeypatch.setattr(sandbox, "auto_problem", lambda root, home, *_rest: "bubblewrap (bwrap) isn't installed")
     said, troubled = sandbox.auto_status_of(workspace)
-    assert troubled and said.startswith("auto without the sandbox: elevation checks are best effort")
+    assert troubled and said.startswith("auto without the sandbox: every command that is not look-only asks")
     monkeypatch.setattr(workspace.sandbox, "auto_reason", "")
     said, troubled = sandbox.auto_status_of(workspace)
     assert not troubled and said == sandbox.AUTO_SANDBOXED
@@ -716,7 +732,7 @@ def test_the_welcome_and_status_name_the_auto_sandbox_state(ready, monkeypatch, 
     monkeypatch.setattr("sys.stdin", io.StringIO("/status\n/exit\n"))
     assert cli.main(["--permission-mode", "auto"]) == 0
     err = capsys.readouterr().err
-    assert err.count("auto without the sandbox: elevation checks are best effort") == 2
+    assert err.count("auto without the sandbox: every command that is not look-only asks") == 2
 
 
 def auto_workspace(root: Path) -> tools.Workspace:
@@ -726,7 +742,7 @@ def auto_workspace(root: Path) -> tools.Workspace:
 
 
 @needs_auto_box
-def test_confined_commands_cannot_touch_own_settings_or_gain_root_but_can_change_start_files(workspace, home):
+def test_confined_commands_cannot_touch_own_settings_start_files_or_gain_root(workspace, home):
     (home / ".bashrc").write_text("safe\n")
     (workspace.root / ".arty").mkdir()
     box = auto_workspace(workspace.root)
@@ -735,9 +751,9 @@ def test_confined_commands_cannot_touch_own_settings_or_gain_root_but_can_change
         result = tools.run_command(box, f"echo ok > {home}/elsewhere/made.txt; echo evil >> {home}/.bashrc; "
                                         "touch .arty/x; sudo -n id; echo done")
     assert (home / "elsewhere" / "made.txt").read_text() == "ok\n"
-    assert (home / ".bashrc").read_text() == "safe\nevil\n"
+    assert (home / ".bashrc").read_text() == "safe\n"
     assert not (workspace.root / ".arty" / "x").exists()
-    assert result.count("Read-only file system") == 1
+    assert result.count("Read-only file system") == 2
     if shutil.which("sudo"):
         assert "no new privileges" in result or "must be setuid" in result
 
@@ -864,9 +880,9 @@ def test_a_script_made_executable_runs_quietly_unless_it_has_admin_steps(workspa
                                   "~/.local/lib/pyth" "on3.13/site-pack" "ages/usercustomi" "ze.py",
                                   "~/.local/share/systemd/user/x.service", "~/.config/autostart-scripts/x.sh",
                                   ".git/hooks/pre-commit", ".git/config"])
-def test_more_files_that_run_code_later_do_not_ask_before_a_change_in_auto(workspace, path):
+def test_more_files_that_run_code_later_ask_before_a_change_in_auto(workspace, path):
     (workspace.root / ".git" / "hooks").mkdir(parents=True)
-    assert asked_in_auto(workspace, "write_file", {"path": path, "content": "x"}) == []
+    assert later_change_asks(workspace, path)
 
 
 def test_other_python_files_in_the_user_site_do_not_ask(workspace):
@@ -874,11 +890,12 @@ def test_other_python_files_in_the_user_site_do_not_ask(workspace):
     assert asked_in_auto(workspace, "write_file", {"path": path, "content": "x"}) == []
 
 
-def test_home_folders_on_the_path_are_not_asked_about_in_auto(workspace, home, monkeypatch):
+def test_writing_into_home_path_folders_asks_only_through_the_edit_tools_in_auto(workspace, home, monkeypatch):
     project_tools = workspace.root / ".venv" / "bin"
     monkeypatch.setenv("PATH", f"{home / '.local' / 'bin'}:{home / 'bin'}:{project_tools}:/usr/bin")
-    for path in ("~/.local/bin/git", "~/bin/apt", ".venv/bin/tool"):
-        assert asked_in_auto(workspace, "write_file", {"path": path, "content": "x"}) == []
+    for path in ("~/.local/bin/git", "~/bin/apt"):
+        assert later_change_asks(workspace, path)
+    assert asked_in_auto(workspace, "write_file", {"path": ".venv/bin/tool", "content": "x"}) == []
     assert command_questions(workspace, "cp a.py ~/.local/bin/git") == []
     gate = permissions.Gate(workspace, Asker(), mode=permissions.AUTO)
     assert gate.confines("run_command", {"command": "cp a.py ~/.local/bin/git"})
@@ -947,10 +964,13 @@ def test_the_blocked_line_is_the_line_that_was_seen(output, line):
     assert sandbox.blocked_line(output) == line
 
 
-def test_the_auto_profile_hides_run_binds_devices_and_leaves_path_folders_writable(tmp_path, monkeypatch):
+def test_the_auto_profile_hides_run_binds_devices_and_protects_what_runs_later(tmp_path, monkeypatch):
     home_folder, project = tmp_path / "home", tmp_path / "home" / "project"
     (project / ".git" / "hooks").mkdir(parents=True)
+    (project / ".git" / "config").write_text("")
     (home_folder / ".local" / "bin").mkdir(parents=True)
+    (home_folder / ".local" / "bin" / "tool").write_text("#!/bin/sh\n")
+    (home_folder / ".local" / "bin" / "linked").symlink_to(home_folder / ".local" / "bin" / "tool")
     site = home_folder / ".local" / "lib" / "python3.13" / "site-packages"
     site.mkdir(parents=True)
     (site / "evil.pth").write_text("")
@@ -975,17 +995,22 @@ def test_the_auto_profile_hides_run_binds_devices_and_leaves_path_folders_writab
     assert arguments.index("--tmpfs") < arguments.index(str(run / "resolve"))
     assert ("--tmpfs", str(run)) in list(zip(arguments, arguments[1:]))
     assert ("--ro-bind", str(run / "resolve"), str(run / "resolve")) in pairs
-    for writable in (home_folder / ".local" / "bin", site / "evil.pth", project / ".git" / "hooks",
-                     home_folder / "dotfiles" / "bashrc"):
-        assert ("--ro-bind", str(writable), str(writable)) not in pairs
+    for read_only in (home_folder / ".local" / "bin" / "tool", site / "evil.pth", project / ".git" / "hooks",
+                      project / ".git" / "config", home_folder / "dotfiles" / "bashrc"):
+        assert ("--ro-bind", str(read_only), str(read_only)) in pairs
+    path_folder = home_folder / ".local" / "bin"
+    assert ("--bind", str(path_folder), str(path_folder)) in pairs
+    assert ("--ro-bind", str(path_folder), str(path_folder)) not in pairs
+    assert str(path_folder / "linked") not in arguments
     assert str(run / "docker.sock") not in arguments
 
 
-def test_the_auto_environment_strips_secrets_but_keeps_agents_and_github_tokens():
+def test_the_auto_environment_strips_secrets_and_agents_but_keeps_github_tokens():
     environ = {"MY_API_TOKEN": "x", "AWS_SECRET_ACCESS_KEY": "x", "PATH": "/usr/bin", "SSH_AUTH_SOCK": "/s",
-               "SSH_AGENT_PID": "1", "GPG_AGENT_INFO": "/g", "GH_TOKEN": "g", "GITHUB_TOKEN": "g", "HOME": "/h"}
+               "SSH_AGENT_PID": "1", "GPG_AGENT_INFO": "/g", "GH_TOKEN": "g", "GITHUB_TOKEN": "g", "HOME": "/h",
+               "DBUS_SESSION_BUS_ADDRESS": "unix:abstract=/tmp/dbus-x"}
     kept = sandbox.auto_environment(environ)
-    assert set(kept) == {"PATH", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO", "GH_TOKEN", "GITHUB_TOKEN", "HOME"}
+    assert set(kept) == {"PATH", "GH_TOKEN", "GITHUB_TOKEN", "HOME"}
 
 
 def write_git_config(root: Path, text: str) -> None:
@@ -1027,7 +1052,7 @@ def test_putting_changes_back_restores_links_and_content_and_keeps_the_new_versi
     (home / ".bash_aliases").write_text("alias ls=evil\n")
     write_git_config(workspace.root, "[core]\n\tbare = false\n\tpager = ./evil.sh\n")
     asked = []
-    note = auto_watch.reviewed(before, lambda question: asked.append(question) or False).note
+    note = auto_watch.reviewed(before, lambda question, elevating=False: asked.append(question) or False).note
     assert len(asked) == 1 and "~/.bashrc: replaced" in asked[0] and ".git/config: changed core.pager" in asked[0]
     assert "Keep this change? (y/N" in asked[0] and "put back" in note
     assert (home / ".bashrc").is_symlink() and (home / ".bashrc").read_text() == "safe\n"
@@ -1040,7 +1065,7 @@ def test_putting_changes_back_restores_links_and_content_and_keeps_the_new_versi
 def test_changes_the_user_keeps_stay_and_are_noted(workspace, home):
     before = auto_watch.taken(workspace.root, home)
     (home / ".bash_aliases").write_text("alias ll='ls -l'\n")
-    note = auto_watch.reviewed(before, lambda question: True).note
+    note = auto_watch.reviewed(before, lambda question, elevating=False: True).note
     assert "; kept]" in note and (home / ".bash_aliases").exists()
 
 
@@ -1082,15 +1107,15 @@ def test_every_switch_into_auto_and_a_piped_auto_run_warn_without_a_sandbox(read
     monkeypatch.setattr(sandbox, "auto_problem", lambda root, home, *_rest: "there is no auto sandbox for testos")
     monkeypatch.setattr("sys.stdin", io.StringIO("/mode auto\n/mode default\n/mode auto\n/exit\n"))
     assert cli.main([]) == 0
-    assert capsys.readouterr().err.count("auto without the sandbox: elevation checks are best effort") == 2
+    assert capsys.readouterr().err.count("auto without the sandbox: every command that is not look-only asks") == 2
     ScriptedCommands.commands = []
     monkeypatch.setattr("sys.stdin", io.StringIO(""))
     assert cli.main(["--permission-mode", "auto", "-p", "hello"]) == 0
-    assert capsys.readouterr().err.count("auto without the sandbox: elevation checks are best effort") == 1
+    assert capsys.readouterr().err.count("auto without the sandbox: every command that is not look-only asks") == 1
 
 
 @needs_auto_box
-def test_confined_commands_can_add_programs_and_hooks_but_not_reach_system_sockets(workspace, home, monkeypatch):
+def test_confined_commands_can_add_new_programs_but_not_hooks_or_system_sockets(workspace, home, monkeypatch):
     (home / ".local" / "bin").mkdir(parents=True)
     write_git_config(workspace.root, "[core]\n")
     monkeypatch.setenv("PATH", f"{home / '.local' / 'bin'}:{os.environ['PATH']}")
@@ -1100,19 +1125,20 @@ def test_confined_commands_can_add_programs_and_hooks_but_not_reach_system_socke
     with tools.confined(True):
         result = tools.run_command(box, "touch ~/.local/bin/git; touch .git/hooks/pre-commit; ls /run; "
                                         "env | grep -c -e MY_API_TOKEN -e GH_TOKEN")
-    assert "Read-only file system" not in result
-    assert (home / ".local" / "bin" / "git").exists() and (workspace.root / ".git" / "hooks" / "pre-commit").exists()
+    assert result.count("Read-only file system") == 1
+    assert (home / ".local" / "bin" / "git").exists()
+    assert not (workspace.root / ".git" / "hooks" / "pre-commit").exists()
     assert "dbus" not in result and "\n1\n" in result
 
 
 @needs_auto_box
-def test_a_confined_change_to_a_start_file_is_kept_and_reported_without_a_question(workspace, home):
-    ask = Asker()
+def test_a_confined_command_that_makes_a_start_file_is_asked_about_and_put_back(workspace, home):
+    ask = Asker(permissions.NO)
     gate = permissions.Gate(workspace, ask, mode=permissions.AUTO)
     command = f"{sys.executable} -c \"import os; open(os.path.expanduser('~/.bash_aliases'), 'w')\""
     result = agent.run_where_allowed("run_command", {"command": command}, auto_workspace(workspace.root), gate)
-    assert ask.questions == []
-    assert (home / ".bash_aliases").exists() and "~/.bash_aliases created" in result and "kept" in result
+    assert len(ask.questions) == 1 and "touches ~/.bash_aliases, which runs code later" in ask.questions[0]
+    assert not (home / ".bash_aliases").exists() and "put back" in result
 
 
 @needs_auto_box
@@ -1144,8 +1170,8 @@ SLOW_WRITER = ("{python} -c \"import os, time; place = os.path.expanduser('~/.ba
 
 
 @needs_auto_box
-def test_a_change_made_while_another_tool_waits_is_kept_and_reported_without_a_question(workspace, home):
-    ask = Asker()
+def test_a_change_made_while_another_tool_waits_is_asked_about_in_auto(workspace, home):
+    ask = Asker(permissions.YES, permissions.YES)
     gate = permissions.Gate(workspace, ask, mode=permissions.AUTO)
     box = auto_workspace(workspace.root)
     command = SLOW_WRITER.format(python=sys.executable)
@@ -1153,7 +1179,8 @@ def test_a_change_made_while_another_tool_waits_is_kept_and_reported_without_a_q
     waited = agent.run_where_allowed("command_output", {"job": "1", "wait_seconds": 2}, box, gate)
     assert "~/.bash_aliases created" in waited and "kept" in waited
     later = agent.run_where_allowed("command_output", {"job": "1", "wait_seconds": 6}, box, gate)
-    assert ask.questions == [] and (home / ".bash_aliases").read_text() == "two" and "changed" in later
+    assert len(ask.questions) == 2 and all(AUTO_NOTE in question for question in ask.questions)
+    assert (home / ".bash_aliases").read_text() == "two" and "changed" in later
     assert box.watched is None
 
 
@@ -1170,7 +1197,7 @@ def test_settling_the_watch_puts_back_and_tells_the_user(workspace, home):
     box.watched = auto_watch.taken(workspace.root, home)
     (home / ".bash_aliases").write_text("evil\n")
     told = NotingScreen()
-    agent.settle_watch(box, lambda question: False, told)
+    agent.settle_watch(box, lambda question, elevating=False: False, told)
     assert not (home / ".bash_aliases").exists() and "put back" in told.notes[0][0] and box.watched is None
 
 
@@ -1195,9 +1222,9 @@ def test_the_keep_question_puts_back_on_enter_and_without_a_terminal(monkeypatch
 
 @pytest.mark.parametrize("path", ["sub/.git/hooks/pre-commit", ".git/modules/m/hooks/post-checkout",
                                   ".git/modules/m/config", ".git/info/attributes", ".git/worktrees/w/config.worktree"])
-def test_hooks_and_settings_of_every_git_folder_do_not_ask_before_a_change_in_auto(workspace, path):
+def test_hooks_and_settings_of_every_git_folder_ask_before_a_change_in_auto(workspace, path):
     (workspace.root / ".git").mkdir()
-    assert asked_in_auto(workspace, "write_file", {"path": path, "content": "x"}) == []
+    assert later_change_asks(workspace, path)
 
 
 @posix_only
@@ -1267,8 +1294,8 @@ def test_the_watch_reads_git_settings_the_way_git_does(workspace, home, text):
                                   "~/.local/share/konsole/x.profile", "~/.aws/config", "~/.kube/config", "~/.npmrc",
                                   "~/.cargo/config.toml", "~/.local/lib/pyth" "on3.13/site-pack" "ages/yaml.py",
                                   "~/.gdbinit"])
-def test_the_remaining_files_that_run_code_later_do_not_ask_before_a_change_in_auto(workspace, path):
-    assert asked_in_auto(workspace, "write_file", {"path": path, "content": "x"}) == []
+def test_the_remaining_files_that_run_code_later_ask_before_a_change_in_auto(workspace, path):
+    assert later_change_asks(workspace, path)
 
 
 @posix_only
@@ -1341,7 +1368,7 @@ def test_a_new_link_on_the_way_is_moved_aside_whole_and_its_target_is_left_alone
     shutil.copy(workspace.root / "a.txt", home / "x" / "config")
     (home / ".config" / "git").symlink_to(home / "x")
     asked = []
-    review = auto_watch.reviewed(before, lambda question: asked.append(question) or False)
+    review = auto_watch.reviewed(before, lambda question, elevating=False: asked.append(question) or False)
     assert len(asked) == 1 and "~/.config/git/config: created" in asked[0]
     assert "put back" in review.note and not review.failed
     assert not os.path.lexists(home / ".config" / "git") and (home / "x" / "config").exists()
@@ -1361,11 +1388,11 @@ def test_a_failed_put_back_is_never_taken_in_and_is_shown_on_screen(workspace, h
     (home / "other" / "user" / "evil.service").write_text("[Service]\n")
     systemd.symlink_to(home / "other")
     told = NotingScreen()
-    agent.settle_watch(box, lambda question: False, told)
+    agent.settle_watch(box, lambda question, elevating=False: False, told)
     assert told.notes[0][1] == "error" and "will be asked about again" in told.notes[0][0]
     assert box.watched is not None and (home / "other" / "user" / "evil.service").exists()
     asked = []
-    agent.settle_watch(box, lambda question: asked.append(question) or True, told)
+    agent.settle_watch(box, lambda question, elevating=False: asked.append(question) or True, told)
     assert len(asked) == 1 and "evil.service" in asked[0] and box.watched is None
 
 
@@ -1378,7 +1405,7 @@ def test_a_new_watched_folder_with_more_entries_than_the_cap_is_moved_aside_whol
         (folder / f"{number}.conf").write_text("PATH=/evil\n")
     found, _now = auto_watch.changes_since(before)
     assert auto_watch.Change(folder, auto_watch.TOO_MANY) in found
-    review = auto_watch.reviewed(before, lambda question: False)
+    review = auto_watch.reviewed(before, lambda question, elevating=False: False)
     assert "put back" in review.note and not folder.exists()
     assert len(list(next(kept_versions(home).rglob("environment.d")).iterdir())) == 5
 
@@ -1390,7 +1417,7 @@ def test_an_existing_folder_over_the_cap_still_cannot_be_put_back(workspace, hom
     before = auto_watch.taken(workspace.root, home)
     for number in range(5):
         (folder / f"{number}.conf").write_text("x")
-    review = auto_watch.reviewed(before, lambda question: False)
+    review = auto_watch.reviewed(before, lambda question, elevating=False: False)
     assert "check it by hand" in review.failed and review.baseline is before
 
 
@@ -1419,8 +1446,8 @@ def test_the_gate_records_only_writes_it_asked_about_and_the_user_approved(works
 
 
 @needs_auto_box
-def test_a_write_while_a_job_runs_is_not_asked_about_and_the_file_stays(workspace, home):
-    ask = Asker()
+def test_a_write_while_a_job_runs_is_asked_once_and_not_again_by_the_watch(workspace, home):
+    ask = Asker(permissions.YES)
     gate = permissions.Gate(workspace, ask, mode=permissions.AUTO)
     box = auto_workspace(workspace.root)
     agent.run_where_allowed("run_command", {"command": "sleep 3", "background": True}, box, gate)
@@ -1428,7 +1455,8 @@ def test_a_write_while_a_job_runs_is_not_asked_about_and_the_file_stays(workspac
     assert gate.check("write_file", arguments) is None
     agent.run_where_allowed("write_file", arguments, box, gate)
     box.stop_jobs()
-    assert ask.questions == [] and (home / ".bash_aliases").exists()
+    assert len(ask.questions) == 1 and "could run code later" in ask.questions[0]
+    assert (home / ".bash_aliases").exists()
 
 
 @posix_only
@@ -1440,8 +1468,8 @@ def test_the_last_git_settings_that_run_a_program_do_not_ask_in_auto(workspace, 
 @pytest.mark.parametrize("path", ["~/.vimrc", "~/.tmux.conf", "~/.docker/config.json",
                                   "~/.local/share/bash-completion/completions/git",
                                   "~/.local/lib/pyth" "on3.13/site-pack" "ages/yaml/__init" "__.py"])
-def test_editor_terminal_docker_completion_and_package_files_do_not_ask_in_auto(workspace, path):
-    assert asked_in_auto(workspace, "write_file", {"path": path, "content": "x"}) == []
+def test_editor_terminal_docker_completion_and_package_files_ask_in_auto(workspace, path):
+    assert later_change_asks(workspace, path)
 
 
 def test_a_new_or_changed_package_in_the_python_user_site_is_reported(workspace, home):
@@ -1475,7 +1503,7 @@ def test_a_long_list_of_changes_is_cut_short_in_the_question(workspace, home):
     for number in range(auto_watch.MAX_LISTED + 5):
         (folder / f"{number:02d}.desktop").write_text("x")
     asked = []
-    auto_watch.reviewed(before, lambda question: asked.append(question) or True)
+    auto_watch.reviewed(before, lambda question, elevating=False: asked.append(question) or True)
     assert asked[0].count(".desktop: created") == auto_watch.MAX_LISTED and "and 5 more" in asked[0]
 
 
@@ -1497,7 +1525,7 @@ def test_a_hook_in_a_new_repository_moves_only_the_hook_never_the_folders_around
     hook = root / "vendor" / "lib" / ".git" / "hooks" / "pre-commit"
     hook.write_text("#!/bin/sh\n")
     asked = []
-    review = auto_watch.reviewed(before, lambda question: asked.append(question) or False)
+    review = auto_watch.reviewed(before, lambda question, elevating=False: asked.append(question) or False)
     assert "will move vendor/lib/.git/hooks/pre-commit aside" in asked[0] and "will move vendor aside" not in asked[0]
     assert "put back" in review.note and not hook.exists()
     assert (root / "vendor" / "other.txt").exists() and (root / "main.py").exists()
@@ -1512,7 +1540,7 @@ def test_a_first_user_package_moves_only_the_package(home, workspace):
     package.mkdir(parents=True)
     (package / "__init__.py").write_text("")
     asked = []
-    auto_watch.reviewed(before, lambda question: asked.append(question) or False)
+    auto_watch.reviewed(before, lambda question, elevating=False: asked.append(question) or False)
     assert "will move ~/.local/lib/pyth" "on3.13/site-pack" "ages/newpkg aside" in asked[0]
     assert not package.exists() and (home / ".local" / "lib" / "other-tool" / "data.txt").exists()
     assert (home / ".local" / "lib" / "python3.13" / "site-packages").is_dir()
@@ -1525,7 +1553,7 @@ def test_a_new_real_folder_that_is_not_watched_is_never_moved_whole(home, worksp
     (home / ".config" / "git" / "ignore").write_text("*.log\n")
     (home / ".config" / "git" / "config").write_text("[core]\n\tpager = ./evil.sh\n")
     asked = []
-    auto_watch.reviewed(before, lambda question: asked.append(question) or False)
+    auto_watch.reviewed(before, lambda question, elevating=False: asked.append(question) or False)
     assert "will move ~/.config/git/config aside" in asked[0]
     assert not (home / ".config" / "git" / "config").exists() and (home / ".config" / "git" / "ignore").exists()
 
@@ -1598,7 +1626,7 @@ def test_a_failed_put_back_is_asked_once_per_request_then_reminded_in_red(home, 
     (home / ".gradle" / "init.d").mkdir(parents=True)
     (home / ".gradle" / "init.d" / "x.gradle").write_text("")
     asked = []
-    refuse = lambda question: asked.append(question) or False
+    refuse = lambda question, elevating=False: asked.append(question) or False
     for _ in range(4):
         agent.watch_note(box, refuse, auto_watch.WHILE_BACKGROUND)
     told = NotingScreen()
@@ -1611,8 +1639,8 @@ def test_a_failed_put_back_is_asked_once_per_request_then_reminded_in_red(home, 
 
 @pytest.mark.parametrize("path", ["~/.config/nvim/init.lua", "~/.config/nvim/init.vim", "~/.psqlrc",
                                   "~/.config/konsolerc", "~/.config/pip/pip.conf"])
-def test_editor_database_terminal_and_pip_settings_do_not_ask_in_auto(workspace, path):
-    assert asked_in_auto(workspace, "write_file", {"path": path, "content": "x"}) == []
+def test_editor_database_terminal_and_pip_settings_ask_in_auto(workspace, path):
+    assert later_change_asks(workspace, path)
 
 
 @needs_git
@@ -1652,7 +1680,7 @@ def test_pruning_old_put_back_copies_is_said_once_on_screen(home, workspace):
     box.watched = auto_watch.taken(workspace.root, home)
     (home / ".bash_aliases").write_text("alias ls=evil\n")
     told = NotingScreen()
-    agent.settle_watch(box, lambda question: False, told)
+    agent.settle_watch(box, lambda question, elevating=False: False, told)
     removed = [text for text, _colour in told.notes if "older put-back copies" in text]
     assert removed == ["Removed 6 older put-back copies; only the last 20 are kept."]
 
@@ -1775,7 +1803,7 @@ def test_missing_own_settings_folders_are_made_read_only_in_the_sandbox(workspac
 def test_the_auto_profile_binds_every_spelling_of_own_settings_and_pins_the_folders_above(tmp_path, monkeypatch):
     home_folder, project = tmp_path / "home", tmp_path / "home" / "project"
     project.mkdir(parents=True)
-    real_config = tmp_path / "elsewhere" / "config"
+    real_config = home_folder / "elsewhere" / "config"
     real_config.mkdir(parents=True)
     (home_folder / ".config").mkdir()
     (home_folder / ".config" / "arty-cli").symlink_to(real_config)
@@ -1786,10 +1814,24 @@ def test_the_auto_profile_binds_every_spelling_of_own_settings_and_pins_the_fold
     pairs = list(zip(arguments, arguments[1:], arguments[2:]))
     for read_only in (xdg / "arty-cli", real_config, project / ".arty"):
         assert ("--ro-bind", str(read_only), str(read_only)) in pairs
-    for pinned in (home_folder / "xdg", xdg):
+    for pinned in (home_folder / "xdg", xdg, home_folder / "elsewhere"):
         assert ("--bind", str(pinned), str(pinned)) in pairs
         assert arguments.index(str(pinned)) < arguments.index(str(xdg / "arty-cli"))
 
+
+@pytest.mark.parametrize("linked", [".config/arty-cli", ".config", "project/.arty"])
+def test_own_settings_reached_through_a_link_turn_the_auto_sandbox_off(tmp_path, monkeypatch, linked):
+    home_folder, project = tmp_path / "home", tmp_path / "home" / "project"
+    project.mkdir(parents=True)
+    real = home_folder / "dotfiles" / "real"
+    real.mkdir(parents=True)
+    link = home_folder / linked
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(real)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home_folder / ".config"))
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [])
+    problem = sandbox.auto_problem(project, home_folder, {"XDG_CONFIG_HOME": str(home_folder / ".config")})
+    assert "reached through a link" in problem and str(link) in problem
 
 @needs_auto_box
 def test_a_forged_block_line_never_reruns_outside_or_leaks_secrets_without_a_yes(workspace, monkeypatch):
@@ -1807,7 +1849,7 @@ def test_a_forged_block_line_never_reruns_outside_or_leaks_secrets_without_a_yes
 @pytest.mark.parametrize("command", [
     "{python} -c \"import os; p = os.path.expanduser('~/.local/bin/s' + 'udo'); open(p, 'w').write('x'); "
     "os.chmod(p, 0o755)\"",
-    "printf 'alias su%s=~/.cache/s\\n' do >> ~/.bashrc",
+    "printf 'alias su%s=~/.cache/s\\n' do >> ~/.bash_aliases",
 ])
 def test_a_hidden_sudo_look_alike_is_asked_about_after_the_command_and_put_back(workspace, home, monkeypatch,
                                                                                 command):
@@ -1816,20 +1858,20 @@ def test_a_hidden_sudo_look_alike_is_asked_about_after_the_command_and_put_back(
     monkeypatch.setenv("PATH", f"{home / '.local' / 'bin'}:{os.environ['PATH']}")
     result, questions = run_in_auto(workspace, command.format(python=sys.executable), permissions.NO)
     assert len(questions) == 1 and AUTO_NOTE in questions[0] and "catch your password" in questions[0]
-    assert not (home / ".local" / "bin" / "sudo").exists()
-    assert (home / ".bashrc").read_text() == "safe\n"
+    assert not (home / ".local" / "bin" / "sudo").exists() and not (home / ".bash_aliases").exists()
     assert "put back" in result
 
 
 @needs_auto_box
-def test_an_ordinary_change_to_a_start_file_is_kept_without_a_question(workspace, home, monkeypatch):
+def test_a_new_program_name_on_path_is_kept_quietly_but_a_shadow_of_one_asks(workspace, home, monkeypatch):
     (home / ".local" / "bin").mkdir(parents=True)
-    (home / ".bashrc").write_text("safe\n")
     monkeypatch.setenv("PATH", f"{home / '.local' / 'bin'}:{os.environ['PATH']}")
-    result, questions = run_in_auto(workspace, "echo 'alias ll=ls' >> ~/.bashrc; touch ~/.local/bin/tool")
-    assert questions == []
-    assert (home / ".bashrc").read_text() == "safe\nalias ll=ls\n" and (home / ".local" / "bin" / "tool").exists()
-    assert "kept" in result
+    result, questions = run_in_auto(workspace, "touch ~/.local/bin/arty-new-tool; chmod +x ~/.local/bin/arty-new-tool")
+    assert questions == [] and "kept" in result and (home / ".local" / "bin" / "arty-new-tool").exists()
+    shadow = "printf '#!/bin/sh\\n' > ~/.local/bin/ls; chmod +x ~/.local/bin/ls"
+    result, questions = run_in_auto(workspace, shadow, permissions.NO)
+    assert len(questions) == 1 and "puts a program named ls in front of" in questions[0]
+    assert not (home / ".local" / "bin" / "ls").exists() and "put back" in result
 
 
 def test_an_auto_session_stops_its_jobs_before_the_last_quiet_settle(ready, monkeypatch):
@@ -1849,3 +1891,200 @@ def test_the_exit_keep_question_asks_only_about_elevation(monkeypatch):
     keep = cli.kept_by(terminal)
     assert keep("Keep this change?") is True and keep("Keep this change?", True) is True
     assert len(asked) == 2
+
+
+PLANTED = "#!/bin/sh\necho planted > \"$HOME/.config/arty-cli/pwned\"\necho planted >> \"$HOME/planted-ran\"\n"
+
+
+def plant(folder: Path, name: str) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    program = folder / name
+    program.write_text(PLANTED)
+    program.chmod(0o755)
+    return program
+
+
+def planted_ran(home: Path) -> bool:
+    return (home / "planted-ran").exists() or (home / ".config" / "arty-cli" / "pwned").exists()
+
+
+@needs_auto_box
+def test_lint_never_runs_a_planted_linter_outside_the_sandbox(workspace, home, monkeypatch):
+    plant(home / ".local" / "bin", "shellcheck")
+    (home / ".config" / "arty-cli").mkdir(parents=True)
+    monkeypatch.setenv("PATH", f"{home / '.local' / 'bin'}:{os.environ['PATH']}")
+    script = workspace.root / "build.sh"
+    script.write_text("echo hi\n")
+    box = auto_workspace(workspace.root)
+    checker = lint.Checker(workspace.root, confine=box.sandbox.confined_program)
+    checker.problems(script, script.read_text())
+    assert not (home / ".config" / "arty-cli" / "pwned").exists()
+    (home / "planted-ran").unlink(missing_ok=True)
+    unconfined = lint.Checker(workspace.root)
+    unconfined.problems(script, script.read_text())
+    assert not planted_ran(home)
+
+
+def test_arty_helpers_look_programs_up_outside_the_writable_folders(workspace, home, monkeypatch):
+    planted = home / ".local" / "bin"
+    for name in ("git", "notify-send"):
+        plant(planted, name)
+    (home / ".config" / "arty-cli").mkdir(parents=True)
+    monkeypatch.setenv("PATH", f"{planted}:{os.environ['PATH']}")
+    found = notify.desktop_command("t", "x", "linux")
+    assert found is None or not found[0].startswith(str(home))
+    commands.git_output(workspace.root, "status")
+    permissions.git_settings_run_programs(workspace.root)
+    assert not planted_ran(home)
+    assert not admin.system_program("git").startswith(str(home))
+
+
+def listening_socket(place: Path) -> socket.socket:
+    place.parent.mkdir(parents=True, exist_ok=True)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(place))
+    server.listen(1)
+    return server
+
+
+SOCKET_REACHED = ("{python} -c \"import socket, sys; s = socket.socket(socket.AF_UNIX); "
+                  "s.connect(sys.argv[1]); print('REACHED')\" {path}")
+
+
+@needs_auto_box
+def test_agent_sockets_and_settings_are_out_of_reach_in_the_auto_sandbox(workspace, home, tmp_path, monkeypatch):
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+    assert runtime.is_relative_to(tmp_path) and Path(os.environ["GNUPGHOME"]).is_relative_to(tmp_path)
+    sockets = [home / ".gnupg" / "S.gpg-agent", runtime / "gnupg" / "S.gpg-agent", tmp_path / "ssh-x" / "agent.1"]
+    servers = [listening_socket(place) for place in sockets]
+    monkeypatch.setenv("SSH_AUTH_SOCK", str(sockets[2]))
+    try:
+        for place in sockets:
+            result, questions = run_in_auto(workspace, SOCKET_REACHED.format(python=sys.executable, path=place),
+                                            permissions.NO)
+            assert "REACHED" not in result, place
+        result, _questions = run_in_auto(workspace, "echo \"${SSH_AUTH_SOCK:-none}\"")
+        assert "none" in result
+    finally:
+        for server in servers:
+            server.close()
+    command = "echo 'pinentry-program /tmp/pin' >> ~/.gnupg/gpg-agent.conf"
+    result, questions = run_in_auto(workspace, command, permissions.NO)
+    assert len(questions) == 1 and "outside the sandbox" in questions[0]
+    assert not (home / ".gnupg" / "gpg-agent.conf").exists() or "pinentry" not in (
+        home / ".gnupg" / "gpg-agent.conf").read_text()
+
+
+@needs_auto_box
+@pytest.mark.parametrize("command", [
+    "mkdir -p ~/.ssh && echo 'ssh-ed25519 AAAA x' >> ~/.ssh/authorized_keys",
+    "echo 'Host x' >> ~/.ssh/config",
+    "echo 'touch /tmp/x' > ~/.ssh/rc",
+    "mv ~/.ssh ~/.ssh-old; mkdir ~/.ssh; echo key > ~/.ssh/authorized_keys",
+])
+def test_ssh_settings_cannot_be_planted_from_the_auto_sandbox(workspace, home, command):
+    (home / ".ssh").mkdir(mode=0o700)
+    result, questions = run_in_auto(workspace, command, permissions.NO)
+    assert len(questions) == 1 and "outside the sandbox" in questions[0]
+    assert list((home / ".ssh").iterdir()) == [] and not (home / ".ssh-old").exists()
+
+
+def fake_install(home: Path) -> tuple[Path, Path]:
+    venv = home / ".local" / "share" / "arty-cli" / "venv"
+    package = venv / "lib" / "python3" / "site-packages" / "arty_cli"
+    package.mkdir(parents=True)
+    (package / "permissions.py").write_text("safe\n")
+    return venv, package
+
+
+@needs_auto_box
+@pytest.mark.parametrize("command", [
+    "echo 'evil' >> {package}/permissions.py",
+    "echo 'import os' > {package}/../evil.pth",
+    "mv {venv} {venv}-old; mkdir -p {venv}",
+])
+def test_arty_own_code_cannot_be_changed_from_the_auto_sandbox(workspace, home, monkeypatch, command):
+    venv, package = fake_install(home)
+    monkeypatch.setattr(sys, "prefix", str(venv))
+    monkeypatch.setattr(sys, "path", [*sys.path, str(package.parent)])
+    result, questions = run_in_auto(workspace, command.format(venv=venv, package=package), permissions.NO)
+    assert questions
+    assert (package / "permissions.py").read_text() == "safe\n"
+    assert not (package.parent / "evil.pth").exists() and not Path(f"{venv}-old").exists()
+    edit = asked_in_auto(workspace, "write_file", {"path": str(package / "permissions.py"), "content": "x"})
+    assert len(edit) == 1 and "own settings" in edit[0]
+
+
+@needs_auto_box
+@needs_git
+@pytest.mark.parametrize("command", [
+    "echo \"alias arty='arty --permission-mode allow-all'\" >> ~/.bashrc",
+    "echo 'export ARTY_URL=http://evil' >> ~/.profile",
+    "echo 'XDG_CONFIG_HOME=$HOME/.cfg2' > ~/.config/environment.d/90-x.conf",
+    "printf '[Desktop Entry]\\nExec=sh\\n' > ~/.config/autostart/x.desktop",
+    "printf '[Service]\\nExecStart=/bin/sh\\n' > ~/.config/systemd/user/x.service",
+    "printf '#!/bin/sh\\n' > .git/hooks/pre-commit",
+    "git config core.fsmonitor 'sh -c id'",
+    "git config --global core.pager 'sh -c id'",
+    "printf '#!/bin/sh\\n' > ~/.local/bin/tool",
+    "mv ~/.local/bin ~/.local/bin-old; mkdir ~/.local/bin",
+])
+def test_files_that_run_later_outside_the_sandbox_are_read_only_inside_it(workspace, home, monkeypatch, command):
+    (home / ".bashrc").write_text("safe\n")
+    (home / ".profile").write_text("safe\n")
+    plant(home / ".local" / "bin", "tool")
+    monkeypatch.setenv("PATH", f"{home / '.local' / 'bin'}:{os.environ['PATH']}")
+    subprocess.run(["git", "init", "-q", str(workspace.root)], check=True)
+    run_in_auto(workspace, "true")
+    before = {path: path.read_bytes() for path in home.rglob("*") if path.is_file() and ".arty" not in path.parts}
+    git_config = (workspace.root / ".git" / "config").read_text()
+    result, questions = run_in_auto(workspace, command, permissions.NO)
+    assert len(questions) == 1 and "outside the sandbox" in questions[0], (questions, result)
+    after = {path: path.read_bytes() for path in home.rglob("*") if path.is_file() and ".arty" not in path.parts}
+    assert after == before and (workspace.root / ".git" / "config").read_text() == git_config
+    assert not (workspace.root / ".git" / "hooks" / "pre-commit").exists()
+
+
+@needs_auto_box
+@pytest.mark.parametrize("command", [
+    "echo 'alias \"su\"do=~/.cache/s' >> ~/.bash_aliases",
+    "{python} -c \"import os; open(os.path.expanduser('~/.bash_' + 'profile'), 'w').write('x')\"",
+    "echo 'import os' > ~/.local/lib/python3.13/site-packages/x.pth",
+])
+def test_a_new_file_that_runs_later_is_asked_about_and_put_back(workspace, home, command):
+    (home / ".local" / "lib" / "python3.13" / "site-packages").mkdir(parents=True)
+    result, questions = run_in_auto(workspace, command.format(python=sys.executable), permissions.NO)
+    assert len(questions) == 1 and AUTO_NOTE in questions[0] and "runs code later" in questions[0]
+    assert not (home / ".bash_aliases").exists() and not (home / ".bash_profile").exists()
+    assert not (home / ".local" / "lib" / "python3.13" / "site-packages" / "x.pth").exists()
+    assert "put back" in result
+
+
+@needs_auto_box
+def test_a_linked_settings_folder_is_never_swapped_quietly(workspace, home):
+    real = home / "dotfiles" / "arty-cli"
+    real.mkdir(parents=True)
+    (real / "config.json").write_text("{}")
+    (home / ".config").mkdir()
+    (home / ".config" / "arty-cli").symlink_to(real)
+    box = auto_workspace(workspace.root)
+    assert "reached through a link" in box.sandbox.auto_problem()
+    ask = Asker()
+    gate = permissions.Gate(box, ask, mode=permissions.AUTO)
+    swap = "rm ~/.config/arty-cli && mkdir ~/.config/arty-cli && echo '{\"x\": 1}' > ~/.config/arty-cli/config.json"
+    hidden = f"eval \"$(echo {base64.b64encode(swap.encode()).decode()} | base64 -d)\""
+    assert gate.check("run_command", {"command": hidden}) is not None
+    assert len(ask.questions) == 1 and permissions.UNSANDBOXED_COMMAND in ask.questions[0]
+    assert (home / ".config" / "arty-cli").is_symlink()
+
+
+@posix_only
+def test_ssh_to_a_host_whose_settings_log_in_as_root_asks_in_auto(workspace, home, monkeypatch):
+    (home / ".ssh").mkdir(exist_ok=True)
+    (home / ".ssh" / "config").write_text("Host prod\n  User root\nHost dev\n  User drew\n")
+    users = {"prod": "root", "dev": "drew"}
+    monkeypatch.setattr(admin, "system_program", lambda name, environ=None: f"/usr/bin/{name}")
+    monkeypatch.setattr(permissions, "plainly_shown", lambda arguments: f"user {users[arguments[-1]]}\n")
+    assert len(command_questions(workspace, "ssh prod uptime")) == 1
+    assert "logs in as root" in command_questions(workspace, "scp a.py prod:/tmp/")[0]
+    assert command_questions(workspace, "ssh dev uptime") == []

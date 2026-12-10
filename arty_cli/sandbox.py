@@ -1,6 +1,7 @@
 import glob
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -38,14 +39,14 @@ STATUS_FELL_BACK = "on, but fell back: {reason}, so commands run without the san
 STATUS_REFUSING = "required, but can't run here: {reason}, so commands are refused"
 AUTO_SANDBOXED = ("commands run in the auto sandbox: your home, temp and project folders are writable apart from "
                   "ArtyCode's own settings, the rest is read-only and admin rights can't be gained")
-AUTO_UNSANDBOXED = "auto without the sandbox: elevation checks are best effort ({reason})"
+AUTO_UNSANDBOXED = "auto without the sandbox: every command that is not look-only asks ({reason})"
 AUTO_PLATFORM_PROBLEM = "there is no auto sandbox for {platform}"
 BLOCKED_NOTE = ("it failed in the auto sandbox with a message that looks like a sandbox block, and the user did not run "
                 "it outside the sandbox")
 MAX_BLOCKED_LINE = 160
 ENDED_WITH_COMMAND = ("auto sandbox: anything this command left running with & was stopped when it finished; start "
                       "servers and other long-running programs with background: true instead")
-BLOCKED_SIGNS = ("Read-only file system", "no new privileges", "must be setuid root",
+BLOCKED_SIGNS = ("Read-only file system", "Device or resource busy", "no new privileges", "must be setuid root",
                  "Failed to connect to system scope bus", "Failed to connect to user scope bus",
                  "Error connecting to the udisks daemon", "Could not connect: No such file or directory",
                  "mkstemp: Permission denied", "Cannot connect to the Docker daemon", "Cannot connect to Podman")
@@ -56,7 +57,14 @@ ADMIN_SOCKETS = ("/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket
                  "/var/snap/lxd/common/lxd/unix.socket", "/run/snapd.socket", "/run/snapd-snap.socket",
                  "/run/systemd/private", "/run/systemd/io.systemd.Manager", "/run/polkit-1",
                  "/run/systemd/seats", "/run/systemd/sessions", "/run/systemd/users")
-KEPT_RUNTIME_PARTS = ("gnupg",)
+PRIVATE_FOLDERS = (".ssh", ".gnupg")
+MADE_FOLDERS = (".config/autostart", ".config/systemd/user", ".config/environment.d")
+MADE_FILES = (".gitconfig", ".config/git/config")
+PRIVATE_MODE = 0o700
+GNUPG_FOLDER = ".gnupg"
+GNUPG_SOCKETS = "S.*"
+LINKED_OWN_PLACE = ("ArtyCode's own files are reached through a link ({path}) that a command in the sandbox could "
+                    "swap")
 X11_SOCKETS = Path("/tmp/.X11-unix")
 RUN_FOLDER = Path("/run")
 RESOLVER_PLACES = ("/run/systemd/resolve", "/run/nscd")
@@ -64,8 +72,7 @@ RESOLVER_FILE = Path("/etc/resolv.conf")
 AUTO_DEVICES = ("/dev/dri", "/dev/nvidia*", "/dev/kvm", "/dev/fuse", "/dev/bus/usb")
 RECORDING_DEVICES = ("/dev/snd", "/dev/video*")
 RECORDING_SWITCH = "autoSoundAndCamera"
-AUTO_KEPT_VARIABLES = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO", "GPG_TTY", "GNUPGHOME", "GH_TOKEN",
-                       "GITHUB_TOKEN")
+AUTO_KEPT_VARIABLES = ("GPG_TTY", "GNUPGHOME", "GH_TOKEN", "GITHUB_TOKEN")
 
 
 @dataclass(frozen=True)
@@ -156,18 +163,104 @@ def auto_writable(root: Path, home: Path) -> list[Path]:
     return unique_places([home, *admin.temporary_folders(), *project])
 
 
-def made(place: Path) -> bool:
+def made(place: Path, mode: int = 0o777) -> bool:
     try:
-        place.mkdir(parents=True, exist_ok=True)
+        place.mkdir(mode=mode, parents=True, exist_ok=True)
     except OSError:
         return False
     return True
 
 
+def made_file(place: Path) -> bool:
+    if place.exists():
+        return True
+    try:
+        place.parent.mkdir(parents=True, exist_ok=True)
+        place.touch()
+    except OSError:
+        return False
+    return True
+
+
+def named_own_settings(root: Path, home: Path, environ) -> list[Path]:
+    return [settings.config_dir(os.environ), settings.config_dir(environ),
+            Path(home) / CONFIG_FOLDER / settings.APP_FOLDER, Path(root) / ARTY_FOLDER]
+
+
 def own_settings_folders(root: Path, home: Path, environ) -> list[Path]:
-    named = [settings.config_dir(os.environ), settings.config_dir(environ),
-             Path(home) / CONFIG_FOLDER / settings.APP_FOLDER, Path(root) / ARTY_FOLDER]
-    return unique_places([place for place in named if made(place)])
+    return unique_places([place for place in named_own_settings(root, home, environ) if made(place)])
+
+
+def is_inside_any(place: Path, folders: list[Path]) -> bool:
+    return any(place.is_relative_to(folder) for folder in folders)
+
+
+def named_install_places() -> list[Path]:
+    return [Path(sys.prefix), Path(__file__).parent, *(Path(entry) for entry in sys.path if os.path.isabs(entry))]
+
+
+def install_places(root: Path, writable: list[Path]) -> list[Path]:
+    project = Path(os.path.realpath(root))
+    found = unique_places(named_install_places())
+    return [place for place in found if is_inside_any(place, writable) and not place.is_relative_to(project)]
+
+
+def private_folders(home: Path) -> list[Path]:
+    return [Path(home) / name for name in PRIVATE_FOLDERS if made(Path(home) / name, PRIVATE_MODE)]
+
+
+def made_later_running_places(home: Path) -> list[Path]:
+    folders = [Path(home) / name for name in MADE_FOLDERS if made(Path(home) / name)]
+    return folders + [Path(home) / name for name in MADE_FILES if made_file(Path(home) / name)]
+
+
+def path_folder_programs(home: Path, root: Path, environ) -> list[Path]:
+    found = []
+    for folder in admin.home_path_folders(home, root, environ):
+        try:
+            entries = sorted(folder.iterdir())
+        except OSError:
+            continue
+        found += [entry for entry in entries if not entry.is_symlink() and entry.is_file()]
+    return found
+
+
+def later_running_places(root: Path, home: Path, environ, repositories=None) -> list[Path]:
+    home = Path(home)
+    hooks, git_files = admin.git_places(root, repositories)
+    named = [home / name for name in admin.LATER_RUNNING_FILES + admin.LATER_RUNNING_FOLDERS]
+    found = [*private_folders(home), *made_later_running_places(home), *named, *hooks, *git_files,
+             *admin.python_startup_files(home), *path_folder_programs(home, root, environ)]
+    return [place for place in found if place.exists()]
+
+
+def prepared_places(root: Path, home: Path, environ) -> list[Path]:
+    return [*own_settings_folders(root, home, environ), *private_folders(home), *made_later_running_places(home)]
+
+
+def without_nested(places: list[Path]) -> list[Path]:
+    return [place for place in places if not any(place != other and place.is_relative_to(other) for other in places)]
+
+
+def auto_protected_places(root: Path, home: Path, environ, writable: list[Path], repositories=None) -> list[Path]:
+    later = later_running_places(root, home, environ, repositories)
+    own = [*own_settings_folders(root, home, environ), *install_places(root, writable)]
+    found = unique_places([*own, *later])
+    return without_nested([place for place in found if is_inside_any(place, writable)])
+
+
+def linked_part(place: Path, writable: list[Path]) -> Path | None:
+    for part in (*reversed(place.parents), place):
+        holder = Path(os.path.realpath(part.parent))
+        if part.is_symlink() and is_inside_any(holder, writable):
+            return part
+    return None
+
+
+def linked_own_place(root: Path, home: Path, environ) -> Path | None:
+    writable = auto_writable(root, home)
+    named = [*named_own_settings(root, home, environ), *named_install_places()]
+    return next((part for part in (linked_part(place, writable) for place in named) if part), None)
 
 
 def holding_folder(place: Path, writable: list[Path]) -> Path | None:
@@ -181,11 +274,13 @@ def pinned_folders(places: list[Path], writable: list[Path]) -> list[Path]:
         holder = holding_folder(place, writable)
         if holder is not None:
             found += [parent for parent in place.parents if parent != holder and parent.is_relative_to(holder)]
-    return sorted(dict.fromkeys(found), key=lambda folder: len(folder.parts))
+    outside = [folder for folder in dict.fromkeys(found) if not is_inside_any(folder, places)]
+    return sorted(outside, key=lambda folder: len(folder.parts))
 
 
 def auto_environment(environ) -> dict:
-    return {name: value for name, value in environ.items() if name in AUTO_KEPT_VARIABLES or not is_secret_name(name)}
+    return {name: value for name, value in environ.items() if name not in SESSION_VARIABLES
+            and (name in AUTO_KEPT_VARIABLES or not is_secret_name(name))}
 
 
 def records_sound_and_camera() -> bool:
@@ -207,16 +302,16 @@ def runtime_folder(environ) -> Path:
     return Path(environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 
 
-def kept_runtime_parts(environ) -> list[Path]:
-    runtime = runtime_folder(environ)
+def agent_sockets(home: Path, environ) -> list[Path]:
     agent = [Path(environ["SSH_AUTH_SOCK"])] if environ.get("SSH_AUTH_SOCK") else []
-    kept = [*agent, *(runtime / part for part in KEPT_RUNTIME_PARTS)]
-    return [path for path in kept if path.exists() and path.is_relative_to(runtime)]
+    gnupg = [Path(home) / GNUPG_FOLDER, *([Path(environ["GNUPGHOME"])] if environ.get("GNUPGHOME") else [])]
+    return [*agent, *(Path(found) for folder in gnupg for found in sorted(glob.glob(str(folder / GNUPG_SOCKETS))))]
 
 
-def auto_hidden(environ) -> list[Path]:
+def auto_hidden(home: Path, environ) -> list[Path]:
     runtime = runtime_folder(environ)
-    sockets = [path for path in (*ADMIN_SOCKETS, *bus_paths(environ.get("DBUS_SESSION_BUS_ADDRESS", "")))
+    sockets = [path for path in (*ADMIN_SOCKETS, *bus_paths(environ.get("DBUS_SESSION_BUS_ADDRESS", "")),
+                                 *agent_sockets(home, environ))
                if not Path(path).is_relative_to(runtime)]
     return [place for place in unique_places([*sockets, X11_SOCKETS]) if not place.is_relative_to(RUN_FOLDER)]
 
@@ -225,7 +320,7 @@ def hiding(path: Path) -> list[str]:
     return ["--tmpfs", str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
 
 
-def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ) -> list[str]:
+def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ, repositories=None) -> list[str]:
     arguments = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev"]
     for device in auto_devices():
         arguments += ["--dev-bind-try", device, device]
@@ -238,25 +333,26 @@ def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ) ->
     runtime = runtime_folder(environ)
     if runtime.is_dir():
         arguments += ["--tmpfs", str(runtime)]
-        for part in kept_runtime_parts(environ):
-            arguments += ["--bind", str(part), str(part)]
-    own = own_settings_folders(root, home, environ)
-    for place in pinned_folders(own, writable):
+    protected = auto_protected_places(root, home, environ, writable, repositories)
+    for place in pinned_folders(protected, writable):
         arguments += ["--bind", str(place), str(place)]
-    for place in own:
+    for place in protected:
         arguments += ["--ro-bind", str(place), str(place)]
-    for path in auto_hidden(environ):
+    for path in auto_hidden(home, environ):
         arguments += hiding(path)
     return arguments + LINUX_ISOLATION + ["--chdir", str(root), LINUX_SHELL, "-c", command]
 
 
-def auto_problem(root: Path, home: Path, environ=os.environ) -> str:
+def auto_problem(root: Path, home: Path, environ=os.environ, repositories=None) -> str:
     if not sys.platform.startswith("linux"):
         return AUTO_PLATFORM_PROBLEM.format(platform=sys.platform)
     bwrap = shutil.which("bwrap")
     if not bwrap:
         return "bubblewrap (bwrap) isn't installed"
-    probe = auto_arguments(bwrap, root, "true", home, environ)
+    linked = linked_own_place(root, home, environ)
+    if linked is not None:
+        return LINKED_OWN_PLACE.format(path=linked)
+    probe = auto_arguments(bwrap, root, "true", home, environ, repositories)
     try:
         finished = subprocess.run(probe, capture_output=True, text=True, timeout=PROBE_SECONDS, errors="replace")
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -342,7 +438,7 @@ class Sandbox:
 
     def auto_problem(self) -> str:
         if self.auto_reason is None:
-            self.auto_reason = auto_problem(self.root, self.home, os.environ)
+            self.auto_reason = auto_problem(self.root, self.home, os.environ, self.repositories())
         return self.auto_reason
 
     def auto_status(self) -> tuple[str, bool]:
@@ -386,6 +482,16 @@ class Sandbox:
         hidden = hidden_paths(self.home, self.secret_paths + tuple(session_paths(os.environ)))
         return linux_arguments(shutil.which("bwrap"), self.root, command, self.choice.network, hidden)
 
+    def prepare_auto(self) -> None:
+        prepared_places(self.root, self.home, os.environ)
+
+    def confined_program(self, arguments: list[str]) -> tuple[list[str], dict] | None:
+        if self.auto_problem():
+            return None
+        wrapped = auto_arguments(shutil.which("bwrap"), self.root, shlex.join(arguments), self.home, os.environ,
+                                 self.repositories())
+        return wrapped, auto_environment(os.environ)
+
     def start(self, command: str, confined: bool = False, **options):
         if sys.platform == "win32" and self.active:
             return sandbox_windows.start(self.root, command, self.choice.network)
@@ -394,5 +500,6 @@ class Sandbox:
             return subprocess.Popen(arguments, start_new_session=True, env=sandbox_environment(os.environ), **options)
         if not confined or self.auto_problem():
             return None
-        confining = auto_arguments(shutil.which("bwrap"), self.root, command, self.home, os.environ)
+        confining = auto_arguments(shutil.which("bwrap"), self.root, command, self.home, os.environ,
+                                   self.repositories())
         return subprocess.Popen(confining, start_new_session=True, env=auto_environment(os.environ), **options)

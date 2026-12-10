@@ -4,7 +4,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from arty_cli import switches
+from arty_cli import admin, switches
 
 SWITCH = "lintAfterEdits"
 DEFAULT_TIMEOUT_SECONDS = 15
@@ -29,9 +29,10 @@ def clipped(text: str) -> str:
 
 
 class Checker:
-    def __init__(self, project_root, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS):
+    def __init__(self, project_root, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS, confine=None):
         self.root = Path(project_root).resolve()
         self.timeout_seconds = timeout_seconds
+        self.confine = confine
 
     def problems(self, path: Path, text: str) -> str:
         path = Path(path)
@@ -89,20 +90,26 @@ class Checker:
                 return True
         return False
 
-    def program_outside_project(self, name: str) -> str:
-        found = shutil.which(name)
+    def confined(self, arguments: list[str]) -> tuple[list[str], dict | None] | None:
+        return self.confine(arguments) if self.confine is not None else None
+
+    def program_outside_project(self, name: str, confined: bool) -> str:
+        found = shutil.which(name) if confined else admin.system_program(name)
         if not found:
             return ""
         resolved = Path(found).resolve()
         return "" if resolved.is_relative_to(self.root) else str(resolved)
 
     def outside_program(self, name: str, arguments: list[str], shown: str) -> str:
-        program = self.program_outside_project(name)
+        sandboxed = self.confined([name]) is not None
+        program = self.program_outside_project(name, sandboxed)
         if not program:
             return ""
+        run, environment = (self.confined([program, *arguments]) if sandboxed else None) or ([program, *arguments],
+                                                                                             None)
         try:
-            finished = subprocess.run([program, *arguments], cwd=self.root, capture_output=True, text=True,
-                                      timeout=self.timeout_seconds, errors="replace")
+            finished = subprocess.run(run, cwd=self.root, capture_output=True, text=True,
+                                      timeout=self.timeout_seconds, errors="replace", env=environment)
         except subprocess.TimeoutExpired:
             return f"Lint ({name}) on {shown} took longer than {self.timeout_seconds:g} s and was stopped."
         except OSError as error:

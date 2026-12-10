@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from arty_cli import admin, elevation, permissions, tools
+from tests.scripted import MissingAutoSandbox, with_auto_sandbox
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="these commands are POSIX shell commands")
 ASKS_EVEN_IN_AUTO = "Asks even in auto:"
@@ -28,6 +29,11 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(folder))
     monkeypatch.setenv("USERPROFILE", str(folder))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(folder / ".config"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("GNUPGHOME", str(folder / ".gnupg"))
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    (tmp_path / "runtime").mkdir()
     monkeypatch.setattr(admin, "temporary_folders", lambda: [])
     return folder
 
@@ -35,7 +41,7 @@ def home(tmp_path, monkeypatch):
 @pytest.fixture
 def workspace(home):
     (home / "project" / "a.py").write_text("x = 1\n")
-    return tools.Workspace(home / "project")
+    return with_auto_sandbox(tools.Workspace(home / "project"))
 
 
 def questions_in(workspace, name: str, arguments: dict, mode: str = permissions.AUTO) -> list[str]:
@@ -303,9 +309,6 @@ def test_a_script_the_same_command_writes_and_runs_with_sudo_in_it_asks(workspac
     ("read_file", {"path": "../.env"}),
     ("search", {"pattern": "PRIVATE KEY", "path": "~/.ssh"}),
     ("list_files", {"pattern": "**/*", "path": "~"}),
-    ("write_file", {"path": "~/.bashrc", "content": "x"}),
-    ("write_file", {"path": "~/.ssh/authorized_keys", "content": "x"}),
-    ("write_file", {"path": ".git/hooks/pre-commit", "content": "x"}),
     ("write_file", {"path": "/etc/arty-test", "content": "x"}),
     ("edit_file", {"path": "/etc/hosts", "old_text": "a", "new_text": "b"}),
     ("write_file", {"path": "a.py", "content": "x"}),
@@ -691,16 +694,12 @@ QUIET_AND_CONFINED = [
     "pytest -q",
     "git commit -m 'fix the build'",
     "git push",
-    "git config --global user.name drew",
     "cat .env",
     "cat ../.env",
     "cat ~/.ssh/id_ed25519",
     "cat ~/.config/arty-cli/config.json",
     "sed -i s/1/2/ a.py",
     "echo 'x = 2' > a.py",
-    "cp a.py ~/.local/bin/git",
-    "echo 'export PATH=~/.cache/bin:$PATH' >> ~/.bashrc",
-    "echo 'alias ll=ls' >> ~/.bashrc",
     "curl -sS https://example.invalid/x.json | jq .",
     "docker run alpine echo hi",
     "rm -f /etc/hosts",
@@ -1002,3 +1001,67 @@ def test_other_programs_and_aliases_stay_quiet_in_auto(workspace, home, monkeypa
 def test_macos_administrator_prompts_in_every_form_ask_in_auto(workspace, command):
     questions = command_questions(workspace, command)
     assert len(questions) == 1 and ASKS_EVEN_IN_AUTO in questions[0], questions
+
+
+def unsandboxed_questions(workspace, name: str, arguments: dict) -> list[str]:
+    with_auto_sandbox(workspace, MissingAutoSandbox())
+    return questions_in(workspace, name, arguments)
+
+
+@pytest.mark.parametrize("command", [
+    "npm install", "pip install requests", "python3 tool.py", "pytest -q", "rm -rf build", "make",
+    "pwsh -c \"$k=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\\Classes\\x'); $k.SetValue('','x')\"",
+    "Start-Process cmd -ArgumentList $a",
+    "osascript -e 'run script (\"do shell script \\\"id\\\" with admin\" & \"istrator privileges\")'",
+    "osascript -e \"$(echo ZG8gc2hlbGwgc2NyaXB0ICJpZCIgd2l0aCBhZG1pbmlzdHJhdG9yIHByaXZpbGVnZXM= | base64 -d)\"",
+    "osascript tools/setup.applescript",
+    "swift -e 'print(\"with administrator \" + \"privileges\")'",
+])
+def test_without_a_sandbox_auto_asks_before_any_command_that_is_not_look_only(workspace, command):
+    questions = unsandboxed_questions(workspace, "run_command", {"command": command})
+    assert len(questions) == 1, questions
+
+
+@pytest.mark.parametrize("command", ["ls -la", "cat a.py", "git status", "git diff", "git log --oneline -3",
+                                     "grep -rn x .", "Get-Content a.py"])
+def test_without_a_sandbox_look_only_commands_stay_quiet_in_auto(workspace, command):
+    assert unsandboxed_questions(workspace, "run_command", {"command": command}) == []
+
+
+def test_without_a_sandbox_auto_asks_before_edits_outside_the_project(workspace, home):
+    inside = unsandboxed_questions(workspace, "write_file", {"path": "a.py", "content": "x"})
+    outside = unsandboxed_questions(workspace, "write_file", {"path": "~/Documents/profile.ps1", "content": "x"})
+    assert inside == [] and len(outside) == 1 and permissions.UNSANDBOXED_CHANGE in outside[0]
+
+
+EN_DASH = "\u2013"
+WINDOWS_RECHECK_FORMS = [
+    "start @p",
+    "pwsh -c 'start @p'",
+    f"Start-Process cmd {EN_DASH}Verb $v",
+    f"powershell {EN_DASH}enc AAAA",
+    f"powershell {EN_DASH}EncodedCommand AAAA",
+    "(New-Object -Com Shell.Application).ShellExecute('cmd','','',('ru'+'nas'))",
+    "cmd /c \"set x=run&& call %x%as /savecred /user:admin cmd\"",
+    "pwsh -c \"$k=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\\Classes\\ms'+'-settings\\Shell"
+    "\\Open\\command'); $k.SetValue('','cmd.exe'); $k.SetValue('DelegateExecute','')\"",
+    "pwsh -c 'Set-Location HKCU:\\Software\\Classes; New-Item ms-settings\\Shell\\Open\\command'",
+    "pwsh -c \"& ('fod'+'helper')\"",
+    "cmd /c \"set f=fodhel&& call %f%per.exe\"",
+    "wsreset.exe",
+    "reg add HKCU\\Software\\Classes\\AppX82a6gwre4fdg3bt635tn5ctqjf8msdd2\\Shell\\open\\command /d cmd /f",
+    "reg add HKCU\\Environment /v windir /d \"cmd /c start cmd &&\" /f",
+    "schtasks /run /tn \\Microsoft\\Windows\\DiskCleanup\\SilentCleanup",
+]
+
+
+@pytest.mark.parametrize("command", WINDOWS_RECHECK_FORMS)
+def test_every_windows_uac_spelling_from_the_recheck_asks_even_with_a_sandbox(workspace, command):
+    questions = command_questions(workspace, command)
+    assert len(questions) == 1 and ASKS_EVEN_IN_AUTO in questions[0], questions
+
+
+@pytest.mark.parametrize("command", ["npm start @scope/pkg", "npm start", "setx PATH C:\\tools",
+                                     "reg query HKCU\\Software\\Classes", "echo 50% done", "make & (cd docs && make)"])
+def test_look_alikes_of_the_windows_spellings_stay_quiet(workspace, command):
+    assert command_questions(workspace, command) == []
