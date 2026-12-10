@@ -482,3 +482,13 @@ def test_a_step_status_shows_nothing_when_output_is_not_a_terminal():
     with terminal.doing("Reading src/app.py"):
         pass
     assert terminal.out.getvalue() == "" and terminal.err.getvalue() == ""
+
+
+def test_every_step_result_is_kept_in_order_up_to_a_cap():
+    terminal = cli.Terminal(io.StringIO(), io.StringIO())
+    for number in range(screen.MAX_KEPT_STEPS + 5):
+        call = {"function": {"name": "run_command", "arguments": json.dumps({"command": f"job-{number}"})}}
+        terminal.show_tool_result(call, f"out {number}")
+    assert len(terminal.step_log) == screen.MAX_KEPT_STEPS
+    assert terminal.step_log[-1].label == f"Run job-{screen.MAX_KEPT_STEPS + 4}"
+    assert terminal.step_log[0].label == "Run job-5" and terminal.last_step is terminal.step_log[-1]

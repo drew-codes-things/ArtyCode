@@ -12,7 +12,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from prompt_toolkit.output import DummyOutput
 
-from arty_cli import context, permissions, prompt_line, tui
+from arty_cli import context, permissions, prompt_line, tui, view
 
 COMMANDS = {"/model": "switch model", "/mode": "how much is asked", "/help": "this list"}
 MODELS = {"arty/qwen3:14b": "14B, all tools", "arty/big-35b:latest": "35B, sees images"}
@@ -27,6 +27,7 @@ class Host:
         self.current = permissions.DEFAULT
         self.is_shared = False
         self.details = ("", "", None)
+        self.logged = []
 
     def footer_details(self):
         return self.details
@@ -45,6 +46,9 @@ class Host:
 
     def models(self):
         return MODELS
+
+    def steps(self):
+        return self.logged
 
     def paint(self, text, colour):
         return text
@@ -1074,3 +1078,117 @@ def test_the_picker_hint_tells_about_typing_to_filter(started):
     interface, _typed = started
     open_model_picker(interface)
     assert "type to filter" in plain(interface.bar_text())
+
+
+CTRL_O, PAGE_UP, PAGE_DOWN = "\x0f", "\x1b[5~", "\x1b[6~"
+
+
+def logged_steps(count=3):
+    steps = [view.Step("Read a.py", "read_file", {"path": "a.py"}, "1\tx = 1\n2\ty = 2")]
+    steps += [view.Step(f"Run job-{number}", "run_command", {"command": f"job-{number}"},
+                        "\n".join(f"job-{number} line {row}" for row in range(1, 41)) + "\n[exit code 0]")
+              for number in range(1, count)]
+    return steps
+
+
+def browsed(interface):
+    return plain(interface.browser_text()).split("\n")
+
+
+def open_steps(interface, typed, steps):
+    interface.host.logged = steps
+    typed.send_text(CTRL_O)
+    assert until(lambda: interface.browser is not None)
+
+
+def test_ctrl_o_opens_every_step_collapsed_with_the_latest_picked_and_marked(started):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps())
+    rows = browsed(interface)
+    marked = [row for row in rows if tui.POINTER in row]
+    assert len(marked) == 1 and "Run job-2" in marked[0]
+    assert any("Read a.py" in row and tui.COLLAPSED_MARK in row for row in rows)
+    assert not any(tui.OUTPUT_INDENT + "job-2 line" in row for row in rows)
+    assert "enter" in plain(interface.bar_text()) and "esc" in plain(interface.bar_text())
+
+
+def test_arrows_and_j_k_move_between_steps_and_stop_at_the_ends(started):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps())
+    typed.send_text(UP + UP + UP + UP)
+    assert until(lambda: interface.browser.selected == 0)
+    typed.send_text("j")
+    assert until(lambda: interface.browser.selected == 1)
+    typed.send_text(DOWN + DOWN + DOWN + "k")
+    assert until(lambda: interface.browser.selected == 1)
+
+
+def test_enter_expands_the_picked_step_in_full_and_again_collapses_it(started):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps())
+    typed.send_text("\r")
+    assert until(lambda: any("job-2 line 1" in row for row in browsed(interface)))
+    assert any(tui.EXPANDED_MARK in row and "Run job-2" in row for row in browsed(interface))
+    typed.send_text(PAGE_DOWN * 4)
+    assert until(lambda: any("job-2 line 40" in row for row in browsed(interface)))
+    typed.send_text("\r")
+    assert until(lambda: not any(tui.OUTPUT_INDENT + "job-2 line" in row for row in browsed(interface)))
+
+
+def test_any_earlier_step_can_be_opened_not_just_the_last(started):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps())
+    typed.send_text(UP + UP + "\r")
+    assert until(lambda: any("y = 2" in row for row in browsed(interface)))
+
+
+def test_home_and_end_jump_to_the_first_and_last_step(started):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps(6))
+    typed.send_text(HOME)
+    assert until(lambda: interface.browser.selected == 0)
+    typed.send_text(END)
+    assert until(lambda: interface.browser.selected == 5)
+
+
+@pytest.mark.parametrize("leaving", [ESCAPE, "q", CTRL_C, CTRL_O])
+def test_escape_q_ctrl_c_and_ctrl_o_go_back_without_stopping_the_work(started, leaving):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps())
+    typed.send_text(leaving)
+    assert until(lambda: interface.browser is None)
+    assert interface.interrupted == [] and typed_text(interface) == ""
+
+
+def test_keys_in_the_steps_view_do_not_reach_the_prompt(started):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps())
+    typed.send_text("hello" + DOWN + "\r")
+    time.sleep(0.2)
+    assert typed_text(interface) == "" and interface.messages.empty()
+
+
+def test_with_no_steps_yet_ctrl_o_keeps_asking_the_host_as_before(started):
+    interface, typed = started
+    asked = []
+    interface.host.expand = lambda: asked.append(True)
+    typed.send_text(CTRL_O)
+    assert until(lambda: asked) and interface.browser is None
+
+
+def test_a_short_window_scrolls_the_steps_view_to_keep_the_pick_in_view(started):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps(40))
+    interface.choice_rows = lambda limit=0: 4
+    assert len(browsed(interface)) <= 4 + 2
+    typed.send_text(HOME)
+    assert until(lambda: any("Read a.py" in row for row in browsed(interface)))
+    typed.send_text(END)
+    assert until(lambda: any("Run job-39" in row and tui.POINTER in row for row in browsed(interface)))
+
+
+def test_a_question_closes_the_steps_view(started):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps())
+    interface.open_question("Run it?", [("y", "yes"), ("n", "no")])
+    assert interface.browser is None

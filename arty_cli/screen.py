@@ -54,6 +54,9 @@ ERROR_MARK = "Error"
 REMOTE_ANSWER_HINT = "  Or answer Allow or Deny on another device."
 
 
+MAX_KEPT_STEPS = 300
+
+
 def is_interactive() -> bool:
     return sys.stdin.isatty()
 
@@ -101,6 +104,7 @@ class Terminal:
         self.view = None
         self.measure = None
         self.last_step = self.last_output_step = None
+        self.step_log = []
         self.told_mode = None
         self.start_turn()
 
@@ -241,6 +245,7 @@ class Terminal:
     def show_tool_result(self, call: dict, result: str) -> None:
         name, arguments = view.call_details(call)
         self.last_step = view.Step(agent.step_line(name, arguments), name, arguments, result)
+        self.step_log = [*self.step_log, self.last_step][-MAX_KEPT_STEPS:]
         if name in view.OUTPUT_TOOLS:
             self.last_output_step = self.last_step
         if self.view:

@@ -28,7 +28,7 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar
 
-from arty_cli import context, look, permissions, prompt_line, remote, suggest, tools, waiting, wrap
+from arty_cli import agent, context, look, permissions, prompt_line, remote, suggest, tools, view, waiting, wrap
 
 HISTORY_FOLDER = "history"
 PROJECT_KEY_CHARS = 16
@@ -41,6 +41,14 @@ MODEL_WAIT_SECONDS = 5.0
 MENU_ROWS = 8
 CHOICE_ROWS = 10
 CHOICE_FRAME_ROWS = 10
+BROWSER_ROWS = 18
+MAX_EXPANDED_ROWS = 5000
+COLLAPSED_MARK, EXPANDED_MARK = "▸", "▾"
+STEPS_TITLE = " Steps "
+NO_OUTPUT = "(no output)"
+OUTPUT_INDENT = "      "
+BROWSER_HINT = "  ↑↓ or j k to move · enter to expand or collapse · pgup pgdn to scroll · esc or q to go back"
+SHORT_BROWSER_HINT = "  ↑↓ · enter · pgup pgdn · esc"
 LEAST_CHOICE_ROWS = 3
 REFRESH_SECONDS = 0.15
 POLL_SECONDS = 0.2
@@ -222,6 +230,60 @@ class Question:
     def settle(self, answer: str) -> None:
         self.answer = answer
         self.answered.set()
+
+
+@dataclass
+class StepBrowser:
+    steps: list
+    selected: int = 0
+    opened: set = field(default_factory=set)
+    top: int = 0
+    follow: bool = True
+
+    def rows(self) -> tuple[list[tuple[str, int]], dict[int, int]]:
+        rows, headers = [], {}
+        for number, step in enumerate(self.steps):
+            expanded = number in self.opened
+            headers[number] = len(rows)
+            rows.append((self.header(step, expanded), number))
+            if expanded:
+                rows.extend((f"{OUTPUT_INDENT}{line}", number) for line in self.output_rows(step))
+        return rows, headers
+
+    def header(self, step, expanded: bool) -> str:
+        outcome, _failed = agent.outcome_line(step.name, step.result)
+        mark = EXPANDED_MARK if expanded else COLLAPSED_MARK
+        pointer = POINTER if self.steps[self.selected] is step else " "
+        return f"{pointer} {mark} {view.readable(step.label)}  {view.readable(outcome)}".rstrip()
+
+    def output_rows(self, step) -> list[str]:
+        output, _failed = view.output_of(step.name, step.result)
+        lines = view.readable(output).splitlines()[:MAX_EXPANDED_ROWS]
+        return lines or [NO_OUTPUT]
+
+    def move(self, step: int) -> None:
+        self.selected = min(max(self.selected + step, 0), len(self.steps) - 1)
+        self.follow = True
+
+    def jump(self, first: bool) -> None:
+        self.selected = 0 if first else len(self.steps) - 1
+        self.follow = True
+
+    def toggle(self) -> None:
+        self.opened ^= {self.selected}
+        self.follow = True
+
+    def scroll(self, direction: int, rows: int) -> None:
+        self.top += direction * max(rows - 1, 1)
+        self.follow = False
+
+    def window(self, rows: int) -> list[tuple[str, int]]:
+        laid_out, headers = self.rows()
+        if self.follow and self.selected in headers:
+            header = headers[self.selected]
+            self.top = min(max(self.top, header - rows + 1), header)
+        self.top = min(max(self.top, 0), max(len(laid_out) - rows, 0))
+        return laid_out[self.top:self.top + rows]
 
 
 @dataclass(frozen=True)
@@ -453,7 +515,7 @@ def fragment_width(fragments) -> int:
 
 def panel_lines(title: str, body: list, width: int) -> list:
     inner = max(width - 2 - 2 * PANEL_PADDING, 1)
-    head = look.clipped(QUESTION_TITLE, inner)
+    head = look.clipped(title, inner)
     rows = [[("class:panel-border", f"{look.BOX['top_left']}{look.BOX['line']}{head}"
               f"{look.BOX['line'] * max(inner + 2 * PANEL_PADDING - len(head) - 1, 0)}{look.BOX['top_right']}")]]
     pad = " " * PANEL_PADDING
@@ -502,6 +564,7 @@ class Interface:
         self.leaving = False
         self.status = None
         self.question = None
+        self.browser = None
         self.wants_line = False
         self.draft = ""
         self.quit_armed_at = None
@@ -552,6 +615,7 @@ class Interface:
             self.shown_when(self.queued_text, lambda: bool(self.queued)),
             self.shown_when(self.status_text, lambda: self.status is not None),
             self.shown_when(self.question_text, lambda: self.question is not None, wraps=True),
+            self.shown_when(self.browser_text, lambda: self.browser is not None, wraps=True),
             ConditionalContainer(self.input_box(typed), filter=~choosing),
             ConditionalContainer(Window(FormattedTextControl(self.menu_text), dont_extend_height=True),
                                  filter=menu_open),
@@ -596,7 +660,8 @@ class Interface:
     def bindings(self) -> KeyBindings:
         keys = KeyBindings()
         asking = Condition(self.is_choosing)
-        typing = ~is_searching & ~asking
+        browsing = Condition(lambda: self.browser is not None)
+        typing = ~is_searching & ~asking & ~browsing
         menu_open = Condition(self.menu_is_open)
         nothing_typed = Condition(lambda: not self.buffer.text)
         keys.add("enter", filter=typing)(lambda event: self.enter())
@@ -610,14 +675,22 @@ class Interface:
         keys.add("c-c", filter=~is_searching)(lambda event: self.control_c())
         keys.add("c-d", filter=typing & nothing_typed)(lambda event: self.quit())
         keys.add("c-o", filter=~is_searching)(lambda event: self.expand())
-        keys.add("pageup", filter=~is_searching)(lambda event: self.transcript.page(-1))
-        keys.add("pagedown", filter=~is_searching)(lambda event: self.transcript.page(1))
+        keys.add("pageup", filter=~is_searching & ~browsing)(lambda event: self.transcript.page(-1))
+        keys.add("pagedown", filter=~is_searching & ~browsing)(lambda event: self.transcript.page(1))
         shortcuts_open = Condition(lambda: self.shortcuts_open)
         composing = typing & Condition(lambda: not self.wants_line)
         keys.add(SHORTCUTS_MARK, filter=composing & nothing_typed & ~shortcuts_open)(lambda event: self.open_shortcuts())
         keys.add(SHORTCUTS_MARK, filter=typing & shortcuts_open)(lambda event: self.close_shortcuts())
         keys.add("escape", filter=typing & shortcuts_open)(lambda event: self.close_shortcuts())
         keys.add("enter", filter=typing & shortcuts_open)(lambda event: self.ask_for_help())
+        keys.add("up", filter=browsing)(lambda event: self.move_step(-1))
+        keys.add("down", filter=browsing)(lambda event: self.move_step(1))
+        keys.add("home", filter=browsing)(lambda event: self.jump_step(first=True))
+        keys.add("end", filter=browsing)(lambda event: self.jump_step(first=False))
+        keys.add("enter", filter=browsing)(lambda event: self.toggle_step())
+        keys.add("pageup", filter=browsing)(lambda event: self.scroll_steps(-1))
+        keys.add("pagedown", filter=browsing)(lambda event: self.scroll_steps(1))
+        keys.add(Keys.Any, filter=browsing)(lambda event: self.browser_letter(event.data))
         keys.add("up", filter=asking)(lambda event: self.heeds_key() and self.move_choice(-1))
         keys.add("down", filter=asking)(lambda event: self.heeds_key() and self.move_choice(1))
         keys.add("enter", filter=asking)(lambda event: self.heeds_key() and self.confirm_choice())
@@ -742,7 +815,46 @@ class Interface:
         self.close_shortcuts()
         self.submit(HELP_COMMAND)
 
+    def open_browser(self) -> bool:
+        steps = getattr(self.host, "steps", lambda: [])()
+        if not steps or self.question is not None or self.wants_line:
+            return False
+        self.browser = StepBrowser(steps, selected=len(steps) - 1)
+        self.transcript.follow()
+        self.redraw()
+        return True
+
+    def close_browser(self) -> None:
+        self.browser = None
+        self.redraw()
+
+    def move_step(self, step: int) -> None:
+        if self.browser is not None:
+            self.browser.move(step)
+
+    def jump_step(self, first: bool) -> None:
+        if self.browser is not None:
+            self.browser.jump(first)
+
+    def toggle_step(self) -> None:
+        if self.browser is not None:
+            self.browser.toggle()
+
+    def scroll_steps(self, direction: int) -> None:
+        if self.browser is not None:
+            self.browser.scroll(direction, self.choice_rows(BROWSER_ROWS))
+
+    def browser_letter(self, typed: str) -> None:
+        moves = {"j": lambda: self.move_step(1), "k": lambda: self.move_step(-1), " ": self.toggle_step,
+                 CANCEL_LETTER: self.close_browser}
+        moves.get(typed, lambda: None)()
+
     def expand(self) -> None:
+        if self.browser is not None:
+            self.close_browser()
+            return
+        if self.open_browser():
+            return
         shown = getattr(self.host, "expand", None)
         if shown is not None:
             threading.Thread(target=shown, daemon=True).start()
@@ -765,7 +877,9 @@ class Interface:
         self.messages.put(text)
 
     def escape(self) -> None:
-        if self.wants_line:
+        if self.browser is not None:
+            self.close_browser()
+        elif self.wants_line:
             self.answer_line("")
         elif self.question is not None:
             self.refuse()
@@ -775,7 +889,9 @@ class Interface:
             self.interrupt()
 
     def control_c(self) -> None:
-        if self.wants_line:
+        if self.browser is not None:
+            self.close_browser()
+        elif self.wants_line:
             self.answer_line("")
         elif self.question is not None:
             self.refuse()
@@ -870,6 +986,7 @@ class Interface:
             question.settle(text)
 
     def open_question(self, text: str, choices, searchable: bool = False, start: str | None = None) -> None:
+        self.browser = None
         self.question = Question(text, list(choices), opened_at=self.clock(), searchable=searchable)
         if start is not None and start in self.question.keys():
             self.question.selected = self.question.keys().index(start)
@@ -907,6 +1024,7 @@ class Interface:
             self.close_question()
 
     def line(self, text: str) -> str:
+        self.browser = None
         self.question = Question(text, [])
         self.in_loop(self.take_the_box)
         try:
@@ -977,10 +1095,21 @@ class Interface:
             return max(self.app.output.get_size().columns - 1, 1)
         return wrap.room()
 
-    def choice_rows(self) -> int:
+    def choice_rows(self, limit: int = CHOICE_ROWS) -> int:
         if self.app is not None and self.app.is_running:
-            return min(CHOICE_ROWS, max(self.app.output.get_size().rows - CHOICE_FRAME_ROWS, LEAST_CHOICE_ROWS))
-        return CHOICE_ROWS
+            return min(limit, max(self.app.output.get_size().rows - CHOICE_FRAME_ROWS, LEAST_CHOICE_ROWS))
+        return limit
+
+    def browser_text(self):
+        browser = self.browser
+        if browser is None:
+            return []
+        inner = max(self.room() - 2 - 2 * PANEL_PADDING, 1)
+        body = []
+        for text, number in browser.window(self.choice_rows(BROWSER_ROWS)):
+            chosen = number == browser.selected and text.startswith(POINTER)
+            body.append([("class:selected" if chosen else "", look.clipped(text, inner))])
+        return lines_to_fragments(panel_lines(STEPS_TITLE, body, self.room()))
 
     def prompt_text(self):
         return [("", " "), ("class:prompt", prompt_line.PROMPT_MARK)]
@@ -1057,6 +1186,8 @@ class Interface:
             return [("class:dim", QUIT_HINT)]
         if self.wants_line:
             return [("class:dim", LINE_HINT)]
+        if self.browser is not None:
+            return [("class:dim", fitted_hint(BROWSER_HINT, SHORT_BROWSER_HINT, room))]
         if self.question is not None and self.question.searchable:
             return [("class:dim", fitted_hint(SEARCH_HINT, SHORT_SEARCH_HINT, room))]
         if self.question is not None:
