@@ -25,6 +25,7 @@ MAX_TURNS = 300
 MAX_RESULT_CHARS = 200_000
 MAX_JOURNAL_ENTRIES = 3_000
 MAX_STEPS_PER_TURN = 200
+LARGE_HISTORY_BYTES = 2_000_000
 REQUEST_CHARS = 100
 OUTCOME_CHARS = 160
 TAIL_CHARS = 1_200
@@ -34,8 +35,11 @@ REPLAYS_FOLDER = "replays"
 EXPORT_FILE = "arty-replay-{stamp}.json"
 EXPORT_STAMP = "%Y%m%d-%H%M%S-%f"
 SESSION_STEM = re.compile(r"^(?P<stem>[^.]+)(?:\.json|\.receipts\.jsonl)$")
-ENV_ASSIGNMENT = re.compile(r"(?<![\w./=-])((?:export[ \t]+)?[A-Z][A-Z0-9_]+[ \t]*=[ \t]*)"
-                            r"(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)")
+VALUE = r"(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)"
+ENV_ASSIGNMENT = re.compile(r"(?<![\w./=-])((?:export[ \t]+)?[A-Z][A-Z0-9_]*[ \t]*=[ \t]*)" + VALUE)
+ENV_FLAG = re.compile(r"(?<![\w-])((?:--env=|-e[ \t]*)[A-Za-z_][A-Za-z0-9_]*=)" + VALUE)
+SECRETISH_KEY = re.compile(r"(?<![\w.-])([\"']?[\w.-]*(?:salt|hmac|pepper|private[_-]?key|signing[_-]?key)[\w.-]*[\"']?"
+                           r"[ \t]*[:=][ \t]*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s,}]+)", re.I)
 STUB_EXIT_CODE = re.compile(r"exit code (-?\d+)")
 PROGRAM_LEADS = (checks.FINISH_LEAD, claims.NOTE_LEAD, finish.WORSE_LEAD, agent.STOP_HOOK_LEAD,
                  agent.SUBAGENT_STOP_LEAD, agent.NOTHING_CHANGED_YET, agent.STUCK_NOTE, agent.STUCK_FAILING_NOTE,
@@ -47,6 +51,7 @@ NO_GOOD_CHECK = "No earlier passing check in this timeline."
 INCOMPLETE_NOTE = ("This turn is incomplete: ArtyCode stopped before it was saved, so only what is on disk and in the "
                    "action journal is shown.")
 UNSAVED_NOTE = "Recovered from the action journal: these steps are not in the saved conversation."
+READING_NOTE = "Reading the saved conversations; a long history can take a few seconds."
 SKIPPED_SESSION = "Skipped session {stem} in the replay: {error}"
 
 
@@ -119,7 +124,10 @@ class RawTurn:
 
 
 def redacted(text) -> str:
-    return ENV_ASSIGNMENT.sub(lambda found: found.group(1) + receipts.HIDDEN, receipts.scrubbed(str(text)))
+    cleaned = receipts.scrubbed(str(text))
+    for pattern in (ENV_FLAG, ENV_ASSIGNMENT, SECRETISH_KEY):
+        cleaned = pattern.sub(lambda found: found.group(1) + receipts.HIDDEN, cleaned)
+    return cleaned
 
 
 def one_line(text, limit: int) -> str:
@@ -202,11 +210,12 @@ def raw_turns_from(messages, extra_leads: tuple) -> list[RawTurn]:
 
 
 def journal_events(records: list[dict]) -> tuple:
-    entries, boundaries, by_id = [], 0, {}
+    entries, boundaries, by_id = [], [], {}
     for record in records:
         kind = record.get("step")
         if kind == receipts.BOUNDARY:
-            boundaries = len(entries)
+            boundaries.append({"count": len(entries), "kept": whole_number(record.get("kept")),
+                               "calls": whole_number(record.get("calls")), "time": number_of(record.get("time"))})
         elif kind == receipts.STARTED:
             entry = {"start": record, "end": None, "settled": None, "seq": len(entries)}
             by_id[record["id"]] = entry
@@ -214,6 +223,14 @@ def journal_events(records: list[dict]) -> tuple:
         elif record["id"] in by_id and kind in receipts.ENDED_STEPS + (receipts.STOPPED,):
             by_id[record["id"]]["settled" if kind == receipts.SETTLED else "end"] = record
     return entries, boundaries
+
+
+def whole_number(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def number_of(value) -> float:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
 
 
 def text_field(record: dict, name: str) -> str:
@@ -227,9 +244,9 @@ def path_keys(path, roots: tuple) -> tuple:
         return ()
     if not roots:
         return (os.path.basename(os.path.normpath(text)),)
-    if os.path.isabs(text):
-        return (os.path.normpath(text),)
-    return tuple(os.path.normpath(os.path.join(root, text)) for root in roots)
+    joined = [os.path.normpath(text)] if os.path.isabs(text) else [os.path.normpath(os.path.join(root, text))
+                                                                 for root in roots]
+    return tuple(dict.fromkeys(joined + [os.path.realpath(path) for path in joined]))
 
 
 def roots_of(root) -> tuple:
@@ -257,7 +274,14 @@ def entry_key(entry: dict, roots: tuple) -> tuple:
     return tool, start.get("target")
 
 
-def attach_journal(turns: list[RawTurn], entries: list[dict], roots: tuple) -> list[dict]:
+def kept_before(boundary: dict | None, json_time: float) -> int:
+    if boundary is None:
+        return 0
+    return boundary["calls"] if json_time < boundary["time"] else boundary["kept"]
+
+
+def attach_journal(turns: list[RawTurn], entries: list[dict], roots: tuple, boundaries: list | None = None,
+                   json_time: float = 0.0) -> list[dict]:
     flat = [step for turn in turns for step in turn.steps]
     first_keyed = max(0, len(flat) - MAX_JOURNAL_ENTRIES)
     command_tools = {entry["start"].get("tool") for entry in entries
@@ -266,12 +290,16 @@ def attach_journal(turns: list[RawTurn], entries: list[dict], roots: tuple) -> l
     for index in range(first_keyed, len(flat)):
         for key in step_keys(flat[index], roots, command_tools):
             queues[key].append(index)
+    last = (boundaries or [None])[-1]
+    kept = kept_before(last, json_time)
     cursor, leftovers = 0, []
     for entry in entries:
+        before_boundary = last is not None and entry["seq"] < last["count"]
+        cursor = cursor if before_boundary else max(cursor, kept)
         queue = queues.get(entry_key(entry, roots))
         while queue and (queue[0] < cursor or flat[queue[0]].journal is not None):
             queue.popleft()
-        if not queue:
+        if not queue or (before_boundary and queue[0] >= kept):
             leftovers.append(entry)
             continue
         found = queue.popleft()
@@ -297,11 +325,11 @@ def is_quiet_command(step: RawStep) -> bool:
 
 
 def step_from_stub(step: RawStep) -> tuple:
-    found = STUB_EXIT_CODE.search(step.result)
-    exit_code = int(found.group(1)) if found else None
-    journal = journal_state(step.journal) if step.journal is not None else None
-    state = journal or (STEP_FAILED if exit_code not in (None, 0) else FINISHED)
-    return state, exit_code, RESULT_HIDDEN, "", None
+    codes = STUB_EXIT_CODE.findall(step.result)
+    exit_code = int(codes[-1]) if codes else None
+    journal_failed = journal_state(step.journal) == STEP_FAILED if step.journal is not None else False
+    failed = exit_code != 0 if exit_code is not None else journal_failed
+    return (STEP_FAILED if failed else FINISHED), exit_code, RESULT_HIDDEN, "", None
 
 
 def step_from_result(step: RawStep, command: str) -> tuple:
@@ -486,24 +514,33 @@ def positions_of(raw_turns: list[RawTurn], history_end: float) -> list[float]:
     return filled
 
 
-def placed_items(raw_turns: list[RawTurn], leftovers: list[dict], boundaries: int) -> list[tuple]:
+def placed_items(raw_turns: list[RawTurn], leftovers: list[dict], boundaries: list) -> list[tuple]:
     matched = {step.journal["seq"] for turn in raw_turns for step in turn.steps if step.journal is not None}
-    history = [entry for entry in leftovers if entry["seq"] < boundaries]
+    history_limit = max([boundary["count"] for boundary in boundaries] + [max(matched, default=-1) + 1])
+    history = [entry for entry in leftovers if entry["seq"] < history_limit]
     runs = leftover_runs(history, matched)
     history_end = max((run[-1]["seq"] for run in runs), default=-1) + 0.5
     items = [(position, "turn", raw) for position, raw in zip(positions_of(raw_turns, history_end), raw_turns)]
     items += [(run[0]["seq"] - 0.5, "history", run) for run in runs]
-    lost = [entry for entry in leftovers if entry["seq"] >= boundaries]
+    lost = [entry for entry in leftovers if entry["seq"] >= history_limit]
     if lost:
         items.append((float("inf"), "lost", lost))
     return sorted(items, key=lambda item: item[0])
 
 
+def modified_time(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def session_items(folder: Path, stem: str, extra_leads: tuple, roots: tuple) -> list[tuple]:
-    raw_turns = raw_turns_from(read_messages(folder / f"{stem}.json"), extra_leads)
+    saved_path = folder / f"{stem}.json"
+    raw_turns = raw_turns_from(read_messages(saved_path), extra_leads)
     entries, boundaries = journal_events(receipts.Journal(folder / f"{stem}{receipts.RECEIPT_SUFFIX}").records())
     entries = entries[-MAX_JOURNAL_ENTRIES:]
-    leftovers = attach_journal(raw_turns, entries, roots)
+    leftovers = attach_journal(raw_turns, entries, roots, boundaries, modified_time(saved_path))
     return [(stem, kind, payload) for _position, kind, payload in placed_items(raw_turns, leftovers, boundaries)]
 
 
@@ -607,10 +644,31 @@ def default_export_path() -> Path:
     return settings.state_dir() / REPLAYS_FOLDER / EXPORT_FILE.format(stamp=stamp)
 
 
+class TargetExists(FileExistsError):
+    pass
+
+
+def parse_export_arguments(rest: str) -> tuple:
+    text = rest.strip()
+    overwrite = text == OVERWRITE_WORD or text.endswith(" " + OVERWRITE_WORD)
+    text = text[:-len(OVERWRITE_WORD)].rstrip() if overwrite else text
+    found = re.match(r"(\d+)(?:\s+|$)", text)
+    number = int(found.group(1)) if found else None
+    return number, (text[found.end():] if found else text), overwrite
+
+
+def is_large(folder: Path) -> bool:
+    try:
+        total = sum(path.stat().st_size for path in Path(folder).iterdir() if SESSION_STEM.match(path.name))
+    except OSError:
+        return False
+    return total > LARGE_HISTORY_BYTES
+
+
 def export(turns: list[Turn], target: Path, overwrite: bool = False) -> Path:
     target = Path(target)
     if target.exists() and not overwrite:
-        raise FileExistsError(f"{target} already exists")
+        raise TargetExists(f"{target} already exists")
     make_private_folders(target)
     document = {"format": EXPORT_FORMAT, "version": EXPORT_VERSION,
                 "exported": datetime.now().isoformat(timespec="seconds"),

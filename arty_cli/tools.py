@@ -49,6 +49,7 @@ WINDOWS_LINE_END = "\r\n"
 UNIX_LINE_END = "\n"
 SKIPPED_FOLDERS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache",
                    ".pytest_cache", ".gradle", "build", "dist"}
+NOT_TEXT_COMMAND = "command must be text"
 CHANGING_TOOLS = ("write_file", "edit_file", "multi_edit", "notebook_edit")
 NOTEBOOK_SUFFIX = ".ipynb"
 CELL_TYPES = ("code", "markdown", "raw")
@@ -1500,6 +1501,8 @@ def typed_values(properties: dict, values: dict) -> dict:
 
 
 def typed_arguments(name: str, arguments: dict) -> dict:
+    if name == "run_command" and not isinstance(arguments.get("command", ""), str):
+        raise ToolError(NOT_TEXT_COMMAND)
     return typed_values(PROPERTIES.get(name, {}), arguments)
 
 

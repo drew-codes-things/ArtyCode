@@ -57,6 +57,11 @@ TODO_MARKS = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}
 SUMMARY_LEADS = (COMPACTED_LEAD, SUMMARY_LEAD, SUMMARY_HEADING, NO_SUMMARY_LEAD)
 
 
+def saved_calls_in(messages: list) -> int:
+    return sum(len(message.get("tool_calls") or []) for message in messages
+               if isinstance(message, dict) and message.get("role") == "assistant")
+
+
 def is_lasting(error: Exception) -> bool:
     return isinstance(error, (brain.SetupProblem, brain.WindowOverflow))
 
@@ -421,16 +426,17 @@ class Conversation:
             index = kept = index + 1 + len(calls)
         return kept
 
-    def mark_history_boundary(self) -> None:
+    def mark_history_boundary(self, kept_messages: list | None = None) -> None:
         journal = getattr(self.workspace, "receipts", None)
         if journal is not None:
-            journal.mark_boundary()
+            kept = 0 if kept_messages is None else saved_calls_in(kept_messages)
+            journal.mark_boundary(kept, saved_calls_in(self.messages))
 
     def abandon_turn(self, done: list[str], reason: str) -> None:
         self.tell_remote({"type": "error", "text": reason})
         kept = self.finished_upto()
         if not done and not self.compacted_in_turn and kept == self.turn_start + 1:
-            self.mark_history_boundary()
+            self.mark_history_boundary(self.messages[:self.turn_start])
             del self.messages[self.turn_start:]
             self.terminal.note(f"{reason} That request was dropped from the conversation.", "error")
             return
@@ -457,8 +463,8 @@ class Conversation:
         turn = turns[number - 1]
         self.files_back_to(turn.checkpoints)
         claims.forget_after(self.workspace, turn.steps)
+        self.mark_history_boundary(self.messages[:turn.index])
         del self.messages[turn.index:]
-        self.mark_history_boundary()
         self.scoped_from(self.messages)
         self.touched = self.paths_in_steps()
         self.turns = turns[:number - 1]

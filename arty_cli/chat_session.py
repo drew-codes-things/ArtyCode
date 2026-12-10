@@ -179,6 +179,8 @@ class Session(Conversation):
 
     def replay_turns(self) -> list:
         problems = []
+        if replay.is_large(self.saved.path.parent):
+            self.terminal.note(replay.READING_NOTE)
         turns = replay.timeline(self.saved.path.parent, self.workspace.root, ASIDE_LEADS, problems)
         for problem in problems:
             self.terminal.note(problem, "error")
@@ -221,20 +223,18 @@ class Session(Conversation):
         return wanted if wanted.is_absolute() else self.workspace.root / wanted
 
     def replay_export(self, turns: list, rest: str) -> None:
-        words = rest.split()
-        overwrite = bool(words) and words[-1] == replay.OVERWRITE_WORD
-        words = words[:-1] if overwrite else words
+        number, file_name, overwrite = replay.parse_export_arguments(rest)
         chosen = turns
-        if words and words[0].isdigit():
-            if not 1 <= int(words[0]) <= len(turns):
-                self.terminal.note(f"No turn {words[0]}; /replay lists them.", "error")
+        if number is not None:
+            if not 1 <= number <= len(turns):
+                self.terminal.note(f"No turn {number}; /replay lists them.", "error")
                 return
-            chosen, words = [turns[int(words[0]) - 1]], words[1:]
-        target = self.replay_target(" ".join(words))
+            chosen = [turns[number - 1]]
+        target = self.replay_target(file_name.strip())
         created = replay.missing_folders(target)
         try:
             written = replay.export(chosen, target, overwrite)
-        except FileExistsError:
+        except replay.TargetExists:
             self.terminal.note(f"{target} already exists. To replace it, name it again with the word "
                                f"{replay.OVERWRITE_WORD} at the end.", "error")
             return

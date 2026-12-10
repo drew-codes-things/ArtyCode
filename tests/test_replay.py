@@ -710,3 +710,232 @@ def test_an_export_names_paths_relative_to_the_project_and_hides_the_home_folder
     text = json.dumps(exported)
     assert str(project) not in text and str(home_is_a_temporary_folder) not in text
     assert exported["turns"][0]["changed_files"] == ["calc.py", "~/notes.txt"]
+
+
+RUN_TOUCH = ("run_command", {"command": "touch built.txt"})
+EDIT_BACK = ("edit_file", {"path": "calc.py", "old_text": "a + b", "new_text": "a - b"})
+BOUNDARY_COMMANDS = ["/clear", "/compact", "/rewind 1"]
+
+
+def history_and_saved(turns):
+    return [(turn.request, turn.saved) for turn in turns]
+
+
+@pytest.mark.parametrize("between", BOUNDARY_COMMANDS)
+def test_the_same_command_before_and_after_a_boundary_is_not_a_phantom_crash(project, between):
+    session = session_for(project, ScriptedBrain([[RUN_TOUCH], "Built.", [RUN_TOUCH], "Built again."]))
+    session.ask("build it")
+    session.command(between)
+    session.ask("build it again")
+    turns = replay.timeline(session.saved.path.parent, root=project)
+    assert replay.REQUEST_NOT_SAVED not in [turn.request for turn in turns]
+    assert [turn.status for turn in turns] == [replay.PASSED, replay.PASSED]
+    assert turns[-1].request == "build it again"
+
+
+@pytest.mark.parametrize("between", ["/clear", "/compact"])
+def test_the_same_file_edited_before_and_after_a_boundary_keeps_both_turns(project, between):
+    (project / "calc.py").write_text(ORIGINAL)
+    session = session_for(project, ScriptedBrain([[READ_CALC, EDIT], "Fixed.", [READ_CALC, EDIT_BACK], "Back."]))
+    session.ask("fix add")
+    session.command(between)
+    session.ask("put it back")
+    turns = replay.timeline(session.saved.path.parent, root=project)
+    assert replay.REQUEST_NOT_SAVED not in [turn.request for turn in turns]
+    assert [turn.status for turn in turns] == [replay.PASSED, replay.PASSED]
+    assert len(turns) == 2
+
+
+def test_a_clear_followed_straight_away_by_replay_shows_the_work_once(project):
+    session = session_for(project, ScriptedBrain([[RUN_TOUCH], "Built."]))
+    session.ask("build it")
+    session.command("/clear")
+    turns = replay.timeline(session.saved.path.parent, root=project)
+    assert len(turns) == 1
+    assert turns[0].status == replay.PASSED
+
+
+def test_a_rewind_keeps_the_turns_before_it_and_lets_the_new_one_repeat_the_command(project):
+    brain = ScriptedBrain([[RUN_TOUCH], "One.", [RUN_TOUCH], "Two.", [RUN_TOUCH], "Three."])
+    session = session_for(project, brain)
+    session.ask("first")
+    session.ask("second")
+    session.command("/rewind 2")
+    session.ask("third")
+    turns = replay.timeline(session.saved.path.parent, root=project)
+    assert replay.REQUEST_NOT_SAVED not in [turn.request for turn in turns]
+    assert [turn.request for turn in turns if turn.saved and turn.request in ("first", "third")] == ["first", "third"]
+
+
+def test_a_journal_with_no_boundary_records_shows_old_work_as_history_not_a_crash(tmp_path):
+    folder = tmp_path / "sessions" / "key"
+    write_session(folder, "20261210-090000-000001", stored_turn("newer", ("run_command", {"command": "make b"},
+                                                                         "ok\n[exit code 0]")),
+                  [{"id": "a", "step": receipts.STARTED, "tool": "run_command", "target": "make a"},
+                   {"id": "a", "step": receipts.COMPLETED, "summary": "ok"},
+                   {"id": "b", "step": receipts.STARTED, "tool": "run_command", "target": "make b"},
+                   {"id": "b", "step": receipts.COMPLETED, "summary": "ok"}])
+    turns = replay.timeline(folder)
+    assert [turn.request for turn in turns] == [replay.REQUEST_CLEARED, "newer"]
+    assert all(turn.saved for turn in turns)
+
+
+def test_a_journal_with_no_boundary_records_still_flags_a_lost_repeat_of_the_last_command(tmp_path):
+    folder = tmp_path / "sessions" / "key"
+    write_session(folder, "20261210-090000-000001", stored_turn("saved", ("run_command", {"command": "make b"},
+                                                                         "ok\n[exit code 0]")),
+                  [{"id": "b", "step": receipts.STARTED, "tool": "run_command", "target": "make b"},
+                   {"id": "b", "step": receipts.COMPLETED, "summary": "ok"},
+                   {"id": "c", "step": receipts.STARTED, "tool": "run_command", "target": "make b"}])
+    turns = replay.timeline(folder)
+    assert [turn.request for turn in turns] == ["saved", replay.REQUEST_NOT_SAVED]
+    assert turns[1].status == replay.INCOMPLETE
+
+
+def stub_and_journal(tmp_path, result, journal_end):
+    from arty_cli import prune
+    folder = tmp_path / "sessions" / "key"
+    command = TEST_COMMAND
+    stub = prune.stub_for("run_command", {"command": command}, result)
+    write_session(folder, "20261210-090000-000001", stored_turn("run tests", ("run_command", {"command": command}, stub)),
+                  [{"id": "a", "step": receipts.STARTED, "tool": "run_command", "target": command},
+                   {"id": "a", "step": journal_end, "summary": "x"}])
+    return replay.timeline(folder)[0]
+
+
+def test_a_pruned_failing_command_with_a_journal_entry_is_still_failed(tmp_path):
+    turn = stub_and_journal(tmp_path, FAILING_RUN, receipts.COMPLETED)
+    assert turn.status == replay.FAILED
+    assert turn.steps[0].exit_code == 1
+
+
+def test_a_pruned_passing_command_with_a_journal_entry_is_passed(tmp_path):
+    turn = stub_and_journal(tmp_path, PASSING_RUN, receipts.COMPLETED)
+    assert turn.status == replay.PASSED
+
+
+def test_the_last_exit_code_in_a_stub_is_the_one_used(tmp_path):
+    from arty_cli import prune
+    folder = tmp_path / "sessions" / "key"
+    command = "echo 'exit code 0' && make build"
+    stub = prune.stub_for("run_command", {"command": command}, "boom\n[exit code 2]")
+    write_session(folder, "20261210-090000-000001", stored_turn("build", ("run_command", {"command": command}, stub)))
+    step = replay.timeline(folder)[0].steps[0]
+    assert step.exit_code == 2 and step.state == replay.STEP_FAILED
+
+
+MORE_LEAKS = {
+    "key_body_without_begin": "\n".join(["QyNTUxOQAAACBq+W0d/Kx3vQ9mZpT4hL2sYc8NnR1bG5f/aB3cD4eF5gAAAJgx2Y3k"] * 3)
+                              + "\n-----END OPENSSH PRIVATE KEY-----",
+    "putty_key": "PuTTY-User-Key-File-3: ssh-ed25519\nPrivate-Lines: 1\nQyNTUxOQAAACBq+W0d/Kx3vQ9mZpT4hL2sYc8NnR1bG5f\nPrivate-MAC: ab",
+    "env_flag_equals": "docker run --env=SESSION_SALT=Zq9Xw2LmN4pR7sT1 img",
+    "env_flag_glued": "docker run -eSESSION_SALT=Zq9Xw2LmN4pR7sT1 img",
+    "env_flag_lowercase": "docker run -e session_salt=Zq9Xw2LmN4pR7sT1 img",
+    "lowercase_mid_line": "cd app && session_salt=Zq9Xw2LmN4pR7sT1 npm start",
+    "html_type_password_only": '<input type="password" value="Zq9Xw2LmN4pR7sT1">',
+    "html_escaped_quotes": '<input name=\\"password\\" value=\\"Zq9Xw2LmN4pR7sT1\\">',
+    "netrc_default": "default login drew password Zq9Xw2LmN4pR7sT1",
+    "netrc_account": "machine h account a password Zq9Xw2LmN4pR7sT1",
+    "single_letter_name": "P=Zq9Xw2LmN4pR7sT1 ./run",
+    "json_salt_key": '{"SESSION_SALT": "Zq9Xw2LmN4pR7sT1"}',
+    "yaml_salt_key": "session_salt: Zq9Xw2LmN4pR7sT1",
+    "short_userinfo": "https://Zq9Xw2LmN4@github.com/o/r.git",
+}
+
+
+@pytest.mark.parametrize("name", sorted(MORE_LEAKS))
+def test_redaction_hides_the_shapes_the_recheck_found_leaking(name):
+    cleaned = replay.redacted(MORE_LEAKS[name])
+    assert "Zq9Xw2LmN4" not in cleaned
+    assert "QyNTUxOQAAACBq" not in cleaned
+
+
+def test_redaction_stays_fast_on_hostile_text():
+    import time
+    samples = ["<input " * 600, ("-----BEGIN " + "A" * 60 + "\n") * 20_000, "a" * 2_000_000, "machine " * 5000,
+               "NAME" * 200_000, "salt " * 100_000, "-----BEGIN RSA PRIVATE KEY-----\n" + "x" * 3_000_000]
+    started = time.monotonic()
+    for sample in samples:
+        replay.redacted(sample)
+    assert time.monotonic() - started < 8
+
+
+def test_a_command_that_is_not_text_is_refused_before_anything_runs(project):
+    seen = []
+    session = session_for(project, ScriptedBrain([[("run_command", {"command": ["touch", "a.txt"]})], "Done."]),
+                          mode="default")
+    session.terminal.ask = lambda *given, **options: seen.append(given) or "yes"
+    session.gate.ask = session.terminal.ask
+    assert session.ask("make a file")
+    results = [message["content"] for message in session.messages if message.get("role") == "tool"]
+    assert "Error: command must be text" in results[0]
+    assert not (project / "a.txt").exists()
+    assert seen == []
+
+
+def test_an_edit_through_a_symlinked_file_is_matched_to_its_journal_entry(project):
+    real = project / "real"
+    real.mkdir()
+    (real / "calc.py").write_text(ORIGINAL)
+    (project / "calc.py").symlink_to(real / "calc.py")
+    session = session_for(project, ScriptedBrain([[READ_CALC, EDIT], "Fixed."]))
+    session.ask("fix add")
+    turns = replay.timeline(session.saved.path.parent, root=project)
+    assert [turn.request for turn in turns] == ["fix add"]
+    assert turns[0].changed_paths() == ()
+
+
+def test_an_edit_through_a_symlinked_project_root_and_folder_is_matched(project, tmp_path):
+    (project / "pkg").mkdir()
+    (project / "pkg" / "calc.py").write_text(ORIGINAL)
+    (project / "src").symlink_to(project / "pkg")
+    link = tmp_path / "linkroot"
+    link.symlink_to(project)
+    edit = ("edit_file", {"path": "src/calc.py", "old_text": "a - b", "new_text": "a + b"})
+    read = ("read_file", {"path": "src/calc.py"})
+    session = session_for(link, ScriptedBrain([[read, edit], "Fixed."]))
+    session.ask("fix add")
+    turns = replay.timeline(session.saved.path.parent, root=link)
+    assert [turn.request for turn in turns] == ["fix add"]
+
+
+def test_a_large_history_says_it_is_being_read(tmp_path, project, monkeypatch):
+    session = chat(project, tmp_path)
+    monkeypatch.setattr(replay, "LARGE_HISTORY_BYTES", 10)
+    session.command("/replay")
+    assert "Reading" in shown(session)
+
+
+def test_a_small_history_gives_no_reading_note(tmp_path, project):
+    session = chat(project, tmp_path)
+    session.command("/replay")
+    assert "Reading" not in shown(session)
+
+
+def test_a_dangling_symlink_folder_is_not_reported_as_an_existing_file(tmp_path, project):
+    session = chat(project, tmp_path)
+    (project / "dlinkdir").symlink_to(tmp_path / "gone")
+    session.command("/replay export 1 dlinkdir/x.json")
+    last = shown(session).strip().splitlines()[-1]
+    assert "overwrite" not in last
+    assert "Couldn't write the replay file" in last
+
+
+def test_spaces_in_an_export_file_name_are_kept(tmp_path, project):
+    session = chat(project, tmp_path)
+    session.command("/replay export 1 my  two  spaces.json")
+    assert (project / "my  two  spaces.json").exists()
+
+
+def test_a_file_name_that_ends_in_the_word_overwrite_needs_the_flag_after_it(tmp_path, project):
+    session = chat(project, tmp_path)
+    session.command("/replay export 1 out.json")
+    session.command("/replay export 1 out.json")
+    assert "overwrite" in shown(session).splitlines()[-1]
+    session.command("/replay export 1 out.json overwrite")
+    assert "Wrote 1 turn" in shown(session).splitlines()[-1]
+
+
+def test_the_readme_lists_replay_once():
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    assert readme.count("| `/replay` |") == 1

@@ -3,6 +3,7 @@ import json
 import os
 import re
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -83,11 +84,13 @@ SECRET_QUERY = re.compile(r"([?&](?:key|token|secret|password|passwd|api[_-]?key
                           r"[^&\s\"']+", re.I)
 PRIVATE_KEY_BLOCK = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?"
                                r"(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S)
-NETRC_PASSWORD = re.compile(r"(\bmachine\s+\S+\s+(?:login\s+\S+\s+)?password\s+)\S+")
+LONE_KEY_END = re.compile(r"\A.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", re.S)
+PUTTY_KEY = re.compile(r"PuTTY-User-Key-File-\d+:.*?(?:Private-MAC:[^\n]*|\Z)", re.S)
+NETRC_PASSWORD = re.compile(r"(\b(?:machine\s+\S+|default)\s+(?:(?:login|account)\s+\S+\s+)*password\s+)\S+")
 HTML_INPUT = re.compile(r"<input\b[^>]*>", re.I)
-HTML_SECRET_NAME = re.compile(r"\bname\s*=\s*[\"']?[\w-]*(?:pass|secret|token|pwd)", re.I)
-HTML_VALUE = re.compile(r"(\bvalue\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s>]+)", re.I)
-URL_TOKEN_USERINFO = re.compile(r"(\b[a-z][a-z0-9+.-]{0,20}://)[^\s/@:]{12,}(?=@)", re.I)
+HTML_SECRET_NAME = re.compile(r"\b(?:name\s*=\s*\\*[\"']?[\w-]*(?:pass|secret|token|pwd)|type\s*=\s*\\*[\"']?password)", re.I)
+HTML_VALUE = re.compile(r"(\bvalue\s*=\s*)(?:\\+\"[^\"\\]*\\+\"|\"[^\"]*\"|'[^']*'|[^\s>]+)", re.I)
+URL_TOKEN_USERINFO = re.compile(r"(\b[a-z][a-z0-9+.-]{0,20}://)[^\s/@:]{6,}(?=@)", re.I)
 BEARER_SECRET = re.compile(r"\b(bearer|basic)(\s{1,3})([A-Za-z0-9._~+/=-]{12,})", re.I)
 KNOWN_TOKEN = re.compile(r"\b(?:(?:sk|pk|rk)-[A-Za-z0-9]|(?:sk|pk|rk)_(?:live|test)_|(?:sk|pk|rk)_(?=[-_A-Za-z0-9]*\d)|"
                          r"ghp|gho|ghu|ghs|github_pat|glpat|glrt|xox[abprs]|AKIA)[-_A-Za-z0-9]{11,}")
@@ -225,6 +228,8 @@ def hide_html_secret(found) -> str:
 
 def scrubbed(text: str, keep_git_hashes: bool = False) -> str:
     text = PRIVATE_KEY_BLOCK.sub(HIDDEN, text)
+    text = LONE_KEY_END.sub(HIDDEN, text)
+    text = PUTTY_KEY.sub(HIDDEN, text)
     text = tools.clipped(text, MAX_SCRUBBED_INPUT_CHARS)
     text = HTML_INPUT.sub(hide_html_secret, text)
     text = NETRC_PASSWORD.sub(keep_group, text)
@@ -347,8 +352,9 @@ class Journal:
     def stop(self, number: str, error: BaseException) -> None:
         self.append_quietly({"id": number, "step": STOPPED, "reason": type(error).__name__})
 
-    def mark_boundary(self) -> None:
-        self.append_quietly({"id": uuid.uuid4().hex[:RECEIPT_ID_CHARS], "step": BOUNDARY})
+    def mark_boundary(self, kept: int, calls: int) -> None:
+        self.append_quietly({"id": uuid.uuid4().hex[:RECEIPT_ID_CHARS], "step": BOUNDARY, "kept": kept, "calls": calls,
+                             "time": time.time()})
 
     def settle(self, number: str, verdict: str) -> None:
         self.append_quietly({"id": number, "step": SETTLED, "verdict": verdict})
