@@ -2,6 +2,7 @@ import base64
 import io
 import os
 import re
+import time
 
 import pytest
 
@@ -103,3 +104,116 @@ def test_a_helper_step_line_is_masked_like_a_main_step_line():
     agent.show_step(agent.Quiet(terminal), "run_command", command)
     main_line, helper_line = [line for line in terminal.err.getvalue().splitlines() if "curl" in line]
     assert "abc123def456ghi789" not in main_line and "abc123def456ghi789" not in helper_line
+
+
+SLOW_SECONDS = 0.5
+
+
+def best_time(text, repeats=3):
+    spent = []
+    for _ in range(repeats):
+        began = time.perf_counter()
+        view.concealed(text)
+        spent.append(time.perf_counter() - began)
+    return min(spent)
+
+
+@pytest.mark.parametrize("text", ["\n" * 16000, " \n" * 16000, "\t\n" * 16000, "\r\n" * 16000, " " * 16000 + "x",
+                                  "  \n" * 8000 + "tail"])
+def test_blank_and_whitespace_lines_are_concealed_fast(text):
+    assert best_time(text) < SLOW_SECONDS
+
+
+@pytest.mark.parametrize("text", [
+    "h:1:d:u:\n" * 1800,
+    "h:1:d:u:" + "x" * 16000 + " y",
+    ("aB1" * 13 + "\n") * 400,
+    "aB1/" * 4000 + " ",
+    "machine " * 2000,
+    "machine" + " " * 16000 + "x" + " " * 16000,
+    "default " * 2000,
+    "-----BEGIN PRIVATE KEY-----\n" + "QUJD\n" * 3200,
+    "-----BEGIN " * 1450,
+    "\"password\":\"" * 1300,
+    "\"token\"" + " " * 200 + ":" + " " * 200 + "x" * 16000,
+])
+def test_the_masking_patterns_stay_linear_on_hostile_input(text):
+    assert best_time(text) < SLOW_SECONDS
+
+
+@pytest.mark.parametrize("text", [
+    '{"usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70}}',
+    '{"model": "x", "max_tokens": 4096, "temperature": 0.2}',
+    '{"tokenizer_class": "LlamaTokenizer", "model_max_length": 4096}',
+    '{"tokenizer": "gpt2", "tokenizer_config": "x.json"}',
+    '{"password_min_length": 12, "passwordless": true}',
+    '{"token": 12345}',
+    '{"secret": true, "api_key": null}',
+])
+def test_json_token_counts_and_non_string_values_stay_readable(text):
+    assert view.concealed(text) == text
+
+
+def test_a_json_secret_string_is_still_masked():
+    shown = view.concealed('{"api_key": "abcdef123456", "max_tokens": 4096}')
+    assert "abcdef123456" not in shown and '"max_tokens": 4096' in shown
+
+
+@pytest.mark.parametrize("text", [
+    "The default password is set by the installer.",
+    "machine learning password reset",
+    "enter your password hunter2 now",
+    "default password policy",
+])
+def test_prose_with_the_word_password_is_not_masked(text):
+    assert view.concealed(text) == text
+
+
+@pytest.mark.parametrize("text, secret", [
+    ("machine api.example.com login me password hunter2hunter2", "hunter2hunter2"),
+    ("machine api.example.com password hunter2hunter2", "hunter2hunter2"),
+    ("default login me password hunter2hunter2", "hunter2hunter2"),
+    ("machine a\n  login me\n  password hunter2hunter2", "hunter2hunter2"),
+])
+def test_netrc_structure_still_masks_its_password(text, secret):
+    assert secret not in view.concealed(text)
+
+
+@pytest.mark.parametrize("text", [
+    "fe80:0000:0000:0000:0204:61ff:fe9d:f156",
+    "2001:0:0:0:0:0:0:1",
+    "2001:db8:85a3:8:8a2e:370:7334:1234",
+    "db.local:5432:app:drew:abc12",
+])
+def test_ipv6_addresses_and_short_values_are_not_taken_for_pgpass_lines(text):
+    assert view.concealed(text) == text
+
+
+def test_a_pgpass_line_with_five_fields_is_masked_and_a_wildcard_port_too():
+    assert "hunter2hunter2" not in view.concealed("db.example.com:5432:app:me:hunter2hunter2")
+    assert "hunter2hunter2" not in view.concealed("*:*:app:me:hunter2hunter2")
+
+
+def test_a_key_with_no_end_line_hides_only_the_base64_lines_that_follow():
+    shown = view.concealed(pem_of("RSA PRIVATE KEY", 64, 600).rsplit("-----END", 1)[0] + "\nBuild finished ok\nnext: 3\n")
+    assert "Build finished ok" in shown and "next: 3" in shown and view.MASK in shown
+    assert not leaked_body_lines(pem_of("RSA PRIVATE KEY", 64, 600).rsplit("-----END", 1)[0])
+
+
+def test_code_that_mentions_a_begin_marker_keeps_the_lines_after_it():
+    text = 'BEGIN = "-----BEGIN RSA PRIVATE KEY-----"\ndef parse(text):\n    return text.split()\nprint("done")'
+    shown = view.concealed(text)
+    assert "def parse(text):" in shown and 'print("done")' in shown
+
+
+def test_a_pgp_private_key_block_is_masked():
+    block = pem_of("PGP PRIVATE KEY BLOCK", 64, 800).replace("-----BEGIN PGP PRIVATE KEY BLOCK-----",
+                                                              "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n")
+    assert not leaked_body_lines(block)
+    shown = view.concealed(block + "after\n")
+    assert "-----BEGIN PGP PRIVATE KEY BLOCK-----" in shown and shown.endswith("after\n")
+
+
+def test_a_pgp_public_key_block_is_not_masked():
+    text = "-----BEGIN PGP PUBLIC KEY BLOCK-----\nmQENBFabcdefghijklmnop\n-----END PGP PUBLIC KEY BLOCK-----"
+    assert view.concealed(text) == text

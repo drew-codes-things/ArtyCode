@@ -86,9 +86,9 @@ SHORT_SEARCH_HINT = "  ↑↓ · type to filter · enter · esc"
 FILTER_LABEL = "Filter: "
 NOTHING_MATCHES = "  nothing matches; backspace to widen the filter"
 CANCEL_LETTER = "q"
+READ_ONLY_SEARCH_KEYS = ("n", "N", "/", "?")
 DRAFT_EDITING_KEYS = (("delete",), ("backspace",), ("c-h",), ("c-d",), ("c-w",), ("c-u",), ("c-k",), ("c-y",), ("c-t",),
-                      ("c-_",), ("c-z",), ("escape", "d"), ("escape", "backspace"), ("escape", "t"), ("escape", "u"),
-                      ("escape", "l"), ("escape", "c"), ("escape", "\\"), ("escape", "y"))
+                      ("c-_",), ("c-z",), ("escape", Keys.Any))
 SHORT_SHORTCUTS_HINT = "  enter for /help · esc to close"
 CHOICE_HANG = 4
 SHORTEST_LABEL = 16
@@ -316,6 +316,8 @@ class StepBrowser:
         present = {id(step) for step in steps}
         self.entries = {key: kept for key, kept in self.entries.items() if key in present}
         self.opened_ids &= present
+        if self.picked_id is not None and self.picked_id not in present:
+            self.picked_id = None
 
     def move(self, step: int) -> None:
         self.selected = self.selected + step
@@ -689,7 +691,8 @@ class Interface:
     def build(self) -> None:
         history = FileHistory(str(self.history_file)) if self.history_file else InMemoryHistory()
         self.buffer = Buffer(multiline=True, completer=ThreadedCompleter(Suggestions(self.host)),
-                             complete_while_typing=True, history=history)
+                             complete_while_typing=True, history=history,
+                             read_only=Condition(self.holds_the_draft))
         self.buffer.on_text_changed += lambda _buffer: self.close_shortcuts()
         self.buffer.on_completions_changed += lambda _buffer: self.drop_completions_under_question()
         search = SearchToolbar()
@@ -793,6 +796,9 @@ class Interface:
         keys.add("c-w", filter=asking)(lambda event: self.heeds_key() and self.erase_filter_word())
         keys.add(Keys.BracketedPaste, filter=asking)(lambda event: self.heeds_key() and self.paste_into_filter(event.data))
         keys.add(Keys.BracketedPaste, filter=browsing)(lambda event: None)
+        for search_key in READ_ONLY_SEARCH_KEYS:
+            keys.add(search_key, filter=asking)(lambda event: self.heeds_key() and self.pick_choice(event.data))
+            keys.add(search_key, filter=browsing)(lambda event: None)
         keys.add(Keys.Any, filter=asking)(lambda event: self.heeds_key() and self.pick_choice(event.data))
         return keys
 
@@ -909,6 +915,9 @@ class Interface:
     def ask_for_help(self) -> None:
         self.close_shortcuts()
         self.submit(HELP_COMMAND)
+
+    def holds_the_draft(self) -> bool:
+        return self.is_choosing() or self.browser is not None
 
     def open_browser(self) -> bool:
         source = getattr(self.host, "steps", None)

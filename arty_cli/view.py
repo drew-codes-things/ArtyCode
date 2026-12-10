@@ -1,3 +1,4 @@
+import bisect
 import re
 import threading
 from dataclasses import dataclass
@@ -22,14 +23,23 @@ MASK = "•••"
 MASK_SENTINEL, STASH_OPEN, STASH_CLOSE = "\ue000", "\ue002", "\ue003"
 SENTINEL_STRIPPER = {ord(mark): None for mark in (MASK_SENTINEL, STASH_OPEN, STASH_CLOSE)}
 STASH_REFERENCE = re.compile(f"{STASH_OPEN}(\\d+){STASH_CLOSE}")
-STASHED_SHAPES = re.compile(r"\[hidden\]|\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b")
-PRIVATE_KEY_BLOCK = re.compile(r"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----).*?(-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S)
+STASHED_SHAPES = re.compile(r"\[hidden\]|\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b"
+                            r"|\"tokenizer[\w.-]{0,40}\"[ \t]{0,20}:[ \t]{0,20}\"[^\"\n]{0,200}\""
+                            r"|\"[\w.-]{0,80}\"[ \t]{0,20}:[ \t]{0,20}(?:-?\d+(?:\.\d+)?|true|false|null)(?![\w.])")
+PRIVATE_KEY_LABEL = r"[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?"
+PRIVATE_KEY_HEADER = re.compile(rf"-----BEGIN {PRIVATE_KEY_LABEL}-----")
+PRIVATE_KEY_FOOTER = re.compile(rf"-----END {PRIVATE_KEY_LABEL}-----")
+PRIVATE_KEY_BODY_LINES = re.compile(r"(?:\r?\n[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z][\w-]*: [^\n]*|=[A-Za-z0-9+/]{4}|)[ \t]*)+")
 JSON_WEB_TOKEN = re.compile(r"eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+")
-JSON_SECRET_VALUE = re.compile(r"(\"[\w.-]{0,40}(?:password|passwd|secret|token|api[_-]?key|private[_-]?key)[\w.-]{0,40}\"\s{0,200}:"
-                               r"\s{0,200})(?:\"(?:[^\"\\]|\\.)*\"|[^\s,}\]]+)", re.I)
-NETRC_PASSWORD = re.compile(r"(\b(?:machine\s+\S+\s+|default\s+)(?:login\s+\S+\s+)?password\s+)\S+")
-PGPASS_PASSWORD = re.compile(r"(?m)^(\s*[^\s:#]+:(?:\d+|\*):[^\s:]+:[^\s:]+:)\S{6,}$")
-BARE_AWS_SECRET = re.compile(r"(?m)^(\s*(?:[\w ]{0,30}[:=]\s*)?)(?=[A-Za-z0-9/+]*\d)(?=[A-Za-z0-9/+]*[a-z])"
+JSON_SECRET_VALUE = re.compile(r"(\"[\w.-]{0,40}(?:password|passwd|secret|token(?!s\b|ize)|api[_-]?key|private[_-]?key)"
+                               r"[\w.-]{0,40}\"[ \t\r\n]{0,200}:[ \t\r\n]{0,200})\"(?:[^\"\\]|\\.)*\"", re.I)
+NETRC_PASSWORDS = (
+    re.compile(r"(\bmachine[ \t]+\S*\.\S*[ \t]+(?:login[ \t]+\S+[ \t]+)?password[ \t]+)\S+"),
+    re.compile(r"(\b(?:machine[ \t]+\S+|default)[ \t]+login[ \t]+\S+[ \t]+password[ \t]+)\S+"),
+    re.compile(r"(\blogin[ \t]+\S+[ \t]*\r?\n[ \t]*password[ \t]+)\S+"),
+)
+PGPASS_PASSWORD = re.compile(r"(?m)^([ \t]*[^\s:#]+:(?:\d{1,5}|\*):[^\s:]+:[^\s:]+:)[^\s:]{6,}[ \t]*$")
+BARE_AWS_SECRET = re.compile(r"(?m)^([ \t]*(?:[\w ]{0,30}[:=][ \t]*)?)(?=[A-Za-z0-9/+]*\d)(?=[A-Za-z0-9/+]*[a-z])"
                              r"(?=[A-Za-z0-9/+]*[A-Z])[A-Za-z0-9/+]{40}[ \t]*$")
 
 
@@ -47,8 +57,8 @@ def readable(text: str) -> str:
 
 def concealed(text: str) -> str:
     text = readable(text).translate(SENTINEL_STRIPPER)
-    text = PRIVATE_KEY_BLOCK.sub(hidden_private_key, text)
-    for pattern in (JSON_WEB_TOKEN, JSON_SECRET_VALUE, NETRC_PASSWORD, PGPASS_PASSWORD, BARE_AWS_SECRET):
+    text = hidden_private_keys(text)
+    for pattern in (JSON_WEB_TOKEN, JSON_SECRET_VALUE, *NETRC_PASSWORDS, PGPASS_PASSWORD, BARE_AWS_SECRET):
         text = pattern.sub(masked_value, text)
     stashed: list[str] = []
     text = STASHED_SHAPES.sub(lambda found: stash(stashed, found.group(0)), text)
@@ -67,8 +77,23 @@ def masked_value(found) -> str:
     return kept + MASK_SENTINEL
 
 
-def hidden_private_key(found) -> str:
-    return f"{found.group(1)}\n{MASK_SENTINEL}\n{found.group(2)}"
+def hidden_private_keys(text: str) -> str:
+    footers = list(PRIVATE_KEY_FOOTER.finditer(text))
+    starts = [footer.start() for footer in footers]
+    kept, cursor = [], 0
+    for header in PRIVATE_KEY_HEADER.finditer(text):
+        if header.start() < cursor:
+            continue
+        position = bisect.bisect_left(starts, header.end())
+        if position < len(footers):
+            kept += [text[cursor:header.end()], f"\n{MASK_SENTINEL}\n", footers[position].group(0)]
+            cursor = footers[position].end()
+            continue
+        body = PRIVATE_KEY_BODY_LINES.match(text, header.end())
+        kept.append(text[cursor:header.end()])
+        kept.append(f"\n{MASK_SENTINEL}" if body else "")
+        cursor = body.end() if body else header.end()
+    return "".join(kept) + text[cursor:]
 
 
 def output_of(name: str, result: str) -> tuple[str, bool]:

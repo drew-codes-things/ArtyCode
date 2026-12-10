@@ -143,3 +143,82 @@ def test_a_question_opening_cancels_a_completion_menu_under_it(started):
 def tui_models():
     from tests.test_tui import MODELS
     return MODELS
+
+
+def type_draft(interface, typed, text):
+    typed.send_text(text)
+    assert until(lambda: typed_text(interface) == text)
+
+
+@pytest.mark.parametrize("keys", ["\x1b#", "\x1b.", "\x11x", "\x1b\x19", "\x18\x15", "\t", "\x1b/"],
+                         ids=["alt-hash", "alt-dot", "ctrl-q-x", "alt-ctrl-y", "ctrl-x-ctrl-u", "tab", "alt-slash"])
+def test_unlisted_keys_in_the_picker_leave_the_draft_alone(started, keys):
+    interface, typed = started
+    type_draft(interface, typed, "draft")
+    open_picker(interface, QWEN_CHOICES, start="1")
+    settle_keys(typed, keys)
+    assert typed_text(interface) == "draft" and interface.question is not None
+
+
+@pytest.mark.parametrize("keys", ["\x1b#", "\x1b.", "\x11x", "\t", "\x1b/"],
+                         ids=["alt-hash", "alt-dot", "ctrl-q-x", "tab", "alt-slash"])
+def test_unlisted_keys_in_the_steps_view_leave_the_draft_alone(started, keys):
+    interface, typed = started
+    type_draft(interface, typed, "draft")
+    interface.host.logged = [view.Step("Read a.py", "read_file", {"path": "a.py"}, "1\tx = 1")]
+    typed.send_text(CTRL_O)
+    assert until(lambda: interface.browser is not None)
+    settle_keys(typed, keys)
+    assert typed_text(interface) == "draft" and interface.messages.empty()
+
+
+def test_the_letters_n_and_slash_and_question_mark_still_filter_with_the_draft_locked(started):
+    interface, typed = started
+    type_draft(interface, typed, "draft")
+    open_picker(interface, QWEN_CHOICES, start="1")
+    settle_keys(typed, "n/N?")
+    assert interface.question.typed_filter == "n/N?" and typed_text(interface) == "draft"
+
+
+def test_the_draft_can_be_edited_again_once_the_picker_closes(started):
+    interface, typed = started
+    type_draft(interface, typed, "draft")
+    open_picker(interface, QWEN_CHOICES, start="1")
+    settle_keys(typed, ESCAPE)
+    assert interface.wait_answer(3) == ""
+    interface.close_question()
+    typed.send_text("!")
+    assert until(lambda: typed_text(interface) == "draft!")
+
+
+def test_the_draft_can_be_edited_again_once_the_steps_view_closes(started):
+    interface, typed = started
+    type_draft(interface, typed, "draft")
+    interface.host.logged = [view.Step("Read a.py", "read_file", {"path": "a.py"}, "1\tx = 1")]
+    typed.send_text(CTRL_O)
+    assert until(lambda: interface.browser is not None)
+    typed.send_text(ESCAPE)
+    assert until(lambda: interface.browser is None)
+    typed.send_text("!")
+    assert until(lambda: typed_text(interface) == "draft!")
+
+
+def test_a_step_replaced_at_the_same_place_shows_its_new_output():
+    from arty_cli import tui as tui_module
+    first = view.Step("Run make", "run_command", {"command": "make"}, "old output\n[exit code 0]")
+    logged = [first]
+    browser = tui_module.StepBrowser(lambda: logged)
+    browser.toggle()
+    assert any("old output" in text for text, _ in browser.window(10))
+    logged[0] = view.Step("Run make", "run_command", {"command": "make"}, "new output\n[exit code 0]")
+    assert any("new output" in text for text, _ in browser.window(10))
+
+
+def test_the_remembered_pick_is_forgotten_when_its_step_leaves_the_log():
+    from arty_cli import tui as tui_module
+    logged = [view.Step(f"Run job-{number}", "run_command", {"command": "x"}, "ok\n[exit code 0]") for number in range(3)]
+    browser = tui_module.StepBrowser(lambda: logged, selected=0)
+    gone = logged[0]
+    logged = logged[1:]
+    browser.window(10)
+    assert browser.picked_id is None and id(gone) not in browser.entries
