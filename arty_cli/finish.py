@@ -1,5 +1,6 @@
 import re
 import shlex
+import string
 import threading
 from dataclasses import dataclass, field
 
@@ -81,25 +82,66 @@ class GoodRun:
     last_change: object
 
 
-def shell_command_inside(command: str) -> str:
-    words = without_launchers(command_words(command))
-    if words and bare_program(words[0]) in SHELLS and "-c" in words[1:-1]:
-        return words[words.index("-c") + 1]
-    return ""
-
-
-def is_test_command(command: str) -> bool:
-    inner = shell_command_inside(command)
-    if inner:
-        return is_test_command(inner)
-    return any(runs_tests(command_words(piece)) for piece in PIECE_SEPARATORS.split(command or ""))
+WORD_PUNCTUATION = "".join(mark for mark in string.punctuation if mark not in "();<>|&'\"\\#")
+SEPARATOR_TOKEN = re.compile(r"^[;&|()]+$")
+SHELL_COMMAND_FLAG = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
+NOT_RUNNING_FLAGS = {"--collect-only", "--co", "--no-run", "--listTests", "--list-tests", "--version", "--help", "-h",
+                     "--dry-run", "--dryrun", "--dry_run"}
 
 
 def command_words(piece: str) -> list[str]:
     try:
-        return shlex.split(piece.replace("\\", "/"))
+        return shlex.split(piece.replace("\\", "/"), comments=True)
     except ValueError:
         return piece.split()
+
+
+def lexed_pieces(line: str) -> list[list[str]]:
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+    lexer.wordchars += WORD_PUNCTUATION
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return [piece.split() for piece in PIECE_SEPARATORS.split(line) if piece.split()]
+    pieces, current = [], []
+    for token in tokens:
+        if SEPARATOR_TOKEN.match(token):
+            pieces += [current] if current else []
+            current = []
+        else:
+            current.append(token)
+    return pieces + ([current] if current else [])
+
+
+def command_pieces(command: str) -> list[list[str]]:
+    pieces = []
+    for line in (command or "").replace("\\", "/").splitlines():
+        pieces += lexed_pieces(line)
+    return pieces
+
+
+def shell_script_of(words: list[str]) -> str:
+    if not words or bare_program(words[0]) not in SHELLS:
+        return ""
+    rest = words[1:]
+    for index, word in enumerate(rest):
+        if SHELL_COMMAND_FLAG.match(word):
+            script = rest[index + 1:]
+            script = script[1:] if script[:1] == ["--"] else script
+            return script[0] if script else ""
+        if not word.startswith("-"):
+            return ""
+    return ""
+
+
+def piece_runs_tests(words: list[str]) -> bool:
+    words = without_launchers(words)
+    script = shell_script_of(words)
+    return is_test_command(script) if script else runs_tests(words)
+
+
+def is_test_command(command: str) -> bool:
+    return any(piece_runs_tests(words) for words in command_pieces(command))
 
 
 def bare_program(word: str) -> str:
@@ -166,6 +208,8 @@ def runs_tests(words: list[str]) -> bool:
     if not words:
         return False
     program, rest = bare_program(words[0]), words[1:]
+    if {word.split("=")[0] for word in rest} & NOT_RUNNING_FLAGS:
+        return False
     if program in TEST_PROGRAMS:
         return True
     if PYTHON_PROGRAM.match(program):

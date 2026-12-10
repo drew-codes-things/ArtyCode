@@ -723,19 +723,233 @@ def test_a_dry_run_or_plan_does_not_back_a_claim_that_the_command_ran(tmp_path):
 def test_a_successful_install_backs_a_claim_about_the_manifest_and_lockfile(tmp_path):
     ok = logged(tmp_path, ("run_command", {"command": "npm install lodash"}, "added 1 package\n[exit code 0]"))
     bad = logged(tmp_path, ("run_command", {"command": "npm install lodash"}, "npm ERR!\n[exit code 1]"))
-    for name in ("package.json", "package-lock.json", "requirements-dev.txt"):
+    for name in ("package.json", "package-lock.json"):
         assert verdicts(f"Installed lodash and added it to {name}.", ok)[0][2] is True, name
         assert verdicts(f"Added it to {name}.", bad) == [("file", name, False)], name
     assert verdicts("Added it to src/app.py.", ok) == [("file", "src/app.py", False)]
 
 
-def test_rewinding_keeps_the_changes_made_before_the_rewind_point(tmp_path):
+def test_rewinding_keeps_everything_done_before_the_rewind_point_and_drops_what_came_after(tmp_path):
     workspace = tools.Workspace(tmp_path)
     workspace.claim_check = claims.ClaimCheck()
-    workspace.checkpoints.extend(["one"])
+    claims.record(workspace, "web_fetch", {"url": "https://docs.ex.test/a"}, "Page")
     claims.record(workspace, "edit_file", {"path": "src/calc.py"}, "Edited src/calc.py")
-    workspace.checkpoints.extend(["two"])
+    claims.record(workspace, "run_command", {"command": "pytest"}, "12 passed\n[exit code 0]")
+    steps_at_the_rewind_point = claims.steps_so_far(workspace)
     claims.record(workspace, "edit_file", {"path": "src/util.py"}, "Edited src/util.py")
-    claims.forget_after(workspace, 1)
-    assert verdicts("I updated src/calc.py.", workspace.claim_check.recorded()) == [("file", "src/calc.py", True)]
-    assert verdicts("I updated src/util.py.", workspace.claim_check.recorded()) == [("file", "src/util.py", False)]
+    claims.record(workspace, "edit_file", {"path": "src/failed.py"}, "Error: permission denied")
+    claims.record(workspace, "run_command", {"command": "pytest -k late"}, "1 passed\n[exit code 0]")
+    claims.forget_after(workspace, steps_at_the_rewind_point)
+    kept = workspace.claim_check.recorded()
+    assert verdicts("I updated src/calc.py.", kept) == [("file", "src/calc.py", True)]
+    assert verdicts("I updated src/util.py.", kept) == [("file", "src/util.py", False)]
+    assert verdicts("I updated src/failed.py.", kept) == [("file", "src/failed.py", False)]
+    assert verdicts("All tests pass.", kept) == [("tests", "", True)]
+    assert verdicts("I read https://docs.ex.test/a.", kept) == [("action", "fetch", True)]
+    assert [action.step for action in kept] == [1, 2, 3]
+
+
+def test_a_file_in_an_unreadable_folder_or_with_a_name_too_long_for_the_disk_does_not_end_the_turn(tmp_path):
+    locked = tmp_path / "pgdata"
+    locked.mkdir()
+    (locked / "postgresql.conf").write_text("x\n")
+    locked.chmod(0)
+    try:
+        workspace = logged_in(tmp_path)
+        long_name = "src/snapshot_" + "a" * 250 + ".py"
+        (tmp_path / "src").mkdir()
+        assert verdicts_in(workspace, "Updated pgdata/postgresql.conf.") == [("file", "pgdata/postgresql.conf", False)]
+        assert verdicts_in(workspace, f"Updated {long_name}.") == [("file", long_name, False)]
+    finally:
+        locked.chmod(0o700)
+
+
+def test_a_failure_inside_the_check_turns_it_off_for_that_reply_and_the_session_goes_on(tmp_path, monkeypatch, caplog):
+    def broken(*args, **kwargs):
+        raise RuntimeError("the checker broke")
+
+    monkeypatch.setattr(claims, "check_reply", broken)
+    workspace = tools.Workspace(tmp_path)
+    workspace.claim_check = claims.ClaimCheck()
+    scripted = ScriptedBrain(("I updated src/calc.py.", []))
+    gate = permissions.Gate(workspace, lambda question, preview="", scope="": "y", mode=permissions.ALLOW_ALL)
+    with caplog.at_level("ERROR"):
+        answer = agent.run_turn([{"role": "user", "content": "go"}], scripted, workspace, gate, Screen())
+    assert answer == "I updated src/calc.py."
+    assert "the checker broke" in caplog.text
+
+
+def test_a_long_file_name_in_a_reply_never_ends_a_whole_turn(tmp_path):
+    (tmp_path / "src").mkdir()
+    long_name = "src/snapshot_" + "a" * 250 + ".py"
+    workspace = tools.Workspace(tmp_path)
+    workspace.claim_check = claims.ClaimCheck()
+    scripted = ScriptedBrain((f"I read the README and updated {long_name} to match.", []),
+                             ("I did not change anything.", []))
+    gate = permissions.Gate(workspace, lambda question, preview="", scope="": "y", mode=permissions.ALLOW_ALL)
+    answer = agent.run_turn([{"role": "user", "content": "go"}], scripted, workspace, gate, Screen())
+    assert answer == "I did not change anything."
+
+
+EXCEPT_RUNS = {
+    "all_failed": "12 failed in 0.4s",
+    "three": "FAILED tests/test_a.py::test_login\nFAILED tests/test_a.py::test_signup\nFAILED tests/test_b.py::test_pay\n3 failed, 9 passed in 0.4s",
+    "pay_only": "FAILED tests/test_b.py::test_pay\n1 failed, 11 passed in 0.4s",
+    "login_only": "FAILED tests/test_a.py::test_login\n1 failed, 11 passed in 0.4s",
+    "unnamed_one": "1 failed, 11 passed in 0.4s",
+    "unnamed_two": "2 failed, 10 passed in 0.4s",
+    "collection": "ImportError: cannot import name 'x'\n2 errors in 0.1s",
+}
+
+
+def backed_for(tmp_path, run, reply):
+    actions = logged(tmp_path, ("run_command", {"command": "pytest"}, f"{EXCEPT_RUNS[run]}\n[exit code 1]"))
+    return [item.backed for item in claims.check_reply(reply, actions) if item.claim.kind == "tests"]
+
+
+def test_an_except_claim_is_backed_only_when_some_tests_passed_and_the_excepted_part_covers_the_failures(tmp_path):
+    unbacked = [("all_failed", "All tests pass except on Windows."),
+                ("all_failed", "Tests pass, other than a warning about deprecations."),
+                ("all_failed", "All tests pass besides the usual noise in the log."),
+                ("three", "All tests pass except test_login."),
+                ("three", "All tests pass except the one flaky test."),
+                ("pay_only", "All tests pass except test_login."),
+                ("collection", "Tests pass except one."),
+                ("unnamed_two", "All tests pass except one.")]
+    for run, reply in unbacked:
+        assert backed_for(tmp_path, run, reply) == [False], (run, reply)
+    backed = [("pay_only", "All tests pass except test_pay."),
+              ("three", "All tests pass except test_login, test_signup and test_pay."),
+              ("unnamed_one", "All tests pass except one."),
+              ("unnamed_one", "Tests pass other than a flaky one."),
+              ("unnamed_two", "All tests pass except two.")]
+    for run, reply in backed:
+        assert backed_for(tmp_path, run, reply) == [True], (run, reply)
+
+
+INSTALL_CASES = [
+    ("pip install requests", "requirements.txt", False), ("pip install requests", "pyproject.toml", False),
+    ("npm install", "package.json", False), ("npm install", "package-lock.json", True),
+    ("npm install --dry-run lodash", "package.json", False), ("ls install/", "package.json", False),
+    ("npm install -g typescript", "package.json", False), ("brew install jq", "Cargo.toml", False),
+    ("cargo install ripgrep", "Cargo.toml", False), ("pre-commit install", "pyproject.toml", False),
+    ("npm install lodash", "package.json", True), ("yarn add left-pad", "yarn.lock", True),
+    ("poetry add httpx", "pyproject.toml", True), ("poetry add httpx", "poetry.lock", True),
+    ("uv add httpx", "uv.lock", True), ("cargo add serde", "Cargo.toml", True), ("go get example.test/x", "go.sum", True),
+    ("npm install lodash", "requirements.txt", False), ("poetry add httpx", "requirements.txt", False),
+]
+
+
+def test_only_the_files_an_installer_really_writes_are_backed_by_an_install(tmp_path):
+    for command, name, expected in INSTALL_CASES:
+        actions = logged(tmp_path, ("run_command", {"command": command}, "done\n[exit code 0]"))
+        claim = [item for item in claims.check_reply(f"Added it to {name}.", actions) if item.claim.kind == "file"]
+        assert [item.backed for item in claim] == [expected], (command, name)
+
+
+def test_only_the_pages_the_verb_is_about_are_checked_not_pages_that_are_merely_mentioned(tmp_path):
+    actions = logged(tmp_path, ("web_fetch", {"url": "https://docs.ex.test/a"}, "Page"))
+    for reply in ("I read https://docs.ex.test/a, which links to https://docs.ex.test/b for details.",
+                  "I read https://docs.ex.test/a and it points to https://docs.ex.test/migration.",
+                  "I fetched https://docs.ex.test/a and it redirected to https://docs.ex.test/v2/a.",
+                  "I read the docs (https://docs.ex.test/a) and the source is at https://git.ex.test/repo."):
+        assert verdicts(reply, actions) == [("action", "fetch", True)], reply
+    assert verdicts("I read https://docs.ex.test/a and https://docs.ex.test/b.", actions) == [
+        ("action", "fetch", True), ("action", "fetch", False)]
+
+
+def test_a_search_claim_is_backed_by_addresses_that_appeared_in_a_successful_search(tmp_path):
+    actions = logged(tmp_path, ("web_search", {"query": "retries flag"}, "1. https://a.test/x\n2. https://b.test/y"))
+    assert verdicts("I searched the web and found https://a.test/x and https://b.test/y.", actions) == [
+        ("action", "search", True), ("action", "search", True)]
+    assert verdicts("I searched the web and found https://c.test/z.", actions) == [("action", "search", False)]
+    failed = logged(tmp_path, ("web_search", {"query": "x"}, "Error: no network"))
+    assert verdicts("I searched the web and found https://a.test/x.", failed) == [("action", "search", False)]
+
+
+def claims_found(reply, known_text=""):
+    return [(claim.kind, claim.target) for claim in claims.claims_in(reply, known_text)]
+
+
+def test_text_that_quotes_a_user_message_a_tool_result_or_a_history_is_not_the_replys_own_claim(tmp_path):
+    user = "I updated config.toml yesterday and now it fails."
+    assert claims_found(f"> {user}\n\nThat error comes from the missing key.", user.lower()) == []
+    assert claims_found("You wrote:\n> I fixed src/calc.py but the tests still fail.\n\nThe rounding is wrong.") == []
+    assert claims_found("The changelog says:\n> Fixed a crash in src/parser.py on empty input.\nSo 2.1 has it.") == []
+    for reply in ('The last commit message is "Updated src/calc.py to use Decimal".',
+                  "git log shows: Updated src/calc.py (a1b2c3).", "Commit a1b2c3 updated src/calc.py.",
+                  "You updated src/calc.py in your last commit.", "Version 2.1 fixed src/parser.py.",
+                  "The changelog says src/parser.py was rewritten in 2.1.",
+                  "According to the changelog, src/parser.py was rewritten last month.",
+                  "Someone already fixed src/parser.py upstream.", "src/calc.py was last changed in a1b2c3 by Sam."):
+        assert claims_found(reply) == [], reply
+
+
+def test_a_quote_that_is_the_reply_own_report_is_still_a_claim(tmp_path):
+    assert claims_found('Done: "Updated src/calc.py".') == [("file", "src/calc.py")]
+    assert claims_found("> Updated src/calc.py.") == [("file", "src/calc.py")]
+    assert claims_found("> I updated src/calc.py.", "something else entirely") == [("file", "src/calc.py")]
+
+
+def test_a_reporting_word_followed_by_a_colon_or_comma_does_not_hide_the_replys_own_claim(tmp_path):
+    for reply in ("As the issue says: fixed src/calc.py.", "As the spec says, updated src/calc.py."):
+        assert claims_found(reply) == [("file", "src/calc.py")], reply
+    assert claims_found("The README says to edit config.toml first.") == []
+    assert claims_found('The ticket says: "updated src/calc.py".') == []
+
+
+def test_a_passive_change_by_a_named_person_anywhere_in_the_clause_is_not_the_replys_claim(tmp_path):
+    assert claims_found("src/calc.py was last changed in a1b2c3 by Sam.") == []
+    assert claims_found("src/calc.py was updated by running sed.") == [("file", "src/calc.py")]
+
+
+def test_a_failure_word_straight_after_a_bracket_dash_or_colon_still_cancels_a_status_entry(tmp_path):
+    for reply in ("Changed:\n- src/calc.py (edit failed, see below)", "Files changed: src/calc.py (not saved)",
+                  "Changed:\n- src/calc.py - failed, permission denied", "Updated src/calc.py (failed: permission denied).",
+                  "Updated src/calc.py: failed."):
+        assert claims_found(reply) == [], reply
+    assert claims_found("Updated src/calc.py (it failed on empty input).") == [("file", "src/calc.py")]
+    assert claims_found("Updated src/calc.py (the fix covers empty input).") == [("file", "src/calc.py")]
+
+
+def test_more_forms_of_a_dry_run_do_not_back_a_claim_that_the_command_ran_or_installed(tmp_path):
+    ran = {"git push -n": "git push", "DRY_RUN=1 ./deploy.sh": "./deploy.sh", "./deploy.sh --dry_run": "./deploy.sh",
+           "rsync -a -n src/ host:dst/": "rsync -a src/ host:dst/"}
+    for command, claimed in ran.items():
+        actions = logged(tmp_path, ("run_command", {"command": command}, "ok\n[exit code 0]"))
+        assert verdicts(f"I ran `{claimed}`.", actions) == [("action", claimed, False)], command
+    for command in ("pip install --dry-run requests", "npm install --dry-run lodash"):
+        actions = logged(tmp_path, ("run_command", {"command": command}, "ok\n[exit code 0]"))
+        assert verdicts("I installed it.", actions) == [("action", "install", False)], command
+    real = logged(tmp_path, ("run_command", {"command": "git push"}, "ok\n[exit code 0]"))
+    assert verdicts("I ran `git push`.", real) == [("action", "git push", True)]
+
+
+def test_runs_that_execute_no_tests_do_not_back_a_pass_claim_even_without_a_zero_test_message(tmp_path):
+    commands = {"pytest --collect-only -q": "3 tests collected", "cargo test --no-run": "Finished",
+                "npx jest --listTests": "/a/b.test.js", "true # && pytest": "", "sh -c 'true # && pytest'": "",
+                "npm test": "Error: no test specified", "pytest --version": "pytest 8.0", "bash -c 'echo pytest'": ""}
+    for command, output in commands.items():
+        actions = logged(tmp_path, ("run_command", {"command": command}, output + "\n[exit code 0]"))
+        assert verdicts("All tests pass.", actions) == [("tests", "", False)], command
+
+
+def test_shell_forms_with_combined_flags_or_a_script_among_other_pieces_still_count_as_test_runs(tmp_path):
+    for command in ("bash -lc 'pytest -q'", "bash -ce 'pytest'", "sh -c -- 'pytest'", "bash -c 'make build' && pytest",
+                    "cd app;pytest", "bash -c 'cd app && pytest -q'"):
+        actions = logged(tmp_path, ("run_command", {"command": command}, "5 passed in 0.1s\n[exit code 0]"))
+        assert verdicts("All tests pass.", actions) == [("tests", "", True)], command
+
+
+def test_a_command_that_only_reads_a_file_does_not_back_a_claim_that_it_was_changed(tmp_path):
+    for command in ("cat src/calc.py", "head -20 src/calc.py", "less src/calc.py", "grep -n divide src/calc.py",
+                    "git diff src/calc.py", "sed -n 1,5p src/calc.py", "ls -l src/calc.py"):
+        actions = logged(tmp_path, ("run_command", {"command": command}, "x = 1\n[exit code 0]"))
+        assert verdicts("Updated src/calc.py.", actions)[0][2] is False, command
+
+
+def test_a_command_that_can_write_the_file_still_backs_a_claim_that_it_was_changed(tmp_path):
+    for command in ("sed -i 's/a/b/' src/calc.py", "git mv src/old.py src/calc.py", "echo x > src/calc.py",
+                    "cat src/a.py >> src/calc.py", "black src/calc.py", "python fix.py src/calc.py", "mv tmp.py src/calc.py"):
+        actions = logged(tmp_path, ("run_command", {"command": command}, "ok\n[exit code 0]"))
+        assert verdicts("Updated src/calc.py.", actions) == [("file", "src/calc.py", True)], command

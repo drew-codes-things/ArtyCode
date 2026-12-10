@@ -1,3 +1,4 @@
+import logging
 import re
 import threading
 from dataclasses import dataclass, field
@@ -6,6 +7,8 @@ import dataclasses
 from urllib.parse import urlsplit
 
 from arty_cli import finish, receipts, tools
+
+log = logging.getLogger(__name__)
 
 COMMAND_TOOL, JOB_OUTPUT_TOOL = "run_command", "command_output"
 COMMAND_TOOLS = (COMMAND_TOOL, JOB_OUTPUT_TOOL)
@@ -26,12 +29,14 @@ WHOLE_SUITE_TASKS = {"test", "check"}
 SUBCOMMAND_PROGRAMS = finish.TEST_TASK_RUNNERS | {"git", "docker", "podman", "pip", "pip3", "apt", "apt-get", "brew",
                                                  "systemctl", "kubectl", "terraform"}
 ZERO_TESTS = re.compile(r"\[no test files\]|\[no tests to run\]|\bRan 0 tests?\b|\brunning 0 tests\b|"
-                        r"\bno tests? (?:found|ran|collected|to run)\b|\bnothing to be done\b|\bNO-SOURCE\b|"
+                        r"\bno tests? (?:found|ran|collected|to run|specified)\b|\bnothing to be done\b|\bNO-SOURCE\b|"
                         r"\bTests run: 0,", re.I)
 DOCUMENT_SUFFIXES = (".md", ".rst", ".txt")
 CODE_FOLDERS = {"tests", "test", "spec", "specs", "src", "lib", "app", "fixtures", "data", "templates", "assets",
                 "testdata", "__tests__", "cmd", "pkg"}
-DIFFERENT_FLAGS = {"--dry-run", "--dryrun", "--plan", "--check", "--simulate", "--what-if", "--noop", "--no-act"}
+DIFFERENT_FLAGS = {"--dry-run", "--dryrun", "--dry_run", "--plan", "--check", "--simulate", "--what-if", "--noop", "--no-act"}
+DRY_RUN_SHORT_FLAG_PROGRAMS = {"git", "rsync", "make"}
+DRY_RUN_SETTING = re.compile(r"^(?:DRY_?RUN)=", re.I)
 MANIFEST_NAMES = {"package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "pyproject.toml", "poetry.lock",
                    "uv.lock", "cargo.toml", "cargo.lock", "go.mod", "go.sum"}
 REQUIREMENTS_FILE = re.compile(r"requirements[\w.-]*\.txt$", re.I)
@@ -66,12 +71,20 @@ CHANGE_VERB = re.compile(rf"\b(?:{PAST_CHANGE}|{BASE_CHANGE}|{MADE_CHANGES})\b",
 PAST_CHANGE_VERB = re.compile(rf"\b(?:{PAST_CHANGE}|{MADE_CHANGES})\b", re.I)
 INFINITIVE = re.compile(r"\bto\s+(?:\w+\s+)?$", re.I)
 REPORTED_BASE = re.compile(r"\b(?:able to|managed to|used \S+ to|went ahead and|proceeded to)\s+$", re.I)
-THIRD_PARTY_GOVERNS = re.compile(r"\b(?:says?|said|suggests?|recommends?|asks?|tells?|instructs?|requires?|mentions?|"
-                                 r"states?|explains?|notes?)\b[\s:,\"'\u201c]*(?:(?:you|us|me|him|her|them)\s+)?(?:to\s+)?"
-                                 r"[\"'\u201c]?$", re.I)
+GOVERNING_VERBS = (r"says?|said|suggests?|recommends?|asks?|tells?|instructs?|requires?|mentions?|states?|explains?|"
+                   r"notes?")
+THIRD_PARTY_GOVERNS = re.compile(
+    rf"\b(?:{GOVERNING_VERBS})\b(?:(?:\s+(?:you|us|me|him|her|them))?\s+to\s+|\s*:?\s*[\"'\u201c])$|"
+    r"\b(?:message|title|subject|summary|entry)\s+(?:is|was|reads|says)\b\s*:?\s*[\"'\u201c]$", re.I)
+HISTORY_SUBJECT = re.compile(
+    r"^\W*(?:you|someone|somebody|upstream|(?:the\s+)?maintainers|commit\s+\S+|version\s+\S+|in\s+[0-9a-f]{6,}(?:\s+you)?|"
+    r"(?:(?:the|your|this)\s+)?(?:git log|log|history|changelog|release notes?)(?:\s+(?:shows?|lists?|says?|reads?))?)"
+    r"(?:\s+(?:already|also|previously|last))?\s*:?\s*$", re.I)
+QUOTING_LEAD = re.compile(r"\b(?:wrote|writes|said|says|reads|states|quote[ds]?|changelog|notes?|message|log|entry|commit)\b", re.I)
+REPORTED_PASSIVE_LEAD = re.compile(rf"\b(?:{GOVERNING_VERBS}|reports?|shows?|lists?|according to [^,]+)\b[\s:,]*(?:that\s+)?$", re.I)
 CODE_FENCE = re.compile(r"^\s*(?:```|~~~)")
 CREATION_VERBS = {"written", "wrote", "created", "added", "implemented", "saved"}
-BY_SOMEONE = re.compile(r"\s+by\s+(?!me\b|us\b|arty\b|I\b)", re.I)
+BY_SOMEONE = re.compile(r"\s+by\s+(?!me\b|us\b|arty\b|I\b|myself\b|hand\b|\w+ing\b)", re.I)
 INSTRUCTION_CONTEXT = re.compile(r"^\W*(?:once|if|after you|before you|when you|until|unless)\b", re.I)
 TEST_INSTRUCTION = re.compile(r"^\W*(?:then\s+|and\s+)?(?:run|rerun|re-run|make sure|ensure|check|verify|confirm|see)\b|"
                               r"\b(?:make sure|ensure|checks? that|verify that|so that|before you|if you|until|unless)\b",
@@ -111,6 +124,9 @@ LEADING_SUBORDINATE = re.compile(r"\s*(?:when|after|once|since|because|if|as|alt
                                  r".*?(?=\b(?:I|we)\b)", re.I)
 SUBORDINATE = re.compile(r"\b(?:which|where|when|whenever|whose|who|so that|because|since|if)\b", re.I)
 NEGATION_REACH_WORDS = 4
+STATUS_BREAKS = {"(", "-", "\u2013", ":"}
+STATUS_REACH_WORDS = 3
+NEW_SUBJECT = re.compile(r"^\W*(?:it|the|this|that|they|he|she|we|i|tests?|which|nothing|no|none)\b", re.I)
 ALL_TESTS = re.compile(r"\b(?:all|every|full|whole|entire|complete)\b", re.I)
 OWNS_SKIPS = re.compile(r"\bskip", re.I)
 PASSED_COUNT = re.compile(r"\b(\d+)\s+(?:tests?\s+)?passed\b|\ball\s+(\d+)\s+tests?\b", re.I)
@@ -124,7 +140,19 @@ FETCH_CLAIM = re.compile(rf"{I_DID}(?:fetched|downloaded|visited|browsed|consult
 RAN_CLAIM = re.compile(rf"{I_DID}(?:ran|executed)\s+`([^`]+)`", re.I)
 INSTALL_CLAIM = re.compile(rf"{I_DID}installed\b", re.I)
 WEB_ONLY = re.compile(r"\b(?:web|online|internet|google|website|url)\b|https?://", re.I)
-INSTALL_COMMAND = re.compile(r"\binstall\b|\b(?:npm|yarn|pnpm|bun|poetry|uv|cargo)\s+add\b|\bgo\s+get\b", re.I)
+INSTALL_SUBCOMMANDS = {"install", "i", "add", "get"}
+NO_RUN_FLAGS = {"--dry-run", "--dryrun", "--dry_run", "--plan", "--check", "--simulate", "--what-if", "--noop", "--no-act",
+                "--collect-only", "--co", "--no-run", "--listTests", "--list-tests", "--version", "--help", "-h"}
+GLOBAL_FLAGS = {"-g", "--global", "--location=global"}
+MANAGER_FILES = {
+    ("npm", "install"): ("package.json", "package-lock.json"), ("npm", "add"): ("package.json", "package-lock.json"),
+    ("yarn", "install"): ("package.json", "yarn.lock"), ("yarn", "add"): ("package.json", "yarn.lock"),
+    ("pnpm", "install"): ("package.json", "pnpm-lock.yaml"), ("pnpm", "add"): ("package.json", "pnpm-lock.yaml"),
+    ("bun", "install"): ("package.json",), ("bun", "add"): ("package.json",),
+    ("poetry", "add"): ("pyproject.toml", "poetry.lock"), ("uv", "add"): ("pyproject.toml", "uv.lock"),
+    ("cargo", "add"): ("Cargo.toml", "Cargo.lock"), ("go", "get"): ("go.mod", "go.sum"),
+}
+LOCKFILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "cargo.lock", "go.sum"}
 SEARCHED, FETCHED, INSTALLED = "search", "fetch", "install"
 SEARCH_TOOLS, WEB_TOOLS = (WEB_SEARCH, WEB_FETCH, PROJECT_SEARCH), (WEB_SEARCH, WEB_FETCH)
 FETCH_TOOLS = (WEB_FETCH, WEB_SEARCH, READ_FILE, PROJECT_SEARCH)
@@ -164,7 +192,7 @@ class Action:
     outcome: str
     exit_code: int | None = None
     tests: TestScope | None = None
-    checkpoints: int = 0
+    links: tuple = ()
 
     def changes_files(self) -> bool:
         return self.tool in tools.CHANGING_TOOLS
@@ -199,6 +227,7 @@ class Claim:
     named_tests: tuple = ()
     url: str = ""
     partial: bool = False
+    excepted: str = ""
 
 
 @dataclass(frozen=True)
@@ -220,10 +249,10 @@ class ClaimCheck:
         with self.lock:
             self.asked_to_correct = False
 
-    def add(self, tool: str, target: str, result: str, ran: bool = True, checkpoints: int = 0) -> Action:
+    def add(self, tool: str, target: str, result: str, ran: bool = True) -> Action:
         with self.lock:
             self.steps += 1
-            action = dataclasses.replace(action_of(self.steps, tool, target, result, ran), checkpoints=checkpoints)
+            action = action_of(self.steps, tool, target, result, ran)
             self.actions = with_earlier_changes_kept(self.actions + [action])
             return action
 
@@ -231,10 +260,9 @@ class ClaimCheck:
         with self.lock:
             self.actions = []
 
-    def forget_after(self, checkpoints: int) -> None:
+    def forget_after(self, steps: int) -> None:
         with self.lock:
-            self.actions = [action for action in self.actions if action.checkpoints < checkpoints
-                            or (action.checkpoints == checkpoints and action.changes_files())]
+            self.actions = [action for action in self.actions if action.step <= steps]
 
     def recorded(self) -> list[Action]:
         with self.lock:
@@ -283,7 +311,9 @@ def action_of(step: int, tool: str, target: str, result: str, ran: bool) -> Acti
     exit_code, end = final_exit_code(tool, result)
     scope = test_scope(target, result[:end]) if exit_code is not None and ran else None
     outcome = scope.run.summary if scope is not None and scope.run.failed else first_line(result)
-    return Action(step, tool, target, did_succeed(tool, result, ran, exit_code), outcome, exit_code, scope)
+    succeeded = did_succeed(tool, result, ran, exit_code)
+    links = tuple(found.group(0).rstrip(".,;:") for found in URL.finditer(str(result))) if tool == WEB_SEARCH and succeeded else ()
+    return Action(step, tool, target, succeeded, outcome, exit_code, scope, links=links)
 
 
 def names_in(lines: list[str], patterns: tuple) -> tuple:
@@ -304,13 +334,12 @@ def skipped_count(lines: list[str]) -> int:
 
 
 def test_words(command: str) -> list[str]:
-    inner = finish.shell_command_inside(command or "")
-    if inner:
-        return test_words(inner)
-    for piece in finish.PIECE_SEPARATORS.split(command or ""):
-        words = finish.without_launchers(finish.command_words(piece))
-        if words and finish.runs_tests(words):
-            return words
+    for pieces in finish.command_pieces(command):
+        words = finish.without_launchers(pieces)
+        script = finish.shell_script_of(words)
+        found = test_words(script) if script else words if words and finish.runs_tests(words) else []
+        if found:
+            return found
     return []
 
 
@@ -392,7 +421,7 @@ def record(workspace, tool: str, arguments: dict, result: str, ran: bool = True)
     found = check_of(workspace)
     if found is None:
         return
-    found.add(tool, target_of(workspace, tool, arguments), str(result), ran, len(getattr(workspace, "checkpoints", ())))
+    found.add(tool, target_of(workspace, tool, arguments), str(result), ran)
 
 
 def forget(workspace) -> None:
@@ -401,10 +430,15 @@ def forget(workspace) -> None:
         found.forget()
 
 
-def forget_after(workspace, checkpoints: int) -> None:
+def steps_so_far(workspace) -> int:
+    found = check_of(workspace)
+    return found.steps if found is not None else 0
+
+
+def forget_after(workspace, steps: int) -> None:
     found = check_of(workspace)
     if found is not None:
-        found.forget_after(checkpoints)
+        found.forget_after(steps)
 
 
 def start_request(workspace) -> None:
@@ -458,11 +492,20 @@ def main_clause_before(text: str) -> str:
     return text[leading.end():] if leading else text
 
 
+def failure_straight_after_the_break(after: str, breaks: re.Pattern) -> bool:
+    found = breaks.search(after)
+    if found is None or found.group(0).strip() not in STATUS_BREAKS:
+        return False
+    first_words = " ".join(after[found.end():].split()[:STATUS_REACH_WORDS])
+    return bool(FAILURE_WORDS.search(first_words)) and not NEW_SUBJECT.match(first_words)
+
+
 def is_negated(clause: str, start: int, end: int, looks_after: bool = True, colon_breaks: bool = True) -> bool:
     before = NEGATION_BREAK.split(main_clause_before(clause[:start]))[-1].split()[-NEGATION_REACH_WORDS:]
     breaks = AFTER_BREAK if colon_breaks else AFTER_BREAK_KEEPING_COLON
     after = breaks.split(clause[end:], 1)[0].split()[:NEGATION_REACH_WORDS] if looks_after else []
-    return bool(FAILURE_WORDS.search(" ".join(before + after)))
+    return bool(FAILURE_WORDS.search(" ".join(before + after))) or (
+        looks_after and failure_straight_after_the_break(clause[end:], breaks))
 
 
 def is_passive_change(after: str) -> bool:
@@ -471,7 +514,7 @@ def is_passive_change(after: str) -> bool:
         return False
     rest = after[found.end():]
     for_a_purpose = found.group("verb").lower() in CREATION_VERBS and re.match(r"\s+to\b", rest)
-    return not for_a_purpose and not BY_SOMEONE.match(rest)
+    return not for_a_purpose and not BY_SOMEONE.search(rest)
 
 
 def file_claims(clause: str, in_changed_section: bool) -> list[Claim]:
@@ -483,6 +526,10 @@ def file_claims(clause: str, in_changed_section: bool) -> list[Claim]:
         passive = is_passive_change(clause[ref.end():])
         listed = in_changed_section and not LOOK_VERB.search(clause[:ref.start()])
         if verb is None and not passive and not listed:
+            continue
+        if verb is None and passive and not listed and REPORTED_PASSIVE_LEAD.search(clause[:ref.start()]):
+            continue
+        if verb is not None and HISTORY_SUBJECT.match(clause[:verb.start()]):
             continue
         if verb is not None and BY_SOMEONE.match(clause[ref.end():]):
             continue
@@ -519,16 +566,30 @@ def tests_claim(clause: str, sentence: str) -> list[Claim]:
     named = tuple(dict.fromkeys(name.strip("`'\"").rstrip(".,:;)`'\"") for name in NAMED_TEST.findall(said_to_pass)))
     return [Claim(TESTS, clause.strip(), all_tests=bool(ALL_TESTS.search(stated)) and not excepted,
                   owns_skips=bool(OWNS_SKIPS.search(sentence)), count=count, named_tests=named,
-                  partial=bool(excepted))]
+                  partial=bool(excepted), excepted=clause[excepted.end():] if excepted else "")]
 
 
 def is_claimed(clause: str, found: re.Match | None) -> bool:
     return found is not None and not is_negated(clause, found.start(), found.end())
 
 
+JOINING_WORDS = re.compile(r"^[\s,;]*(?:(?:and|or|&)\s+)?$", re.I)
+
+
+def objects_of_the_verb(clause: str) -> list[str]:
+    urls, previous_end = [], None
+    for found in URL.finditer(clause):
+        gap = clause[previous_end:found.start()] if previous_end is not None else ""
+        if previous_end is not None and not JOINING_WORDS.match(gap):
+            break
+        urls.append(found.group(0).rstrip(".,;:"))
+        previous_end = found.end()
+    return urls
+
+
 def action_claims(clause: str) -> list[Claim]:
     found = []
-    shown_urls = [url.group(0).rstrip(".,;:") for url in URL.finditer(clause)] or [""]
+    shown_urls = objects_of_the_verb(clause) or [""]
     search, fetch = SEARCH_CLAIM.search(clause), FETCH_CLAIM.search(clause)
     if is_claimed(clause, search):
         found += [Claim(ACTION, clause.strip(), SEARCHED, WEB_TOOLS if WEB_ONLY.search(clause) else SEARCH_TOOLS,
@@ -561,7 +622,35 @@ def section_of(line: str) -> tuple[str | None, str]:
     return label, found.group(2) or ""
 
 
-def prose_lines(reply: str) -> list[str]:
+def quoted_blocks_skipped(lines: list[str], known_text: str) -> list[str]:
+    kept, index = [], 0
+    while index < len(lines):
+        if not lines[index].lstrip().startswith(">"):
+            kept.append(lines[index])
+            index += 1
+            continue
+        end = index
+        while end < len(lines) and lines[end].lstrip().startswith(">"):
+            end += 1
+        block = [line.lstrip().removeprefix(">").strip() for line in lines[index:end]]
+        lead = next((line for line in reversed(kept) if line.strip()), "")
+        led_in = lead.rstrip().endswith(":") and bool(QUOTING_LEAD.search(lead))
+        if not led_in and not is_repeated_text(block, known_text):
+            kept += lines[index:end]
+        index = end
+    return kept
+
+
+def squashed(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def is_repeated_text(block: list[str], known_text: str) -> bool:
+    wanted = [squashed(line) for line in block if line.strip()]
+    return bool(wanted) and all(line in known_text for line in wanted)
+
+
+def prose_lines(reply: str, known_text: str = "") -> list[str]:
     lines, kept, index = (reply or "").splitlines(), [], 0
     while index < len(lines):
         if not CODE_FENCE.match(lines[index]):
@@ -570,12 +659,12 @@ def prose_lines(reply: str) -> list[str]:
             continue
         closing = next((number for number in range(index + 1, len(lines)) if CODE_FENCE.match(lines[number])), index)
         index = closing + 1
-    return kept
+    return quoted_blocks_skipped(kept, squashed(known_text))
 
 
-def claims_in(reply: str) -> list[Claim]:
+def claims_in(reply: str, known_text: str = "") -> list[Claim]:
     found, in_changed = [], False
-    for line in prose_lines(reply):
+    for line in prose_lines(reply, known_text):
         label, line = section_of(line)
         if label is not None:
             in_changed = bool(CHANGED_SECTION.match(label))
@@ -596,6 +685,8 @@ def is_command_start(claimed: list[str], words: list[str]) -> bool:
     extra = words[len(claimed):]
     if DIFFERENT_FLAGS & {word.split("=")[0] for word in extra} - set(claimed):
         return False
+    if finish.bare_program(words[0]) in DRY_RUN_SHORT_FLAG_PROGRAMS and "-n" in extra and "-n" not in claimed:
+        return False
     if not extra or finish.bare_program(words[0]) not in SUBCOMMAND_PROGRAMS:
         return True
     return len(claimed) > 1 or extra[0].startswith("-")
@@ -604,14 +695,80 @@ def is_command_start(claimed: list[str], words: list[str]) -> bool:
 def is_the_command(claimed: str, command: str) -> bool:
     if finish.PIECE_SEPARATORS.search(claimed):
         return bool(re.search(rf"(?<![\w.-]){re.escape(' '.join(claimed.split()))}(?![\w-])", " ".join(command.split())))
-    wanted = finish.without_launchers(finish.command_words(claimed))
-    return any(is_command_start(wanted, finish.without_launchers(finish.command_words(piece)))
-               for piece in finish.PIECE_SEPARATORS.split(command))
+    claimed_words = finish.command_words(claimed)
+    wanted = finish.without_launchers(claimed_words)
+    return any(is_command_start(wanted, finish.without_launchers(words))
+               for words in finish.command_pieces(command) if not sets_a_dry_run_unasked(words, claimed_words))
+
+
+def sets_a_dry_run(words: list[str]) -> bool:
+    return any(DRY_RUN_SETTING.match(word) for word in words)
+
+
+def sets_a_dry_run_unasked(words: list[str], claimed_words: list[str]) -> bool:
+    return sets_a_dry_run(words) and not sets_a_dry_run(claimed_words)
 
 
 def mentions(command: str, path: str) -> bool:
     name = path.split("/")[-1]
     return bool(re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", command))
+
+
+READ_ONLY_PROGRAMS = {"cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "ls", "wc", "diff", "file",
+                      "stat", "bat", "find", "tree", "nl", "sort", "cut", "md5sum", "sha1sum", "sha256sum", "strings", "xxd",
+                      "od", "realpath", "readlink", "test", "echo", "printf", "which", "type", "du", "df", "jq", "column",
+                      "uniq", "tac", "rev", "fold", "view", "sed", "awk", "perl", "git"}
+READ_ONLY_GIT = {"show", "diff", "log", "status", "blame", "grep", "ls-files", "cat-file", "rev-parse", "describe", "shortlog"}
+IN_PLACE_FLAGS = ("-i", "--in-place", "-pi", "-ni")
+REDIRECTIONS = {">", ">>", ">|"}
+
+
+def only_reads(words: list[str]) -> bool:
+    program = finish.bare_program(words[0])
+    if program not in READ_ONLY_PROGRAMS or REDIRECTIONS & set(words):
+        return False
+    if program == "git":
+        return next((word for word in words[1:] if not word.startswith("-")), "") in READ_ONLY_GIT
+    return not any(word.startswith(IN_PLACE_FLAGS) for word in words[1:])
+
+
+def might_write(command: str, path: str) -> bool:
+    for words in finish.command_pieces(command):
+        stripped = finish.without_launchers(words)
+        if stripped and mentions(" ".join(words), path) and not only_reads(stripped):
+            return True
+    return False
+
+
+def install_steps(command: str) -> list[tuple[str, str, list[str], set[str]]]:
+    steps = []
+    for raw in finish.command_pieces(command):
+        words = finish.without_launchers(raw)
+        if not words:
+            continue
+        flags = {word.split("=")[0] if word.startswith("--") else word for word in words[1:] if word.startswith("-")}
+        plain = [word for word in words[1:] if not word.startswith("-")]
+        if flags & NO_RUN_FLAGS or sets_a_dry_run(raw):
+            continue
+        for position, word in enumerate(plain[:2]):
+            if word in INSTALL_SUBCOMMANDS:
+                steps.append((finish.bare_program(words[0]), word, plain[position + 1:], flags))
+                break
+    return steps
+
+
+def is_an_install(command: str) -> bool:
+    return bool(install_steps(command))
+
+
+def files_written_by(command: str) -> set[str]:
+    written = set()
+    for program, sub, packages, flags in install_steps(command):
+        files = MANAGER_FILES.get((program, sub))
+        if not files or flags & GLOBAL_FLAGS:
+            continue
+        written |= {name.lower() for name in files if packages or name.lower() in LOCKFILES}
+    return written
 
 
 def is_manifest(path: str) -> bool:
@@ -628,10 +785,11 @@ def checked_file(claim: Claim, actions: list[Action]) -> Checked:
         if not unbacked:
             return Checked(claim, True, last_of([action for action in changes if action.succeeded]).receipt())
         return Checked(claim, False, last_of([action for action in changes if action.target in unbacked]).receipt())
-    commands = [action for action in actions if action.tool in COMMAND_TOOLS and mentions(action.target, claim.target)]
+    commands = [action for action in actions if action.tool in COMMAND_TOOLS and might_write(action.target, claim.target)]
     worked = [action for action in commands if action.succeeded]
     installs = [action for action in actions if is_manifest(claim.target) and action.tool == COMMAND_TOOL
-                and action.succeeded and action.ran_to_the_end() and INSTALL_COMMAND.search(action.target)]
+                and action.succeeded and action.ran_to_the_end()
+                and claim.target.rsplit("/", 1)[-1].lower() in files_written_by(action.target)]
     if worked or installs:
         return Checked(claim, True, last_of(worked or installs).receipt())
     return Checked(claim, False, last_of(commands).receipt() if commands else f"{NO_STEP} to {claim.target}")
@@ -660,6 +818,35 @@ def is_named(name: str, listed: tuple) -> bool:
                for entry in listed)
 
 
+FAILURE_REFERENCE = re.compile(r"\b(?:fail\w*|flaky|broken|errors?|one|two|three|four|five|\d+)\b", re.I)
+IDENTIFIER = re.compile(r"\w+_\w+|\w+::\w+")
+COUNT_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+EXCEPTED_COUNT = re.compile(r"\b(\d+|" + "|".join(COUNT_WORDS) + r")\b", re.I)
+
+
+def failures_excepted(excepted: str) -> int:
+    found = EXCEPTED_COUNT.search(excepted)
+    if found is None:
+        return 1
+    word = found.group(1).lower()
+    return COUNT_WORDS[word] if word in COUNT_WORDS else int(word)
+
+
+def is_mentioned(entry: str, text: str) -> bool:
+    parts = [entry.split("::")[-1].split("[")[0], entry.split("::")[0].split("/")[-1]]
+    return any(re.search(r"(?<![\w])" + re.escape(part) + r"(?![\w])", text) for part in parts if part)
+
+
+def covers_the_failures(claim: Claim, run: finish.TestRun) -> bool:
+    if not claim.partial or not run.passed:
+        return False
+    if run.failed_names and IDENTIFIER.search(claim.excepted):
+        return all(is_mentioned(name, claim.excepted) for name in run.failed_names)
+    if run.failed_names and not FAILURE_REFERENCE.search(claim.excepted):
+        return False
+    return (run.failures or 1) <= failures_excepted(claim.excepted)
+
+
 def test_problems(claim: Claim, run: Action, actions: list[Action]) -> list[str]:
     scope = run.tests
     problems = []
@@ -667,7 +854,7 @@ def test_problems(claim: Claim, run: Action, actions: list[Action]) -> list[str]
         problems.append("it ran no tests")
     if run.step < last_change_step(actions):
         problems.append(f"files changed after this run (step {last_change_step(actions)})")
-    if scope.run.failed and not claim.partial:
+    if scope.run.failed and not covers_the_failures(claim, scope.run):
         problems.append(f"it failed ({scope.run.summary})")
     if claim.all_tests and not scope.whole_suite:
         problems.append(f"it ran only {scope.scope}")
@@ -712,11 +899,13 @@ def is_the_page(claimed: str, fetched: str) -> bool:
 
 def is_the_claimed_target(claim: Claim, action: Action) -> bool:
     if claim.url:
+        if action.tool == WEB_SEARCH and claim.target == SEARCHED:
+            return any(is_the_page(claim.url, link) for link in action.links)
         return action.tool == WEB_FETCH and is_the_page(claim.url, action.target)
     if action.tool not in COMMAND_TOOLS or claim.target in (SEARCHED, FETCHED):
         return True
     if claim.target == INSTALLED:
-        return bool(INSTALL_COMMAND.search(action.target))
+        return is_an_install(action.target)
     return is_the_command(claim.target, action.target)
 
 
@@ -747,12 +936,12 @@ def checked(claim: Claim, actions: list[Action]) -> Checked:
 def claimed_path(workspace, path: str) -> str:
     try:
         resolved = workspace.resolve(path)
+        inside = resolved.is_relative_to(workspace.root)
+        if path.startswith(("/", "~")):
+            return workspace.shown(resolved) if inside else str(resolved)
+        return workspace.shown(resolved) if inside and resolved.exists() else path
     except OUTSIDE_THE_WORKSPACE_ERRORS:
         return path
-    inside = resolved.is_relative_to(workspace.root)
-    if path.startswith(("/", "~")):
-        return workspace.shown(resolved) if inside else str(resolved)
-    return workspace.shown(resolved) if inside and resolved.exists() else path
 
 
 def in_the_workspace(claim: Claim, workspace) -> Claim:
@@ -761,8 +950,20 @@ def in_the_workspace(claim: Claim, workspace) -> Claim:
     return dataclasses.replace(claim, target=claimed_path(workspace, claim.target))
 
 
-def check_reply(reply: str, actions: list[Action], workspace=None) -> list[Checked]:
-    return [checked(in_the_workspace(claim, workspace), actions) for claim in claims_in(reply)]
+def check_reply(reply: str, actions: list[Action], workspace=None, known_text: str = "") -> list[Checked]:
+    return [checked(in_the_workspace(claim, workspace), actions) for claim in claims_in(reply, known_text)]
+
+
+def text_of(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(str(part.get("text", "")) if isinstance(part, dict) else str(part) for part in content)
+    return ""
+
+
+def conversation_text(messages: list[dict]) -> str:
+    return "\n".join(text_of(message.get("content")) for message in messages if message.get("role") in ("user", "tool"))
 
 
 def shortened(text: str) -> str:
@@ -792,7 +993,11 @@ def sent_back(workspace, planning: bool, messages: list[dict], reply: str, scree
     found_check = check_of(workspace)
     if found_check is None or not found_check.enabled or planning:
         return False
-    found = check_reply(reply, found_check.recorded(), workspace)
+    try:
+        found = check_reply(reply, found_check.recorded(), workspace, conversation_text(messages))
+    except Exception:
+        log.exception("the claim check failed and is skipped for this reply")
+        return False
     unbacked = [item for item in found if not item.backed]
     with found_check.lock:
         sends_back = bool(unbacked) and not found_check.asked_to_correct
