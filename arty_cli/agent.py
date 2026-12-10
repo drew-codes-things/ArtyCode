@@ -464,13 +464,41 @@ def confined_run(name: str, arguments: dict, workspace, gate) -> str:
     line = sandbox.blocked_line(result)
     if not line:
         return result + note + ending
-    if gate.approves_outside(command, line):
+    with tools.paused_jobs(workspace) as paused:
+        if paused and not gate.approves_outside(command, line):
+            return f"{result}{note}\n[{sandbox.BLOCKED_NOTE}]"
+        refusal = outside_refusal(workspace, paused, gate)
+        if refusal:
+            return f"{result}{note}{refusal}"
         return (note.strip() + "\n" if note else "") + tools.run(name, arguments, workspace)
-    return f"{result}{note}\n[{sandbox.BLOCKED_NOTE}]"
+
+
+def outside_refusal(workspace, paused: bool, gate) -> str:
+    if not paused:
+        return f"\n[{sandbox.NOT_PAUSED}]"
+    if workspace.watched is None:
+        return ""
+    changed, _now = auto_watch.changes_since(workspace.watched)
+    if not changed:
+        return ""
+    return watch_note(workspace, gate.confirm_keep, auto_watch.WHILE_BACKGROUND, gate.notice) + (
+        f"\n[{sandbox.CHANGED_DURING_QUESTION}]")
+
+
+def runs_outside_beside_jobs(name: str, workspace) -> bool:
+    return name == "run_command" and has_running_jobs(workspace) and is_auto_sandboxed(workspace)
+
+
+def outside_result(name: str, arguments: dict, workspace, gate) -> str:
+    if not runs_outside_beside_jobs(name, workspace):
+        return tools.run(name, arguments, workspace)
+    with tools.paused_jobs(workspace) as paused:
+        refusal = outside_refusal(workspace, paused, gate)
+        return refusal.lstrip("\n") if refusal else tools.run(name, arguments, workspace)
 
 
 def plain_run(name: str, arguments: dict, workspace, gate) -> str:
-    result = tools.run(name, arguments, workspace)
+    result = outside_result(name, arguments, workspace, gate)
     if workspace.watched is None:
         return result
     workspace.watched = auto_watch.with_taken_in(workspace.watched, gate.taken_approvals())

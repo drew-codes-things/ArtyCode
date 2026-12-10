@@ -20,8 +20,7 @@ SECRET_FOLDERS = admin.SECRET_HOME_FOLDERS
 SECRET_FILES = admin.SECRET_HOME_FILES
 SECRET_PATTERNS = admin.SECRET_HOME_PATTERNS
 GIT_FOLDER = admin.GIT_FOLDER
-PROTECTED_GIT_PARTS = ("config", "config.worktree", "hooks", "info")
-PROJECT_GIT_SETTINGS = ("config", "config.worktree")
+PROTECTED_GIT_PARTS = ("config", "config.worktree", "hooks", "info", "commondir", "gitdir", "objects/info/alternates")
 ARTY_FOLDER = ".arty"
 CONFIG_FOLDER = ".config"
 LINUX_ISOLATION = ["--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session"]
@@ -45,6 +44,10 @@ AUTO_UNSANDBOXED = "auto without the sandbox: every command that is not look-onl
 AUTO_PLATFORM_PROBLEM = "there is no auto sandbox for {platform}"
 BLOCKED_NOTE = ("it failed in the auto sandbox with a message that looks like a sandbox block, and the user did not run "
                 "it outside the sandbox")
+NOT_PAUSED = ("not run outside the sandbox: the background jobs could not be paused while it ran; stop them with "
+              "stop_command first")
+CHANGED_DURING_QUESTION = ("not run outside the sandbox: files that run code later changed while it was waiting to run "
+                           "(see above); run it again if it is still wanted")
 MAX_BLOCKED_LINE = 160
 ENDED_WITH_COMMAND = ("auto sandbox: anything this command left running with & was stopped when it finished; start "
                       "servers and other long-running programs with background: true instead")
@@ -63,8 +66,9 @@ ADMIN_SOCKETS = ("/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket
                  "/run/systemd/seats", "/run/systemd/sessions", "/run/systemd/users")
 PRIVATE_FOLDERS = (".ssh", ".gnupg")
 MADE_FOLDERS = (".config/autostart", ".config/systemd/user", ".config/environment.d", ".config/fish", ".vim",
-                ".config/nvim", ".config/gdb", ".local/share/direnv/allow", ".local/share/kio/servicemenus")
-MADE_FILES = (".gitconfig", ".config/git/config", ".config/starship.toml")
+                ".config/nvim", ".config/gdb", ".config/git", ".local/share/direnv/allow",
+                ".local/share/kio/servicemenus")
+MADE_FILES = (".config/starship.toml",)
 MAX_HOME_ENTRIES = 500
 CROWDED_HOME = ("your home folder holds {count} entries at its top, more than the {most} the auto sandbox binds one by "
                 "one")
@@ -256,11 +260,6 @@ def path_folder_programs(home: Path, root: Path, environ) -> list[Path]:
     return found
 
 
-def is_project_git_setting(place: Path, root: Path) -> bool:
-    own_git = Path(os.path.realpath(Path(root) / GIT_FOLDER))
-    return own_git.is_dir() and Path(os.path.realpath(place.parent)) == own_git and place.name in PROJECT_GIT_SETTINGS
-
-
 def holds_project(place: Path, root: Path) -> bool:
     return Path(os.path.realpath(root)).is_relative_to(Path(os.path.realpath(place)))
 
@@ -270,11 +269,11 @@ def later_running_places(root: Path, home: Path, environ, repositories=None) -> 
     reading = admin.read_start_files(home)
     hooks, git_files = admin.git_places(root, repositories)
     named = [home / name for name in admin.LATER_RUNNING_FILES + admin.LATER_RUNNING_FOLDERS]
-    found = [*private_folders(home, environ), *made_later_running_places(home, reading), *named, *hooks,
-             *(place for place in git_files if not is_project_git_setting(place, root)),
-             *admin.python_startup_files(home), *path_folder_programs(home, root, environ), *reading.files,
-             *reading.folders, *admin.path_link_holders(environ)]
-    return [place for place in found if place.exists() and not holds_project(place, root)]
+    infos = [hook.parent / admin.GIT_INFO for hook in hooks]
+    found = [*private_folders(home, environ), *made_later_running_places(home, reading), *named, *hooks, *infos,
+             *git_files, *admin.python_startup_files(home), *path_folder_programs(home, root, environ),
+             *reading.files, *reading.folders, *admin.path_link_holders(environ)]
+    return [place for place in found if place.exists() and place != home and not holds_project(place, root)]
 
 
 def prepared_places(root: Path, home: Path, environ) -> list[Path]:

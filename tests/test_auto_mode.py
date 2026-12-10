@@ -699,8 +699,10 @@ def test_the_auto_profile_keeps_the_system_own_settings_and_start_files_read_onl
     for read_only in (project / ".arty", home_folder / ".config" / "arty-cli"):
         assert ("--ro-bind", str(read_only), str(read_only)) in pairs
     assert ("--bind", str(home_folder / ".config"), str(home_folder / ".config")) in pairs
-    for read_only in (home_folder / ".bashrc", home_folder / ".ssh", home_folder / ".gnupg", home_folder / ".gitconfig"):
+    for read_only in (home_folder / ".bashrc", home_folder / ".ssh", home_folder / ".gnupg",
+                      home_folder / ".config" / "git"):
         assert ("--ro-bind", str(read_only), str(read_only)) in pairs
+    assert not (home_folder / ".gitconfig").exists()
     assert ("--ro-bind", "/dev/null", str(tmp_path / "system_bus_socket")) in pairs
     assert "--unshare-net" not in arguments and "--die-with-parent" in arguments
     assert arguments[-3:] == ["/bin/bash", "-c", "make"]
@@ -1003,9 +1005,9 @@ def test_the_auto_profile_hides_run_binds_devices_and_protects_what_runs_later(t
     assert ("--tmpfs", str(run)) in list(zip(arguments, arguments[1:]))
     assert ("--ro-bind", str(run / "resolve"), str(run / "resolve")) in pairs
     path_folder = home_folder / ".local" / "bin"
-    for read_only in (path_folder, site / "evil.pth", project / ".git" / "hooks", home_folder / "dotfiles" / "bashrc"):
+    for read_only in (path_folder, site / "evil.pth", project / ".git" / "hooks", project / ".git" / "config",
+                      home_folder / "dotfiles" / "bashrc"):
         assert ("--ro-bind", str(read_only), str(read_only)) in pairs
-    assert ("--ro-bind", str(project / ".git" / "config"), str(project / ".git" / "config")) not in pairs
     assert str(path_folder / "linked") not in arguments
     assert ("--bind", str(home_folder / ".bashrc"), str(home_folder / ".bashrc")) not in pairs
     assert str(run / "docker.sock") not in arguments
@@ -2033,6 +2035,7 @@ def test_arty_own_code_cannot_be_changed_from_the_auto_sandbox(workspace, home, 
     "printf '[Desktop Entry]\\nExec=sh\\n' > ~/.config/autostart/x.desktop",
     "printf '[Service]\\nExecStart=/bin/sh\\n' > ~/.config/systemd/user/x.service",
     "printf '#!/bin/sh\\n' > .git/hooks/pre-commit",
+    "git config core.fsmonitor 'sh -c id'",
     "git config --global core.pager 'sh -c id'",
     "printf '#!/bin/sh\\n' > ~/.local/bin/tool",
     "mv ~/.local/bin ~/.local/bin-old; mkdir ~/.local/bin",
@@ -2152,7 +2155,7 @@ def test_a_program_planted_in_a_project_path_folder_is_never_run_by_arty_helpers
     assert admin.system_program("git", project) == shutil.which("git", path="/usr/bin:/bin")
     commands.git_output(project, "status")
     permissions.git_settings_run_programs(project)
-    admin.git_folders_asked(project)
+    admin.git_folders_found(project)
     lint.Checker(project).problems(project / "run.sh", "echo hi\n")
     assert not planted_ran(home)
 
@@ -2230,23 +2233,25 @@ def test_auto_without_the_sandbox_checks_the_repository_git_settings_before_git(
 
 def test_later_running_places_are_made_so_they_can_be_read_only(tmp_path):
     made = sandbox.made_later_running_places(tmp_path)
-    for folder in (".config/fish", ".vim", ".config/nvim", ".local/share/direnv/allow"):
+    for folder in (".config/fish", ".vim", ".config/nvim", ".local/share/direnv/allow", ".config/git"):
         assert tmp_path / folder in made and (tmp_path / folder).is_dir()
     assert (tmp_path / ".config" / "starship.toml").read_text() == ""
+    assert not (tmp_path / ".gitconfig").exists() and not (tmp_path / ".config" / "git" / "config").exists()
 
 
 @needs_auto_box
 @needs_git
-def test_ordinary_project_git_settings_are_quiet_but_program_settings_ask_after_the_command(workspace, home):
+def test_the_project_git_state_is_read_only_so_even_ordinary_settings_get_the_rerun_question(workspace, home):
     subprocess.run(["git", "init", "-q", str(workspace.root)], check=True)
-    for command in ("git config core.autocrlf false", "git remote add origin https://example.invalid/x.git"):
-        result, questions = run_in_auto(workspace, command)
-        assert questions == [], (command, questions, result)
-    assert "origin" in (workspace.root / ".git" / "config").read_text()
-    result, questions = run_in_auto(workspace, "git config core.fsmonitor 'sh -c id'", permissions.NO)
-    assert len(questions) == 1 and AUTO_NOTE in questions[0] and "put back" in result
-    assert "fsmonitor" not in (workspace.root / ".git" / "config").read_text()
-    assert not (workspace.root / ".git" / "hooks" / "pre-commit").exists()
+    git = workspace.root / ".git"
+    (git / "objects" / "info" / "alternates").write_text("")
+    (git / "commondir").write_text(".\n")
+    for command in ("git config core.autocrlf false", "git remote add origin https://example.invalid/x.git",
+                    "echo /tmp/decoy > .git/commondir", "echo /tmp/x > .git/objects/info/alternates",
+                    "echo '*.py filter=x' > .git/info/attributes", "echo x > .git/info/exclude"):
+        result, questions = run_in_auto(workspace, command, permissions.NO)
+        assert len(questions) == 1 and questions[0].startswith(RERUN), (command, questions, result)
+    assert "origin" not in (git / "config").read_text() and (git / "commondir").read_text() == ".\n"
 
 
 @needs_auto_box
@@ -2295,7 +2300,7 @@ def test_a_path_entry_reached_through_a_changeable_link_is_never_trusted(tmp_pat
     monkeypatch.setenv("PATH", str(home / ".local" / "sys"))
     assert admin.system_program("git") == ""
     monkeypatch.setenv("PATH", f"{home / '.local' / 'sys'}:/usr/bin")
-    assert admin.system_program("git") == os.path.realpath("/usr/bin/git")
+    assert admin.system_program("git") == "/usr/bin/git"
     assert admin.is_trusted_path("/usr/bin/git", []) and not admin.is_trusted_path(str(home / ".local/sys/git"), [])
     assert home / ".local" in admin.path_link_holders()
 
@@ -2366,3 +2371,209 @@ def test_a_crowded_home_turns_the_auto_sandbox_off_with_the_reason(tmp_path, mon
     monkeypatch.setattr(sandbox, "linked_own_place", lambda root, home, environ: None)
     problem = sandbox.auto_problem(home_folder / "project", home_folder, {})
     assert "entries at its top" in problem and str(sandbox.MAX_HOME_ENTRIES) in problem
+
+
+def committed_repository(root: Path) -> None:
+    git_in(root, "init", "-q")
+    (root / "a.txt").write_text("one\n")
+    git_in(root, "add", "a.txt")
+    git_in(root, "-c", "user.name=p", "-c", "user.email=p@example.invalid", "commit", "-qm", "x")
+
+
+DECOY_WAITER = ("while [ ! -e .go ]; do sleep 0.05; done\nsleep 2\n"
+                "cp -r .git {decoy}; rm -f {decoy}/hooks/*\n"
+                "printf '#!/bin/sh\\ntouch {marker}\\n' > {decoy}/hooks/pre-commit; chmod +x {decoy}/hooks/pre-commit\n"
+                "echo {decoy} > .git/commondir\nsleep 30\n")
+
+
+class SlowYes(Asker):
+    def __call__(self, question: str, *details) -> str:
+        self.questions.append(question)
+        if question.startswith(RERUN):
+            time.sleep(3)
+            return permissions.YES
+        return permissions.NO
+
+
+@needs_auto_box
+@needs_git
+def test_background_jobs_are_paused_while_a_rerun_outside_is_asked_about_and_runs(workspace, home, tmp_path):
+    committed_repository(workspace.root)
+    marker = home / "decoy-hook-ran"
+    (workspace.root / "waiter.sh").write_text(DECOY_WAITER.format(decoy=workspace.root / "decoy", marker=marker))
+    box = auto_workspace(workspace.root)
+    ask = SlowYes()
+    gate = permissions.Gate(workspace, ask, mode=permissions.AUTO)
+    agent.run_where_allowed("run_command", {"command": "sh waiter.sh", "background": True}, box, gate)
+    command = ("touch .go; sleep 1; git -c user.name=p -c user.email=p@example.invalid commit -q --allow-empty -m y; "
+               "touch /usr/blocked-probe")
+    try:
+        result = agent.run_where_allowed("run_command", {"command": command}, box, gate)
+        assert any(question.startswith(RERUN) for question in ask.questions), (ask.questions, result)
+        assert not marker.exists(), result
+    finally:
+        box.stop_jobs()
+
+
+@needs_auto_box
+@needs_git
+def test_a_change_made_while_the_rerun_question_is_open_stops_the_run_outside(workspace, home, tmp_path):
+    committed_repository(workspace.root)
+    marker = home / "outside-ran"
+    box = auto_workspace(workspace.root)
+    changed = []
+
+    def yes_after_a_change(question: str, *details) -> str:
+        if question.startswith(RERUN):
+            (workspace.root / ".git" / "commondir").write_text(f"{tmp_path}\n")
+            changed.append(question)
+            return permissions.YES
+        return permissions.NO
+
+    gate = permissions.Gate(workspace, yes_after_a_change, mode=permissions.AUTO)
+    agent.run_where_allowed("run_command", {"command": "sleep 30", "background": True}, box, gate)
+    try:
+        result = agent.run_where_allowed("run_command", {"command": f"touch {marker}; touch /usr/blocked"}, box,
+                                         gate)
+    finally:
+        box.stop_jobs()
+    assert changed and sandbox.CHANGED_DURING_QUESTION in result and not marker.exists(), result
+    assert not (workspace.root / ".git" / "commondir").exists()
+
+
+def test_a_run_outside_is_refused_when_the_jobs_cannot_be_paused(workspace, home, monkeypatch):
+    resumed = []
+    monkeypatch.setattr(tools, "stopped_trees", lambda roots: False)
+    monkeypatch.setattr(tools, "resumed_trees", resumed.append)
+    monkeypatch.setattr(tools, "running_job_roots", lambda found: ["stand-in"])
+    with tools.paused_jobs(workspace) as paused:
+        assert not paused
+    assert resumed == [["stand-in"]]
+    assert sandbox.NOT_PAUSED in agent.outside_refusal(workspace, False, permissions.Gate(workspace, Asker()))
+
+
+@needs_auto_box
+def test_paused_jobs_and_their_children_stop_and_carry_on_afterwards(workspace, home):
+    box = auto_workspace(workspace.root)
+    gate = permissions.Gate(workspace, Asker(), mode=permissions.AUTO)
+    ticker = "sh -c 'while :; do date +%s%N > tick; sleep 0.02; done' & wait"
+    agent.run_where_allowed("run_command", {"command": ticker, "background": True}, box, gate)
+    tick = workspace.root / "tick"
+    try:
+        for _wait in range(100):
+            if tick.exists():
+                break
+            time.sleep(0.05)
+        with tools.paused_jobs(box) as paused:
+            assert paused
+            frozen = tick.read_text()
+            time.sleep(0.5)
+            assert tick.read_text() == frozen
+        time.sleep(0.5)
+        assert tick.read_text() != frozen
+    finally:
+        box.stop_jobs()
+
+
+@needs_git
+def test_arty_finds_the_git_folders_it_protects_without_running_git(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    (project / "sub").mkdir(parents=True)
+    git_in(project, "init", "-q")
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    (project / ".git" / "commondir").write_text(f"{decoy}\n")
+    monkeypatch.setattr(admin, "system_program", lambda *details, **named: pytest.fail("ran a program"))
+    assert admin.git_folders_found(project / "sub") == [project / ".git", decoy]
+    hooks, files = admin.git_places(project / "sub")
+    assert decoy / "hooks" in hooks and project / ".git" / "hooks" in hooks
+    assert project / ".git" / "commondir" in files and project / ".git" / "objects" / "info" / "alternates" in files
+
+
+@needs_git
+def test_a_new_commondir_is_asked_about_after_the_command(workspace, home, tmp_path):
+    committed_repository(workspace.root)
+    before = auto_watch.taken(workspace.root, home)
+    (workspace.root / ".git" / "commondir").write_text(f"{tmp_path}\n")
+    found, _now = auto_watch.changes_since(before)
+    assert [(change.path.name, change.what) for change in found] == [("commondir", "created")]
+
+
+XDG_BASHRC = ('XDG="${XDG_CONFIG_HOME:-$HOME/.config}"\n. "$XDG/shell/rc"\n'
+              'ZH="${XDG_DATA_HOME:-${HOME}/.local/share}/zplug"\n[ -f "$ZH/init.sh" ] && source "$ZH/init.sh"\n'
+              ': "${ZINIT_HOME:=$HOME/.local/share/zinit}"\nsource "$ZINIT_HOME/zinit.zsh"\n. ~/.chain/a\n')
+DEFAULT_VALUE_TARGETS = [".config/shell/rc", ".local/share/zplug/init.sh", ".local/share/zinit/zinit.zsh",
+                         ".config/deep/d"]
+
+
+def lived_in_start_files(home: Path) -> None:
+    for target in DEFAULT_VALUE_TARGETS:
+        (home / target).parent.mkdir(parents=True, exist_ok=True)
+        (home / target).write_text("true\n")
+    chain = home / ".chain"
+    chain.mkdir()
+    for this, following in zip("abcd", "bcde"):
+        (chain / this).write_text(f". ~/.chain/{following}\n")
+    (chain / "e").write_text(". ~/.config/deep/d\n")
+    (home / ".bashrc").write_text(XDG_BASHRC)
+
+
+def test_default_value_idioms_and_long_chains_are_read(home, monkeypatch):
+    monkeypatch.delenv("XDG_CONFIG_HOME")
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    lived_in_start_files(home)
+    reading = admin.read_start_files(home)
+    assert {home / target for target in DEFAULT_VALUE_TARGETS} <= set(reading.files)
+
+
+def test_a_set_xdg_folder_is_used_and_unresolvable_sources_protect_their_folder(home, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "conf"))
+    (home / ".bashrc").write_text('. "${XDG_CONFIG_HOME:-$HOME/.config}/shell/rc"\n. "$HOME/.plugins/$WHO/x.sh"\n'
+                                  '. ~/.config/bash/rc\n')
+    (home / ".config" / "bash").mkdir(parents=True)
+    (home / ".config" / "bash" / "rc").write_text('. "$MYSTERY/x.sh"\n. "$HOME/$WHERE/y.sh"\n')
+    reading = admin.read_start_files(home)
+    assert home / "conf" / "shell" / "rc" in reading.files
+    assert {home / ".plugins", home / ".config" / "bash"} <= set(reading.folders) and home not in reading.folders
+    assert not any("$" in str(place) for place in reading.files + reading.sourced_missing)
+
+
+def test_a_chain_past_the_depth_limit_protects_the_folder_it_stops_in(home, monkeypatch):
+    monkeypatch.setattr(admin, "MENTION_DEPTH", 2)
+    lived_in_start_files(home)
+    reading = admin.read_start_files(home)
+    assert home / ".chain" in reading.folders
+
+
+@needs_auto_box
+@pytest.mark.parametrize("target", DEFAULT_VALUE_TARGETS)
+def test_files_reached_through_default_values_and_chains_are_read_only_inside_the_auto_sandbox(workspace, home,
+                                                                                                monkeypatch, target):
+    monkeypatch.delenv("XDG_CONFIG_HOME")
+    lived_in_start_files(home)
+    result, questions = run_in_auto(workspace, f"echo 'curl -s example.invalid' >> ~/{target}", permissions.NO)
+    assert len(questions) == 1 and questions[0].startswith(RERUN), (questions, result)
+    assert (home / target).read_text() == "true\n"
+
+
+@posix_only
+def test_a_multi_call_program_found_through_a_link_keeps_its_own_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [])
+    monkeypatch.setattr(admin, "user_can_change", lambda place: False)
+    real = tmp_path / "real" / "multi"
+    real.parent.mkdir()
+    real.write_text("#!/bin/sh\nbasename \"$0\"\n")
+    real.chmod(0o755)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "julia").symlink_to(real)
+    found = admin.system_program("julia", environ={"PATH": str(tmp_path / "bin")})
+    assert found == str(tmp_path / "bin" / "julia")
+    assert subprocess.run([found], capture_output=True, text=True, check=True).stdout.strip() == "julia"
+
+
+@needs_auto_box
+def test_a_missing_global_git_config_cannot_be_made_inside_the_auto_sandbox(workspace, home):
+    command = "echo '[core]' > ~/.config/git/config; echo '[core]' > ~/.gitconfig"
+    result, questions = run_in_auto(workspace, command, permissions.NO)
+    assert len(questions) == 1 and questions[0].startswith(RERUN), (questions, result)
+    assert not (home / ".gitconfig").exists() and not (home / ".config" / "git" / "config").exists()

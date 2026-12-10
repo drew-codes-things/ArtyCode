@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -936,6 +937,85 @@ def stop(process: subprocess.Popen) -> None:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+PROCESS_FOLDER = Path("/proc")
+PAUSE_PASSES = 100
+PAUSE_SETTLE_SECONDS = 0.01
+NOT_RUNNING_STATES = ("T", "t", "Z", "X")
+
+
+def process_table() -> dict[int, tuple[int, str]] | None:
+    try:
+        entries = [entry for entry in os.scandir(PROCESS_FOLDER) if entry.name.isdigit()]
+    except OSError:
+        return None
+    table = {}
+    for entry in entries:
+        try:
+            text = (Path(entry.path) / "stat").read_text()
+        except OSError:
+            continue
+        state, parent = text[text.rindex(")") + 2:].split()[:2]
+        table[int(entry.name)] = (int(parent), state)
+    return table
+
+
+def process_tree(root: int, table: dict[int, tuple[int, str]]) -> list[int]:
+    children = {}
+    for pid, (parent, _state) in table.items():
+        children.setdefault(parent, []).append(pid)
+    found, waiting = [], [root]
+    while waiting:
+        pid = waiting.pop()
+        if pid in table and pid not in found:
+            found.append(pid)
+            waiting += children.get(pid, [])
+    return found
+
+
+def signalled(pid: int, wanted: signal.Signals) -> None:
+    try:
+        os.kill(pid, wanted)
+    except ProcessLookupError:
+        pass
+
+
+def stopped_trees(roots: list[int]) -> bool:
+    for _attempt in range(PAUSE_PASSES):
+        table = process_table()
+        if table is None:
+            return False
+        running = [pid for root in roots for pid in process_tree(root, table) if table[pid][1] not in NOT_RUNNING_STATES]
+        if not running:
+            return True
+        for pid in running:
+            signalled(pid, signal.SIGSTOP)
+        time.sleep(PAUSE_SETTLE_SECONDS)
+    return False
+
+
+def resumed_trees(roots: list[int]) -> None:
+    table = process_table() or {}
+    for pid in (pid for root in roots for pid in process_tree(root, table)):
+        signalled(pid, signal.SIGCONT)
+
+
+def running_job_roots(workspace) -> list[int]:
+    return [job.process.pid for job in workspace.jobs.values() if job.process.poll() is None]
+
+
+@contextlib.contextmanager
+def paused_jobs(workspace):
+    roots = running_job_roots(workspace)
+    if not roots:
+        yield True
+        return
+    try:
+        yield sys.platform != "win32" and stopped_trees(roots)
+    finally:
+        if sys.platform != "win32":
+            resumed_trees(roots)
 
 
 CONFINED = contextvars.ContextVar("confined", default=False)
