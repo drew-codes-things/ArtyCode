@@ -39,15 +39,14 @@ VALUE = r"(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)"
 VALUE_AT = re.compile(VALUE)
 ENV_ASSIGNMENT = re.compile(r"(?<![\w./=-])((?:export[ \t]+)?[A-Z][A-Z0-9_]+[ \t]*=[ \t]*)" + VALUE)
 ENV_ATTACHED_FLAG = re.compile(r"((?<![\w-])(?:--env=|-e(?=[A-Za-z_]))[A-Za-z_][A-Za-z0-9_]*=)" + VALUE)
-ENV_TAKING_TOOLS = "docker|podman|nerdctl|env|kubectl|compose|apptainer|singularity|buildah|systemd-run"
+ENV_TAKING_TOOLS = "docker-compose|docker|podman|nerdctl|env|kubectl|compose|apptainer|singularity|buildah|systemd-run"
 ENV_TOOL = re.compile(rf"(?<![\w-])(?:{ENV_TAKING_TOOLS})(?![\w-])")
 ENV_SPACED_FLAG = re.compile(r"(?:--env[ \t]+|--setenv[ \t=]+|(?<![\w-])-[eE][ \t]*)[A-Za-z_][A-Za-z0-9_]*=")
-COMMAND_BREAK = re.compile(r"[\n|;&]")
+COMMAND_BREAK = re.compile(r"(?<!\\)(?<!\\\r)\n|[|;&]")
 SECRET_WORDS = frozenset(("salt", "hmac", "pepper"))
 SECRET_WORD_PAIRS = frozenset((("private", "key"), ("signing", "key")))
-JOINED_SECRET_WORDS = frozenset(("privatekey", "signingkey"))
-JOINED_SECRET_ENDINGS = ("salt", "hmac", "pepper")
-ORDINARY_WORDS = frozenset(("basalt",))
+JOINED_SECRET_PARTS = ("salt", "hmac", "pepper", "privatekey", "signingkey")
+ORDINARY_WORDS = frozenset(("basalt", "basalts", "salted", "saltine", "saltines", "peppermint", "peppers", "peppered"))
 KEY_SEPARATORS = re.compile(r"[_.-]+")
 KEY_WORD_PARTS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 KEYED_VALUE = re.compile(r"(?<![\w.-])([\"']?([\w.-]+)[\"']?[ \t]*[:=][ \t]*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s,}]+)")
@@ -137,9 +136,9 @@ class RawTurn:
 
 
 def is_secret_word(word: str) -> bool:
-    if word in SECRET_WORDS or word in JOINED_SECRET_WORDS:
+    if word in SECRET_WORDS:
         return True
-    return word not in ORDINARY_WORDS and (word.endswith(JOINED_SECRET_ENDINGS) or word.startswith("hmac"))
+    return word not in ORDINARY_WORDS and any(part in word for part in JOINED_SECRET_PARTS)
 
 
 def is_secret_key_name(name: str) -> bool:

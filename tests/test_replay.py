@@ -1278,3 +1278,29 @@ def test_a_boundary_that_could_not_be_written_is_not_counted(project, monkeypatc
     monkeypatch.setattr(receipts.Journal, "append", refuse_boundaries)
     session.command("/clear")
     assert session.boundaries == 0
+
+
+def test_a_flag_on_the_line_after_a_backslash_continuation_is_hidden():
+    command = "docker run -v a:b \\\n  -e k=Zq9Xw2LmN4 \\\r\n  --env j=Zq9Xw2LmN5 img"
+    out = replay.redacted(command)
+    assert "Zq9Xw2LmN4" not in out and "Zq9Xw2LmN5" not in out
+
+
+def test_a_flag_after_a_real_line_break_is_not_taken_for_the_earlier_tool():
+    assert "level=1" in replay.redacted("docker ps\ngrep -e level=1 file")
+
+
+@pytest.mark.parametrize("command", ["docker-compose run -e k=Zq9Xw2LmN4 web", "docker-compose run --env k=Zq9Xw2LmN4 web"])
+def test_the_hyphenated_compose_tool_hides_env_values(command):
+    assert "Zq9Xw2LmN4" not in replay.redacted(command)
+
+
+@pytest.mark.parametrize("name", ["saltvalue", "peppervalue", "dbsaltvalue", "saltkey", "pepperkey", "privatekeypath",
+                                  "signingkeyid", "hmacsha256"])
+def test_lowercase_joined_names_with_the_secret_word_anywhere_are_hidden(name):
+    assert "Zq9Xw2LmN4" not in replay.redacted(f"{name}=Zq9Xw2LmN4")
+
+
+@pytest.mark.parametrize("name", ["basalt", "basalt_count", "asphalt_color", "salted", "peppermint"])
+def test_ordinary_words_that_hold_the_letters_stay_readable_as_names(name):
+    assert "Zq9Xw2LmN4" in replay.redacted(f"{name}=Zq9Xw2LmN4")
