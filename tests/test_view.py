@@ -209,3 +209,61 @@ def test_a_step_label_and_its_outcome_line_never_carry_terminal_sequences(trick)
     shown.text(f"The file says {trick}hello\n")
     assert not RAW_ESCAPES.search(bare(out.getvalue()).replace("\n", ""))
     assert "all good (exit code 0)" in out.getvalue()
+
+
+JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+SECRET_CASES = [
+    ("curl -H 'Authorization: Bearer abc123def456ghi789' https://x.io", "abc123def456ghi789"),
+    ("curl https://api.x.io/v1?api_key=hunter2hunter2&x=1", "hunter2hunter2"),
+    ("wget 'https://x.io/?token=abcd1234efgh'", "abcd1234efgh"),
+    ("curl 'https://x.io/?password=correcthorse'", "correcthorse"),
+    ("echo secret=swordfish99", "swordfish99"),
+    ("echo sk-abcdefghijklmnopqrstuvwx", "sk-abcdefghijklmnopqrstuvwx"),
+    ("git clone ghp_abcdefghijklmnopqrstuvwxyz0123456789", "ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+    ("use github_pat_11ABCDEFG0abcdefghijklmnop_abcdefghijklmnop", "github_pat_11ABCDEFG0abcdefghijklmnop"),
+    ("aws configure set id AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"),
+    ("post xoxb-123456789012-abcdefghijkl", "xoxb-123456789012-abcdefghijkl"),
+    ("post xoxp-123-456-abcdef", "xoxp-123-456-abcdef"),
+    (f"token is {JWT}", "dozjgNryP4J3jVmNHl0w5N"),
+    (f"token is {JWT}", "eyJzdWIiOiIxMjM0NTY3ODkwIn0"),
+    ("export API_KEY=hunter2hunter2", "hunter2hunter2"),
+    ("OPENAI_API_KEY=hunter2value python run.py", "hunter2value"),
+    ("MY_PASSWORD=pw123abc ./go", "pw123abc"),
+    ("export DB_SECRET='two words'", "two words"),
+    ("GITHUB_TOKEN=abc123xyz789 gh pr list", "abc123xyz789"),
+]
+
+
+@pytest.mark.parametrize("text, secret", SECRET_CASES)
+def test_a_secret_is_masked_for_display_and_the_rest_stays(text, secret):
+    shown = view.concealed(text)
+    assert secret not in shown and view.MASK in shown
+
+
+@pytest.mark.parametrize("text", ["Run pytest tests/test_view.py -q", "Read src/app.py", "git log 5cd72bd",
+                                  "Search for TODO in src", "Run ls -la /home/user/Projects"])
+def test_ordinary_steps_are_not_masked(text):
+    assert view.concealed(text) == text
+
+
+def test_masking_keeps_every_line_of_a_long_output():
+    text = "\n".join(f"line {number} " + "x" * 10 for number in range(6000)) + "\nTOKEN=abcdef123456"
+    shown = view.concealed(text)
+    assert shown.count("\n") == text.count("\n") and "abcdef123456" not in shown
+
+
+def test_the_step_and_its_full_output_are_masked_when_shown_but_the_step_itself_is_untouched():
+    shown, out = shown_view()
+    arguments = {"command": "curl -H 'Authorization: Bearer abc123def456ghi789' https://x.io"}
+    step = view.Step("Run " + arguments["command"], "run_command", arguments, "token=zzz999yyy888\n[exit code 0]")
+    shown.full_step(step)
+    written = out.getvalue()
+    assert "abc123def456ghi789" not in written and "zzz999yyy888" not in written and view.MASK in written
+    assert "abc123def456ghi789" in step.arguments["command"] and "zzz999yyy888" in step.result
+
+
+def test_a_step_line_and_its_outcome_are_masked_in_the_scrollback():
+    shown, out = shown_view()
+    shown.step("Run echo sk-abcdefghijklmnopqrstuvwx")
+    shown.outcome("printed sk-abcdefghijklmnopqrstuvwx", False)
+    assert "sk-abcdef" not in out.getvalue() and view.MASK in out.getvalue()

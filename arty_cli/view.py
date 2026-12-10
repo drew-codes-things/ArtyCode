@@ -2,7 +2,7 @@ import re
 import threading
 from dataclasses import dataclass
 
-from arty_cli import agent, look, notify, permissions, tools, wrap
+from arty_cli import agent, look, notify, permissions, receipts, tools, wrap
 
 OUTPUT_TOOLS = ("run_command", "command_output", "search", "list_files")
 SHOWN_OUTPUT_ROWS = 3
@@ -17,6 +17,10 @@ LONG_TURN_SECONDS = 30
 FINISHED_TITLE = "ArtyCode finished"
 
 
+MASK = "•••"
+JSON_WEB_TOKEN = re.compile(r"eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+")
+
+
 @dataclass(frozen=True)
 class Step:
     label: str
@@ -27,6 +31,11 @@ class Step:
 
 def readable(text: str) -> str:
     return CONTROL_SEQUENCE.sub("", text)
+
+
+def concealed(text: str) -> str:
+    hidden = JSON_WEB_TOKEN.sub(receipts.HIDDEN, text)
+    return receipts.scrubbed(readable(hidden), limit=max(len(hidden), 1)).replace(receipts.HIDDEN, MASK)
 
 
 def output_of(name: str, result: str) -> tuple[str, bool]:
@@ -137,11 +146,11 @@ class View:
     def step(self, label: str) -> None:
         with self.lock:
             self.settle()
-            self.pending_step = readable(label)
+            self.pending_step = concealed(label)
             self.latest_label = label
 
     def outcome(self, line: str, is_problem: bool) -> None:
-        line = readable(line)
+        line = concealed(line)
         with self.lock:
             label, self.pending_step = self.pending_step, None
             self.settle()
@@ -172,7 +181,7 @@ class View:
         if name not in OUTPUT_TOOLS or agent.step_line(name, arguments) != self.latest_label:
             return
         output, failed = output_of(name, result)
-        lines = look.output_lines(readable(output), self.room())
+        lines = look.output_lines(concealed(output), self.room())
         if not lines or result.startswith(permissions.REFUSED_LEAD):
             return
         with self.lock:
@@ -196,9 +205,9 @@ class View:
         with self.lock:
             self.settle()
             self.gap()
-            self.write(look.step_line(step.label, look.WAITING, self.room(), self.theme))
+            self.write(look.step_line(concealed(step.label), look.WAITING, self.room(), self.theme))
             output, _failed = output_of(step.name, step.result)
-            body = look.output_lines(readable(output), self.room()) or [f"{look.RESULT_HANG}(no output)"]
+            body = look.output_lines(concealed(output), self.room()) or [f"{look.RESULT_HANG}(no output)"]
             self.write(body)
 
     def user_request(self, text: str) -> list[str]:

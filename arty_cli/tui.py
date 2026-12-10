@@ -254,11 +254,11 @@ class StepBrowser:
         outcome, _failed = agent.outcome_line(step.name, step.result)
         mark = EXPANDED_MARK if expanded else COLLAPSED_MARK
         pointer = POINTER if self.steps[self.selected] is step else " "
-        return f"{pointer} {mark} {view.readable(step.label)}  {view.readable(outcome)}".rstrip()
+        return f"{pointer} {mark} {view.concealed(step.label)}  {view.concealed(outcome)}".rstrip()
 
     def output_rows(self, step) -> list[str]:
         output, _failed = view.output_of(step.name, step.result)
-        lines = view.readable(output).splitlines()[:MAX_EXPANDED_ROWS]
+        lines = view.concealed(output).splitlines()[:MAX_EXPANDED_ROWS]
         return lines or [NO_OUTPUT]
 
     def move(self, step: int) -> None:

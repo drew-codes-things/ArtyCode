@@ -1192,3 +1192,16 @@ def test_a_question_closes_the_steps_view(started):
     open_steps(interface, typed, logged_steps())
     interface.open_question("Run it?", [("y", "yes"), ("n", "no")])
     assert interface.browser is None
+
+
+def test_the_steps_view_masks_secrets_in_summaries_and_expanded_output(started):
+    interface, typed = started
+    step = view.Step("Run curl -H 'Authorization: Bearer abc123def456ghi789' https://x.io", "run_command",
+                     {"command": "x"}, "TOKEN=zzz999yyy888\nsk-abcdefghijklmnopqrstuvwx\n[exit code 0]")
+    open_steps(interface, typed, [step])
+    typed.send_text("\r")
+    assert until(lambda: any(tui.OUTPUT_INDENT in row for row in browsed(interface)))
+    shown = "\n".join(browsed(interface))
+    assert "abc123def456ghi789" not in shown and "zzz999yyy888" not in shown and "sk-abcdef" not in shown
+    assert "•••" in shown
+    assert "zzz999yyy888" in step.result

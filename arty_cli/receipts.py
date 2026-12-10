@@ -210,8 +210,8 @@ def hide_discord_token(found) -> str:
     return found.group(0)
 
 
-def scrubbed(text: str, keep_git_hashes: bool = False) -> str:
-    text = tools.clipped(text, MAX_SCRUBBED_INPUT_CHARS)
+def scrubbed(text: str, keep_git_hashes: bool = False, limit: int = MAX_SCRUBBED_INPUT_CHARS) -> str:
+    text = tools.clipped(text, limit)
     for pattern in (DIGEST_AUTH, DIGEST_AUTH_IN_DOUBLE_QUOTES):
         text = pattern.sub(keep_group, text)
     for pattern in (KEYED_SECRET, EXACT_SECRET_FLAG, KEYED_FLAG):

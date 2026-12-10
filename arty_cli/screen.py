@@ -150,7 +150,7 @@ class Terminal:
         return self.status_line(label, started) if self.shows_status() else contextlib.nullcontext()
 
     def doing(self, label: str):
-        return self.working(view.readable(label), time.monotonic())
+        return self.working(view.concealed(label), time.monotonic())
 
     def interruptible(self):
         if self.console or not (is_interactive() and self.shows_status()):
@@ -264,7 +264,7 @@ class Terminal:
         if self.view:
             self.view.step(line)
             return
-        first, *rest = self.err_lines(f"{STEP_MARK} {view.readable(line)}", STEP_HANG)
+        first, *rest = self.err_lines(f"{STEP_MARK} {view.concealed(line)}", STEP_HANG)
         marked = self.paint(STEP_MARK, "accent") + first[len(STEP_MARK):]
         self.err.write("\n".join([marked, *rest]) + "\n")
         self.err.flush()
@@ -279,7 +279,7 @@ class Terminal:
         self.err.flush()
 
     def show_outcome(self, line: str, is_problem: bool) -> None:
-        line = view.readable(line)
+        line = view.concealed(line)
         if self.view:
             self.stop_thinking()
             self.view.outcome(line, is_problem)
@@ -420,9 +420,9 @@ class Terminal:
         if self.view:
             self.view.full_step(step)
             return
-        self.note(f"{STEP_MARK} {step.label}", "accent")
+        self.note(f"{STEP_MARK} {view.concealed(step.label)}", "accent")
         output, _failed = view.output_of(step.name, step.result)
-        for line in view.readable(output).splitlines() or ["(no output)"]:
+        for line in view.concealed(output).splitlines() or ["(no output)"]:
             self.note(f"{OUTCOME_HANG}{line}", "reset")
 
 

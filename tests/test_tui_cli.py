@@ -492,3 +492,25 @@ def test_every_step_result_is_kept_in_order_up_to_a_cap():
     assert len(terminal.step_log) == screen.MAX_KEPT_STEPS
     assert terminal.step_log[-1].label == f"Run job-{screen.MAX_KEPT_STEPS + 4}"
     assert terminal.step_log[0].label == "Run job-5" and terminal.last_step is terminal.step_log[-1]
+
+
+def test_a_step_status_masks_secrets_in_what_it_names(interactive):
+    terminal, console = console_terminal()
+    with terminal.doing("Running curl -H 'Authorization: Bearer abc123def456ghi789' https://x.io"):
+        pass
+    assert "abc123def456ghi789" not in console.statuses[0] and "•••" in console.statuses[0]
+
+
+def test_a_plain_step_line_and_outcome_mask_secrets(capsys):
+    terminal = cli.Terminal(io.StringIO(), io.StringIO())
+    terminal.show_step("Run echo TOKEN=abc123def456")
+    terminal.show_outcome("ghp_abcdefghijklmnopqrstuvwxyz0123456789", False)
+    written = terminal.err.getvalue()
+    assert "abc123def456" not in written and "ghp_abcdef" not in written and "•••" in written
+
+
+def test_slash_last_masks_secrets_in_the_plain_output():
+    terminal = cli.Terminal(io.StringIO(), io.StringIO())
+    terminal.last_step = cli.view.Step("Run env", "run_command", {"command": "env"}, "API_KEY=hunter2hunter2\n[exit code 0]")
+    terminal.show_last()
+    assert "hunter2hunter2" not in terminal.err.getvalue() and "•••" in terminal.err.getvalue()
