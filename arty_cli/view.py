@@ -29,16 +29,26 @@ STASHED_SHAPES = re.compile(r"\[hidden\]|\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}
 PRIVATE_KEY_LABEL = r"[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?"
 PRIVATE_KEY_HEADER = re.compile(rf"-----BEGIN {PRIVATE_KEY_LABEL}-----")
 PRIVATE_KEY_FOOTER = re.compile(rf"-----END {PRIVATE_KEY_LABEL}-----")
-PRIVATE_KEY_BODY_LINES = re.compile(r"(?:\r?\n[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z][\w-]*: [^\n]*|=[A-Za-z0-9+/]{4}|)[ \t]*)+")
+ESCAPED_NEWLINE_START = re.compile(r"\\r?\\n")
+NUMBERED_LINES = re.compile(r"(?:\r?\n[ \t]{0,12}\d{1,9}\t[^\n]*)+")
+QUOTED_HEADER_NEIGHBOURS = frozenset("\"'`)]}>,;")
 JSON_WEB_TOKEN = re.compile(r"eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+")
 JSON_SECRET_VALUE = re.compile(r"(\"[\w.-]{0,40}(?:password|passwd|secret|token(?!s\b|ize)|api[_-]?key|private[_-]?key)"
                                r"[\w.-]{0,40}\"[ \t\r\n]{0,200}:[ \t\r\n]{0,200})\"(?:[^\"\\]|\\.)*\"", re.I)
+JSON_SECRET_NUMBER = re.compile(r"(\"[\w.-]{0,40}(?:password|passwd|secret|token(?!s|ize|_count|_limit)|api[_-]?key|private[_-]?key)"
+                                r"(?![\w.-]{0,40}(?:length|len|count|limit|size|age|ttl|expir)[\w.-]{0,20}\")"
+                                r"[\w.-]{0,40}\"[ \t\r\n]{0,200}:[ \t\r\n]{0,200})-?\d+(?:\.\d+)?(?![\w.])", re.I)
 NETRC_PASSWORDS = (
-    re.compile(r"(\bmachine[ \t]+\S*\.\S*[ \t]+(?:login[ \t]+\S+[ \t]+)?password[ \t]+)\S+"),
+    re.compile(r"(\bmachine[ \t]+[^\s.]*\.\S*[ \t]+(?:login[ \t]+\S+[ \t]+)?password[ \t]+)\S+"),
+    re.compile(r"(\bmachine[ \t]+\S+[ \t]+password[ \t]+)(?=\S*[^a-z\s]|\S{8})\S+"),
     re.compile(r"(\b(?:machine[ \t]+\S+|default)[ \t]+login[ \t]+\S+[ \t]+password[ \t]+)\S+"),
     re.compile(r"(\blogin[ \t]+\S+[ \t]*\r?\n[ \t]*password[ \t]+)\S+"),
+    re.compile(r"(\bmachine[ \t]+\S+[ \t]*\r?\n[ \t]*password[ \t]+)\S+"),
 )
-PGPASS_PASSWORD = re.compile(r"(?m)^([ \t]*[^\s:#]+:(?:\d{1,5}|\*):[^\s:]+:[^\s:]+:)[^\s:]{6,}[ \t]*$")
+PGPASS_FIELD = r"(?:[^\s:\\]|\\\S)+"
+PGPASS_PORT = r"(?:[1-9]\d{0,3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5]|\*)"
+PGPASS_PASSWORD = re.compile(rf"(?m)^([ \t]*(?!\d+:)(?:[^\s:#\\]|\\\S)(?:[^\s:\\]|\\\S)*:{PGPASS_PORT}:"
+                             rf"{PGPASS_FIELD}:{PGPASS_FIELD}:)(?:[^\s:\\]|\\\S){{6,}}[ \t]*$")
 BARE_AWS_SECRET = re.compile(r"(?m)^([ \t]*(?:[\w ]{0,30}[:=][ \t]*)?)(?=[A-Za-z0-9/+]*\d)(?=[A-Za-z0-9/+]*[a-z])"
                              r"(?=[A-Za-z0-9/+]*[A-Z])[A-Za-z0-9/+]{40}[ \t]*$")
 
@@ -58,7 +68,7 @@ def readable(text: str) -> str:
 def concealed(text: str) -> str:
     text = readable(text).translate(SENTINEL_STRIPPER)
     text = hidden_private_keys(text)
-    for pattern in (JSON_WEB_TOKEN, JSON_SECRET_VALUE, *NETRC_PASSWORDS, PGPASS_PASSWORD, BARE_AWS_SECRET):
+    for pattern in (JSON_WEB_TOKEN, JSON_SECRET_VALUE, JSON_SECRET_NUMBER, *NETRC_PASSWORDS, PGPASS_PASSWORD, BARE_AWS_SECRET):
         text = pattern.sub(masked_value, text)
     stashed: list[str] = []
     text = STASHED_SHAPES.sub(lambda found: stash(stashed, found.group(0)), text)
@@ -89,11 +99,21 @@ def hidden_private_keys(text: str) -> str:
             kept += [text[cursor:header.end()], f"\n{MASK_SENTINEL}\n", footers[position].group(0)]
             cursor = footers[position].end()
             continue
-        body = PRIVATE_KEY_BODY_LINES.match(text, header.end())
         kept.append(text[cursor:header.end()])
-        kept.append(f"\n{MASK_SENTINEL}" if body else "")
-        cursor = body.end() if body else header.end()
+        hidden_until = unterminated_key_end(text, header.end())
+        kept.append(f"\n{MASK_SENTINEL}" if hidden_until > header.end() else "")
+        cursor = max(hidden_until, header.end())
     return "".join(kept) + text[cursor:]
+
+
+def unterminated_key_end(text: str, start: int) -> int:
+    if start >= len(text) or text[start] in QUOTED_HEADER_NEIGHBOURS:
+        return start
+    if ESCAPED_NEWLINE_START.match(text, start):
+        line_end = text.find("\n", start)
+        return len(text) if line_end < 0 else line_end
+    numbered = NUMBERED_LINES.match(text, start)
+    return numbered.end() if numbered else len(text)
 
 
 def output_of(name: str, result: str) -> tuple[str, bool]:

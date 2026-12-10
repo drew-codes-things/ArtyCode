@@ -222,3 +222,77 @@ def test_the_remembered_pick_is_forgotten_when_its_step_leaves_the_log():
     logged = logged[1:]
     browser.window(10)
     assert browser.picked_id is None and id(gone) not in browser.entries
+
+
+STATE_SETTING_KEYS = {
+    "ctrl-q": "\x11", "ctrl-v": "\x16", "ctrl-r": "\x12", "ctrl-s": "\x13", "ctrl-g": "\x07", "ctrl-space": "\x00",
+    "ctrl-bracket": "\x1d", "ctrl-backslash": "\x1c", "ctrl-caret": "\x1e", "ctrl-x": "\x18", "ctrl-e": "\x05",
+    "ctrl-a": "\x01", "ctrl-b": "\x02", "ctrl-f": "\x06", "ctrl-n": "\x0e", "ctrl-p": "\x10", "ctrl-l": "\x0c",
+    "ctrl-x-open": "\x18(", "ctrl-x-e": "\x18e", "alt-digit": "\x1b5", "alt-minus": "\x1b-", "alt-underscore": "\x1b_",
+    "alt-ctrl-bracket-x": "\x1b\x1dx", "ctrl-bracket-x": "\x1dx", "alt-dot": "\x1b.", "alt-b": "\x1bb",
+    "alt-f": "\x1bf", "alt-u": "\x1bu", "alt-l": "\x1bl", "alt-c": "\x1bc", "alt-t": "\x1bt", "alt-star": "\x1b*",
+    "alt-lt": "\x1b<", "alt-gt": "\x1b>", "alt-question": "\x1b?", "alt-backslash": "\x1b\\", "alt-slash": "\x1b/",
+}
+
+
+def ask_approval(interface):
+    dropped = watch_the_drop(interface)
+    interface.open_question("Run rm -rf build?", [("y", "yes"), ("n", "no")])
+    assert dropped.wait(10)
+    interface.test_clock.advance(tui.ANSWER_PAUSE_SECONDS)
+
+
+def open_steps_view(interface, typed):
+    interface.host.logged = [view.Step("Run b", "run_command", {"command": "b"}, "ok\n[exit code 0]")]
+    typed.send_text(CTRL_O)
+    assert until(lambda: interface.browser is not None)
+
+
+@pytest.mark.parametrize("keys", STATE_SETTING_KEYS.values(), ids=STATE_SETTING_KEYS.keys())
+def test_no_default_key_leaves_the_picker_stuck(started, keys):
+    interface, typed = started
+    open_picker(interface, QWEN_CHOICES, start="1")
+    settle_keys(typed, keys)
+    settle_keys(typed, CTRL_C)
+    assert interface.question.answer is not None
+
+
+@pytest.mark.parametrize("keys", STATE_SETTING_KEYS.values(), ids=STATE_SETTING_KEYS.keys())
+def test_no_default_key_leaves_the_steps_view_stuck(started, keys):
+    interface, typed = started
+    open_steps_view(interface, typed)
+    settle_keys(typed, keys)
+    settle_keys(typed, CTRL_C)
+    assert interface.browser is None
+
+
+@pytest.mark.parametrize("keys", STATE_SETTING_KEYS.values(), ids=STATE_SETTING_KEYS.keys())
+def test_no_default_key_leaves_an_approval_question_stuck(started, keys):
+    interface, typed = started
+    ask_approval(interface)
+    settle_keys(typed, keys)
+    interface.test_clock.advance(tui.ANSWER_PAUSE_SECONDS)
+    settle_keys(typed, "n")
+    settle_keys(typed, CTRL_C)
+    assert interface.question.answer == "n"
+
+
+def test_ctrl_q_then_a_key_does_not_quote_it_into_the_picker(started):
+    interface, typed = started
+    open_picker(interface, QWEN_CHOICES, start="1")
+    settle_keys(typed, "\x11")
+    assert interface.app.quoted_insert is False
+
+
+def test_a_double_escape_cancels_the_picker(started):
+    interface, typed = started
+    open_picker(interface, QWEN_CHOICES, start="1")
+    typed.send_text(ESCAPE + ESCAPE)
+    assert interface.wait_answer(3) == ""
+
+
+def test_a_double_escape_closes_the_steps_view(started):
+    interface, typed = started
+    open_steps_view(interface, typed)
+    typed.send_text(ESCAPE + ESCAPE)
+    assert until(lambda: interface.browser is None)

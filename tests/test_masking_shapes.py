@@ -147,7 +147,6 @@ def test_the_masking_patterns_stay_linear_on_hostile_input(text):
     '{"tokenizer_class": "LlamaTokenizer", "model_max_length": 4096}',
     '{"tokenizer": "gpt2", "tokenizer_config": "x.json"}',
     '{"password_min_length": 12, "passwordless": true}',
-    '{"token": 12345}',
     '{"secret": true, "api_key": null}',
 ])
 def test_json_token_counts_and_non_string_values_stay_readable(text):
@@ -194,10 +193,9 @@ def test_a_pgpass_line_with_five_fields_is_masked_and_a_wildcard_port_too():
     assert "hunter2hunter2" not in view.concealed("*:*:app:me:hunter2hunter2")
 
 
-def test_a_key_with_no_end_line_hides_only_the_base64_lines_that_follow():
-    shown = view.concealed(pem_of("RSA PRIVATE KEY", 64, 600).rsplit("-----END", 1)[0] + "\nBuild finished ok\nnext: 3\n")
-    assert "Build finished ok" in shown and "next: 3" in shown and view.MASK in shown
-    assert not leaked_body_lines(pem_of("RSA PRIVATE KEY", 64, 600).rsplit("-----END", 1)[0])
+def test_a_key_with_no_end_line_hides_everything_after_its_header_on_a_plain_line():
+    shown = view.concealed(pem_of("RSA PRIVATE KEY", 64, 600).rsplit("-----END", 1)[0] + "\nBuild finished ok\n")
+    assert "Build finished ok" not in shown and view.MASK in shown
 
 
 def test_code_that_mentions_a_begin_marker_keeps_the_lines_after_it():
@@ -217,3 +215,119 @@ def test_a_pgp_private_key_block_is_masked():
 def test_a_pgp_public_key_block_is_not_masked():
     text = "-----BEGIN PGP PUBLIC KEY BLOCK-----\nmQENBFabcdefghijklmnop\n-----END PGP PUBLIC KEY BLOCK-----"
     assert view.concealed(text) == text
+
+
+def cut_key_shapes():
+    pem = pem_of("PRIVATE KEY", 64, 1200).rsplit("-----END", 1)[0]
+    header, *rows = pem.splitlines()
+    return {
+        "escaped-newline": ("\\n".join([header, *rows]), rows),
+        "gcp-json": ('{"private_key": "' + "\\n".join([header, *rows]), rows),
+        "escaped-crlf": ("\\r\\n".join([header, *rows]), rows),
+        "numbered": ("\n".join(f"{number:>6}\t{line}" for number, line in enumerate([header, *rows], 1)), rows),
+        "comment-first": ("\n".join([header, "# not a body line", *rows]), rows),
+        "same-line": (header + " " + " ".join(rows), rows),
+        "plain": ("\n".join([header, *rows]), rows),
+    }
+
+
+@pytest.mark.parametrize("shape", list(cut_key_shapes()))
+def test_a_key_cut_before_its_end_line_never_shows_its_body(shape):
+    text, rows = cut_key_shapes()[shape]
+    shown = view.concealed(text)
+    assert rows and not any(part in shown for line in rows for part in re.split(r"[+/=]", line) if len(part) >= 6)
+
+
+def test_the_steps_view_row_cut_inside_a_one_line_json_key_never_shows_the_body():
+    import json
+    from arty_cli import tui
+    key = pem_of("PRIVATE KEY", 64, 3000)
+    step = view.Step("Read sa.json", "read_file", {"path": "sa.json"},
+                     "     1\t" + json.dumps({"type": "service_account", "private_key": key, "client_email": "a@b"}))
+    browser = tui.StepBrowser([step])
+    browser.toggle()
+    rows = "\n".join(text for text, _ in browser.window(40))
+    body = [line for line in key.splitlines() if BASE64_BODY.match(line)]
+    assert body and not any(line[:20] in rows for line in body)
+
+
+@pytest.mark.parametrize("text", [
+    "grep: key.py: re.compile('-----BEGIN PRIVATE KEY-----')",
+    'PEM_HEADER = "-----BEGIN RSA PRIVATE KEY-----"',
+    "(-----BEGIN PRIVATE KEY-----)",
+    "the header -----BEGIN PRIVATE KEY-----",
+])
+def test_a_key_header_quoted_in_code_or_ending_the_text_stays_readable(text):
+    assert view.concealed(text) == text
+
+
+@pytest.mark.parametrize("text, secret", [
+    ('{"password": 83749261}', "83749261"),
+    ('{"user": "a", "secret_pin": 4821937}', "4821937"),
+    ('{"token": 12345}', "12345"),
+    ('{"api_key": -1.5e3}', "1.5"),
+    ('{\n  "client_secret" :\n   99887766 }', "99887766"),
+])
+def test_numeric_values_of_secret_named_keys_are_masked(text, secret):
+    assert secret not in view.concealed(text)
+
+
+@pytest.mark.parametrize("text", [
+    '{"max_tokens": 4096, "total_tokens": 70, "prompt_tokens": 50, "completion_tokens": 20}',
+    '{"tokenizer_vocab": 32000, "tokens": 120, "token_count": 7, "token_limit": 9000}',
+    '{"count": 3, "port": 8080, "ok": true, "secret": true, "api_key": null}',
+])
+def test_token_counts_and_flags_stay_readable(text):
+    assert view.concealed(text) == text
+
+
+@pytest.mark.parametrize("text, secret", [
+    ("machine localhost password s3cretpass", "s3cretpass"),
+    ("machine api.example.com\n  password s3cretpass", "s3cretpass"),
+    ("machine api.example.com\n  login drew\n  password s3cretpass", "s3cretpass"),
+    ("machine a.b.c login me password s3cretpass", "s3cretpass"),
+])
+def test_netrc_without_a_dot_or_a_login_line_is_masked(text, secret):
+    assert secret not in view.concealed(text)
+
+
+@pytest.mark.parametrize("text, secret", [
+    ("db:5432:app:drew:pa\\:ss\\:word1", "word1"),
+    ("db:5432:app:drew:pa\\\\ssword1", "ssword1"),
+    ("db\\:x:5432:app\\:y:dr\\:ew:hunter2hunter2", "hunter2hunter2"),
+    ("*:65535:*:drew:s3cretpass", "s3cretpass"),
+])
+def test_pgpass_with_escaped_colons_is_masked(text, secret):
+    assert secret not in view.concealed(text)
+
+
+@pytest.mark.parametrize("text", [
+    "2026:12:10:drew:started_ok",
+    "12:30:45:worker:finished_fine",
+    "host:0:db:user:abcdefgh",
+    "host:65536:db:user:abcdefgh",
+    "host:80808:db:user:abcdefgh",
+    "host:08:db:user:abcdefgh",
+])
+def test_log_lines_that_look_like_pgpass_are_not_masked(text):
+    assert view.concealed(text) == text
+
+
+@pytest.mark.parametrize("size", [16_000, 100_000])
+@pytest.mark.parametrize("text", [
+    "machine " + "a." * 8000,
+    ("machine " + "a." * 50 + " ") * 150,
+    "machine " * 2000 + "x",
+    "machine a\n" * 1600,
+    "machine a password " * 800,
+    "db:5432:a:b:" * 1300,
+    "\\:" * 8000,
+    "a:1:" + "\\:" * 8000,
+    '"token":' + " " * 400 + "1" * 16000 + "x",
+    '"password": 1' * 1300,
+    "-----BEGIN PRIVATE KEY-----" * 570,
+], ids=["dots", "many-dotted", "spaces", "machine-lines", "password-runs", "pgpass-runs", "escapes", "escaped-tail",
+        "digits", "number-runs", "headers"])
+def test_the_new_patterns_stay_linear_at_16k_and_100k(text, size):
+    repeated = (text * (size // len(text) + 1))[:size]
+    assert best_time(repeated) < SLOW_SECONDS * (size // 16_000)

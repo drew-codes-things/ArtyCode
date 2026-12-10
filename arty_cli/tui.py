@@ -88,7 +88,7 @@ NOTHING_MATCHES = "  nothing matches; backspace to widen the filter"
 CANCEL_LETTER = "q"
 READ_ONLY_SEARCH_KEYS = ("n", "N", "/", "?")
 DRAFT_EDITING_KEYS = (("delete",), ("backspace",), ("c-h",), ("c-d",), ("c-w",), ("c-u",), ("c-k",), ("c-y",), ("c-t",),
-                      ("c-_",), ("c-z",), ("escape", Keys.Any))
+                      ("c-_",), ("c-z",), ("c-q",), ("c-r",), ("c-s",))
 SHORT_SHORTCUTS_HINT = "  enter for /help · esc to close"
 CHOICE_HANG = 4
 SHORTEST_LABEL = 16
@@ -777,6 +777,9 @@ class Interface:
         keys.add("enter", filter=typing & shortcuts_open)(lambda event: self.ask_for_help())
         for editing_key in DRAFT_EDITING_KEYS:
             keys.add(*editing_key, filter=asking | browsing)(lambda event: None)
+        keys.add("c-]", filter=asking | browsing, eager=True)(lambda event: None)
+        keys.add("escape", Keys.Any, filter=asking | browsing)(lambda event: None)
+        keys.add("escape", "escape", filter=asking | browsing)(lambda event: self.escape())
         keys.add("up", filter=browsing)(lambda event: self.move_step(-1))
         keys.add("down", filter=browsing)(lambda event: self.move_step(1))
         keys.add("home", filter=browsing)(lambda event: self.jump_step(first=True))
