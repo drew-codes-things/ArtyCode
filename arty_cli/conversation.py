@@ -7,8 +7,8 @@ from pathlib import Path
 from arty_cli import extras as extras_module
 from arty_cli import rules
 
-from arty_cli import (agent, brain, context, memory, mentions, models, offering, permissions, prompts, providers,
-                      prune, receipts, remote, sandbox, settings, skills, speed, tools)
+from arty_cli import (agent, brain, claims, context, memory, mentions, models, offering, permissions, prompts,
+                      providers, prune, receipts, remote, sandbox, settings, skills, speed, tools)
 from arty_cli.screen import ERROR_MARK
 
 NOTE_MARK = "#"
@@ -120,6 +120,7 @@ class Turn:
     checkpoints: int
     text: str
     content: object
+    steps: int = 0
 
 
 def changes_after(count: int) -> str:
@@ -342,7 +343,8 @@ class Conversation:
         self.touched |= {path for _name, path in mentions.mentioned_files(allowed, self.workspace)}
         content = mentions.expand(allowed, self.workspace)
         self.messages.append({"role": "user", "content": content})
-        self.turns.append(Turn(self.turn_start, len(self.workspace.checkpoints), text, content))
+        self.turns.append(Turn(self.turn_start, len(self.workspace.checkpoints), text, content,
+                                 claims.steps_so_far(self.workspace)))
         self.request, self.done = text, []
         self.last_checkpoint = self.workspace.checkpoints[-1] if self.workspace.checkpoints else None
         self.terminal.start_turn()
@@ -448,6 +450,7 @@ class Conversation:
         number = int(choice)
         turn = turns[number - 1]
         self.files_back_to(turn.checkpoints)
+        claims.forget_after(self.workspace, turn.steps)
         del self.messages[turn.index:]
         self.scoped_from(self.messages)
         self.touched = self.paths_in_steps()
@@ -488,6 +491,7 @@ class Conversation:
         self.messages = self.fresh()
         self.turns = []
         self.touched = set()
+        claims.forget(self.workspace)
         self.forget_scoped()
         self.start_hook(CLEAR)
         self.terminal.note("Fresh conversation.")

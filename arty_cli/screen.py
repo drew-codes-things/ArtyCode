@@ -288,7 +288,7 @@ class Terminal:
 
     def note(self, line: str, colour: str = "dim") -> None:
         self.end_line()
-        for shown in self.err_lines(line):
+        for shown in self.err_lines(view.readable(line)):
             self.err.write(self.paint(shown, colour) + "\n")
         self.err.flush()
 

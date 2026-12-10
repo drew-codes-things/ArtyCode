@@ -1,5 +1,6 @@
 import re
 import shlex
+import string
 import threading
 from dataclasses import dataclass, field
 
@@ -8,6 +9,11 @@ TEST_MODULES = {"pytest", "unittest", "tox", "nox"}
 TEST_TASK_RUNNERS = {"npm", "yarn", "pnpm", "bun", "deno", "go", "cargo", "make", "dotnet", "mvn", "gradle",
                      "gradlew", "mix", "swift"}
 TEST_TASK = re.compile(r"test\b")
+TASK_VALUE_FLAGS = {"-C", "--cwd", "--prefix", "--filter", "-F", "-w", "--workspace", "--dir", "-f", "--file", "--project",
+                    "--manifest-path"}
+CHECK_TASK_RUNNERS = {"make", "gradle", "gradlew"}
+SHELLS = {"bash", "sh", "zsh", "dash"}
+TEST_SCRIPT = re.compile(r"(?:run[_-]?)?tests?\.(?:sh|bash|zsh)$", re.I)
 PYTHON_PROGRAM = re.compile(r"(?:python[\d.]*|py)$")
 LAUNCHERS = {"env", "time", "command", "exec", "nice", "nohup", "npx", "bunx", "pnpx", "xvfb-run", "timeout"}
 TWO_WORD_LAUNCHERS = {("uv", "run"), ("poetry", "run"), ("pipenv", "run"), ("pdm", "run"), ("rye", "run"),
@@ -31,6 +37,7 @@ SHOWN_NOTE = "Finish check: the last test run still fails ({summary}), so Arty w
 PASSED_COUNT = re.compile(r"\b(\d+) passed\b", re.I)
 TESTS_RAN = re.compile(r"\b\d+ (?:passed|failed)\b|\bRan \d+ tests?\b|^--- (?:PASS|FAIL):|^ok\s", re.I | re.M)
 FAILED_NAMES = (re.compile(r"^(?:FAILED|ERROR) ([^\s(]\S*)"), re.compile(r"^(?:FAIL|ERROR): (\S+)"),
+                re.compile(r"^\s*--- FAIL: (\S+)"),
                 re.compile(r"^\s*[\u2715\u00d7] (.+?)(?: \(\d+ m?s\))?$"))
 MAX_NAMED_TESTS = 8
 UNDO_TOOL = "undo_edits"
@@ -76,15 +83,133 @@ class GoodRun:
     last_change: object
 
 
-def is_test_command(command: str) -> bool:
-    return any(runs_tests(command_words(piece)) for piece in PIECE_SEPARATORS.split(command or ""))
+WORD_PUNCTUATION = "".join(mark for mark in string.punctuation if mark not in "();<>|&'\"\\")
+SEPARATOR_TOKEN = re.compile(r"^[;&|()]+$")
+SHELL_COMMAND_FLAG = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
+NOT_RUNNING_FLAGS = {"--collect-only", "--co", "--no-run", "--listTests", "--list-tests", "--version", "--help", "-h",
+                     "--dry-run", "--dryrun", "--dry_run"}
+
+
+WORD_STARTERS = " \t;&|()"
+
+
+def without_comment(line: str) -> str:
+    quote, previous = "", " "
+    for index, char in enumerate(line):
+        if quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and previous in WORD_STARTERS:
+            return line[:index]
+        previous = char
+    return line
 
 
 def command_words(piece: str) -> list[str]:
     try:
-        return shlex.split(piece.replace("\\", "/"))
+        return shlex.split(without_comment(piece.replace("\\", "/")))
     except ValueError:
         return piece.split()
+
+
+def lexed_pieces(line: str) -> list[list[str]]:
+    lexer = shlex.shlex(without_comment(line), posix=True, punctuation_chars=True)
+    lexer.commenters = ""
+    lexer.wordchars += WORD_PUNCTUATION
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return [piece.split() for piece in PIECE_SEPARATORS.split(line) if piece.split()]
+    pieces, current = [], []
+    for token in tokens:
+        if SEPARATOR_TOKEN.match(token):
+            pieces += [current] if current else []
+            current = []
+        else:
+            current.append(token)
+    return pieces + ([current] if current else [])
+
+
+HEREDOC_MARKER = re.compile(r"<<(-?)[ \t]*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][\w.-]*))")
+BODY_RUNS_AS_COMMANDS = SHELLS | {"ssh"}
+
+
+def heredoc_markers(line: str) -> list[tuple[int, int, str, bool]]:
+    found, quote, index = [], "", 0
+    while index < len(line):
+        char = line[index]
+        if quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif line.startswith("<<", index) and not line.startswith("<<<", index) and not (index and line[index - 1] in "<0123456789)"):
+            marker = HEREDOC_MARKER.match(line, index)
+            if marker:
+                word = marker.group(2) or marker.group(3) or marker.group(4)
+                found.append((marker.start(), marker.end(), word, bool(marker.group(1))))
+                index = marker.end()
+                continue
+        index += 1
+    return found
+
+
+def feeds_a_shell(line: str, start: int) -> bool:
+    words = without_launchers(command_words(line[:start]))
+    return bool(words) and bare_program(words[0]) in BODY_RUNS_AS_COMMANDS
+
+
+def without_heredoc_bodies(command: str) -> list[str]:
+    kept, waiting, keeps_body = [], [], False
+    for line in command.splitlines():
+        if waiting:
+            word, strip_tabs = waiting[0]
+            if (line.lstrip("\t") if strip_tabs else line) == word:
+                waiting.pop(0)
+            elif keeps_body:
+                kept.append(line)
+            continue
+        markers = heredoc_markers(line)
+        pieces, last = [], 0
+        for start, end, _word, _strip in markers:
+            pieces.append(line[last:start])
+            last = end
+        pieces.append(line[last:])
+        kept.append("".join(pieces))
+        waiting = [(word, strip_tabs) for _start, _end, word, strip_tabs in markers]
+        keeps_body = bool(markers) and feeds_a_shell(line, markers[0][0])
+    return kept
+
+
+def command_pieces(command: str) -> list[list[str]]:
+    pieces = []
+    for line in without_heredoc_bodies((command or "").replace("\\", "/")):
+        pieces += lexed_pieces(line)
+    return pieces
+
+
+def shell_script_of(words: list[str]) -> str:
+    if not words or bare_program(words[0]) not in SHELLS:
+        return ""
+    rest = words[1:]
+    for index, word in enumerate(rest):
+        if SHELL_COMMAND_FLAG.match(word):
+            script = rest[index + 1:]
+            script = script[1:] if script[:1] == ["--"] else script
+            return script[0] if script else ""
+        if not word.startswith("-"):
+            return ""
+    return ""
+
+
+def piece_runs_tests(words: list[str]) -> bool:
+    words = without_launchers(words)
+    script = shell_script_of(words)
+    return is_test_command(script) if script else runs_tests(words)
+
+
+def is_test_command(command: str) -> bool:
+    return any(piece_runs_tests(words) for words in command_pieces(command))
 
 
 def bare_program(word: str) -> str:
@@ -125,19 +250,44 @@ def python_module_of(arguments: list[str]) -> str:
     return ""
 
 
+def without_leading_flags(words: list[str]) -> list[str]:
+    index = 0
+    while index < len(words) and words[index].startswith("-"):
+        index += 2 if words[index] in TASK_VALUE_FLAGS else 1
+    return words[index:]
+
+
+def task_words(rest: list[str]) -> list[str]:
+    task = without_leading_flags(list(rest))
+    return without_leading_flags(task[1:]) if task[:1] == ["run"] else task
+
+
+def is_test_task(program: str, word: str) -> bool:
+    runs_check = program in CHECK_TASK_RUNNERS and word == "check"
+    return bool(TEST_TASK.match(word)) or runs_check or bare_program(word) in TEST_PROGRAMS
+
+
+def is_test_script(word: str) -> bool:
+    return bool(TEST_SCRIPT.match(bare_program(word)))
+
+
 def runs_tests(words: list[str]) -> bool:
     words = without_launchers(words)
     if not words:
         return False
     program, rest = bare_program(words[0]), words[1:]
+    if {word.split("=")[0] for word in rest} & NOT_RUNNING_FLAGS:
+        return False
     if program in TEST_PROGRAMS:
         return True
     if PYTHON_PROGRAM.match(program):
         return python_module_of(rest) in TEST_MODULES
     if program in TEST_TASK_RUNNERS:
-        task = rest[1:] if rest[:1] == ["run"] else rest
-        return bool(task) and bool(TEST_TASK.match(task[0]))
-    return False
+        task = task_words(rest)
+        return bool(task) and is_test_task(program, task[0])
+    if program in SHELLS:
+        return is_test_script(next((word for word in rest if not word.startswith("-")), ""))
+    return is_test_script(program)
 
 
 def counted_failures(line: str) -> int | None:

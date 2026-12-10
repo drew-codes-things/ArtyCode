@@ -52,6 +52,53 @@ sent at most twice per request, the second time only if fewer tests fail than th
 not for a request you stopped. Set `finish_check` to `off` in the config file (or `ARTY_CLI_FINISH_CHECK=off`) to
 turn it off.
 
+Claim receipts: ArtyCode keeps a log of every step in the session (the tool, its file, command, address or query, and
+whether it worked: a result that starts with `Error`, a refusal, a step you stopped or a command with a non-zero exit
+code counts as not working). When the model finishes, each claim in its reply is matched to the exact step that backs
+it, and a dim `Receipt:` line under the reply names that step. A claim that a file was changed (a change verb before
+the file name, or a file listed under `Changed:`) needs a change to that same file that worked, or a command that worked
+and names it; a change that worked on another file does not count, so in a two-file edit where one write failed, only
+the written file is backed. A claim that tests pass shows the test command, its exit code, its scope (the files, `-k`
+or `-t` selections it ran, or the whole suite) and its counts; it is not backed when that run failed, ran before the
+last file change, ran only part of the suite while the reply says all tests pass, skipped tests that the reply calls
+all passing or names as passing, or shows another number passed than the reply says. A claim that it searched, looked
+up, fetched or read a page, ran a quoted command or installed something needs that kind of step to have worked (a
+quoted command needs to have run to the end, whatever its exit code, and the exit code must be the one ArtyCode added
+at the end of the result, never one printed by the command; a timed-out command, a stopped job and a job still running
+back nothing; a page needs a fetch of that same address to have worked). A run that ran no tests (`[no test files]`,
+`Ran 0 tests`, `running 0 tests`, `No tests found`) does not back "tests pass". Sentences that say something failed or
+was not done, will be done next, tell you what to do ("update X", "the README says to edit X", "once X is updated"),
+or sit inside a closed code block are not claims; a failure word in a side clause ("Fixed it, which failed on zero", "Fixed
+it (it failed before)", "After the first edit failed I updated X") does not cancel a claim. Quoted text is not the reply's own
+claim when it repeats a user message or a tool result, or sits after "says" or "message is". A history line such as
+"Commit a1b2c3 updated X", "Changelog: fixed X" or "Version 2.1 fixed X" is skipped only when its commit, version or text
+appears in the conversation; "You updated X" and "Someone fixed X" report history. "by <person>" hides a claim only when a
+real agent follows ("by Sam", "by the previous author", "by someone", "by the generator"); any other "by" phrase ("by simply
+adding a guard", "by default") is the reply's own method and keeps the claim. A quoted block after "The changelog says:" is
+skipped only when the same line is in the conversation or that source was read. Lines inside a heredoc are not commands, unless it is fed to a shell or `ssh`. Install folders are compared lowercased and normalised (`./web`, `web/..`, an absolute `cd` into the project); a folder outside the project is unknown and matches by file name.
+`pip3`, `sudo`, `bundle install` and `make install` back "I installed it" (no files); `npm --prefix web`, `-w` and `pnpm
+--filter` back that folder's package.json, `dotnet add package` backs a `.csproj`; `git checkout` and `git restore` back
+no change claim.
+"All tests pass except X" is a partial report: it is backed only when some tests passed and the run's failures are the
+ones the reply excepts (the failing test names, or a count such as "one"). After a successful install, "added it to
+package.json" is backed only by `npm`, `yarn`, `pnpm` or `bun` `add`/`install` with a package and no `-g`, by `poetry add`,
+`uv add`, `cargo add`, `go get` or `go mod tidy` (and their removals), for the files that tool writes, in the folder it ran in (never `requirements.txt`; `pip`, `brew`, `cargo
+install` and dry runs back nothing). A file claim is backed by a command that names the file only when the command can
+write (`cat`, `head`, `grep` and `git diff` cannot). A page claim covers the address the verb is about, not the pages the
+sentence merely mentions; a "searched and found" claim is backed by an address in a successful search result. Dry runs
+(`--dry-run`, `--dry_run`, `-n` for git, rsync and make, `DRY_RUN=1`) and runs that execute no tests (`--collect-only`,
+`--no-run`, `--listTests`) back nothing. /rewind keeps every step that came before the request it goes back to and drops
+the rest. If checking a reply fails for any reason, the check is skipped for that reply, a dim `Receipt check skipped` line says so, and the error is logged. Absolute
+and `~/` paths count as file names. When a claim has no receipt, the model is sent back once per request with each such
+claim and the step it found (a dim `Receipt check:` line shows it), and asked to correct its report; a claim still
+without a receipt after that is shown as a red `No receipt:` line. Receipts hide secrets in commands and output, and
+every line is printed without terminal escape sequences. Plan mode replies are not checked, and /clear and /rewind empty
+the log. Claims are found in common English completion wording only (changed, updated, fixed, adjusted, tweaked, "tests
+pass", "all checks pass" and similar); other languages, rarer paraphrases and a claim spread over two sentences get no
+receipt and are not checked. Test commands it knows include pytest, unittest, jest, vitest, mocha, `npm`, `yarn`,
+`pnpm`, `go`, `cargo`, `mvn`, `gradle`, `make test` and `make check`, and test scripts named `test.sh`. The same
+`finish_check` setting turns this off.
+
 Test runs are also compared within a request. When files were changed since the best run of the same test command so
 far and the new run is worse (it fails where that run passed, by its exit code, so runners without counts such as
 `go test` are understood; or, both failing, tests no longer run at all, as when a test file stops importing, or fewer

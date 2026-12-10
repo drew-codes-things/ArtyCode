@@ -12,7 +12,7 @@ from pathlib import Path
 
 from arty_cli import extras as extras_module
 from arty_cli import eyes
-from arty_cli import finish
+from arty_cli import claims, finish
 from arty_cli import rules
 
 from arty_cli import (__version__, agent, brain, commands, context, helpers, hooks, lint, mcp, mcp_sign_in, memory,
@@ -482,6 +482,7 @@ def main_session(arguments) -> int:
         workspace = tools.Workspace(arguments.project or Path.cwd())
         workspace.max_command_seconds = settings.positive_number(config, "max_command_seconds") or tools.MAX_COMMAND_SECONDS
         workspace.finish_check = finish.FinishCheck(enabled=settings.is_on(config, "finish_check"))
+        workspace.claim_check = claims.ClaimCheck(enabled=settings.is_on(config, "finish_check"))
         settings.is_on(config, "update_notice")
         try:
             return run_session(arguments, config, workspace, terminal)
