@@ -72,8 +72,13 @@ or sit inside a closed code block are not claims; a failure word in a side claus
 it (it failed before)", "After the first edit failed I updated X") does not cancel a claim. Quoted text is not the reply's own
 claim when it repeats a user message or a tool result, or sits after "says" or "message is". A history line such as
 "Commit a1b2c3 updated X", "Changelog: fixed X" or "Version 2.1 fixed X" is skipped only when its commit, version or text
-appears in the conversation; "You updated X" and "Someone fixed X" report history. "by <person>" hides a passive claim only
-right after the verb ("was last changed in a1b2c3 by Sam"), never wording such as "by default" or "sort by date".
+appears in the conversation; "You updated X" and "Someone fixed X" report history. "by <person>" hides a claim only when a
+real agent follows ("by Sam", "by the previous author", "by someone", "by the generator"); any other "by" phrase ("by simply
+adding a guard", "by default") is the reply's own method and keeps the claim. A quoted block after "The changelog says:" is
+skipped only when the same line is in the conversation or that source was read. Lines inside a heredoc are not commands.
+`pip3`, `sudo`, `bundle install` and `make install` back "I installed it" (no files); `npm --prefix web`, `-w` and `pnpm
+--filter` back that folder's package.json, `dotnet add package` backs a `.csproj`; `git checkout` and `git restore` back
+no change claim.
 "All tests pass except X" is a partial report: it is backed only when some tests passed and the run's failures are the
 ones the reply excepts (the failing test names, or a count such as "one"). After a successful install, "added it to
 package.json" is backed only by `npm`, `yarn`, `pnpm` or `bun` `add`/`install` with a package and no `-g`, by `poetry add`,

@@ -131,10 +131,27 @@ def lexed_pieces(line: str) -> list[list[str]]:
     return pieces + ([current] if current else [])
 
 
+HEREDOC_START = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
+
+
+def without_heredoc_bodies(command: str) -> list[str]:
+    kept, closing, strip_tabs = [], None, False
+    for line in command.splitlines():
+        if closing is not None:
+            if (line.lstrip("\t") if strip_tabs else line).strip() == closing:
+                closing = None
+            continue
+        kept.append(line)
+        opened = HEREDOC_START.search(line)
+        if opened and not line[:opened.start()].endswith("<"):
+            closing, strip_tabs = opened.group(3), bool(opened.group(1))
+    return kept
+
+
 def command_pieces(command: str) -> list[list[str]]:
     pieces = []
-    for line in (command or "").replace("\\", "/").splitlines():
-        pieces += lexed_pieces(line)
+    for line in without_heredoc_bodies((command or "").replace("\\", "/")):
+        pieces += lexed_pieces(HEREDOC_START.sub("", line))
     return pieces
 
 

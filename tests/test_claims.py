@@ -1059,3 +1059,74 @@ def test_a_quoted_block_after_a_named_source_is_skipped_only_when_that_source_wa
     read = logged(tmp_path, ("read_file", {"path": "CHANGELOG.md"}, "x"))
     assert claims.check_reply(reply, read) == []
     assert [item.backed for item in claims.check_reply(reply, logged(tmp_path))] == [False]
+
+
+def test_only_a_real_agent_after_by_hides_a_change_claim_and_any_method_keeps_it(tmp_path):
+    methods = ("I fixed src/calc.py by simply adding a guard.", "I fixed src/calc.py by just adding a guard.",
+               "Updated src/calc.py by first checking for zero.", "src/calc.py was fixed by simply adding a guard.",
+               "Updated src/calc.py by way of a helper.", "Fixed src/calc.py by means of a guard.",
+               "Updated src/calc.py by the other method.", "Fixed src/calc.py by the old trick.",
+               "Updated src/calc.py by Monday's spec.", "Fixed src/calc.py by the same approach as src/util.py.")
+    for reply in methods:
+        assert ("file", "src/calc.py") in claims_found(reply), reply
+    for reply in ("src/calc.py was last changed in a1b2c3 by Sam.", "src/calc.py was updated by the previous author.",
+                  "src/calc.py was created by the generator.", "src/calc.py was fixed by someone upstream.",
+                  "Updated src/calc.py by Sam."):
+        assert claims_found(reply) == [], reply
+
+
+def test_lines_inside_a_heredoc_are_not_commands_and_never_make_a_test_run(tmp_path):
+    for command in ("cat > scripts/test.sh <<'EOF'\n#!/bin/sh\npytest -q\nEOF", "cat > Makefile <<EOF\ntest:\n\tpytest\nEOF",
+                    'cat <<"END" > a.sh\npytest\nEND', "cat <<-X\n\tpytest\n\tX"):
+        actions = logged(tmp_path, ("run_command", {"command": command}, "\n[exit code 0]"))
+        assert verdicts("All tests pass.", actions) == [("tests", "", False)], command
+    real = logged(tmp_path, ("run_command", {"command": "cat <<EOF > a.sh\npytest\nEOF\npytest -q"}, "5 passed\n[exit code 0]"))
+    assert verdicts("All tests pass.", real) == [("tests", "", True)]
+
+
+def test_a_heredoc_that_writes_a_test_script_does_not_reset_the_last_test_run(tmp_path):
+    from arty_cli import finish
+    check = finish.FinishCheck()
+    check.record("pytest", "1 failed, 4 passed\n[exit code 1]")
+    check.record("cat > t.sh <<'EOF'\npytest\nEOF", "\n[exit code 0]")
+    assert check.last is not None and check.last.failed
+
+
+def test_pip3_sudo_bundle_and_make_install_back_an_installed_claim_without_backing_files(tmp_path):
+    for command in ("pip3 install requests", "pip3.12 install requests", "sudo apt-get install -y jq",
+                    "sudo -E pip install x", "sudo -u deploy npm install x", "doas apk add jq", "bundle install", "make install"):
+        actions = logged(tmp_path, ("run_command", {"command": command}, "done\n[exit code 0]"))
+        assert verdicts("I installed it.", actions) == [("action", "install", True)], command
+    for command in ("bundle install", "make install", "sudo pip install x"):
+        actions = logged(tmp_path, ("run_command", {"command": command}, "done\n[exit code 0]"))
+        assert verdicts("Added it to package.json.", actions) == [("file", "package.json", False)], command
+
+
+def test_workspace_flags_and_cd_map_an_install_to_the_folder_it_ran_in(tmp_path):
+    cases = [("npm --prefix web install lodash", "web/package.json", True), ("npm -w web install lodash", "web/package.json", True),
+             ("pnpm --filter api add zod", "api/package.json", True), ("cd web && npm install lodash", "package.json", False),
+             ("cd web && npm install lodash", "web/package.json", True), ("npm install lodash", "web/package.json", False),
+             ("dotnet add package Newtonsoft.Json", "src/App.csproj", False),
+             ("dotnet add package Newtonsoft.Json", "App.csproj", True)]
+    for command, name, expected in cases:
+        actions = logged(tmp_path, ("run_command", {"command": command}, "done\n[exit code 0]"))
+        assert [item.backed for item in claims.check_reply(f"Updated {name}.", actions)] == [expected], (command, name)
+
+
+def test_a_source_word_hides_a_quoted_block_only_when_a_read_or_fetch_names_it_and_a_commit_sha_is_not_a_log_sha(tmp_path):
+    reply = "README:\n> Updated src/calc.py and added a guard."
+    assert claims.check_reply(reply, logged(tmp_path, ("read_file", {"path": "README.md"}, "x"))) == []
+    assert [item.backed for item in claims.check_reply(reply, logged(tmp_path), known_text="please read the README")] == [False]
+    issue = "Fix for the issue:\n> Updated src/calc.py."
+    assert [item.backed for item in claims.check_reply(issue, logged(tmp_path), known_text="see the issue")] == [False]
+    commit_output = "[main a1b2c3d] add tests\n 1 file changed"
+    known = claims.conversation_text([{"role": "tool", "content": commit_output}])
+    assert claims_found("Commit a1b2c3d: updated src/calc.py and added tests.", known) == [("file", "src/calc.py")]
+    log = claims.conversation_text([{"role": "tool", "content": "a1b2c3d updated src/calc.py"}])
+    assert claims_found("Commit a1b2c3d: updated src/calc.py.", log) == []
+
+
+def test_a_checkout_or_restore_of_a_file_does_not_back_a_claim_that_it_was_updated(tmp_path):
+    for command in ("git checkout src/calc.py", "git restore src/calc.py", "git checkout -- src/calc.py"):
+        actions = logged(tmp_path, ("run_command", {"command": command}, "ok\n[exit code 0]"))
+        assert verdicts("Updated src/calc.py.", actions) == [("file", "src/calc.py", False)], command

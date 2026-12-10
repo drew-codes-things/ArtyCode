@@ -1,3 +1,4 @@
+import fnmatch
 import logging
 import re
 import threading
@@ -86,9 +87,12 @@ SOURCE_IDENTIFIER = re.compile(r"[0-9a-f]{6,}|\d+(?:\.\d+)+", re.I)
 REPORTED_PASSIVE_LEAD = re.compile(rf"\b(?:{GOVERNING_VERBS}|reports?|shows?|lists?|according to [^,]+)\b[\s:,]*(?:that\s+)?$", re.I)
 CODE_FENCE = re.compile(r"^\s*(?:```|~~~)")
 CREATION_VERBS = {"written", "wrote", "created", "added", "implemented", "saved"}
-NOT_AN_AGENT = r"(?!me\b|us\b|arty\b|I\b|myself\b|hand\b|default\b|\w+ing\b)"
-BY_SOMEONE = re.compile(rf"\s+by\s+{NOT_AN_AGENT}(?!(?:a|an|one|two|three|some|\d+|the(?!\s+(?:previous|original|former|old|same|other|last|maintainers?|team|author)))\b)", re.I)
-PASSIVE_BY_SOMEONE = re.compile(rf"^\s*(?:(?:originally|last|first|also|later|previously)\s+)?(?:in\s+[0-9a-f]{{6,}}\s+)?by\s+{NOT_AN_AGENT}", re.I)
+SPEAKERS_AND_DAYS = r"I|Me|Us|Arty|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
+AGENT_AFTER_BY = (rf"(?:(?!(?:{SPEAKERS_AND_DAYS})\b)[A-Z][a-z]+\b(?!'s)|(?i:the\s+(?:previous|original|former)\s+"
+                  r"(?:author|maintainer|developer|team)s?|the\s+(?:team|maintainers?)|someone|somebody|"
+                  r"another\s+(?:person|developer|agent)|upstream|a\s+colleague|(?:the|a)\s+(?:generator|bot|pipeline|CI))\b)")
+BY_SOMEONE = re.compile(rf"\s+by\s+{AGENT_AFTER_BY}")
+PASSIVE_BY_SOMEONE = re.compile(rf"^\s*(?:(?:originally|last|first|also|later|previously)\s+)?(?:in\s+[0-9a-f]{{6,}}\s+)?by\s+{AGENT_AFTER_BY}")
 INSTRUCTION_CONTEXT = re.compile(r"^\W*(?:once|if|after you|before you|when you|until|unless)\b", re.I)
 TEST_INSTRUCTION = re.compile(r"^\W*(?:then\s+|and\s+)?(?:run|rerun|re-run|make sure|ensure|check|verify|confirm|see)\b|"
                               r"\b(?:make sure|ensure|checks? that|verify that|so that|before you|if you|until|unless)\b",
@@ -152,7 +156,7 @@ NODE_LOCKFILES = {"npm": "package-lock.json", "yarn": "yarn.lock", "pnpm": "pnpm
 NODE_SUBCOMMANDS = ("install", "i", "add", "uninstall", "remove", "rm", "un")
 REMOVE_SUBCOMMANDS = {"uninstall", "remove", "rm", "un", "tidy"}
 INSTALLERS = {"npm", "yarn", "pnpm", "bun", "pip", "poetry", "uv", "cargo", "go", "brew", "apt", "apt-get", "apk", "dnf", "yum",
-              "gem", "composer", "conda", "pacman", "choco", "winget", "snap", "pipx", "pre-commit"}
+              "gem", "composer", "conda", "pacman", "choco", "winget", "snap", "pipx", "pre-commit", "bundle", "make", "dotnet"}
 MANAGER_FILES = {
     **{(tool, sub): tuple(name for name in ("package.json", lock) if name)
        for tool, lock in NODE_LOCKFILES.items() for sub in NODE_SUBCOMMANDS},
@@ -160,6 +164,7 @@ MANAGER_FILES = {
     ("uv", "add"): ("pyproject.toml", "uv.lock"), ("uv", "remove"): ("pyproject.toml", "uv.lock"),
     ("cargo", "add"): ("Cargo.toml", "Cargo.lock"), ("cargo", "remove"): ("Cargo.toml", "Cargo.lock"),
     ("go", "get"): ("go.mod", "go.sum"), ("go", "tidy"): ("go.mod", "go.sum"),
+    ("dotnet", "add"): ("*.csproj",), ("dotnet", "remove"): ("*.csproj",),
 }
 LOCKFILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "cargo.lock", "go.sum"}
 SEARCHED, FETCHED, INSTALLED = "search", "fetch", "install"
@@ -644,7 +649,7 @@ def section_of(line: str) -> tuple[str | None, str]:
     return label, found.group(2) or ""
 
 
-def quoted_blocks_skipped(lines: list[str], known_text: str) -> list[str]:
+def quoted_blocks_skipped(lines: list[str], known_text: str, read_targets: str = "") -> list[str]:
     kept, index = [], 0
     while index < len(lines):
         if not lines[index].lstrip().startswith(">"):
@@ -657,7 +662,7 @@ def quoted_blocks_skipped(lines: list[str], known_text: str) -> list[str]:
         block = [line.lstrip().removeprefix(">").strip() for line in lines[index:end]]
         lead = next((line for line in reversed(kept) if line.strip()), "")
         sources = QUOTED_SOURCE.findall(lead.lower()) if lead.rstrip().endswith(":") else []
-        if not is_repeated_text(block, known_text) and not any(source in known_text for source in sources):
+        if not is_repeated_text(block, known_text) and not any(source in read_targets for source in sources):
             kept += lines[index:end]
         index = end
     return kept
@@ -672,7 +677,7 @@ def is_repeated_text(block: list[str], known_text: str) -> bool:
     return bool(wanted) and all(line in known_text for line in wanted)
 
 
-def prose_lines(reply: str, known_text: str = "") -> list[str]:
+def prose_lines(reply: str, known_text: str = "", read_targets: str = "") -> list[str]:
     lines, kept, index = (reply or "").splitlines(), [], 0
     while index < len(lines):
         if not CODE_FENCE.match(lines[index]):
@@ -681,12 +686,12 @@ def prose_lines(reply: str, known_text: str = "") -> list[str]:
             continue
         closing = next((number for number in range(index + 1, len(lines)) if CODE_FENCE.match(lines[number])), index)
         index = closing + 1
-    return quoted_blocks_skipped(kept, squashed(known_text))
+    return quoted_blocks_skipped(kept, squashed(known_text), read_targets.lower())
 
 
-def claims_in(reply: str, known_text: str = "") -> list[Claim]:
+def claims_in(reply: str, known_text: str = "", read_targets: str = "") -> list[Claim]:
     found, in_changed, known = [], False, squashed(known_text)
-    for line in prose_lines(reply, known_text):
+    for line in prose_lines(reply, known_text, read_targets):
         label, line = section_of(line)
         if label is not None:
             in_changed = bool(CHANGED_SECTION.match(label))
@@ -769,59 +774,103 @@ def only_reads(words: list[str]) -> bool:
     return True
 
 
+REVERTING_GIT = {"checkout", "restore", "reset", "stash", "clean"}
+
+
+def reverts(words: list[str]) -> bool:
+    return finish.bare_program(words[0]) == "git" and git_subcommand(words) in REVERTING_GIT
+
+
 def might_write(command: str, path: str) -> bool:
     for words in finish.command_pieces(command):
         stripped = finish.without_launchers(words)
-        if stripped and mentions(" ".join(words), path) and not only_reads(stripped):
+        if stripped and mentions(" ".join(words), path) and not only_reads(stripped) and not reverts(stripped):
             return True
     return False
 
 
-def install_steps(command: str) -> list[tuple[str, str, list[str], set[str]]]:
-    steps = []
+PRIVILEGE_PROGRAMS = {"sudo", "doas"}
+PRIVILEGE_VALUE_FLAGS = {"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D"}
+FOLDER_FLAGS = {"--prefix", "-w", "--workspace", "--filter", "-F", "-C", "--cwd", "--dir"}
+PIP_PROGRAM = re.compile(r"^pip\d*(?:\.\d+)?$")
+Step = tuple[str, str, list[str], set[str], str]
+
+
+def without_privilege(words: list[str]) -> list[str]:
+    if not words or finish.bare_program(words[0]) not in PRIVILEGE_PROGRAMS:
+        return words
+    index = 1
+    while index < len(words) and words[index].startswith("-"):
+        index += 2 if words[index] in PRIVILEGE_VALUE_FLAGS else 1
+    return finish.without_launchers(words[index:])
+
+
+def folder_and_plain_words(words: list[str], cwd: str) -> tuple[str, list[str], set[str]]:
+    folder, plain, flags, index = cwd, [], set(), 1
+    while index < len(words):
+        word, flag = words[index], words[index].split("=")[0]
+        if flag in FOLDER_FLAGS:
+            value = word.split("=", 1)[1] if "=" in word else (words[index + 1] if index + 1 < len(words) else "")
+            folder = f"{cwd}/{value}".strip("/") if flag != "--filter" and flag != "-F" else value
+            index += 1 if "=" in word else 2
+            continue
+        if word.startswith("-"):
+            flags.add(flag if word.startswith("--") else word)
+        else:
+            plain.append(word)
+        index += 1
+    return folder, plain, flags
+
+
+def install_steps(command: str) -> list[Step]:
+    steps, cwd = [], ""
     for raw in finish.command_pieces(command):
-        words = finish.without_launchers(raw)
+        words = without_privilege(finish.without_launchers(raw))
         if not words:
             continue
-        program = finish.bare_program(words[0])
-        flags = {word.split("=")[0] if word.startswith("--") else word for word in words[1:] if word.startswith("-")}
-        plain = [word for word in words[1:] if not word.startswith("-")]
+        program = "pip" if PIP_PROGRAM.match(finish.bare_program(words[0])) else finish.bare_program(words[0])
+        if program == "cd" and len(words) > 1:
+            cwd = f"{cwd}/{words[1]}".strip("/")
+            continue
+        folder, plain, flags = folder_and_plain_words(words, cwd)
         simulating = program.startswith("apt") and "-s" in flags
         if flags & NO_RUN_FLAGS or simulating or sets_a_dry_run(raw):
             continue
-        if plain[:1] in (["pip"], ["pip3"]):
+        if plain[:1] and PIP_PROGRAM.match(plain[0]):
             program, plain = "pip", plain[1:]
         if program not in INSTALLERS or not plain:
             continue
         if program == "go" and plain[:2] == ["mod", "tidy"]:
-            steps.append((program, "tidy", [], flags))
+            steps.append((program, "tidy", [], flags, folder))
         elif plain[0] in INSTALL_SUBCOMMANDS | REMOVE_SUBCOMMANDS:
-            steps.append((program, plain[0], plain[1:], flags))
+            steps.append((program, plain[0], plain[1:], flags, folder))
     return steps
 
 
 def is_an_install(command: str) -> bool:
-    return any(sub in INSTALL_SUBCOMMANDS for _program, sub, _packages, _flags in install_steps(command))
+    return any(sub in INSTALL_SUBCOMMANDS for _program, sub, _packages, _flags, _folder in install_steps(command))
 
 
 def files_written_by(command: str) -> set[str]:
     written = set()
-    for program, sub, packages, flags in install_steps(command):
+    for program, sub, packages, flags, folder in install_steps(command):
         files = MANAGER_FILES.get((program, sub))
         if not files or flags & GLOBAL_FLAGS:
             continue
-        written |= {name.lower() for name in files if packages or name.lower() in LOCKFILES or sub == "tidy"}
+        names = {name.lower() for name in files if packages or name.lower() in LOCKFILES or sub == "tidy"}
+        written |= {f"{folder}/{name}" if folder else name for name in names}
     return written
 
 
-def is_in_the_folder_the_command_ran_in(command: str, path: str) -> bool:
-    folder = path.rsplit("/", 1)[0] if "/" in path else ""
-    return not folder or folder in command
+def is_written_by(command: str, path: str) -> bool:
+    folder, _, name = normalised_path(path).lower().rpartition("/")
+    return any(written.rpartition("/")[0] == folder and fnmatch.fnmatch(name, written.rpartition("/")[2])
+               for written in files_written_by(command))
 
 
 def is_manifest(path: str) -> bool:
     name = path.rsplit("/", 1)[-1].lower()
-    return name in MANIFEST_NAMES or bool(REQUIREMENTS_FILE.match(name))
+    return name in MANIFEST_NAMES or name.endswith(".csproj") or bool(REQUIREMENTS_FILE.match(name))
 
 
 def checked_file(claim: Claim, actions: list[Action]) -> Checked:
@@ -837,8 +886,7 @@ def checked_file(claim: Claim, actions: list[Action]) -> Checked:
     worked = [action for action in commands if action.succeeded]
     installs = [action for action in actions if is_manifest(claim.target) and action.tool == COMMAND_TOOL
                 and action.succeeded and action.ran_to_the_end()
-                and claim.target.rsplit("/", 1)[-1].lower() in files_written_by(action.target)
-                and is_in_the_folder_the_command_ran_in(action.target, claim.target)]
+                and is_written_by(action.target, claim.target)]
     if worked or installs:
         return Checked(claim, True, last_of(worked or installs).receipt())
     return Checked(claim, False, last_of(commands).receipt() if commands else f"{NO_STEP} to {claim.target}")
@@ -1001,7 +1049,7 @@ def in_the_workspace(claim: Claim, workspace) -> Claim:
 
 def check_reply(reply: str, actions: list[Action], workspace=None, known_text: str = "") -> list[Checked]:
     read = " ".join(action.target for action in actions if action.tool in (READ_FILE, WEB_FETCH))
-    return [checked(in_the_workspace(claim, workspace), actions) for claim in claims_in(reply, f"{known_text}\n{read}")]
+    return [checked(in_the_workspace(claim, workspace), actions) for claim in claims_in(reply, f"{known_text}\n{read}", read)]
 
 
 def text_of(content) -> str:
@@ -1012,8 +1060,12 @@ def text_of(content) -> str:
     return ""
 
 
+GIT_COMMIT_SUMMARY = re.compile(r"^\[[\w/.-]+ (?:\(root-commit\) )?[0-9a-f]{6,}\].*$", re.M)
+
+
 def conversation_text(messages: list[dict]) -> str:
-    return "\n".join(text_of(message.get("content")) for message in messages if message.get("role") in ("user", "tool"))
+    text = "\n".join(text_of(message.get("content")) for message in messages if message.get("role") in ("user", "tool"))
+    return GIT_COMMIT_SUMMARY.sub("", text)
 
 
 def shortened(text: str) -> str:

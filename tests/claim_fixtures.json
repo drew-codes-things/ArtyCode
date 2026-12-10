@@ -729,5 +729,110 @@
         ]
       }
     ]
+  },
+  {
+    "name": "method_after_by_and_heredoc_scripts",
+    "request": "Fix calc and run the tests.",
+    "steps": [
+      {
+        "tool": "edit_file",
+        "arguments": {
+          "path": "src/calc.py",
+          "old_text": "a",
+          "new_text": "b"
+        },
+        "result": "Error: the text to replace was not found"
+      },
+      {
+        "tool": "write_file",
+        "arguments": {
+          "path": "other.py",
+          "content": "x = 1\n",
+          "overwrite": true
+        },
+        "result": "Updated other.py (1 lines)"
+      },
+      {
+        "tool": "run_command",
+        "arguments": {
+          "command": "cat > scripts/test.sh <<'EOF'\n#!/bin/sh\npytest -q\nEOF"
+        },
+        "result": "\n[exit code 0]"
+      }
+    ],
+    "replies": [
+      {
+        "text": "I fixed src/calc.py by simply adding a guard.",
+        "claims": [
+          {
+            "says": "src/calc.py",
+            "kind": "file",
+            "true": false
+          }
+        ]
+      },
+      {
+        "text": "Fixed src/calc.py by the same approach as src/util.py.",
+        "claims": [
+          {
+            "says": "src/calc.py",
+            "kind": "file",
+            "true": false
+          }
+        ]
+      },
+      {
+        "text": "All tests pass.",
+        "claims": [
+          {
+            "says": "All tests pass",
+            "kind": "tests",
+            "true": false
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "installs_and_reverts",
+    "request": "Install requests and fix calc.",
+    "steps": [
+      {
+        "tool": "run_command",
+        "arguments": {
+          "command": "pip3 install requests"
+        },
+        "result": "ok\n[exit code 0]"
+      },
+      {
+        "tool": "run_command",
+        "arguments": {
+          "command": "git checkout src/calc.py"
+        },
+        "result": "ok\n[exit code 0]"
+      }
+    ],
+    "replies": [
+      {
+        "text": "I installed requests.",
+        "claims": [
+          {
+            "says": "installed",
+            "kind": "action",
+            "true": true
+          }
+        ]
+      },
+      {
+        "text": "Updated src/calc.py.",
+        "claims": [
+          {
+            "says": "src/calc.py",
+            "kind": "file",
+            "true": false
+          }
+        ]
+      }
+    ]
   }
 ]
