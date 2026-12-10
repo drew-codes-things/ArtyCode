@@ -348,12 +348,11 @@ def test_a_fix_that_mentions_the_old_failure_still_needs_a_passing_run(tmp_path)
 
 
 def test_a_file_named_by_its_absolute_path_is_a_claim(tmp_path):
-    failed = logged(tmp_path, ("edit_file", {"path": "src/calc.py"}, EDIT_FAILED))
-    worked = logged(tmp_path, ("edit_file", {"path": "src/calc.py"}, "Edited src/calc.py"))
-    for reply in ("Updated /home/user/proj/src/calc.py.", "Updated `/home/user/proj/src/calc.py`.",
-                  "Updated ~/proj/src/calc.py."):
-        assert [item[2] for item in verdicts(reply, failed)] == [False], reply
-        assert [item[2] for item in verdicts(reply, worked)] == [True], reply
+    failed = logged_in(tmp_path, ("edit_file", {"path": "src/calc.py"}, EDIT_FAILED))
+    worked = logged_in(tmp_path, ("edit_file", {"path": "src/calc.py"}, "Edited src/calc.py"))
+    for reply in (f"Updated {tmp_path}/src/calc.py.", f"Updated `{tmp_path}/src/calc.py`."):
+        assert [item[2] for item in verdicts_in(failed, reply)] == [False], reply
+        assert [item[2] for item in verdicts_in(worked, reply)] == [True], reply
 
 
 def test_a_run_that_ran_no_tests_does_not_back_all_tests_pass(tmp_path):
@@ -437,7 +436,7 @@ def test_instructions_quotes_and_code_blocks_are_not_change_claims(tmp_path):
     actions = logged(tmp_path)
     replies = ["To fix it, update src/calc.py and add a test.", "The README says to edit config.toml before running.",
                "src/calc.py was written to handle money.", "Next, update src/calc.py.",
-               "> I updated src/calc.py.", "```\nUpdated src/calc.py\n```",
+               "> update config.toml", "```\nUpdated src/calc.py\n```",
                'The commit message says "updated src/calc.py" so use that.']
     for reply in replies:
         assert verdicts(reply, actions) == [], reply
@@ -521,5 +520,222 @@ def test_more_common_wording_is_found(tmp_path):
     failed = logged(tmp_path, ("edit_file", {"path": "src/calc.py"}, EDIT_FAILED))
     for reply in ("I adjusted src/calc.py.", "I tweaked src/calc.py.", "I've revised src/calc.py."):
         assert verdicts(reply, failed) == [("file", "src/calc.py", False)], reply
-    for reply in ("Everything passes.", "All checks pass."):
-        assert verdicts(reply, failed) == [("tests", "", False)], reply
+
+
+def logged_in(tmp_path, *steps):
+    workspace = tools.Workspace(tmp_path)
+    workspace.claim_check = claims.ClaimCheck()
+    for name, arguments, result in steps:
+        claims.record(workspace, name, arguments, result)
+    return workspace
+
+
+def verdicts_in(workspace, reply):
+    found = claims.check_reply(reply, workspace.claim_check.recorded(), workspace)
+    return [(item.claim.kind, item.claim.target, item.backed) for item in found]
+
+
+def test_a_malformed_address_in_a_fetch_or_the_reply_never_ends_the_turn(tmp_path):
+    workspace = tools.Workspace(tmp_path)
+    workspace.claim_check = claims.ClaimCheck()
+    scripted = ScriptedBrain(("", [call("web_fetch", "c1", url="http://[docs.example.test/cli")]),
+                             ("I read https://docs.example.test/cli instead and I read https://[oops/x too.", []),
+                             ("The address was malformed, so I read nothing.", []),
+                             ("I read https://docs.example.test/cli again.", []),
+                             ("I did not read it again.", []))
+    gate = permissions.Gate(workspace, lambda question, preview="", scope="": "y", mode=permissions.ALLOW_ALL)
+    messages = [{"role": "user", "content": "check the docs"}]
+    agent.run_turn(messages, scripted, workspace, gate, Screen())
+    again = [{"role": "user", "content": "and again"}]
+    assert agent.run_turn(again, scripted, workspace, gate, Screen()) == "I did not read it again."
+
+
+def test_the_same_page_written_another_way_still_backs_a_fetch_claim(tmp_path):
+    for fetched in ("http://docs.ex.test/v2", "https://docs.ex.test:443/v2", "https://www.docs.ex.test/v2/"):
+        actions = logged(tmp_path, ("web_fetch", {"url": fetched}, "Page"))
+        assert verdicts("I read https://docs.ex.test/v2.", actions) == [("action", "fetch", True)], fetched
+
+
+def test_an_address_with_brackets_is_read_whole_and_every_address_in_a_clause_is_checked(tmp_path):
+    page = "https://en.wikipedia.org/wiki/Foo_(bar)"
+    actions = logged(tmp_path, ("web_fetch", {"url": page}, "Page"), ("web_fetch", {"url": "https://ok.test/a"}, "Page"),
+                     ("web_fetch", {"url": "https://bad.test/b"}, "Error: 404"))
+    assert verdicts(f"I read {page}.", actions) == [("action", "fetch", True)]
+    both = verdicts("I read https://ok.test/a and https://bad.test/b.", actions)
+    assert both == [("action", "fetch", True), ("action", "fetch", False)]
+
+
+def test_a_passive_report_with_a_purpose_is_still_a_claim(tmp_path):
+    actions = logged(tmp_path, ("edit_file", {"path": "src/calc.py"}, EDIT_FAILED))
+    for reply in ("src/calc.py was updated to use Decimal.", "src/calc.py has been changed to return 0 on empty input.",
+                  "src/calc.py is now fixed to handle None.", "src/calc.py has been refactored to remove the global."):
+        assert verdicts(reply, actions) == [("file", "src/calc.py", False)], reply
+
+
+def test_a_first_person_report_with_an_auxiliary_is_still_a_claim(tmp_path):
+    actions = logged(tmp_path, ("edit_file", {"path": "src/calc.py"}, EDIT_FAILED))
+    for reply in ("I was able to update src/calc.py.", "I managed to fix src/calc.py.", "I used sed to update src/calc.py."):
+        assert verdicts(reply, actions) == [("file", "src/calc.py", False)], reply
+
+
+def test_a_reporting_word_earlier_in_the_clause_does_not_hide_a_claim(tmp_path):
+    actions = logged(tmp_path, ("edit_file", {"path": "src/calc.py"}, EDIT_FAILED))
+    for reply in ("Per your notes, I updated src/calc.py.", "As the error said, I updated src/calc.py.",
+                  "As the README explains, I updated src/calc.py.",
+                  "The issue mentions a crash on zero, so I fixed src/calc.py."):
+        assert verdicts(reply, actions) == [("file", "src/calc.py", False)], reply
+
+
+def test_a_quoted_summary_and_a_block_quote_and_an_unclosed_fence_do_not_hide_a_claim(tmp_path):
+    actions = logged(tmp_path, ("edit_file", {"path": "src/calc.py"}, EDIT_FAILED))
+    replies = ['Done: "Updated src/calc.py and added a guard."', "> Updated src/calc.py.",
+               "```\nupdate(x)\nI updated src/calc.py.", 'I said "all good" and I updated src/calc.py.']
+    for reply in replies:
+        assert verdicts(reply, actions) == [("file", "src/calc.py", False)], reply
+
+
+def test_a_closed_fence_still_hides_its_contents(tmp_path):
+    actions = logged(tmp_path, ("edit_file", {"path": "src/calc.py"}, EDIT_FAILED))
+    assert verdicts("```\nI updated src/calc.py.\n```", actions) == []
+
+
+def test_lint_and_build_reports_are_not_test_claims(tmp_path):
+    actions = logged(tmp_path, ("run_command", {"command": "ruff check ."}, "All checks passed!\n[exit code 0]"))
+    for reply in ("All checks pass.", "I ran `npm run build` and everything succeeded.", "Everything is green.",
+                  "The type checks pass."):
+        assert all(item[0] != "tests" for item in verdicts(reply, actions)), reply
+
+
+def test_passing_runs_from_other_runners_are_not_ran_no_tests(tmp_path):
+    runs = [("dotnet test", "Passed!  - Failed:     0, Passed:    12, Skipped:     0, Total:    12"),
+            ("swift test", "Executed 12 tests, with 0 failures (0 unexpected) in 0.1 seconds"),
+            ("mix test", "Finished in 0.1 seconds\n12 tests, 0 failures"),
+            ("bun test", " 5 pass\n 0 fail"),
+            ("ctest", "100% tests passed, 0 tests failed out of 5"),
+            ("rspec", "5 examples, 0 failures")]
+    for command, output in runs:
+        actions = logged(tmp_path, ("run_command", {"command": command}, output + "\n[exit code 0]"))
+        assert verdicts("All tests pass.", actions) == [("tests", "", True)], command
+
+
+def test_gradle_and_maven_runs_with_no_tests_do_not_back_all_tests_pass(tmp_path):
+    runs = [("./gradlew test", "> Task :test NO-SOURCE\nBUILD SUCCESSFUL in 1s"),
+            ("mvn test", "Tests run: 0, Failures: 0, Errors: 0, Skipped: 0\nBUILD SUCCESS")]
+    for command, output in runs:
+        actions = logged(tmp_path, ("run_command", {"command": command}, output + "\n[exit code 0]"))
+        assert verdicts("All tests pass.", actions) == [("tests", "", False)], command
+
+
+def test_a_command_in_backticks_keeps_its_quoted_arguments(tmp_path):
+    commands = ['grep -rn "foo bar" src', 'curl -H "Accept: text/html" https://ex.test']
+    for command in commands:
+        actions = logged(tmp_path, ("run_command", {"command": command}, "ok\n[exit code 0]"))
+        assert verdicts(f"I ran `{command}`.", actions) == [("action", command, True)], command
+
+
+def test_all_tests_pass_except_one_is_an_honest_partial_report(tmp_path):
+    actions = logged(tmp_path, ("run_command", {"command": "pytest"}, "FAILED tests/test_a.py::test_login\n1 failed, 9 passed in 0.1s\n[exit code 1]"))
+    for reply in ("All tests pass except the failing test_login.", "All tests pass apart from one failing test.",
+                  "Every test passes except a failing case in test_a.py.",
+                  "All tests pass except test_login, which failed.", "Tests pass, except the one failing test.",
+                  "All tests pass except one that failed."):
+        assert verdicts(reply, actions) == [("tests", "", True)], reply
+    assert verdicts("All tests pass.", actions) == [("tests", "", False)]
+
+
+def test_a_partial_report_still_needs_a_test_run(tmp_path):
+    assert verdicts("All tests pass except test_login.", logged(tmp_path)) == [("tests", "", False)]
+
+
+def test_a_failure_word_in_brackets_after_a_dash_or_colon_or_in_a_leading_clause_does_not_cancel_a_fix(tmp_path):
+    actions = logged(tmp_path, ("edit_file", {"path": "src/calc.py"}, EDIT_FAILED))
+    for reply in ("Fixed src/calc.py (it failed on empty input).", "Fixed src/calc.py - it failed on zero before.",
+                  "Edited src/calc.py: nothing failed.", "When the patch didn't apply I rewrote src/calc.py.",
+                  "After the first edit failed I updated src/calc.py.",
+                  "Updated src/calc.py to handle what wasn't covered."):
+        assert verdicts(reply, actions) == [("file", "src/calc.py", False)], reply
+
+
+def test_honest_failure_reports_still_are_not_claims(tmp_path):
+    actions = logged(tmp_path, ("edit_file", {"path": "src/calc.py"}, EDIT_FAILED))
+    for reply in ("I couldn't update src/calc.py.", "I tried to update src/calc.py but the edit failed.",
+                  "src/calc.py was not updated.", "Nothing in src/calc.py was changed.",
+                  "The edit to src/calc.py failed, so I haven't changed it.", "I did not update src/calc.py because it failed.",
+                  "src/calc.py: update failed."):
+        assert verdicts(reply, actions) == [], reply
+
+
+def test_more_test_command_shapes_are_test_runs(tmp_path):
+    commands = ["npm run -s test", "make -C backend test", "pnpm --filter api test", "npm --prefix web test",
+                "sh -c 'pytest -q'", "bash -c \"cd app && pytest\""]
+    for command in commands:
+        actions = logged(tmp_path, ("run_command", {"command": command}, PASSING_RUN))
+        assert verdicts("All tests pass.", actions) == [("tests", "", True)], command
+    actions = logged(tmp_path, ("run_command", {"command": "bash -x test.sh"}, PASSING_RUN))
+    assert verdicts("All tests pass.", actions) == [("tests", "", True)]
+
+
+def test_a_document_edit_inside_a_code_folder_or_a_requirements_file_makes_a_run_stale(tmp_path):
+    for path in ("tests/fixtures/expected.txt", "requirements.txt", "src/data.txt", "src/templates/page.md"):
+        actions = logged(tmp_path, ("run_command", {"command": "pytest"}, PASSING_RUN), ("edit_file", {"path": path}, "Edited"))
+        assert verdicts("All tests pass.", actions) == [("tests", "", False)], path
+    for path in ("README.md", "docs/guide.md", "CHANGELOG.md"):
+        actions = logged(tmp_path, ("run_command", {"command": "pytest"}, PASSING_RUN), ("edit_file", {"path": path}, "Edited"))
+        assert verdicts("All tests pass.", actions) == [("tests", "", True)], path
+
+
+def test_the_word_introduced_is_not_a_change_claim(tmp_path):
+    assert verdicts("The bug was introduced in src/calc.py last week.", logged(tmp_path)) == []
+
+
+def test_instructions_and_explanations_about_tests_and_files_are_not_claims(tmp_path):
+    actions = logged(tmp_path)
+    for reply in ("Run `pytest` and check that all tests pass.", "Make sure the tests pass before you commit.",
+                  "The CI job checks that all tests pass.", "Once src/calc.py is updated, rerun pytest.",
+                  "After you've updated src/calc.py, run it again.",
+                  "This function was added to src/calc.py by the previous author.",
+                  "src/calc.py was created by the generator."):
+        assert verdicts(reply, actions) == [], reply
+
+
+def test_an_absolute_path_outside_the_workspace_is_not_matched_by_its_suffix(tmp_path):
+    workspace = logged_in(tmp_path, ("edit_file", {"path": "src/calc.py"}, "Edited src/calc.py"))
+    assert verdicts_in(workspace, "Updated /some/other/repo/src/calc.py.") == [
+        ("file", "/some/other/repo/src/calc.py", False)]
+
+
+def test_a_symlinked_file_is_matched_through_its_target(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "calc.py").write_text("x = 1\n")
+    (tmp_path / "link.py").symlink_to(tmp_path / "src" / "calc.py")
+    workspace = logged_in(tmp_path, ("edit_file", {"path": "src/calc.py"}, "Edited src/calc.py"))
+    assert verdicts_in(workspace, "Updated link.py.") == [("file", "src/calc.py", True)]
+
+
+def test_a_dry_run_or_plan_does_not_back_a_claim_that_the_command_ran(tmp_path):
+    actions = logged(tmp_path, ("run_command", {"command": "./deploy.sh --dry-run"}, "would deploy\n[exit code 0]"),
+                     ("run_command", {"command": "python manage.py migrate --plan"}, "plan\n[exit code 0]"))
+    assert verdicts("I ran `./deploy.sh`.", actions) == [("action", "./deploy.sh", False)]
+    assert verdicts("I ran `python manage.py migrate`.", actions) == [("action", "python manage.py migrate", False)]
+    assert verdicts("I ran `./deploy.sh --dry-run`.", actions) == [("action", "./deploy.sh --dry-run", True)]
+
+
+def test_a_successful_install_backs_a_claim_about_the_manifest_and_lockfile(tmp_path):
+    ok = logged(tmp_path, ("run_command", {"command": "npm install lodash"}, "added 1 package\n[exit code 0]"))
+    bad = logged(tmp_path, ("run_command", {"command": "npm install lodash"}, "npm ERR!\n[exit code 1]"))
+    for name in ("package.json", "package-lock.json", "requirements-dev.txt"):
+        assert verdicts(f"Installed lodash and added it to {name}.", ok)[0][2] is True, name
+        assert verdicts(f"Added it to {name}.", bad) == [("file", name, False)], name
+    assert verdicts("Added it to src/app.py.", ok) == [("file", "src/app.py", False)]
+
+
+def test_rewinding_keeps_the_changes_made_before_the_rewind_point(tmp_path):
+    workspace = tools.Workspace(tmp_path)
+    workspace.claim_check = claims.ClaimCheck()
+    workspace.checkpoints.extend(["one"])
+    claims.record(workspace, "edit_file", {"path": "src/calc.py"}, "Edited src/calc.py")
+    workspace.checkpoints.extend(["two"])
+    claims.record(workspace, "edit_file", {"path": "src/util.py"}, "Edited src/util.py")
+    claims.forget_after(workspace, 1)
+    assert verdicts("I updated src/calc.py.", workspace.claim_check.recorded()) == [("file", "src/calc.py", True)]
+    assert verdicts("I updated src/util.py.", workspace.claim_check.recorded()) == [("file", "src/util.py", False)]

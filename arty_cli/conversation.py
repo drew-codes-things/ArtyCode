@@ -448,7 +448,7 @@ class Conversation:
         number = int(choice)
         turn = turns[number - 1]
         self.files_back_to(turn.checkpoints)
-        claims.forget(self.workspace)
+        claims.forget_after(self.workspace, turn.checkpoints)
         del self.messages[turn.index:]
         self.scoped_from(self.messages)
         self.touched = self.paths_in_steps()

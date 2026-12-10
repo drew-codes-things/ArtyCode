@@ -67,8 +67,11 @@ quoted command needs to have run to the end, whatever its exit code, and the exi
 at the end of the result, never one printed by the command; a timed-out command, a stopped job and a job still running
 back nothing; a page needs a fetch of that same address to have worked). A run that ran no tests (`[no test files]`,
 `Ran 0 tests`, `running 0 tests`, `No tests found`) does not back "tests pass". Sentences that say something failed or
-was not done, will be done next, tell you what to do, quote someone, or sit inside a code block or a `>` quote are not
-claims; a failure word later in the same sentence ("Fixed it, which failed on zero") does not cancel a claim. Absolute
+was not done, will be done next, tell you what to do ("update X", "the README says to edit X", "once X is updated"),
+or sit inside a closed code block are not claims; a failure word in a side clause ("Fixed it, which failed on zero", "Fixed
+it (it failed before)", "After the first edit failed I updated X") does not cancel a claim. "All tests pass except X" is
+treated as a partial report. After a successful install, "added it to package.json" and similar manifest and lockfile
+claims are backed. Absolute
 and `~/` paths count as file names. When a claim has no receipt, the model is sent back once per request with each such
 claim and the step it found (a dim `Receipt check:` line shows it), and asked to correct its report; a claim still
 without a receipt after that is shown as a red `No receipt:` line. Receipts hide secrets in commands and output, and

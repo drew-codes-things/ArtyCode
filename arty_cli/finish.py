@@ -8,6 +8,8 @@ TEST_MODULES = {"pytest", "unittest", "tox", "nox"}
 TEST_TASK_RUNNERS = {"npm", "yarn", "pnpm", "bun", "deno", "go", "cargo", "make", "dotnet", "mvn", "gradle",
                      "gradlew", "mix", "swift"}
 TEST_TASK = re.compile(r"test\b")
+TASK_VALUE_FLAGS = {"-C", "--cwd", "--prefix", "--filter", "-F", "-w", "--workspace", "--dir", "-f", "--file", "--project",
+                    "--manifest-path"}
 CHECK_TASK_RUNNERS = {"make", "gradle", "gradlew"}
 SHELLS = {"bash", "sh", "zsh", "dash"}
 TEST_SCRIPT = re.compile(r"(?:run[_-]?)?tests?\.(?:sh|bash|zsh)$", re.I)
@@ -79,7 +81,17 @@ class GoodRun:
     last_change: object
 
 
+def shell_command_inside(command: str) -> str:
+    words = without_launchers(command_words(command))
+    if words and bare_program(words[0]) in SHELLS and "-c" in words[1:-1]:
+        return words[words.index("-c") + 1]
+    return ""
+
+
 def is_test_command(command: str) -> bool:
+    inner = shell_command_inside(command)
+    if inner:
+        return is_test_command(inner)
     return any(runs_tests(command_words(piece)) for piece in PIECE_SEPARATORS.split(command or ""))
 
 
@@ -128,11 +140,16 @@ def python_module_of(arguments: list[str]) -> str:
     return ""
 
 
+def without_leading_flags(words: list[str]) -> list[str]:
+    index = 0
+    while index < len(words) and words[index].startswith("-"):
+        index += 2 if words[index] in TASK_VALUE_FLAGS else 1
+    return words[index:]
+
+
 def task_words(rest: list[str]) -> list[str]:
-    task = list(rest)
-    while task and task[0].startswith("-"):
-        task = task[1:]
-    return task[1:] if task[:1] == ["run"] else task
+    task = without_leading_flags(list(rest))
+    return without_leading_flags(task[1:]) if task[:1] == ["run"] else task
 
 
 def is_test_task(program: str, word: str) -> bool:
