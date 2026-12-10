@@ -41,6 +41,7 @@ MODEL_WAIT_SECONDS = 5.0
 MENU_ROWS = 8
 CHOICE_ROWS = 10
 CHOICE_FRAME_ROWS = 10
+MAX_KEPT_PAUSES = 200
 BROWSER_ROWS = 18
 MAX_EXPANDED_ROWS = 5000
 COLLAPSED_MARK, EXPANDED_MARK = "▸", "▾"
@@ -565,6 +566,8 @@ class Interface:
         self.status = None
         self.question = None
         self.browser = None
+        self.pauses = []
+        self.pause_began = None
         self.wants_line = False
         self.draft = ""
         self.quit_armed_at = None
@@ -985,7 +988,22 @@ class Interface:
         if question is not None:
             question.settle(text)
 
+    def begin_pause(self) -> None:
+        if self.pause_began is None:
+            self.pause_began = self.clock()
+
+    def end_pause(self) -> None:
+        if self.pause_began is not None:
+            self.pauses = [*self.pauses, (self.pause_began, self.clock())][-MAX_KEPT_PAUSES:]
+            self.pause_began = None
+
+    def paused_since(self, started_at: float) -> float:
+        now = self.clock()
+        spans = [*self.pauses, *([(self.pause_began, now)] if self.pause_began is not None else [])]
+        return sum(max(end - max(begin, started_at), 0) for begin, end in spans)
+
     def open_question(self, text: str, choices, searchable: bool = False, start: str | None = None) -> None:
+        self.begin_pause()
         self.browser = None
         self.question = Question(text, list(choices), opened_at=self.clock(), searchable=searchable)
         if start is not None and start in self.question.keys():
@@ -1014,6 +1032,7 @@ class Interface:
 
     def close_question(self) -> None:
         self.question = None
+        self.end_pause()
         self.redraw()
 
     def choose(self, text: str, choices, searchable: bool = False, start: str | None = None) -> str | None:
@@ -1024,6 +1043,7 @@ class Interface:
             self.close_question()
 
     def line(self, text: str) -> str:
+        self.begin_pause()
         self.browser = None
         self.question = Question(text, [])
         self.in_loop(self.take_the_box)
@@ -1136,8 +1156,8 @@ class Interface:
         if status is None:
             return []
         frame = int(self.clock() * FRAMES_PER_SECOND)
-        spinner, label, details = status_parts(frame, self.clock() - status.started_at, status.label,
-                                               status.tokens(), self.room())
+        seconds = self.clock() - status.started_at - self.paused_since(status.started_at)
+        spinner, label, details = status_parts(frame, seconds, status.label, status.tokens(), self.room())
         return [("class:spinner", spinner), ("", " "), ("class:status-label", label), ("class:dim", details)]
 
     def question_text(self):

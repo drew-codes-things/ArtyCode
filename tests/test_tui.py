@@ -1205,3 +1205,42 @@ def test_the_steps_view_masks_secrets_in_summaries_and_expanded_output(started):
     assert "abc123def456ghi789" not in shown and "zzz999yyy888" not in shown and "sk-abcdef" not in shown
     assert "•••" in shown
     assert "zzz999yyy888" in step.result
+
+
+def status_details(interface):
+    return "".join(text for _style, text in interface.status_text())
+
+
+def test_the_step_timer_stops_while_a_question_is_open_and_carries_on_after(started):
+    interface, _typed = started
+    with interface.showing("Running npm test", interface.clock(), lambda: 0):
+        interface.test_clock.advance(2)
+        interface.open_question("Run: npm test", [("y", "Yes"), ("n", "No")])
+        interface.test_clock.advance(30)
+        assert "(2s" in status_details(interface)
+        interface.close_question()
+        assert "(2s" in status_details(interface)
+        interface.test_clock.advance(3)
+        assert "(5s" in status_details(interface)
+
+
+def test_two_questions_in_one_step_both_pause_the_timer(started):
+    interface, _typed = started
+    with interface.showing("Running npm test", interface.clock(), lambda: 0):
+        interface.test_clock.advance(1)
+        for _ in range(2):
+            interface.open_question("Run?", [("y", "Yes"), ("n", "No")])
+            interface.test_clock.advance(20)
+            interface.close_question()
+            interface.test_clock.advance(1)
+        assert "(3s" in status_details(interface)
+
+
+def test_a_question_before_the_step_began_does_not_shorten_it(started):
+    interface, _typed = started
+    interface.open_question("Earlier?", [("y", "Yes"), ("n", "No")])
+    interface.test_clock.advance(10)
+    interface.close_question()
+    with interface.showing("Running x", interface.clock(), lambda: 0):
+        interface.test_clock.advance(4)
+        assert "(4s" in status_details(interface)
