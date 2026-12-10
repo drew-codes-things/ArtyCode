@@ -1125,7 +1125,7 @@ def test_each_tool_run_shows_a_working_line_and_each_reply_is_counted(tmp_path):
     screen = ProgressScreen()
     agent.run_turn([{"role": "user", "content": "read"}], scripted, workspace,
                    permissions.Gate(workspace, permissions.refuse), screen)
-    assert screen.labels == ["Read a.txt"]
+    assert screen.labels == ["Reading a.txt"]
     assert screen.counted == ["", "Read it."]
 
 
@@ -1218,3 +1218,36 @@ def test_every_automatic_follow_up_opens_the_way_the_brain_recognises():
                   agent.SUBAGENT_STOP_LEAD, agent.NOTHING_CHANGED_YET, agent.STUCK_NOTE, checks.FINISH_LEAD,
                   finish.FOLLOW_UP.format(summary="1 failed", command="pytest", tail="F")]
     assert [text for text in follow_ups if not BRAIN_FOLLOW_UP_OPENINGS.search(text)] == []
+
+
+@pytest.mark.parametrize("line, said", [
+    ("Read src/app.py", "Reading src/app.py"), ("Run npm test", "Running npm test"),
+    ("Edit src/app.py", "Editing src/app.py"), ("List src", "Listing src"), ("Write notes.md", "Writing notes.md"),
+    ("Search for TODO in src", "Searching for TODO in src"), ("Search the web for tabs", "Searching the web for tabs"),
+    ("Fetch https://example.com", "Fetching https://example.com"),
+    ("Read the output of job 3", "Reading the output of job 3"), ("Explore: where is it", "Exploring: where is it"),
+    ("Update the checklist", "Updating the checklist"), ("docs: lookup x", "docs: lookup x"), ("Readme", "Readme")])
+def test_a_running_step_is_worded_as_it_happens(line, said):
+    assert agent.active_line(line) == said
+
+
+def test_a_running_step_uses_the_screens_own_step_status_when_it_has_one():
+    seen = []
+
+    class Screen:
+        def doing(self, label):
+            seen.append(label)
+            return __import__("contextlib").nullcontext()
+
+    with agent.working(Screen(), "Run npm test", True):
+        pass
+    assert seen == ["Running npm test"]
+
+
+def test_a_step_status_never_shows_on_a_helper_thread():
+    class Screen:
+        def doing(self, label):
+            raise AssertionError("shown")
+
+    with agent.working(Screen(), "Run npm test", False):
+        pass

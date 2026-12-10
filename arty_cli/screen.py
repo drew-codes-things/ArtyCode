@@ -133,16 +133,20 @@ class Terminal:
     def shows_status(self) -> bool:
         return self.out.isatty() and self.err.isatty()
 
-    def status_line(self, label: str):
+    def status_line(self, label: str, started_at: float):
         self.stop_thinking()
         self.waiting = waiting.ThinkingLine(self.shown_now, lambda text: self.paint(text, "dim"), label=label,
-                                            started_at=self.turn_started, tokens=self.tokens_so_far)
+                                            started_at=started_at, tokens=self.tokens_so_far)
         return self.waiting
 
-    def working(self, label: str):
+    def working(self, label: str, started_at: float | None = None):
+        started = self.turn_started if started_at is None else started_at
         if self.console:
-            return self.console.showing(label, self.turn_started, self.tokens_so_far)
-        return self.status_line(label) if self.shows_status() else contextlib.nullcontext()
+            return self.console.showing(label, started, self.tokens_so_far)
+        return self.status_line(label, started) if self.shows_status() else contextlib.nullcontext()
+
+    def doing(self, label: str):
+        return self.working(view.readable(label), time.monotonic())
 
     def interruptible(self):
         if self.console or not (is_interactive() and self.shows_status()):

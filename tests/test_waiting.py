@@ -104,3 +104,8 @@ def test_elapsed_time_and_tokens_read_naturally():
 
 def test_the_thinking_line_reads_like_a_spinner_with_time_tokens_and_how_to_interrupt():
     assert waiting.status_text(0, 12, tokens=340, room=200) == "· Thinking… (12s · ↓ 340 tokens · esc to interrupt)"
+
+
+def test_the_status_line_redraws_at_most_ten_times_a_second():
+    from arty_cli import tui
+    assert waiting.TICK_SECONDS >= 0.1 and tui.REFRESH_SECONDS >= 0.1
