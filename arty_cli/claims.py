@@ -1,5 +1,6 @@
 import fnmatch
 import logging
+import posixpath
 import re
 import threading
 from dataclasses import dataclass, field
@@ -87,10 +88,15 @@ SOURCE_IDENTIFIER = re.compile(r"[0-9a-f]{6,}|\d+(?:\.\d+)+", re.I)
 REPORTED_PASSIVE_LEAD = re.compile(rf"\b(?:{GOVERNING_VERBS}|reports?|shows?|lists?|according to [^,]+)\b[\s:,]*(?:that\s+)?$", re.I)
 CODE_FENCE = re.compile(r"^\s*(?:```|~~~)")
 CREATION_VERBS = {"written", "wrote", "created", "added", "implemented", "saved"}
-SPEAKERS_AND_DAYS = r"I|Me|Us|Arty|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
-AGENT_AFTER_BY = (rf"(?:(?!(?:{SPEAKERS_AND_DAYS})\b)[A-Z][a-z]+\b(?!'s)|(?i:the\s+(?:previous|original|former)\s+"
-                  r"(?:author|maintainer|developer|team)s?|the\s+(?:team|maintainers?)|someone|somebody|"
-                  r"another\s+(?:person|developer|agent)|upstream|a\s+colleague|(?:the|a)\s+(?:generator|bot|pipeline|CI))\b)")
+NOT_AGENT_NAMES = (r"I|Me|Us|Arty|Hand|The|A|An|This|That|Our|My|His|Her|Its|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|January|February|March|April|May|"
+                   r"June|July|August|September|October|November|December|Python|Java|JavaScript|TypeScript|Go|Rust|Ruby|"
+                   r"Django|Flask|React|Docker|Linux|Windows|Git|GitHub|Node|Postgres|SQL")
+NOUNS_AFTER_A_NAME = r"pattern|rules?|approach|method|fix|trick|convention|style|logic|format|guard|spec|way|idea|syntax"
+AGENT_AFTER_BY = (rf"(?:(?!(?:{NOT_AGENT_NAMES})\b)[A-Z][a-z]+(?<!ing)\b(?!'s)(?!\s+(?:{NOUNS_AFTER_A_NAME})\b)|"
+                  r"(?i:the\s+(?:previous|original|former)\s+(?:author|maintainer|developer|team)s?|the\s+(?:team|maintainers?)|"
+                  r"someone|somebody|another\s+(?:person|developer|agent)|upstream|a\s+colleague)(?![\w'-])(?!'s)|"
+                  r"(?i:(?:(?:the|a)\s+(?:generator|bot|pipeline)|(?:the\s+)?CI|dependabot|renovate|github-actions)"
+                  r"(?![\w'-])(?!\s+\w)))")
 BY_SOMEONE = re.compile(rf"\s+by\s+{AGENT_AFTER_BY}")
 PASSIVE_BY_SOMEONE = re.compile(rf"^\s*(?:(?:originally|last|first|also|later|previously)\s+)?(?:in\s+[0-9a-f]{{6,}}\s+)?by\s+{AGENT_AFTER_BY}")
 INSTRUCTION_CONTEXT = re.compile(r"^\W*(?:once|if|after you|before you|when you|until|unless)\b", re.I)
@@ -208,6 +214,7 @@ class Action:
     exit_code: int | None = None
     tests: TestScope | None = None
     links: tuple = ()
+    root: str = ""
 
     def changes_files(self) -> bool:
         return self.tool in tools.CHANGING_TOOLS
@@ -264,10 +271,10 @@ class ClaimCheck:
         with self.lock:
             self.asked_to_correct = False
 
-    def add(self, tool: str, target: str, result: str, ran: bool = True) -> Action:
+    def add(self, tool: str, target: str, result: str, ran: bool = True, root: str = "") -> Action:
         with self.lock:
             self.steps += 1
-            action = action_of(self.steps, tool, target, result, ran)
+            action = dataclasses.replace(action_of(self.steps, tool, target, result, ran), root=root)
             self.actions = with_earlier_changes_kept(self.actions + [action])
             return action
 
@@ -436,7 +443,7 @@ def record(workspace, tool: str, arguments: dict, result: str, ran: bool = True)
     found = check_of(workspace)
     if found is None:
         return
-    found.add(tool, target_of(workspace, tool, arguments), str(result), ran)
+    found.add(tool, target_of(workspace, tool, arguments), str(result), ran, str(getattr(workspace, "root", "")))
 
 
 def forget(workspace) -> None:
@@ -790,7 +797,9 @@ def might_write(command: str, path: str) -> bool:
 
 
 PRIVILEGE_PROGRAMS = {"sudo", "doas"}
-PRIVILEGE_VALUE_FLAGS = {"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D"}
+PRIVILEGE_VALUE_FLAGS = {"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D", "--user", "--group", "--chdir", "--host",
+                         "--prompt", "--other-user", "--role", "--type", "--close-from"}
+PRIVILEGE_VALUE_LETTERS = "ugChpUrtD"
 FOLDER_FLAGS = {"--prefix", "-w", "--workspace", "--filter", "-F", "-C", "--cwd", "--dir"}
 PIP_PROGRAM = re.compile(r"^pip\d*(?:\.\d+)?$")
 Step = tuple[str, str, list[str], set[str], str]
@@ -801,17 +810,45 @@ def without_privilege(words: list[str]) -> list[str]:
         return words
     index = 1
     while index < len(words) and words[index].startswith("-"):
-        index += 2 if words[index] in PRIVILEGE_VALUE_FLAGS else 1
+        word = words[index]
+        takes_a_value = word in PRIVILEGE_VALUE_FLAGS or (not word.startswith("--") and len(word) > 2 and word[-1] in PRIVILEGE_VALUE_LETTERS)
+        index += 2 if takes_a_value else 1
     return finish.without_launchers(words[index:])
 
 
-def folder_and_plain_words(words: list[str], cwd: str) -> tuple[str, list[str], set[str]]:
+UNKNOWN_FOLDER = None
+
+
+def folder_after(cwd, value: str, root: str):
+    if cwd is UNKNOWN_FOLDER or not value or value == "-":
+        return UNKNOWN_FOLDER
+    value = value.lower()
+    if value.startswith("~"):
+        return UNKNOWN_FOLDER
+    joined = posixpath.normpath(posixpath.join(cwd, value))
+    if joined.startswith("/"):
+        base = root.lower().rstrip("/")
+        if not base or not (joined == base or joined.startswith(base + "/")):
+            return UNKNOWN_FOLDER
+        joined = posixpath.normpath(joined[len(base):].lstrip("/") or ".")
+    joined = posixpath.normpath(joined.lstrip("/")) if joined != "." else "."
+    if joined == ".." or joined.startswith("../"):
+        return UNKNOWN_FOLDER
+    return "" if joined == "." else joined
+
+
+def folder_and_plain_words(words: list[str], cwd, root: str, program: str):
     folder, plain, flags, index = cwd, [], set(), 1
     while index < len(words):
         word, flag = words[index], words[index].split("=")[0]
+        if program == "pnpm" and flag in ("-w", "--workspace-root"):
+            folder = ""
+            index += 1
+            continue
         if flag in FOLDER_FLAGS:
             value = word.split("=", 1)[1] if "=" in word else (words[index + 1] if index + 1 < len(words) else "")
-            folder = f"{cwd}/{value}".strip("/") if flag != "--filter" and flag != "-F" else value
+            is_a_package_name = flag in ("--filter", "-F") and not value.startswith(".")
+            folder = folder_after("" if is_a_package_name else cwd, value, root) if cwd is not UNKNOWN_FOLDER else UNKNOWN_FOLDER
             index += 1 if "=" in word else 2
             continue
         if word.startswith("-"):
@@ -822,17 +859,21 @@ def folder_and_plain_words(words: list[str], cwd: str) -> tuple[str, list[str], 
     return folder, plain, flags
 
 
-def install_steps(command: str) -> list[Step]:
+def install_steps(command: str, root: str = "") -> list[Step]:
     steps, cwd = [], ""
     for raw in finish.command_pieces(command):
         words = without_privilege(finish.without_launchers(raw))
         if not words:
             continue
-        program = "pip" if PIP_PROGRAM.match(finish.bare_program(words[0])) else finish.bare_program(words[0])
-        if program == "cd" and len(words) > 1:
-            cwd = f"{cwd}/{words[1]}".strip("/")
+        script = finish.shell_script_of(words)
+        if script:
+            steps += install_steps(script, root)
             continue
-        folder, plain, flags = folder_and_plain_words(words, cwd)
+        program = "pip" if PIP_PROGRAM.match(finish.bare_program(words[0])) else finish.bare_program(words[0])
+        if program == "cd":
+            cwd = folder_after(cwd, words[1] if len(words) > 1 else "", root)
+            continue
+        folder, plain, flags = folder_and_plain_words(words, cwd, root, program)
         simulating = program.startswith("apt") and "-s" in flags
         if flags & NO_RUN_FLAGS or simulating or sets_a_dry_run(raw):
             continue
@@ -851,21 +892,21 @@ def is_an_install(command: str) -> bool:
     return any(sub in INSTALL_SUBCOMMANDS for _program, sub, _packages, _flags, _folder in install_steps(command))
 
 
-def files_written_by(command: str) -> set[str]:
+def files_written_by(command: str, root: str = "") -> set[tuple]:
     written = set()
-    for program, sub, packages, flags, folder in install_steps(command):
+    for program, sub, packages, flags, folder in install_steps(command, root):
         files = MANAGER_FILES.get((program, sub))
         if not files or flags & GLOBAL_FLAGS:
             continue
         names = {name.lower() for name in files if packages or name.lower() in LOCKFILES or sub == "tidy"}
-        written |= {f"{folder}/{name}" if folder else name for name in names}
+        written |= {(folder, name) for name in names}
     return written
 
 
-def is_written_by(command: str, path: str) -> bool:
-    folder, _, name = normalised_path(path).lower().rpartition("/")
-    return any(written.rpartition("/")[0] == folder and fnmatch.fnmatch(name, written.rpartition("/")[2])
-               for written in files_written_by(command))
+def is_written_by(command: str, path: str, root: str = "") -> bool:
+    folder, _, name = posixpath.normpath(normalised_path(path).lower()).rpartition("/")
+    return any((written_folder is UNKNOWN_FOLDER or written_folder == folder) and fnmatch.fnmatch(name, written_name)
+               for written_folder, written_name in files_written_by(command, root))
 
 
 def is_manifest(path: str) -> bool:
@@ -886,7 +927,7 @@ def checked_file(claim: Claim, actions: list[Action]) -> Checked:
     worked = [action for action in commands if action.succeeded]
     installs = [action for action in actions if is_manifest(claim.target) and action.tool == COMMAND_TOOL
                 and action.succeeded and action.ran_to_the_end()
-                and is_written_by(action.target, claim.target)]
+                and is_written_by(action.target, claim.target, action.root)]
     if worked or installs:
         return Checked(claim, True, last_of(worked or installs).receipt())
     return Checked(claim, False, last_of(commands).receipt() if commands else f"{NO_STEP} to {claim.target}")
@@ -1060,7 +1101,7 @@ def text_of(content) -> str:
     return ""
 
 
-GIT_COMMIT_SUMMARY = re.compile(r"^\[[\w/.-]+ (?:\(root-commit\) )?[0-9a-f]{6,}\].*$", re.M)
+GIT_COMMIT_SUMMARY = re.compile(r"^\[[^\]\n]+ [0-9a-f]{6,}\].*$", re.M)
 
 
 def conversation_text(messages: list[dict]) -> str:

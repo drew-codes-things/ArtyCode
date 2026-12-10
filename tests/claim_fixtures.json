@@ -834,5 +834,78 @@
         ]
       }
     ]
+  },
+  {
+    "name": "install_folder_forms",
+    "request": "Add lodash in web and fix calc.",
+    "steps": [
+      {
+        "tool": "run_command",
+        "arguments": {
+          "command": "cd Web && npm i lodash"
+        },
+        "result": "ok\n[exit code 0]"
+      },
+      {
+        "tool": "edit_file",
+        "arguments": {
+          "path": "src/calc.py",
+          "old_text": "a",
+          "new_text": "b"
+        },
+        "result": "Error: the text to replace was not found"
+      },
+      {
+        "tool": "write_file",
+        "arguments": {
+          "path": "other.py",
+          "content": "x = 1\n",
+          "overwrite": true
+        },
+        "result": "Updated other.py (1 lines)"
+      }
+    ],
+    "replies": [
+      {
+        "text": "Added lodash to Web/package.json.",
+        "claims": [
+          {
+            "says": "Web/package.json",
+            "kind": "file",
+            "true": true
+          }
+        ]
+      },
+      {
+        "text": "Added lodash to package.json.",
+        "claims": [
+          {
+            "says": "package.json",
+            "kind": "file",
+            "true": false
+          }
+        ]
+      },
+      {
+        "text": "Fixed src/calc.py by Adding a guard.",
+        "claims": [
+          {
+            "says": "src/calc.py",
+            "kind": "file",
+            "true": false
+          }
+        ]
+      },
+      {
+        "text": "Fixed src/calc.py by the team's convention.",
+        "claims": [
+          {
+            "says": "src/calc.py",
+            "kind": "file",
+            "true": false
+          }
+        ]
+      }
+    ]
   }
 ]

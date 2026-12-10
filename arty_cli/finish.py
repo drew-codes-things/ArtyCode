@@ -131,27 +131,60 @@ def lexed_pieces(line: str) -> list[list[str]]:
     return pieces + ([current] if current else [])
 
 
-HEREDOC_START = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
+HEREDOC_MARKER = re.compile(r"<<(-?)[ \t]*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][\w.-]*))")
+BODY_RUNS_AS_COMMANDS = SHELLS | {"ssh"}
+
+
+def heredoc_markers(line: str) -> list[tuple[int, int, str, bool]]:
+    found, quote, index = [], "", 0
+    while index < len(line):
+        char = line[index]
+        if quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif line.startswith("<<", index) and not line.startswith("<<<", index) and not (index and line[index - 1] in "<0123456789)"):
+            marker = HEREDOC_MARKER.match(line, index)
+            if marker:
+                word = marker.group(2) or marker.group(3) or marker.group(4)
+                found.append((marker.start(), marker.end(), word, bool(marker.group(1))))
+                index = marker.end()
+                continue
+        index += 1
+    return found
+
+
+def feeds_a_shell(line: str, start: int) -> bool:
+    words = without_launchers(command_words(line[:start]))
+    return bool(words) and bare_program(words[0]) in BODY_RUNS_AS_COMMANDS
 
 
 def without_heredoc_bodies(command: str) -> list[str]:
-    kept, closing, strip_tabs = [], None, False
+    kept, waiting, keeps_body = [], [], False
     for line in command.splitlines():
-        if closing is not None:
-            if (line.lstrip("\t") if strip_tabs else line).strip() == closing:
-                closing = None
+        if waiting:
+            word, strip_tabs = waiting[0]
+            if (line.lstrip("\t") if strip_tabs else line) == word:
+                waiting.pop(0)
+            elif keeps_body:
+                kept.append(line)
             continue
-        kept.append(line)
-        opened = HEREDOC_START.search(line)
-        if opened and not line[:opened.start()].endswith("<"):
-            closing, strip_tabs = opened.group(3), bool(opened.group(1))
+        markers = heredoc_markers(line)
+        pieces, last = [], 0
+        for start, end, _word, _strip in markers:
+            pieces.append(line[last:start])
+            last = end
+        pieces.append(line[last:])
+        kept.append("".join(pieces))
+        waiting = [(word, strip_tabs) for _start, _end, word, strip_tabs in markers]
+        keeps_body = bool(markers) and feeds_a_shell(line, markers[0][0])
     return kept
 
 
 def command_pieces(command: str) -> list[list[str]]:
     pieces = []
     for line in without_heredoc_bodies((command or "").replace("\\", "/")):
-        pieces += lexed_pieces(HEREDOC_START.sub("", line))
+        pieces += lexed_pieces(line)
     return pieces
 
 

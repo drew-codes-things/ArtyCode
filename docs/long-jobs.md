@@ -75,7 +75,7 @@ claim when it repeats a user message or a tool result, or sits after "says" or "
 appears in the conversation; "You updated X" and "Someone fixed X" report history. "by <person>" hides a claim only when a
 real agent follows ("by Sam", "by the previous author", "by someone", "by the generator"); any other "by" phrase ("by simply
 adding a guard", "by default") is the reply's own method and keeps the claim. A quoted block after "The changelog says:" is
-skipped only when the same line is in the conversation or that source was read. Lines inside a heredoc are not commands.
+skipped only when the same line is in the conversation or that source was read. Lines inside a heredoc are not commands, unless it is fed to a shell or `ssh`. Install folders are compared lowercased and normalised (`./web`, `web/..`, an absolute `cd` into the project); a folder outside the project is unknown and matches by file name.
 `pip3`, `sudo`, `bundle install` and `make install` back "I installed it" (no files); `npm --prefix web`, `-w` and `pnpm
 --filter` back that folder's package.json, `dotnet add package` backs a `.csproj`; `git checkout` and `git restore` back
 no change claim.

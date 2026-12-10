@@ -1130,3 +1130,55 @@ def test_a_checkout_or_restore_of_a_file_does_not_back_a_claim_that_it_was_updat
     for command in ("git checkout src/calc.py", "git restore src/calc.py", "git checkout -- src/calc.py"):
         actions = logged(tmp_path, ("run_command", {"command": command}, "ok\n[exit code 0]"))
         assert verdicts("Updated src/calc.py.", actions) == [("file", "src/calc.py", False)], command
+
+
+def test_install_folders_are_normalised_so_absolute_capitalised_and_relative_forms_still_back_the_manifest(tmp_path):
+    root = str(tmp_path)
+    cases = [(f"cd {root} && npm i lodash", "package.json", True), (f"cd {root}/web && npm i lodash", "web/package.json", True),
+             ("cd Web && npm i lodash", "Web/package.json", True), ("npm --prefix Web install lodash", "Web/package.json", True),
+             ("cd src/App && dotnet add package Serilog", "src/App/App.csproj", True), ("cd ./web && npm i lodash", "web/package.json", True),
+             ("npm --prefix ./web install lodash", "web/package.json", True),
+             ("cd web && cd .. && npm i lodash", "package.json", True), ("cd web && cd .. && npm i lodash", "web/package.json", False),
+             ("cd /somewhere/else && npm i lodash", "package.json", True), ("cd ~ && npm i lodash", "web/package.json", True),
+             ("pnpm -w add lodash", "package.json", True), ("pnpm --filter ./packages/api add zod", "packages/api/package.json", True),
+             ("pnpm --filter api add zod", "api/package.json", True)]
+    for command, name, expected in cases:
+        actions = logged(tmp_path, ("run_command", {"command": command}, "done\n[exit code 0]"))
+        assert [item.backed for item in claims.check_reply(f"Updated {name}.", actions)] == [expected], (command, name)
+
+
+def test_by_followed_by_a_month_a_language_a_gerund_or_a_name_with_a_noun_is_the_replys_own_method(tmp_path):
+    for reply in ("Fixed src/calc.py by Hand.", "Fixed src/calc.py by Adding a guard.", "Fixed src/calc.py by The Guard pattern.",
+                  "Updated src/calc.py by January.", "Updated src/calc.py by Python rules.", "Fixed src/calc.py by Sam's approach.",
+                  "Fixed src/calc.py by someone's suggestion.", "Fixed src/calc.py by the team's convention.",
+                  "Fixed src/calc.py by upstream's approach.", "Fixed src/calc.py by the CI fix."):
+        assert ("file", "src/calc.py") in claims_found(reply), reply
+    for reply in ("src/calc.py was updated by CI.", "src/calc.py was updated by the CI.", "package.json was updated by dependabot.",
+                  "package.json was updated by renovate.", "package.json was updated by github-actions."):
+        assert claims_found(reply) == [], reply
+
+
+def test_a_heredoc_fed_to_a_shell_runs_its_body_and_quoted_or_shifted_markers_are_not_heredocs(tmp_path):
+    runs = ("bash <<'EOF'\npytest -q\nEOF", "ssh box <<EOF\npytest -q\nEOF", 'echo "<<EOF"\npytest -q',
+            "git commit -m 'fix <<EOF parsing'\npytest -q", "python -c 'print(1<<x)'\npytest -q",
+            "cat <<A >a; cat <<B >b\npytest -q\nA\necho\nB\npytest -q")
+    for command in runs:
+        actions = logged(tmp_path, ("run_command", {"command": command}, "5 passed in 0.1s\n[exit code 0]"))
+        assert verdicts("All tests pass.", actions) == [("tests", "", True)], command
+    not_runs = ("cat <<A >a; cat <<B >b\npytest -q\nA\npytest -q\nB", "cat <<EOF\npytest -q\nEOF \npytest -q\nEOF")
+    for command in not_runs:
+        actions = logged(tmp_path, ("run_command", {"command": command}, "5 passed in 0.1s\n[exit code 0]"))
+        assert verdicts("All tests pass.", actions) == [("tests", "", False)], command
+
+
+def test_more_sudo_forms_and_a_shell_run_under_sudo_back_an_installed_claim(tmp_path):
+    for command in ("sudo --user root apt install x", "sudo -iu root apt install x", "sudo sh -c 'apt-get install -y x'",
+                    "sudo --user=root apt install x", "sudo bash -c 'cd web && npm i lodash'"):
+        actions = logged(tmp_path, ("run_command", {"command": command}, "done\n[exit code 0]"))
+        assert verdicts("I installed it.", actions) == [("action", "install", True)], command
+
+
+def test_commit_summaries_with_a_detached_head_or_a_plus_in_the_branch_name_are_not_a_source(tmp_path):
+    for summary in ("[detached HEAD a1b2c3d] add tests", "[feature/x+y a1b2c3d] add tests", "[main (root-commit) a1b2c3d] first"):
+        known = claims.conversation_text([{"role": "tool", "content": summary + "\n 1 file changed"}])
+        assert claims_found("Commit a1b2c3d: updated src/calc.py and added tests.", known) == [("file", "src/calc.py")], summary
