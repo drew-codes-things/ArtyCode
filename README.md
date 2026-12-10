@@ -189,7 +189,7 @@ Every command is in [Use](docs/usage.md#in-the-chat), and every key in
   folder and the files that run code later (start files and what they load, git hooks and settings, programs on
   `PATH`) are read-only, agents are out of reach, root
   can't be gained and nothing a command starts outlives it unless it is a tracked background job, and asks before
-  running a blocked command outside it; without that sandbox (Windows, macOS) auto
+  running a blocked command outside it (background jobs are paused from that question until the command finishes); without that sandbox (Windows, macOS) auto
   asks before every command that is not look-only; see [Auto mode](docs/permissions.md#auto-mode)), `plan` (look and plan
   only) and `allow-all` (only for a folder you can throw away).
 - Saved rules in `settings.json` or a trusted project's `.arty/settings.json` allow or forbid tools and commands. Deny
