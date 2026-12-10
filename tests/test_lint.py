@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from arty_cli import lint, tools
+from arty_cli import admin, lint, tools
 
 stand_in_linters = pytest.mark.skipif(sys.platform == "win32", reason="the stand-in linters are shell scripts")
 
@@ -23,6 +23,8 @@ def project(tmp_path, monkeypatch):
     root = tmp_path / "project"
     root.mkdir()
     monkeypatch.setenv("PATH", str(tmp_path / "bin") + os.pathsep + "/usr/bin" + os.pathsep + "/bin")
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [])
+    monkeypatch.setattr(admin, "user_can_change", lambda place: False)
     return root
 
 

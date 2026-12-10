@@ -98,3 +98,22 @@ def copy_of_arty_cli_source(folder: Path, name: str = "big.py") -> Path:
     target = folder / name
     target.write_text("".join(source.read_text(encoding="utf-8") for source in ARTY_CLI_SOURCES), encoding="utf-8")
     return target
+
+
+class WorkingAutoSandbox:
+    active = False
+
+    def auto_problem(self) -> str:
+        return ""
+
+
+class MissingAutoSandbox:
+    active = False
+
+    def auto_problem(self) -> str:
+        return "there is no auto sandbox for this test"
+
+
+def with_auto_sandbox(workspace: tools.Workspace, box=None) -> tools.Workspace:
+    workspace.sandbox = box if box is not None else WorkingAutoSandbox()
+    return workspace

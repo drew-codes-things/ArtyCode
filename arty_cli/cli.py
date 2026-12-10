@@ -65,8 +65,8 @@ def parse_arguments(argv):
     parser.add_argument("--model", help="model for this session, e.g. arty/qwen3:14b")
     parser.add_argument("--project", type=Path, default=None, help="project folder (default: here)")
     parser.add_argument("--permission-mode", choices=permissions.MODES, default=permissions.DEFAULT,
-                        help="how much to ask first (auto asks only before sudo, admin tools and changes outside "
-                             "your home folder; allow-all asks only before a command it can't read: only in a "
+                        help="how much to ask first (auto asks only before sudo, runas and other commands that need "
+                             "elevated rights, or changes to its own settings; allow-all asks only before a command it can't read: only in a "
                              "throwaway folder)")
     parser.add_argument("--auto-edit", action="store_true", help="same as --permission-mode auto-edit")
     parser.add_argument("--remote", action="store_true",
@@ -494,7 +494,8 @@ def main_session(arguments) -> int:
 
 
 def kept_by(terminal: Terminal):
-    return lambda question: terminal.ask(question, "", permissions.KEEP_OR_PUT_BACK) in permissions.AGREEING
+    return lambda question, elevating=False: (terminal.ask(question, "", permissions.KEEP_OR_PUT_BACK)
+                                               in permissions.AGREEING)
 
 
 def brains_coding_model(client) -> str | None:
@@ -520,13 +521,13 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
         gate.rule_file = project_rule_file(workspace, terminal)
     for problem in problems:
         terminal.note(problem, "error")
+    choice = sandbox.chosen(settings.config_dir(), workspace.root, trusted, arguments.sandbox)
+    workspace.sandbox = sandbox.Sandbox(workspace.root, choice, secret_paths=(settings.config_dir(),))
     if lint.wanted(settings.config_dir(), workspace.root, trusted):
-        workspace.lint = lint.Checker(workspace.root)
+        workspace.lint = lint.Checker(workspace.root, confine=workspace.sandbox.confined_program)
     if repomap.wanted(settings.config_dir(), workspace.root, trusted):
         workspace.repo_map = repomap.RepoMap(workspace.root, settings.config_dir() / REPO_MAP_FOLDER)
     workspace.rules = rules.Rules(rules.chosen(settings.config_dir(), workspace.root, trusted, arguments.rules))
-    choice = sandbox.chosen(settings.config_dir(), workspace.root, trusted, arguments.sandbox)
-    workspace.sandbox = sandbox.Sandbox(workspace.root, choice, secret_paths=(settings.config_dir(),))
     loaded = session_extras(workspace, trusted, terminal, chosen_search(client, config, terminal),
                             eyes.Eyes(workspace, client))
     gate.ask = notifying(terminal.ask, loaded, terminal)
@@ -560,6 +561,9 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
             say_how_to_resume(session)
         return 0
     finally:
+        if gate.mode == permissions.AUTO:
+            workspace.stop_jobs()
+            agent.settle_watch(workspace, gate.confirm_keep, terminal)
         for problem in loaded.close():
             terminal.note(problem, "error")
 

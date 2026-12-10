@@ -180,9 +180,18 @@ Every command is in [Use](docs/usage.md#in-the-chat), and every key in
 - In the default mode every edit and command asks first, showing the diff or the command. Look-only commands such as
   `ls`, `cat`, `grep` and `git status` that stay inside the project run without a question.
 - `--permission-mode` (or `/mode`) sets how much is asked: `default`, `auto-edit` (edits inside the project without
-  asking, apart from `.arty` and `.git` folders), `auto` (asks only before `sudo` and other admin steps, changes outside
-  your home folder and commands it can't read, and on Linux runs the rest in a sandbox where `/` is read-only and root
-  can't be gained; see [Auto mode](docs/permissions.md#auto-mode)), `plan` (look and plan
+  asking, apart from `.arty` and `.git` folders), `auto` (runs commands and edits files without asking, and asks only before a
+  command that needs elevated rights or changes ArtyCode's own settings: `sudo`, `doas`, `pkexec`, `su` and the like,
+  root-equivalent containers, root over ssh, polkit, `curl ... | sh` and other downloads run straight away, a planted
+  `sudo` look-alike, and on Windows `runas`, `gsudo`, `Start-Process -Verb RunAs` (also escaped or from a variable),
+  `-EncodedCommand`, the UAC bypass registry keys and changes under `Program Files`, `Windows` or `HKLM`; on Linux it
+  runs the rest in a sandbox where only the project, the temp folders and the project's own private caches (pip, uv,
+  npm, cargo, Go, Gradle, Maven and others are pointed there) are writable, while `/`, your whole home folder,
+  ArtyCode's own settings and the project's git hooks and settings are read-only, agents are out of reach, root
+  can't be gained and nothing a command starts outlives it unless it is a tracked background job, and asks before
+  running a blocked command outside it (so `pip install --user`, `npm install -g` into your home and edits to your
+  dotfiles ask; background jobs are paused from that question until the command finishes, and during file edits); without that sandbox (Windows, macOS) auto
+  asks before every command that is not look-only; see [Auto mode](docs/permissions.md#auto-mode)), `plan` (look and plan
   only) and `allow-all` (only for a folder you can throw away).
 - Saved rules in `settings.json` or a trusted project's `.arty/settings.json` allow or forbid tools and commands. Deny
   wins over everything.

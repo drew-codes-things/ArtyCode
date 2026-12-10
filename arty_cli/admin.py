@@ -5,8 +5,6 @@ import itertools
 import os
 import re
 import shlex
-import shutil
-import subprocess
 import stat
 import sys
 import tempfile
@@ -231,6 +229,7 @@ END_OF_OPTIONS = "--"
 REMOTE_OPERAND = re.compile(r"^((?:[^@/:\s]+@)?(?:[^@/:\s\[]+|\[[^\]]+\])):(?!:)")
 REMOTE_ADDRESS = re.compile(r"^(?:scp|sftp|ssh)://((?:[^@/:\s]+@)?(?:[^@/:\s\[]+|\[[^\]]+\]))(?::\d+)?(?:/|$)")
 SFTP_DESTINATION = re.compile(r"^((?:[^@/:\s]+@)?(?:[^@/:\s\[]+|\[[^\]]+\]))(?::|$)")
+WINDOWS_PROGRAM_EXTENSIONS = ".COM;.EXE;.BAT;.CMD"
 LOGIN_NAME_OPTION, ROOT_NAME = "-l", "root"
 REG_PROGRAM = "reg"
 REG_CHANGING = {"add", "delete", "import", "restore", "load", "unload", "copy"}
@@ -256,10 +255,6 @@ SYSTEM_BUS = "talks to system services over D-Bus ({program})"
 CAPABILITIES = "changes file capabilities ({program})"
 LATER = "could run code later or at login ({program})"
 LATER_PLACE = "could run code later or at login: {path}"
-SECRET = "reads a secret file"
-SECRETS_REACHED = "may read secret files"
-NEW_LINK = "writes through a link this command makes: {path}"
-PLACES_CHANGED = "changes HOME, PWD or CDPATH, so ArtyCode can't tell the folder"
 SCRIPT_WRITTEN = "runs a script this command writes: {path}"
 IN_SCRIPT = "{reason} (in {path})"
 MAY_USE = "may use {program}"
@@ -280,7 +275,6 @@ WINDOWS_FEATURES = "changes Windows features or system settings ({program})"
 SYSTEM_SETTINGS = "changes system settings ({program})"
 OUTSIDE_HOME = "changes files outside your home folder: {path}"
 WHOLE_FOLDER = "changes the whole of {path}"
-UNKNOWN_FOLDER = "changes files where ArtyCode can't tell the folder: {path}"
 DEVICE = "writes to a device: {path}"
 OWN_SETTINGS = "changes ArtyCode's own settings: {path}"
 NAMES_OWN_SETTINGS = "names ArtyCode's own settings ({name})"
@@ -355,9 +349,6 @@ GIT_RUNNING_SETTINGS = re.compile(r"^(core\.(hookspath|fsmonitor|sshcommand|page
                                   re.IGNORECASE)
 LN_PROGRAM = "ln"
 LINK_PROGRAMS = {LN_PROGRAM, "mklink"}
-LINKING_COPY_OPTIONS = ("-s", "--symbolic-link", "-l", "--link")
-SYMBOLIC_LINK_OPTIONS = ("-s", "--symbolic")
-RELATIVE_LINK_OPTIONS = ("-r", "--relative")
 MODE_ONLY_PROGRAMS = {"chmod", "chgrp", "chattr", "setfacl", "touch", "icacls", "cacls", "attrib", "set-acl"}
 CP_PROGRAM, ENV_PROGRAM = "cp", "env"
 TAR_CREATING_LETTERS = set("cru")
@@ -365,9 +356,6 @@ TAR_CREATING_OPTIONS = {"--create", "--append", "--update"}
 CHANGE_DIRECTORY = {"cd", "chdir", "pushd", "set-location", "sl"}
 UNKNOWN_DIRECTORY_WORDS = {"-"}
 POPD, PUSHD, HOME_MARK = "popd", "pushd", "~"
-FOLDER_UNKNOWN_MARK = "%"
-UNKNOWN_TILDES = ("~+", "~-")
-PLACE_VARIABLES = re.compile(r"(?<![\w$])(?:HOME|PWD|OLDPWD|CDPATH)\+?=")
 OWN_PROJECT_FOLDER = ".arty"
 SECRET_HOME_FOLDERS = (".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config/arty-cli", ".config/Arty",
                        ".config/gh", ".password-store", ".local/share/keyrings", ".config/gcloud", ".config/rclone",
@@ -379,9 +367,6 @@ SECRET_HOME_FILES = (".netrc", ".git-credentials", ".npmrc", ".pypirc", ".arty-a
                      ".zsh_history", ".python_history", ".psql_history", ".mysql_history", ".node_repl_history",
                      ".local/share/fish/fish_history")
 SECRET_HOME_PATTERNS = (".config/*chrome*", "*.jks", "*.keystore", "*.p12", "*.pfx", "*.pem", "*.key")
-SECRET_FILES_AT_HOME = (".aws/credentials", ".config/gh/hosts.yml", ".netrc", ".docker/config.json")
-SECRET_PATTERNS_AT_HOME = (".ssh/id_*",)
-ENVIRONMENT_FILE = re.compile(r"^\.env(\..+)?$")
 ANSI_C_STRING = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.DOTALL)
 ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}|c.|.)", re.DOTALL)
 SIMPLE_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f",
@@ -410,24 +395,51 @@ LATER_RUNNING_FILES = (".bashrc", ".profile", ".zshrc", ".bash_profile", ".bash_
                        ".ssh/authorized_keys", ".ssh/config", ".aws/config", ".kube/config", ".npmrc",
                        ".cargo/config.toml", ".cargo/config", ".gdbinit", ".config/gdb/gdbinit", ".vimrc",
                        ".tmux.conf", ".docker/config.json", ".config/nvim/init.lua", ".config/nvim/init.vim", ".psqlrc",
-                       ".config/konsolerc", ".config/pip/pip.conf")
+                       ".config/konsolerc", ".config/pip/pip.conf", ".ssh/environment", ".ssh/authorized_keys2",
+                       ".gnupg/gpg.conf", ".gnupg/scdaemon.conf", ".gnupg/dirmngr.conf", ".config/starship.toml")
 LATER_RUNNING_FOLDERS = (".config/fish", ".config/autostart", ".config/autostart-scripts", ".config/systemd/user",
                          ".local/share/systemd/user", ".local/share/applications", ".config/environment.d",
                          ".config/plasma-workspace/env", ".config/plasma-workspace/shutdown",
                          ".local/share/dbus-1/services", ".gradle/init.d", ".local/share/konsole",
-                         ".local/share/bash-completion/completions")
+                         ".local/share/bash-completion/completions", ".vim", ".config/nvim",
+                         ".local/share/direnv/allow", ".local/share/kio/servicemenus",
+                         ".local/share/kservices5/ServiceMenus", ".config/gdb")
+SHELL_START_FILES = (".bashrc", ".profile", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases",
+                     ".bash_completion", ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".xprofile", ".xsession",
+                     ".xsessionrc", ".config/fish/config.fish")
+FISH_START_FOLDER = ".config/fish/conf.d"
+ZSH_ENVIRONMENT_FILE = ".zshenv"
+ZSH_FOLDER_VARIABLE = "ZDOTDIR"
+ZSH_START_FILES = (".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout")
+FISH_START_FILES = "*.fish"
+MENTION_DEPTH = 8
+MAX_MENTIONING_BYTES = 256 * 1024
+MAX_MENTIONED_FILES = 200
+SHELL_ASSIGNMENT = re.compile(r"^\s*(?:export\s+|set\s+-gx\s+)?([A-Za-z_]\w*)(?:=|\s+)([\"']?)([^\"'\s;]*)\2")
+SHELL_NAME = re.compile(r"[A-Za-z_]\w*")
+BRACED_DEFAULT = re.compile(r"([A-Za-z_]\w*)(:?[-=])(.*)\Z", re.DOTALL)
+START_FILE_VARIABLES = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "ZDOTDIR")
+HOME_TILDE = re.compile(r"(?<![\w/~])~/")
+SOURCING_WORDS = ("source", ".")
+LOOPING_WORD = "for"
+UNRESOLVED_SHELL = re.compile(r"[$`]")
+GLOB_PATTERN = re.compile(r"[*?\[]")
+MENTIONED_WORD = re.compile(r"[^\s\"'`;|&()<>:=,]+")
 PYTHON_USER_SITES = ".local/lib/python*/site-packages"
 PYTHON_STARTUP_FILES = ("*.pth", "*.py")
 PYTHON_PACKAGE_START = "__init__.py"
 PYTHON_NOT_PACKAGES = ("__pycache__", "*.dist-info", "*.egg-info")
 GIT_HOOKS, GIT_CONFIG, GIT_WORKTREE_CONFIG = "hooks", "config", "config.worktree"
 GIT_ATTRIBUTES = ("info", "attributes")
-GIT_RUNNING_PARTS = ((GIT_CONFIG,), (GIT_WORKTREE_CONFIG,), GIT_ATTRIBUTES)
+GIT_INFO = "info"
+GIT_COMMON_NAME, GIT_OWN_NAME = "commondir", "gitdir"
+GIT_ALTERNATES = ("objects", "info", "alternates")
+GIT_RUNNING_PARTS = ((GIT_CONFIG,), (GIT_WORKTREE_CONFIG,), GIT_ATTRIBUTES, (GIT_COMMON_NAME,), (GIT_OWN_NAME,),
+                     GIT_ALTERNATES)
+GIT_RUNNING_FOLDERS = (GIT_HOOKS,)
 GIT_INNER_FOLDERS = ("modules", "worktrees")
 GIT_HEAD_FILE = "HEAD"
-GIT_FOLDER_LINK, GIT_COMMON_FILE = "gitdir:", "commondir"
-GIT_FOLDERS_ASKED = ("rev-parse", "--git-dir", "--git-common-dir")
-GIT_ASK_SECONDS = 5
+GIT_FOLDER_LINK, GIT_COMMON_FILE = "gitdir:", GIT_COMMON_NAME
 GIT_OWN_SETTINGS_ONLY = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 MAX_GIT_SEARCH_FOLDERS = 20000
 MAX_SEARCHED_FOLDERS = 200000
@@ -960,10 +972,10 @@ def is_run_by_the_code(code: str, found: re.Match) -> bool:
     return found.group(0).startswith(PERL_RUBY_RUNNING) or bool(RUNNING_CALL.search(code, 0, found.start()))
 
 
-def code_reason(code: str) -> str:
+def code_reason(code: str, naming=names_admin_program) -> str:
     for found in STRING_LITERAL.finditer(code):
         words = next(group for group in found.groups() if group is not None).split()
-        named = names_admin_program(words[0]) if words else ""
+        named = naming(words[0]) if words else ""
         if named and starts_a_command(code, found, words) and is_run_by_the_code(code, found):
             return MAY_USE.format(program=named)
     return ""
@@ -1149,30 +1161,6 @@ def written_paths(program: str, arguments: list[str]) -> list[str]:
     return found
 
 
-def points_from_link_folder(program: str, arguments: list[str]) -> bool:
-    if program not in LINK_PROGRAMS:
-        return False
-    symbolic = program != LN_PROGRAM or uses_option(arguments, SYMBOLIC_LINK_OPTIONS)
-    return symbolic and not uses_option(arguments, RELATIVE_LINK_OPTIONS)
-
-
-def links_made(program: str, arguments: list[str]) -> list[tuple[str, str, bool]]:
-    makes_links = program in LINK_PROGRAMS or (program == CP_PROGRAM and uses_option(arguments, LINKING_COPY_OPTIONS))
-    if not makes_links:
-        return []
-    from_link_folder = points_from_link_folder(program, arguments)
-    words = non_options(arguments)
-    folders = option_values(arguments, TARGET_DIRECTORY_OPTIONS)
-    if folders:
-        return [(os.path.join(folders[0], os.path.basename(word.rstrip("/"))), word, from_link_folder) for word in words]
-    if len(words) == 1:
-        return [(os.path.basename(words[0].rstrip("/")), words[0], from_link_folder)]
-    sources, target = words[:-1], words[-1]
-    whole = [(target, sources[0], from_link_folder)] if len(sources) == 1 else []
-    return whole + [(os.path.join(target, os.path.basename(word.rstrip("/"))), word, from_link_folder)
-                    for word in sources]
-
-
 def content_written_paths(program: str, arguments: list[str]) -> list[str]:
     return [] if program in MODE_ONLY_PROGRAMS else written_paths(program, arguments)
 
@@ -1189,10 +1177,6 @@ def directory_after(program: str, arguments: list[str]) -> str | None:
     if UNKNOWN_DIRECTORY_WORDS & set(arguments) or (not target and program == PUSHD):
         return None
     return target or HOME_MARK
-
-
-def later_running_places(home: Path) -> list[Path]:
-    return [Path(home) / name for name in LATER_RUNNING_FILES + LATER_RUNNING_FOLDERS]
 
 
 def home_path_folders(home: Path, project: Path, environ=os.environ) -> list[Path]:
@@ -1235,48 +1219,124 @@ def is_user_site(relative: PurePosixPath) -> bool:
     return len(relative.parts) == len(site.parts) and fnmatch.fnmatch(relative.as_posix(), str(site))
 
 
-def git_folders(root: Path) -> tuple[Path, Path] | None:
-    marker = Path(root) / GIT_FOLDER
-    if marker.is_dir():
-        return real_place(str(marker)), real_place(str(marker))
-    try:
-        named = marker.read_text(errors="replace").strip()
-    except OSError:
-        return None
-    if not named.startswith(GIT_FOLDER_LINK):
-        return None
-    own = Path(root) / named[len(GIT_FOLDER_LINK):].strip()
-    try:
-        common = own / (own / GIT_COMMON_FILE).read_text(errors="replace").strip()
-    except OSError:
-        common = own
-    return real_place(str(own)), real_place(str(common))
+MAX_LINK_HOPS = 40
 
 
-def system_program(name: str, environ=os.environ) -> str:
-    home = real_place(str(Path.home()))
+def own_program_folder(projects: list[Path]) -> list[str]:
+    if sys.prefix == sys.base_prefix:
+        return []
+    folder = Path(sys.executable).parent
+    return [] if any(is_within(real_place(str(folder)), project) for project in projects) else [str(folder)]
+
+
+def user_can_change(place: Path) -> bool:
+    if sys.platform == "win32":
+        return False
+    return any(os.access(folder, os.W_OK) for folder in (place, *place.parents) if folder.exists())
+
+
+def is_trusted_folder(place: Path, writable: list[Path]) -> bool:
+    return not any(is_within(place, folder) for folder in writable) and not user_can_change(place)
+
+
+def is_trusted_path(path: str, writable: list[Path], hops: int = 0) -> bool:
+    if hops > MAX_LINK_HOPS:
+        return False
+    parts = Path(os.path.normpath(path)).parts
+    current = Path(parts[0])
+    for index, part in enumerate(parts[1:], start=1):
+        step = current / part
+        if os.path.islink(step):
+            if not is_trusted_folder(real_place(str(current)), writable):
+                return False
+            target = Path(os.path.normpath(current / os.readlink(step)))
+            return is_trusted_path(str(target.joinpath(*parts[index + 1:])), writable, hops + 1)
+        current = step
+    return is_trusted_folder(current.parent, writable)
+
+
+def link_holders(path: str, hops: int = 0) -> list[Path]:
+    if hops > MAX_LINK_HOPS:
+        return []
+    parts = Path(os.path.normpath(path)).parts
+    current = Path(parts[0])
+    for index, part in enumerate(parts[1:], start=1):
+        step = current / part
+        if os.path.islink(step):
+            target = Path(os.path.normpath(current / os.readlink(step)))
+            return [real_place(str(current)), *link_holders(str(target.joinpath(*parts[index + 1:])), hops + 1)]
+        current = step
+    return []
+
+
+def path_link_holders(environ=os.environ) -> list[Path]:
+    entries = [os.path.expanduser(entry) for entry in environ.get("PATH", "").split(os.pathsep)]
+    return list(dict.fromkeys(holder for entry in entries if os.path.isabs(entry) for holder in link_holders(entry)))
+
+
+def changeable_places(project: Path | None = None) -> tuple[list[Path], list[Path]]:
+    projects = [real_place(str(place)) for place in dict.fromkeys([Path.cwd(), *([project] if project else [])])]
+    return [*writable_folders(Path.cwd()), *projects, *(writable_folders(project) if project else [])], projects
+
+
+def trusted_program(path: str, project: Path | None = None) -> str:
+    writable, _projects = changeable_places(project)
+    return path if is_trusted_path(path, writable) else ""
+
+
+def system_program(name: str, project: Path | None = None, environ=os.environ) -> str:
+    writable, projects = changeable_places(project)
     entries = [entry for entry in environ.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)]
-    outside_home = [entry for entry in entries if not is_within(real_place(entry), home)]
-    return shutil.which(name, path=os.pathsep.join(outside_home)) or ""
+    for entry in entries:
+        found = program_in(name, [entry], environ)
+        if found and is_trusted_path(found, writable):
+            return found
+    return program_in(name, own_program_folder(projects), environ)
+
+
+def program_names(name: str, environ=os.environ) -> list[str]:
+    if sys.platform != "win32" or os.path.splitext(name)[1]:
+        return [name]
+    extensions = [extension for extension in environ.get("PATHEXT", WINDOWS_PROGRAM_EXTENSIONS).split(";") if extension]
+    return [name, *(name + extension.lower() for extension in extensions)]
+
+
+def program_in(name: str, folders: list[str], environ=os.environ) -> str:
+    for folder in folders:
+        for candidate in program_names(name, environ):
+            path = os.path.join(folder, candidate)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return ""
 
 
 def git_environment(environ=os.environ) -> dict:
     return {**environ, **GIT_OWN_SETTINGS_ONLY}
 
 
-def git_folders_asked(root: Path) -> list[Path]:
-    git = system_program(GIT_PROGRAM)
-    if not git or not Path(root).is_dir():
-        return []
+def enclosing_git_markers(root: Path) -> list[Path]:
+    markers = [folder / GIT_FOLDER for folder in (Path(root), *Path(root).parents)]
+    return [marker for marker in markers if marker.is_dir() or marker.is_file()]
+
+
+def named_common_folder(own: Path) -> Path | None:
     try:
-        answered = subprocess.run([git, "-C", str(root), *GIT_FOLDERS_ASKED], capture_output=True, text=True,
-                                  timeout=GIT_ASK_SECONDS, stdin=subprocess.DEVNULL, errors="replace",
-                                  env=git_environment())
-    except (OSError, subprocess.TimeoutExpired):
+        named = (own / GIT_COMMON_FILE).read_text(errors="replace").strip()
+    except OSError:
+        return None
+    return real_place(str(own / named)) if named else None
+
+
+def marked_git_folders(marker: Path) -> list[Path]:
+    own = real_place(str(marker)) if marker.is_dir() else linked_git_folder(marker)
+    if own is None:
         return []
-    if answered.returncode != 0:
-        return []
-    return [real_place(str(Path(root) / line.strip())) for line in answered.stdout.splitlines() if line.strip()]
+    common = named_common_folder(own)
+    return [own, *([common] if common is not None else [])]
+
+
+def git_folders_found(root: Path) -> list[Path]:
+    return list(dict.fromkeys(folder for marker in enclosing_git_markers(root) for folder in marked_git_folders(marker)))
 
 
 def is_git_folder(folder: Path) -> bool:
@@ -1314,6 +1374,8 @@ class RepositorySearch:
     folders: dict = field(default_factory=dict)
     markers: dict = field(default_factory=dict)
     unsearched: set = field(default_factory=set)
+    enclosing: list = field(default_factory=list)
+    marker_files: set = field(default_factory=set)
 
     def git_folders(self) -> list[Path]:
         return list(dict.fromkeys(folder for found in self.markers.values() for folder in found))
@@ -1374,6 +1436,13 @@ def is_bare_repository(folder: Path) -> bool:
         return False
 
 
+def is_plain_file(entry: os.DirEntry) -> bool:
+    try:
+        return entry.is_file(follow_symlinks=False)
+    except OSError:
+        return False
+
+
 def is_searched_folder(entry: os.DirEntry) -> bool:
     try:
         return entry.name not in SKIPPED_SEARCH_FOLDERS and entry.is_dir(follow_symlinks=False)
@@ -1394,6 +1463,7 @@ def scanned_into(search: RepositorySearch, folder: str) -> list[str]:
         search.unsearched.add(folder)
         return []
     marker = next((git_marker_folder(entry) for entry in entries if entry.name == GIT_FOLDER), None)
+    search.marker_files.update(entry.path for entry in entries if entry.name == GIT_FOLDER and is_plain_file(entry))
     bare = is_bare_repository(Path(folder))
     found = [*([marker] if marker is not None else []), *([real_place(folder)] if bare else [])]
     if found:
@@ -1414,7 +1484,8 @@ def searched_from(search: RepositorySearch, starts: list[str]) -> RepositorySear
 
 
 def searched(root: Path) -> RepositorySearch:
-    return searched_from(RepositorySearch(Path(root)), [str(root)])
+    search = RepositorySearch(Path(root), enclosing=git_folders_found(root))
+    return searched_from(search, [str(root)])
 
 
 def may_have_changed(folder: str, seen: tuple[int, int]) -> bool:
@@ -1434,20 +1505,20 @@ def nested_git_folders(root: Path) -> list[Path]:
 
 
 def git_folders_in_reach(root: Path, search: RepositorySearch | None = None) -> list[Path]:
-    asked = git_folders_asked(root) or list(git_folders(root) or ())
-    found = [*asked, *(search or searched(root)).git_folders()]
+    search = search or searched(root)
+    found = [*search.enclosing, *git_folders_found(root), *search.git_folders()]
     found += [inner for folder in list(found) for inner in inner_git_folders(folder)]
     return list(dict.fromkeys(found))
 
 
 def git_places(root: Path, search: RepositorySearch | None = None) -> tuple[list[Path], list[Path]]:
     folders = git_folders_in_reach(root, search)
-    return [folder / GIT_HOOKS for folder in folders], [folder.joinpath(*part) for folder in folders
-                                                         for part in GIT_RUNNING_PARTS]
+    running = [folder / name for folder in folders for name in GIT_RUNNING_FOLDERS]
+    return running, [folder.joinpath(*part) for folder in folders for part in GIT_RUNNING_PARTS]
 
 
 def is_git_running_part(parts: tuple[str, ...]) -> bool:
-    if parts[:1] == (GIT_HOOKS,) or parts in GIT_RUNNING_PARTS:
+    if parts[:1] and parts[0] in GIT_RUNNING_FOLDERS or parts in GIT_RUNNING_PARTS:
         return True
     if parts[:1] and parts[0] in GIT_INNER_FOLDERS:
         return any(is_git_running_part(parts[index:]) for index in range(2, len(parts)))
@@ -1463,7 +1534,7 @@ def runs_in_git(place: Path, root: Path | None) -> bool:
         return True
     if root is None:
         return False
-    asked = git_folders_asked(root) or list(git_folders(root) or ())
+    asked = git_folders_found(root)
     return any(is_within(place, folder) and is_git_running_part(compared(place).relative_to(compared(folder)).parts)
                for folder in asked)
 
@@ -1518,9 +1589,214 @@ def is_own_setting(place: Path, own_settings: list[Path]) -> bool:
     return any(folded(place).is_relative_to(folded(real_place(str(folder)))) for folder in own_settings)
 
 
+def place_reason_of_own_settings(place: Path, own_settings: list[Path]) -> str:
+    return OWN_SETTINGS.format(path=place) if is_own_setting(place, own_settings) else ""
+
+
+def closing_brace(text: str, start: int) -> int:
+    depth = 0
+    for index in range(start, len(text)):
+        depth += {"{": 1, "}": -1}.get(text[index], 0)
+        if depth == 0:
+            return index
+    return -1
+
+
+def braced_value(inner: str, known: dict) -> str | None:
+    if SHELL_NAME.fullmatch(inner):
+        return known.get(inner)
+    found = BRACED_DEFAULT.match(inner)
+    if not found:
+        return None
+    name, operator, word = found.groups()
+    value = known.get(name)
+    if value is None or (operator.startswith(":") and value == ""):
+        value = with_variables(word, known)
+        if operator.endswith("="):
+            known[name] = value
+    return value
+
+
+def expanded_at(text: str, index: int, known: dict) -> tuple[str, int]:
+    if text.startswith("${", index):
+        end = closing_brace(text, index + 1)
+        if end < 0:
+            return text[index:], len(text)
+        value = braced_value(text[index + 2:end], known)
+        return (text[index:end + 1] if value is None else value), end + 1
+    named = SHELL_NAME.match(text, index + 1)
+    if named and named.group(0) in known:
+        return known[named.group(0)], named.end()
+    return text[index], index + 1
+
+
+def with_variables(text: str, known: dict) -> str:
+    text, pieces, index = HOME_TILDE.sub(known["HOME"] + "/", text), [], 0
+    while index < len(text):
+        if text[index] != "$":
+            pieces.append(text[index])
+            index += 1
+            continue
+        piece, index = expanded_at(text, index, known)
+        pieces.append(piece)
+    return "".join(pieces)
+
+
+def starting_variables(home: Path, environ) -> dict:
+    named = {name: environ[name] for name in START_FILE_VARIABLES if os.path.isabs(environ.get(name, ""))}
+    return {**named, "HOME": str(home)}
+
+
+@dataclass
+class StartFileReading:
+    files: list = field(default_factory=list)
+    folders: list = field(default_factory=list)
+
+
+def line_words(expanded: str) -> list[str]:
+    try:
+        return shlex.split(expanded, comments=True)
+    except ValueError:
+        return MENTIONED_WORD.findall(expanded)
+
+
+def word_parts(word: str) -> list[str]:
+    return MENTIONED_WORD.findall(word)
+
+
+def sourced_operands(words: list[str]) -> list[str]:
+    return [words[index + 1] for index, word in enumerate(words[:-1]) if word in SOURCING_WORDS]
+
+
+def is_resolved_place(word: str) -> bool:
+    return os.path.isabs(word) and not UNRESOLVED_SHELL.search(word)
+
+
+def literal_folder(word: str, pattern: re.Pattern) -> Path:
+    prefix = word[:pattern.search(word).start()]
+    return Path(prefix) if prefix.endswith("/") else Path(prefix).parent
+
+
+def glob_folder(word: str) -> Path:
+    return literal_folder(word, GLOB_PATTERN)
+
+
+def unresolved_source_folder(operand: str, place: Path, home: Path) -> Path:
+    if operand.startswith(str(home) + "/") and UNRESOLVED_SHELL.search(operand):
+        folder = literal_folder(operand, UNRESOLVED_SHELL)
+        if folder != home:
+            return folder
+    return place.parent
+
+
+def noted_mention(word: str, sources: bool, sourced: bool, reading: StartFileReading) -> Path | None:
+    place = Path(word)
+    if GLOB_PATTERN.search(word):
+        reading.folders.append(glob_folder(word))
+        return None
+    if place.is_dir():
+        if sources:
+            reading.folders.append(place)
+        return None
+    reading.files.append(place)
+    if sourced and not place.exists():
+        reading.folders.append(nearest_existing_folder(place))
+    return place if place.is_file() else None
+
+
+def read_start_text(place: Path, home: Path, known: dict, reading: StartFileReading) -> list[tuple[Path, dict]]:
+    following, home_prefix = [], str(home) + "/"
+    if is_too_big(place):
+        reading.folders.append(place.parent)
+    for raw in mentioning_text(place).splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        assigned = SHELL_ASSIGNMENT.match(line)
+        if assigned:
+            known[assigned.group(1)] = with_variables(assigned.group(3), known)
+        words = line_words(with_variables(line, known))
+        operands = sourced_operands(words)
+        reading.folders += [unresolved_source_folder(operand, place, home) for operand in operands
+                            if not is_resolved_place(operand)]
+        sources = bool(operands) or LOOPING_WORD in words
+        for word in words:
+            for part in (part for part in word_parts(word) if is_resolved_place(part) and part.startswith(home_prefix)):
+                found = noted_mention(part, sources, part in operands, reading)
+                if found is not None:
+                    following.append((found, dict(known)))
+    return following
+
+
+def read_start_files(home: Path, environ=os.environ) -> StartFileReading:
+    home, seen = Path(home), set()
+    reading = StartFileReading(files=zsh_start_files(home, environ))
+    waiting = [(place, 0, starting_variables(home, environ)) for place in shell_start_files(home, environ)]
+    while waiting and len(reading.files) < MAX_MENTIONED_FILES:
+        place, depth, known = waiting.pop(0)
+        key = real_place(str(place))
+        if key in seen:
+            continue
+        seen.add(key)
+        for found, carried in read_start_text(place, home, known, reading):
+            if real_place(str(found)) in seen:
+                continue
+            if depth + 1 < MENTION_DEPTH:
+                waiting.append((found, depth + 1, carried))
+            else:
+                reading.folders.append(found.parent)
+    reading.folders += [place.parent for place, _depth, _known in waiting]
+    folders = [folder for folder in dict.fromkeys(reading.folders) if folder != home]
+    return StartFileReading(list(dict.fromkeys(reading.files))[:MAX_MENTIONED_FILES], folders)
+
+
+def nearest_existing_folder(place: Path) -> Path:
+    return next((folder for folder in place.parents if folder.is_dir()), Path(place.anchor))
+
+
+def is_too_big(place: Path) -> bool:
+    try:
+        return place.is_file() and place.stat().st_size > MAX_MENTIONING_BYTES
+    except OSError:
+        return False
+
+
+def mentioning_text(place: Path) -> str:
+    try:
+        if not place.is_file() or place.stat().st_size > MAX_MENTIONING_BYTES:
+            return ""
+        return place.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def zsh_folder(home: Path, environ) -> Path | None:
+    known = starting_variables(home, environ)
+    for raw in mentioning_text(Path(home) / ZSH_ENVIRONMENT_FILE).splitlines():
+        assigned = SHELL_ASSIGNMENT.match(raw.strip())
+        if assigned:
+            known[assigned.group(1)] = with_variables(assigned.group(3), known)
+    named = known.get(ZSH_FOLDER_VARIABLE, "")
+    return Path(named) if is_resolved_place(named) else None
+
+
+def zsh_start_files(home: Path, environ) -> list[Path]:
+    folder = zsh_folder(home, environ)
+    return [folder / name for name in ZSH_START_FILES] if folder is not None else []
+
+
+def shell_start_files(home: Path, environ=os.environ) -> list[Path]:
+    fish = sorted(Path(home, FISH_START_FOLDER).glob(FISH_START_FILES))
+    return [*(Path(home) / name for name in SHELL_START_FILES), *fish, *zsh_start_files(home, environ)]
+
+
 def runs_later(place: Path, home: Path, project: Path | None = None) -> bool:
     files = [real_place(str(Path(home) / name)) for name in LATER_RUNNING_FILES]
+    reading = read_start_files(home)
+    files += [real_place(str(found)) for found in reading.files]
     folders = [real_place(str(Path(home) / name)) for name in LATER_RUNNING_FOLDERS]
+    folders += [real_place(str(found)) for found in reading.folders
+                if project is None or not is_within(real_place(str(project)), found)]
     folders += home_path_folders(home, project) if project is not None else []
     if any(compared(place) == compared(file) for file in files) or any(is_within(place, folder) for folder in folders):
         return True
@@ -1528,7 +1804,7 @@ def runs_later(place: Path, home: Path, project: Path | None = None) -> bool:
 
 
 def place_reason(place: Path, project: Path, own_settings: list[Path]) -> str:
-    if is_own_setting(place, own_settings):
+    if place_reason_of_own_settings(place, own_settings):
         return OWN_SETTINGS.format(path=place)
     if runs_later(place, Path.home(), project):
         return LATER_PLACE.format(path=place)
@@ -1542,15 +1818,6 @@ def place_reason(place: Path, project: Path, own_settings: list[Path]) -> str:
     if any(is_within(place, folder) for folder in folders):
         return WHOLE_FOLDER.format(path=place)
     return OUTSIDE_HOME.format(path=place)
-
-
-def folder_reason(path: str, folder: Path | None, project: Path, own_settings: list[Path]) -> str:
-    expanded = os.path.expanduser(path)
-    unknown_tilde = path.startswith(UNKNOWN_TILDES)
-    if FOLDER_UNKNOWN_MARK in path or unknown_tilde or (folder is None and not os.path.isabs(expanded)):
-        return UNKNOWN_FOLDER.format(path=path)
-    place = real_place(expanded if os.path.isabs(expanded) else str(Path(folder) / expanded))
-    return place_reason(place, project, own_settings)
 
 
 def lexical_place(path: str, folder: Path | None) -> Path | None:
@@ -1592,10 +1859,6 @@ def flattened(command: str) -> str:
     return QUOTING.sub("", without_line_continuations(command))
 
 
-def changes_places(command: str) -> bool:
-    return bool(PLACE_VARIABLES.search(flattened(command)))
-
-
 def setting_spellings(folder: Path, home: Path) -> list[str]:
     folder, home = Path(folder), Path(home)
     spellings = [str(folder)]
@@ -1625,32 +1888,3 @@ def own_settings_named(command: str, own_settings: list[Path], home: Path) -> st
         if named or glob_names(text, folder.name):
             return NAMES_OWN_SETTINGS.format(name=named or folder.name)
     return ""
-
-
-def matches_pattern_start(relative: PurePosixPath, pattern: str) -> bool:
-    size = len(PurePosixPath(pattern).parts)
-    return len(relative.parts) >= size and fnmatch.fnmatch(PurePosixPath(*relative.parts[:size]).as_posix(), pattern)
-
-
-def is_secret_place(place: Path, home: Path, project: Path, extra: tuple = ()) -> bool:
-    home, place = real_place(str(home)), real_place(str(place))
-    if any(is_within(place, real_place(str(path))) for path in extra):
-        return True
-    if ENVIRONMENT_FILE.match(place.name) and not place.is_relative_to(real_place(str(project))):
-        return True
-    if not place.is_relative_to(home):
-        return False
-    relative = PurePosixPath(place.relative_to(home).as_posix())
-    if relative.as_posix() in SECRET_FILES_AT_HOME + SECRET_HOME_FILES:
-        return True
-    if any(relative.is_relative_to(folder) for folder in SECRET_HOME_FOLDERS):
-        return True
-    return any(matches_pattern_start(relative, pattern) for pattern in SECRET_PATTERNS_AT_HOME + SECRET_HOME_PATTERNS)
-
-
-def holds_secrets(place: Path, home: Path, project: Path, extra: tuple = ()) -> bool:
-    if is_secret_place(place, home, project, extra):
-        return True
-    home_place, place = real_place(str(home)), real_place(str(place))
-    named = [home_place / name for name in SECRET_HOME_FOLDERS + SECRET_HOME_FILES + SECRET_FILES_AT_HOME]
-    return any(is_within(found, place) for found in [*named, *(real_place(str(path)) for path in extra)])

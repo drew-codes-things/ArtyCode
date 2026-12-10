@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import tools
+from arty_cli import admin, settings, tools
 
 BROWSER_SETTING = "ARTY_BROWSER"
 VENDOR_CHROME_NAMES = ("*-chrome", "*-chrome-stable")
@@ -41,6 +41,9 @@ OFFLINE_FLAGS = (f"--proxy-server={NOWHERE_PROXY}", "--proxy-bypass-list=<-loopb
                  "--dns-prefetch-disable")
 FIRST_PAGE = "about:blank"
 PROFILE_PREFIX = "arty-browser-"
+PRIVATE_BROWSER_FOLDER = "browser"
+RUNTIME_BROWSER_FOLDER = "arty-cli-browser"
+RUNTIME_VARIABLE = "XDG_RUNTIME_DIR"
 PROFILE_FOLDER = "profile"
 LOG_FILE = "browser.log"
 PORT_FILE = "DevToolsActivePort"
@@ -85,8 +88,9 @@ def vendor_chrome_on_path() -> str | None:
     for folder in folders:
         for pattern in VENDOR_CHROME_NAMES:
             runnable = [found for found in matching(Path(folder), pattern) if os.access(found, os.X_OK)]
-            if runnable:
-                return str(runnable[0])
+            trusted = next(filter(None, (admin.trusted_program(str(found)) for found in runnable)), "")
+            if trusted:
+                return trusted
     return None
 
 
@@ -108,8 +112,8 @@ def find_browser(environment=None, platform: str | None = None) -> str | None:
     platform = sys.platform if platform is None else platform
     chosen = environment.get(BROWSER_SETTING, "").strip()
     if chosen:
-        return shutil.which(chosen) or (chosen if Path(chosen).is_file() else None)
-    found = vendor_chrome_on_path() or next(filter(None, (shutil.which(name) for name in BROWSER_NAMES)), None)
+        return admin.system_program(chosen) or (chosen if Path(chosen).is_file() else None)
+    found = vendor_chrome_on_path() or next(filter(None, (admin.system_program(name) for name in BROWSER_NAMES)), None)
     if found:
         return found
     places = installed_browsers(environment, platform)
@@ -461,6 +465,19 @@ def removed(folder: Path) -> str:
     return f"couldn't remove the throwaway browser profile at {folder}: {problem}"
 
 
+def private_base(environ=os.environ) -> Path:
+    runtime = environ.get(RUNTIME_VARIABLE, "")
+    if os.path.isabs(runtime) and Path(runtime).is_dir():
+        return Path(runtime) / RUNTIME_BROWSER_FOLDER
+    return settings.config_dir(environ) / PRIVATE_BROWSER_FOLDER
+
+
+def private_folder() -> Path:
+    base = private_base()
+    base.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=PROFILE_PREFIX, dir=base))
+
+
 class Browser:
     def __init__(self, program: str, offline: bool = False):
         self.program = program
@@ -471,7 +488,7 @@ class Browser:
         self.leftover = ""
 
     def __enter__(self) -> DevToolsPage:
-        self.home = Path(tempfile.mkdtemp(prefix=PROFILE_PREFIX))
+        self.home = private_folder()
         try:
             return self.started()
         except BaseException:

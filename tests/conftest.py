@@ -18,6 +18,11 @@ def keys_from_typed_lines():
 
 
 @pytest.fixture(autouse=True)
+def private_caches_stay_in_a_temp_folder(monkeypatch, tmp_path_factory):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("state")))
+
+
+@pytest.fixture(autouse=True)
 def console_keys_come_from_typed_lines(monkeypatch):
     from arty_cli import prompt_line
     monkeypatch.setattr(prompt_line, "console_keys", keys_from_typed_lines)

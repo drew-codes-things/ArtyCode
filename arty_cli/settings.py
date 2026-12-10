@@ -1,5 +1,7 @@
+import hashlib
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -7,6 +9,10 @@ from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 APP_FOLDER = "arty-cli"
+AUTO_CACHES_FOLDER = "auto-caches"
+PROJECT_KEY_CHARS = 16
+PROJECT_NAME_CHARS = 40
+UNSAFE_NAME_CHARACTERS = re.compile(r"[^A-Za-z0-9._-]")
 CONFIG_NAME = "config.json"
 DEFAULT_MODEL = "arty/bonsai2.5-27b-ptq1:latest"
 RETIRED_DEFAULT_MODELS = ("arty/qwen2.5-coder:14b",)
@@ -93,6 +99,27 @@ def config_dir(environ=os.environ, platform=sys.platform) -> Path:
     if platform == "win32":
         return Path(environ.get("APPDATA") or Path.home() / "AppData" / "Roaming") / APP_FOLDER
     return Path(environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / APP_FOLDER
+
+
+def state_dir(environ=os.environ, platform=sys.platform) -> Path:
+    if platform == "win32":
+        return Path(environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / APP_FOLDER
+    return Path(environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / APP_FOLDER
+
+
+def auto_caches_dir(environ=os.environ) -> Path:
+    return state_dir(environ) / AUTO_CACHES_FOLDER
+
+
+def auto_cache_dir(root: Path, environ=os.environ) -> Path:
+    real = os.path.realpath(root)
+    key = hashlib.sha256(real.encode("utf-8")).hexdigest()[:PROJECT_KEY_CHARS]
+    name = UNSAFE_NAME_CHARACTERS.sub("_", Path(real).name)[:PROJECT_NAME_CHARS]
+    return auto_caches_dir(environ) / f"{name}-{key}"
+
+
+def runtime_dir(environ=os.environ) -> Path:
+    return Path(environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 
 
 def config_path(environ=os.environ) -> Path:

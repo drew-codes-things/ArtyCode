@@ -34,7 +34,7 @@ PLAN_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "a": permissions.A
 PLAN_QUESTION = "Approve the plan?"
 PLAN_CHOICES = (("y", "Yes, carry it out, asking before each change"),
                 ("a", "Yes, and make its edits without asking (auto-edit)"),
-                ("u", "Yes, and ask only before admin steps (auto)"),
+                ("u", "Yes, and ask only before sudo or administrator rights (auto)"),
                 ("n", "No, keep planning"))
 PLAN_FEEDBACK_QUESTION = "What should change? (Enter to skip) "
 YES_CHOICE = ("y", "Yes")

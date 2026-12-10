@@ -1,4 +1,5 @@
 import errno
+import fnmatch
 import os
 import shutil
 import stat
@@ -9,7 +10,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from arty_cli import admin, settings
+from arty_cli import admin, elevation, settings
 
 MAX_KEPT_BYTES = 256 * 1024
 MAX_FOLDER_ENTRIES = 5000
@@ -45,11 +46,16 @@ STILL_THERE = ("Still not put back: {paths}. Move it away by hand to clear this,
 PROTECTED = ("it holds the project, the home folder, the current folder or ArtyCode's settings, so it was left "
              "alone")
 PRUNED_NOTICE = "Removed {count} older put-back copies; only the last {kept} are kept."
-KEPT_NOTE = "\n[auto: {changes}; the user kept the change]"
+KEPT_NOTE = "\n[auto: {changes}; kept]"
 LINKED_FOLDER = "a folder on the way is now a link, so it was left alone"
 FOLDER_MOVED = "a folder on the way was swapped, so it was left alone"
 NOT_KEPT = "the earlier {kind} was not kept, so it can't be made again"
 NOT_COMPARED = "there were too many files to compare, so check it by hand"
+ELEVATING_LEAD = "Asks even in auto: this change {reason}."
+RUNS_LATER = "touches {path}, which runs code later outside the sandbox"
+PATH_PROGRAM_CHANGED = "touches {path}, a program on PATH"
+PYTHON_ALWAYS_RUN = ("*.pth", "sitecustomize.py", "usercustomize.py")
+PATH_PROGRAM_SHADOWS = "puts a program named {name} in front of {shadowed} on PATH"
 
 
 @dataclass(frozen=True)
@@ -241,9 +247,11 @@ def taken(root: Path, home: Path | None = None, environ=os.environ,
     home = Path(home) if home else Path.home()
     budget = Budget(MAX_TOTAL_KEPT_BYTES)
     hooks, git_files = current_git_places(root, repositories)
-    files = (*(home / name for name in admin.LATER_RUNNING_FILES), *capped_python_files(home, budget), *git_files)
+    reading = admin.read_start_files(home)
+    files = (*(home / name for name in admin.LATER_RUNNING_FILES), *reading.files,
+             *capped_python_files(home, budget), *git_files)
     folders = (*(home / name for name in admin.LATER_RUNNING_FOLDERS), *admin.home_path_folders(home, root, environ),
-               *hooks)
+               *(folder for folder in reading.folders if folder != home), *hooks)
     return snapshot_of(root, home, files, folders, config_files(git_files), budget, repositories)
 
 
@@ -541,6 +549,71 @@ def still_there(found: list[Change], earlier: Snapshot) -> str:
     return STILL_THERE.format(paths=", ".join(shown(change.path, earlier.root, earlier.home) for change in found))
 
 
+def text_of(entry: Entry | None) -> str:
+    return entry.content.decode("utf-8", errors="replace") if entry is not None and entry.content else ""
+
+
+def new_shim_definitions(change: Change, earlier: Snapshot, now: Snapshot) -> set[str]:
+    before = text_of(earlier.entries.get(str(change.path)))
+    after = text_of(now.entries.get(str(change.path)))
+    return set(elevation.SHIM_DEFINITION.findall(after)) - set(elevation.SHIM_DEFINITION.findall(before))
+
+
+def path_entries(environ=os.environ) -> list[Path]:
+    return [admin.real_place(entry) for entry in environ.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)]
+
+
+def shadowed_program(path: Path, folder: Path) -> str:
+    entries = path_entries()
+    later = entries[entries.index(folder) + 1:] if folder in entries else entries
+    return admin.program_in(path.name, [str(entry) for entry in later if entry != folder])
+
+
+def path_program_reason(change: Change, folder: Path, earlier: Snapshot) -> str:
+    if change.what != CREATED:
+        return PATH_PROGRAM_CHANGED.format(path=shown(change.path, earlier.root, earlier.home))
+    shadowed = shadowed_program(change.path, folder)
+    return PATH_PROGRAM_SHADOWS.format(name=change.path.name, shadowed=shadowed) if shadowed else ""
+
+
+def later_running_reason(change: Change, earlier: Snapshot) -> str:
+    folders = admin.home_path_folders(earlier.home, earlier.root)
+    parent = admin.real_place(str(change.path.parent))
+    holder = next((folder for folder in folders if parent == folder), None)
+    if holder is not None:
+        return path_program_reason(change, holder, earlier)
+    if any(change.path.is_relative_to(folder) for folder in folders):
+        return ""
+    sites = admin.python_user_sites(earlier.home)
+    if any(change.path.is_relative_to(site) for site in sites):
+        runs_at_start = change.path.parent in sites and any(fnmatch.fnmatch(change.path.name, pattern)
+                                                            for pattern in PYTHON_ALWAYS_RUN)
+        return RUNS_LATER.format(path=shown(change.path, earlier.root, earlier.home)) if runs_at_start else ""
+    return RUNS_LATER.format(path=shown(change.path, earlier.root, earlier.home))
+
+
+def elevating_reason(found: list[Change], earlier: Snapshot, now: Snapshot) -> str:
+    folders = elevation.program_folders(earlier.home)
+    later = ""
+    for change in found:
+        if change.what == REMOVED:
+            continue
+        if elevation.is_shim(change.path, folders):
+            return elevation.SHIM_PLANTED.format(name=change.path.name)
+        defined = new_shim_definitions(change, earlier, now)
+        if defined:
+            name = next(name for found_names in sorted(defined) for name in found_names if name)
+            return elevation.SHIM_DEFINED.format(name=name)
+        later = later or later_running_reason(change, earlier)
+    return later
+
+
+def asked(confirm, question: str, elevating: str) -> bool:
+    if not elevating:
+        return confirm(question)
+    return confirm(ELEVATING_LEAD.format(reason=elevating) + "\n" + question, True)
+
+
 def reviewed(earlier: Snapshot, confirm, lead: str = AFTER_COMMAND, asked_already: frozenset = frozenset()) -> Review:
     found, now = changes_since(earlier)
     if not found:
@@ -551,7 +624,7 @@ def reviewed(earlier: Snapshot, confirm, lead: str = AFTER_COMMAND, asked_alread
     base = settings.config_dir() / PUT_BACK_FOLDER
     question = QUESTION.format(lead=lead, changes=listed(found, earlier.root, earlier.home),
                                moves=moves_listed(found, earlier), kept=base)
-    if confirm(question):
+    if asked(confirm, question, elevating_reason(found, earlier, now)):
         return Review(KEPT_NOTE.format(changes=said), now)
     kept, removed = put_back_folder()
     failed = put_back(found, earlier, kept)

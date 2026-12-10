@@ -14,6 +14,12 @@ needs_browser = pytest.mark.skipif(headless.find_browser() is None, reason="no C
 VISION_ANSWER = (200, json.dumps({"choices": [{"message": {"role": "assistant", "content": "A red square."}}]}))
 
 
+@pytest.fixture(autouse=True)
+def private_places(tmp_path, monkeypatch):
+    (tmp_path / "runtime").mkdir()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "runtime"))
+
+
 def no_browser():
     return None
 

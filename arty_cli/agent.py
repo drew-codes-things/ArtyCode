@@ -56,6 +56,7 @@ STUCK_FAILING_NOTE = ("You have made the same tool calls several times and they 
                       "Don't make that call again: do it another way (for an edit that keeps missing, replace the "
                       "whole function or rewrite the file), or say what is blocking you.")
 EDITING_TOOLS = ("edit_file", "multi_edit")
+OUTSIDE_TOOLS = ("run_command", *tools.CHANGING_TOOLS)
 UNDO_DEFINITION = tools.function(
     finish.UNDO_TOOL,
     "Put the files you changed back to how they were at the earlier test run that went better. Use it only after "
@@ -452,6 +453,7 @@ def leaves_processes_behind(command: str) -> bool:
 
 def confined_run(name: str, arguments: dict, workspace, gate) -> str:
     if workspace.watched is None:
+        workspace.sandbox.prepare_auto()
         workspace.watched = auto_watch.taken(workspace.root, repositories=workspace.sandbox.repositories())
     with tools.confined(True):
         result = tools.run(name, arguments, workspace)
@@ -460,16 +462,45 @@ def confined_run(name: str, arguments: dict, workspace, gate) -> str:
         return result + note
     command = str(arguments.get("command") or "")
     ending = f"\n[{sandbox.ENDED_WITH_COMMAND}]" if leaves_processes_behind(command) else ""
-    line = sandbox.blocked_line(result)
+    home = workspace.sandbox.home
+    line = sandbox.blocked_line(result, home, sandbox.auto_binds(workspace.root, home))
     if not line:
         return result + note + ending
-    if gate.approves_outside(command, line):
+    with tools.paused_jobs(workspace) as paused:
+        if paused and not gate.approves_outside(command, line):
+            return f"{result}{note}\n[{sandbox.BLOCKED_NOTE}]"
+        refusal = outside_refusal(workspace, paused, gate)
+        if refusal:
+            return f"{result}{note}{refusal}"
         return (note.strip() + "\n" if note else "") + tools.run(name, arguments, workspace)
-    return f"{result}{note}\n[{sandbox.BLOCKED_NOTE}]"
+
+
+def outside_refusal(workspace, paused: bool, gate) -> str:
+    if not paused:
+        return f"\n[{sandbox.NOT_PAUSED}]"
+    if workspace.watched is None:
+        return ""
+    changed, _now = auto_watch.changes_since(workspace.watched)
+    if not changed:
+        return ""
+    return watch_note(workspace, gate.confirm_keep, auto_watch.WHILE_BACKGROUND, gate.notice) + (
+        f"\n[{sandbox.CHANGED_DURING_QUESTION}]")
+
+
+def runs_outside_beside_jobs(name: str, workspace) -> bool:
+    return name in OUTSIDE_TOOLS and has_running_jobs(workspace) and is_auto_sandboxed(workspace)
+
+
+def outside_result(name: str, arguments: dict, workspace, gate) -> str:
+    if not runs_outside_beside_jobs(name, workspace):
+        return tools.run(name, arguments, workspace)
+    with tools.paused_jobs(workspace) as paused:
+        refusal = outside_refusal(workspace, paused, gate)
+        return refusal.lstrip("\n") if refusal else tools.run(name, arguments, workspace)
 
 
 def plain_run(name: str, arguments: dict, workspace, gate) -> str:
-    result = tools.run(name, arguments, workspace)
+    result = outside_result(name, arguments, workspace, gate)
     if workspace.watched is None:
         return result
     workspace.watched = auto_watch.with_taken_in(workspace.watched, gate.taken_approvals())
@@ -500,7 +531,8 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
             done.append(activity_line(name, arguments))
         return result
     if name == finish.UNDO_TOOL:
-        result = finish.undo_edits(workspace)
+        with tools.paused_jobs(workspace):
+            result = finish.undo_edits(workspace)
         done.append(f"{name}: {one_line(result)}")
         return result
     recorded = name in RECORDED_TOOLS
