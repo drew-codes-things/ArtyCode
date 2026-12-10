@@ -63,7 +63,7 @@ def find(workspace, personal_folder: Path, include_project: bool = True) -> dict
 
 def git_output(root: Path, *words: str) -> str | None:
     try:
-        git = admin.system_program(admin.GIT_PROGRAM)
+        git = admin.system_program(admin.GIT_PROGRAM, Path(root))
         if not git:
             return None
         finished = subprocess.run([git, *words], cwd=root, capture_output=True, text=True, errors="replace",

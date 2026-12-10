@@ -24,6 +24,7 @@ def project(tmp_path, monkeypatch):
     root.mkdir()
     monkeypatch.setenv("PATH", str(tmp_path / "bin") + os.pathsep + "/usr/bin" + os.pathsep + "/bin")
     monkeypatch.setattr(admin, "temporary_folders", lambda: [])
+    monkeypatch.setattr(admin, "user_can_change", lambda place: False)
     return root
 
 

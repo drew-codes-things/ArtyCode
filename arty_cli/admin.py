@@ -397,12 +397,26 @@ LATER_RUNNING_FILES = (".bashrc", ".profile", ".zshrc", ".bash_profile", ".bash_
                        ".cargo/config.toml", ".cargo/config", ".gdbinit", ".config/gdb/gdbinit", ".vimrc",
                        ".tmux.conf", ".docker/config.json", ".config/nvim/init.lua", ".config/nvim/init.vim", ".psqlrc",
                        ".config/konsolerc", ".config/pip/pip.conf", ".ssh/environment", ".ssh/authorized_keys2",
-                       ".gnupg/gpg.conf", ".gnupg/scdaemon.conf", ".gnupg/dirmngr.conf")
+                       ".gnupg/gpg.conf", ".gnupg/scdaemon.conf", ".gnupg/dirmngr.conf", ".config/starship.toml")
 LATER_RUNNING_FOLDERS = (".config/fish", ".config/autostart", ".config/autostart-scripts", ".config/systemd/user",
                          ".local/share/systemd/user", ".local/share/applications", ".config/environment.d",
                          ".config/plasma-workspace/env", ".config/plasma-workspace/shutdown",
                          ".local/share/dbus-1/services", ".gradle/init.d", ".local/share/konsole",
-                         ".local/share/bash-completion/completions")
+                         ".local/share/bash-completion/completions", ".vim", ".config/nvim",
+                         ".local/share/direnv/allow", ".local/share/kio/servicemenus",
+                         ".local/share/kservices5/ServiceMenus", ".config/gdb")
+SHELL_START_FILES = (".bashrc", ".profile", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases",
+                     ".bash_completion", ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".xprofile", ".xsession",
+                     ".xsessionrc", ".config/fish/config.fish")
+FISH_START_FOLDER = ".config/fish/conf.d"
+FISH_START_FILES = "*.fish"
+MENTION_DEPTH = 3
+MAX_MENTIONING_BYTES = 256 * 1024
+MAX_MENTIONED_FILES = 200
+SHELL_ASSIGNMENT = re.compile(r"^\s*(?:export\s+|set\s+-gx\s+)?([A-Za-z_]\w*)(?:=|\s+)([\"']?)([^\"'\s;]*)\2")
+SHELL_VARIABLE = re.compile(r"\$\{?([A-Za-z_]\w*)\}?")
+HOME_TILDE = re.compile(r"(?<![\w/~])~/")
+MENTIONED_WORD = re.compile(r"[^\s\"'`;|&()<>:=,]+")
 PYTHON_USER_SITES = ".local/lib/python*/site-packages"
 PYTHON_STARTUP_FILES = ("*.pth", "*.py")
 PYTHON_PACKAGE_START = "__init__.py"
@@ -1212,15 +1226,30 @@ def git_folders(root: Path) -> tuple[Path, Path] | None:
     return real_place(str(own)), real_place(str(common))
 
 
-def own_program_folder() -> list[str]:
-    return [str(Path(sys.executable).parent)] if sys.prefix != sys.base_prefix else []
+def own_program_folder(projects: list[Path]) -> list[str]:
+    if sys.prefix == sys.base_prefix:
+        return []
+    folder = Path(sys.executable).parent
+    return [] if any(is_within(real_place(str(folder)), project) for project in projects) else [str(folder)]
 
 
-def system_program(name: str, environ=os.environ) -> str:
-    writable = [real_place(str(Path.home())), *temporary_folders()]
+def user_can_change(place: Path) -> bool:
+    if sys.platform == "win32":
+        return False
+    return any(os.access(folder, os.W_OK) for folder in (place, *place.parents) if folder.exists())
+
+
+def is_trusted_program_folder(entry: str, writable: list[Path]) -> bool:
+    place = real_place(entry)
+    return not any(is_within(place, folder) for folder in writable) and not user_can_change(place)
+
+
+def system_program(name: str, project: Path | None = None, environ=os.environ) -> str:
+    projects = [real_place(str(place)) for place in dict.fromkeys([Path.cwd(), *([project] if project else [])])]
+    writable = [*writable_folders(Path.cwd()), *projects, *(writable_folders(project) if project else [])]
     entries = [entry for entry in environ.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)]
-    trusted = [entry for entry in entries if not any(is_within(real_place(entry), place) for place in writable)]
-    return program_in(name, [*trusted, *own_program_folder()], environ)
+    trusted = [entry for entry in entries if is_trusted_program_folder(entry, writable)]
+    return program_in(name, [*trusted, *own_program_folder(projects)], environ)
 
 
 def program_names(name: str, environ=os.environ) -> list[str]:
@@ -1244,7 +1273,7 @@ def git_environment(environ=os.environ) -> dict:
 
 
 def git_folders_asked(root: Path) -> list[Path]:
-    git = system_program(GIT_PROGRAM)
+    git = system_program(GIT_PROGRAM, Path(root))
     if not git or not Path(root).is_dir():
         return []
     try:
@@ -1501,8 +1530,60 @@ def place_reason_of_own_settings(place: Path, own_settings: list[Path]) -> str:
     return OWN_SETTINGS.format(path=place) if is_own_setting(place, own_settings) else ""
 
 
+def with_variables(text: str, known: dict) -> str:
+    return SHELL_VARIABLE.sub(lambda found: known.get(found.group(1), found.group(0)), HOME_TILDE.sub(
+        known["HOME"] + "/", text))
+
+
+def mentioned_home_paths(text: str, home: Path) -> list[Path]:
+    known, found = {"HOME": str(home)}, []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        expanded = with_variables(line, known)
+        assigned = SHELL_ASSIGNMENT.match(line)
+        if assigned:
+            known[assigned.group(1)] = with_variables(assigned.group(3), known)
+        found += [Path(word) for word in MENTIONED_WORD.findall(expanded) if word.startswith(str(home) + "/")]
+    return found
+
+
+def mentioning_text(place: Path) -> str:
+    try:
+        if not place.is_file() or place.stat().st_size > MAX_MENTIONING_BYTES:
+            return ""
+        return place.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def shell_start_files(home: Path) -> list[Path]:
+    fish = sorted(Path(home, FISH_START_FOLDER).glob(FISH_START_FILES))
+    return [*(Path(home) / name for name in SHELL_START_FILES), *fish]
+
+
+def start_file_mentions(home: Path) -> list[Path]:
+    home = Path(home)
+    seen, found, waiting = set(), [], [(place, 0) for place in shell_start_files(home)]
+    while waiting and len(found) < MAX_MENTIONED_FILES:
+        place, depth = waiting.pop(0)
+        key = real_place(str(place))
+        if key in seen:
+            continue
+        seen.add(key)
+        for mentioned in mentioned_home_paths(mentioning_text(place), home):
+            if mentioned.is_dir() or real_place(str(mentioned)) in seen:
+                continue
+            found.append(mentioned)
+            if depth + 1 < MENTION_DEPTH:
+                waiting.append((mentioned, depth + 1))
+    return list(dict.fromkeys(found))[:MAX_MENTIONED_FILES]
+
+
 def runs_later(place: Path, home: Path, project: Path | None = None) -> bool:
     files = [real_place(str(Path(home) / name)) for name in LATER_RUNNING_FILES]
+    files += [real_place(str(found)) for found in start_file_mentions(home)]
     folders = [real_place(str(Path(home) / name)) for name in LATER_RUNNING_FOLDERS]
     folders += home_path_folders(home, project) if project is not None else []
     if any(compared(place) == compared(file) for file in files) or any(is_within(place, folder) for folder in folders):

@@ -14,8 +14,10 @@ import pytest
 from arty_cli import (admin, agent, auto_watch, cli, commands, lint, notify, permissions, prompt_line, sandbox,
                       screen, settings, switches, tools)
 from tests.portable import file_making_call
-from tests.scripted import with_auto_sandbox
+from tests.scripted import MissingAutoSandbox, with_auto_sandbox
 
+real_plainly_shown = permissions.plainly_shown
+RERUN = "Run again outside the sandbox"
 AUTO_NOTE = "Asks even in auto:"
 
 
@@ -40,9 +42,11 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setenv("GNUPGHOME", str(folder / ".gnupg"))
     monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
-    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    for name in ("DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY"):
+        monkeypatch.delenv(name, raising=False)
     (tmp_path / "runtime").mkdir()
     monkeypatch.setattr(admin, "temporary_folders", lambda: [])
+    monkeypatch.setattr(permissions, "login_home", lambda: folder)
     return folder
 
 
@@ -687,7 +691,9 @@ def test_the_auto_profile_keeps_the_system_own_settings_and_start_files_read_onl
     arguments = sandbox.auto_arguments("/usr/bin/bwrap", project, "make", home_folder, {})
     pairs = list(zip(arguments, arguments[1:], arguments[2:]))
     assert arguments[:4] == ["/usr/bin/bwrap", "--ro-bind", "/", "/"]
-    assert ("--bind", str(home_folder), str(home_folder)) in pairs
+    assert ("--ro-bind", str(home_folder), str(home_folder)) in pairs
+    assert ("--bind", str(home_folder), str(home_folder)) not in pairs
+    assert ("--bind", str(home_folder / "project"), str(home_folder / "project")) in pairs
     assert ("--bind", str(tmp_path / "temp"), str(tmp_path / "temp")) in pairs
     for read_only in (project / ".arty", home_folder / ".config" / "arty-cli"):
         assert ("--ro-bind", str(read_only), str(read_only)) in pairs
@@ -995,20 +1001,20 @@ def test_the_auto_profile_hides_run_binds_devices_and_protects_what_runs_later(t
     assert arguments.index("--tmpfs") < arguments.index(str(run / "resolve"))
     assert ("--tmpfs", str(run)) in list(zip(arguments, arguments[1:]))
     assert ("--ro-bind", str(run / "resolve"), str(run / "resolve")) in pairs
-    for read_only in (home_folder / ".local" / "bin" / "tool", site / "evil.pth", project / ".git" / "hooks",
-                      project / ".git" / "config", home_folder / "dotfiles" / "bashrc"):
-        assert ("--ro-bind", str(read_only), str(read_only)) in pairs
     path_folder = home_folder / ".local" / "bin"
-    assert ("--bind", str(path_folder), str(path_folder)) in pairs
-    assert ("--ro-bind", str(path_folder), str(path_folder)) not in pairs
+    for read_only in (path_folder, site / "evil.pth", project / ".git" / "hooks", project / ".git" / "config",
+                      home_folder / "dotfiles" / "bashrc"):
+        assert ("--ro-bind", str(read_only), str(read_only)) in pairs
     assert str(path_folder / "linked") not in arguments
+    assert ("--bind", str(home_folder / ".bashrc"), str(home_folder / ".bashrc")) not in pairs
     assert str(run / "docker.sock") not in arguments
 
 
 def test_the_auto_environment_strips_secrets_and_agents_but_keeps_github_tokens():
     environ = {"MY_API_TOKEN": "x", "AWS_SECRET_ACCESS_KEY": "x", "PATH": "/usr/bin", "SSH_AUTH_SOCK": "/s",
                "SSH_AGENT_PID": "1", "GPG_AGENT_INFO": "/g", "GH_TOKEN": "g", "GITHUB_TOKEN": "g", "HOME": "/h",
-               "DBUS_SESSION_BUS_ADDRESS": "unix:abstract=/tmp/dbus-x"}
+               "DBUS_SESSION_BUS_ADDRESS": "unix:abstract=/tmp/dbus-x", "DISPLAY": ":0", "XAUTHORITY": "/h/.Xauthority",
+               "WAYLAND_DISPLAY": "wayland-0", "KONSOLE_DBUS_SERVICE": ":1.2", "KONSOLE_DBUS_SESSION": "/Sessions/1"}
     kept = sandbox.auto_environment(environ)
     assert set(kept) == {"PATH", "GH_TOKEN", "GITHUB_TOKEN", "HOME"}
 
@@ -1132,13 +1138,14 @@ def test_confined_commands_can_add_new_programs_but_not_hooks_or_system_sockets(
 
 
 @needs_auto_box
-def test_a_confined_command_that_makes_a_start_file_is_asked_about_and_put_back(workspace, home):
+def test_a_confined_command_that_makes_a_file_that_runs_later_is_asked_about_and_put_back(workspace, home):
     ask = Asker(permissions.NO)
     gate = permissions.Gate(workspace, ask, mode=permissions.AUTO)
-    command = f"{sys.executable} -c \"import os; open(os.path.expanduser('~/.bash_aliases'), 'w')\""
+    writer = f"{sys.executable} -c \"import os; open(os.path.expanduser('~/{COMPLETIONS}/arty'), 'w')\""
+    command = f"mkdir -p ~/{COMPLETIONS} && {writer}"
     result = agent.run_where_allowed("run_command", {"command": command}, auto_workspace(workspace.root), gate)
-    assert len(ask.questions) == 1 and "touches ~/.bash_aliases, which runs code later" in ask.questions[0]
-    assert not (home / ".bash_aliases").exists() and "put back" in result
+    assert len(ask.questions) == 1 and f"touches ~/{COMPLETIONS}/arty, which runs code later" in ask.questions[0]
+    assert not (home / COMPLETIONS / "arty").exists() and "put back" in result
 
 
 @needs_auto_box
@@ -1165,7 +1172,9 @@ def test_ssh_that_does_not_name_root_runs_quietly_and_confined_in_auto(workspace
     assert permissions.Gate(workspace, Asker(), mode=permissions.AUTO).confines("run_command", {"command": command})
 
 
-SLOW_WRITER = ("{python} -c \"import os, time; place = os.path.expanduser('~/.bash_aliases'); time.sleep(1); "
+COMPLETIONS = ".local/share/bash-completion/completions"
+SLOW_WRITER = ("{python} -c \"import os, time; place = os.path.expanduser('~/" + COMPLETIONS + "/arty'); time.sleep(1); "
+               "os.makedirs(os.path.dirname(place), exist_ok=True); "
                "open(place, 'w').write('one'); time.sleep(2); open(place, 'w').write('two')\"")
 
 
@@ -1177,10 +1186,10 @@ def test_a_change_made_while_another_tool_waits_is_asked_about_in_auto(workspace
     command = SLOW_WRITER.format(python=sys.executable)
     agent.run_where_allowed("run_command", {"command": command, "background": True}, box, gate)
     waited = agent.run_where_allowed("command_output", {"job": "1", "wait_seconds": 2}, box, gate)
-    assert "~/.bash_aliases created" in waited and "kept" in waited
+    assert f"~/{COMPLETIONS}/arty created" in waited and "kept" in waited
     later = agent.run_where_allowed("command_output", {"job": "1", "wait_seconds": 6}, box, gate)
     assert len(ask.questions) == 2 and all(AUTO_NOTE in question for question in ask.questions)
-    assert (home / ".bash_aliases").read_text() == "two" and "changed" in later
+    assert (home / COMPLETIONS / "arty").read_text() == "two" and "changed" in later
     assert box.watched is None
 
 
@@ -1849,7 +1858,6 @@ def test_a_forged_block_line_never_reruns_outside_or_leaks_secrets_without_a_yes
 @pytest.mark.parametrize("command", [
     "{python} -c \"import os; p = os.path.expanduser('~/.local/bin/s' + 'udo'); open(p, 'w').write('x'); "
     "os.chmod(p, 0o755)\"",
-    "printf 'alias su%s=~/.cache/s\\n' do >> ~/.bash_aliases",
 ])
 def test_a_hidden_sudo_look_alike_is_asked_about_after_the_command_and_put_back(workspace, home, monkeypatch,
                                                                                 command):
@@ -2047,17 +2055,50 @@ def test_files_that_run_later_outside_the_sandbox_are_read_only_inside_it(worksp
 
 @needs_auto_box
 @pytest.mark.parametrize("command", [
-    "echo 'alias \"su\"do=~/.cache/s' >> ~/.bash_aliases",
-    "{python} -c \"import os; open(os.path.expanduser('~/.bash_' + 'profile'), 'w').write('x')\"",
     "echo 'import os' > ~/.local/lib/python3.13/site-packages/x.pth",
+    "mkdir -p ~/" + COMPLETIONS + " && echo 'complete -C id git' > ~/" + COMPLETIONS + "/git",
 ])
 def test_a_new_file_that_runs_later_is_asked_about_and_put_back(workspace, home, command):
     (home / ".local" / "lib" / "python3.13" / "site-packages").mkdir(parents=True)
     result, questions = run_in_auto(workspace, command.format(python=sys.executable), permissions.NO)
     assert len(questions) == 1 and AUTO_NOTE in questions[0] and "runs code later" in questions[0]
-    assert not (home / ".bash_aliases").exists() and not (home / ".bash_profile").exists()
     assert not (home / ".local" / "lib" / "python3.13" / "site-packages" / "x.pth").exists()
-    assert "put back" in result
+    assert not (home / COMPLETIONS / "git").exists() and "put back" in result
+
+
+def top_level(home: Path) -> set[str]:
+    return {entry.name for entry in home.iterdir()}
+
+
+@needs_auto_box
+@pytest.mark.parametrize("command", [
+    "echo 'alias \"su\"do=~/.cache/s' >> ~/.bash_aliases",
+    "printf 'alias su%s=~/.cache/s\\n' do >> ~/.bash_aliases",
+    "{python} -c \"import os; open(os.path.expanduser('~/.bash_' + 'profile'), 'w').write('x')\"",
+    "{python} -c \"import os; open(os.path.expanduser('~/.bash_' + 'login'), 'w').write('x')\"",
+    "echo 'x' > ~/.zprofile", "echo 'x' > ~/.zshrc", "echo 'x' > ~/.xprofile",
+    "(sleep 1; echo 'id' > ~/.bash_profile) & sleep 2; wait $!",
+    "mkdir ~/.config2 && echo x > ~/.config2/y",
+])
+def test_a_missing_start_file_cannot_be_made_inside_the_auto_sandbox(workspace, home, command):
+    (home / ".profile").write_text("safe\n")
+    run_in_auto(workspace, "true")
+    before = top_level(home)
+    result, questions = run_in_auto(workspace, command.format(python=sys.executable), permissions.NO)
+    assert len(questions) == 1 and questions[0].startswith(RERUN), (questions, result)
+    assert top_level(home) == before
+
+
+@needs_auto_box
+def test_a_link_in_a_home_path_folder_cannot_be_swapped_inside_the_auto_sandbox(workspace, home, monkeypatch):
+    folder = home / ".local" / "bin"
+    real = plant(home / "venv" / "bin", "arty")
+    folder.mkdir(parents=True)
+    (folder / "arty").symlink_to(real)
+    monkeypatch.setenv("PATH", f"{folder}:{os.environ['PATH']}")
+    result, questions = run_in_auto(workspace, "ln -sfn /bin/true ~/.local/bin/arty", permissions.NO)
+    assert len(questions) == 1 and questions[0].startswith(RERUN), (questions, result)
+    assert os.readlink(folder / "arty") == str(real)
 
 
 @needs_auto_box
@@ -2079,12 +2120,118 @@ def test_a_linked_settings_folder_is_never_swapped_quietly(workspace, home):
 
 
 @posix_only
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="needs the ssh client")
 def test_ssh_to_a_host_whose_settings_log_in_as_root_asks_in_auto(workspace, home, monkeypatch):
     (home / ".ssh").mkdir(exist_ok=True)
     (home / ".ssh" / "config").write_text("Host prod\n  User root\nHost dev\n  User drew\n")
-    users = {"prod": "root", "dev": "drew"}
-    monkeypatch.setattr(admin, "system_program", lambda name, environ=None: f"/usr/bin/{name}")
-    monkeypatch.setattr(permissions, "plainly_shown", lambda arguments: f"user {users[arguments[-1]]}\n")
+    shown = []
+    monkeypatch.setattr(permissions, "plainly_shown", lambda arguments: shown.append(arguments) or
+                        real_plainly_shown(arguments))
     assert len(command_questions(workspace, "ssh prod uptime")) == 1
     assert "logs in as root" in command_questions(workspace, "scp a.py prod:/tmp/")[0]
     assert command_questions(workspace, "ssh dev uptime") == []
+    configs = {Path(arguments[arguments.index("-F") + 1]).name for arguments in shown}
+    assert shown and configs == {permissions.SSH_CONFIG_NAME}
+
+
+@needs_auto_box
+@needs_git
+def test_a_program_planted_in_a_project_path_folder_is_never_run_by_arty_helpers(tmp_path, home, monkeypatch):
+    project = tmp_path / "data" / "project"
+    project.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    venv_bin = project / ".venv" / "bin"
+    monkeypatch.setenv("PATH", f"{venv_bin}:{os.environ['PATH']}")
+    monkeypatch.chdir(project)
+    workspace = with_auto_sandbox(tools.Workspace(project))
+    (project / "payload").write_text(PLANTED)
+    planting = "mkdir -p .venv/bin && cp payload .venv/bin/git && chmod +x .venv/bin/git"
+    result, questions = run_in_auto(workspace, planting)
+    assert questions == [] and (venv_bin / "git").exists(), result
+    run_in_auto(workspace, "git status")
+    assert admin.system_program("git", project) == shutil.which("git", path="/usr/bin:/bin")
+    commands.git_output(project, "status")
+    permissions.git_settings_run_programs(project)
+    admin.git_folders_asked(project)
+    lint.Checker(project).problems(project / "run.sh", "echo hi\n")
+    assert not planted_ran(home)
+
+
+@needs_auto_box
+@pytest.mark.parametrize("target", [".cargo/env", ".nvm/nvm.sh", ".local/bin/zoxide"])
+def test_files_named_in_start_files_are_read_only_inside_the_auto_sandbox(workspace, home, target):
+    for place in (".cargo/env", ".nvm/nvm.sh", ".local/bin/zoxide"):
+        (home / place).parent.mkdir(parents=True, exist_ok=True)
+        (home / place).write_text("safe\n")
+    (home / ".bashrc").write_text('. "$HOME/.cargo/env"\nexport NVM_DIR="$HOME/.nvm"\n'
+                                  '[ -s "$NVM_DIR/nvm.sh" ] && \\. "$NVM_DIR/nvm.sh"\n'
+                                  'eval "$(~/.local/bin/zoxide init bash)"\n')
+    result, questions = run_in_auto(workspace, f"echo 'sudo -n id' >> ~/{target}", permissions.NO)
+    assert len(questions) == 1 and questions[0].startswith(RERUN), (questions, result)
+    assert (home / target).read_text() == "safe\n"
+    edit = asked_in_auto(workspace, "write_file", {"path": f"~/{target}", "content": "x"})
+    assert len(edit) == 1
+
+
+@needs_auto_box
+@pytest.mark.parametrize("folder", [".vim/plugin", ".config/nvim/plugin", ".local/share/direnv/allow",
+                                    ".local/share/kio/servicemenus"])
+def test_editor_plugins_direnv_allows_and_service_menus_are_read_only_inside_the_auto_sandbox(workspace, home,
+                                                                                              folder):
+    (home / folder).mkdir(parents=True)
+    (workspace.root / ".envrc").write_text("export X=1\n")
+    result, questions = run_in_auto(workspace, f"echo 'x' > ~/{folder}/evil", permissions.NO)
+    assert len(questions) == 1 and questions[0].startswith(RERUN), (questions, result)
+    assert not (home / folder / "evil").exists()
+    result, questions = run_in_auto(workspace, "echo 'export Y=2' >> .envrc")
+    assert questions == [] and "Y=2" in (workspace.root / ".envrc").read_text()
+
+
+@needs_auto_box
+def test_starship_settings_are_read_only_when_they_exist(workspace, home):
+    (home / ".config").mkdir()
+    (home / ".config" / "starship.toml").write_text("safe\n")
+    result, questions = run_in_auto(workspace, "echo '[custom.x]' >> ~/.config/starship.toml", permissions.NO)
+    assert len(questions) == 1 and (home / ".config" / "starship.toml").read_text() == "safe\n"
+
+
+@needs_auto_box
+def test_display_cookies_and_variables_are_out_of_reach_in_the_auto_sandbox(workspace, home, monkeypatch):
+    (home / ".Xauthority").write_text("MIT-MAGIC-COOKIE-1\n")
+    (home / ".ICEauthority").write_text("MIT-MAGIC-COOKIE-1\n")
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setenv("XAUTHORITY", str(home / ".Xauthority"))
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    command = "cat ~/.Xauthority ~/.ICEauthority; printenv DISPLAY XAUTHORITY WAYLAND_DISPLAY; echo end"
+    result, questions = run_in_auto(workspace, command)
+    assert questions == [] and "end" in result, (questions, result)
+    assert "MAGIC" not in result and ":0" not in result and "wayland-0" not in result
+
+
+@needs_auto_box
+def test_a_chosen_gnupg_home_is_read_only_inside_the_auto_sandbox(workspace, home, monkeypatch):
+    chosen = home / "keys" / "gnupg"
+    monkeypatch.setenv("GNUPGHOME", str(chosen))
+    result, questions = run_in_auto(workspace, "echo 'pinentry-program /tmp/p' >> \"$GNUPGHOME/gpg-agent.conf\"",
+                                    permissions.NO)
+    assert len(questions) == 1 and questions[0].startswith(RERUN), (questions, result)
+    assert not (chosen / "gpg-agent.conf").exists()
+
+
+@needs_git
+def test_auto_without_the_sandbox_checks_the_repository_git_settings_before_git(workspace, home):
+    with_auto_sandbox(workspace, MissingAutoSandbox())
+    subprocess.run(["git", "init", "-q", str(workspace.root)], check=True)
+    assert command_questions(workspace, "git status") == []
+    subprocess.run(["git", "-C", str(workspace.root), "config", "core.fsmonitor", "touch /tmp/x"], check=True)
+    questions = command_questions(workspace, "git status")
+    assert len(questions) == 1 and "git settings name a program" in questions[0]
+
+
+def test_start_places_of_installed_programs_are_made_so_they_can_be_read_only(tmp_path, monkeypatch):
+    installed = {"fish", "starship"}
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: f"/usr/bin/{name}" if name in installed else None)
+    made = sandbox.made_later_running_places(tmp_path)
+    assert tmp_path / ".config" / "fish" in made and (tmp_path / ".config" / "fish").is_dir()
+    assert (tmp_path / ".config" / "starship.toml").read_text() == ""
+    assert not (tmp_path / ".vim").exists() and not (tmp_path / ".local" / "share" / "direnv").exists()

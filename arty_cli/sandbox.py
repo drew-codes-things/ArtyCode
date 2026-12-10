@@ -37,8 +37,9 @@ STATUS_ON = "on: commands run in a sandbox, only the project folder is writable,
 STATUS_REQUIRED = "required: commands only run in the sandbox, only the project folder is writable, {network}"
 STATUS_FELL_BACK = "on, but fell back: {reason}, so commands run without the sandbox"
 STATUS_REFUSING = "required, but can't run here: {reason}, so commands are refused"
-AUTO_SANDBOXED = ("commands run in the auto sandbox: your home, temp and project folders are writable apart from "
-                  "ArtyCode's own settings, the rest is read-only and admin rights can't be gained")
+AUTO_SANDBOXED = ("commands run in the auto sandbox: the project, temp folders and what is in your home folder are "
+                  "writable apart from ArtyCode's own files and what runs later, the rest is read-only and admin "
+                  "rights can't be gained")
 AUTO_UNSANDBOXED = "auto without the sandbox: every command that is not look-only asks ({reason})"
 AUTO_PLATFORM_PROBLEM = "there is no auto sandbox for {platform}"
 BLOCKED_NOTE = ("it failed in the auto sandbox with a message that looks like a sandbox block, and the user did not run "
@@ -49,7 +50,9 @@ ENDED_WITH_COMMAND = ("auto sandbox: anything this command left running with & w
 BLOCKED_SIGNS = ("Read-only file system", "Device or resource busy", "no new privileges", "must be setuid root",
                  "Failed to connect to system scope bus", "Failed to connect to user scope bus",
                  "Error connecting to the udisks daemon", "Could not connect: No such file or directory",
-                 "mkstemp: Permission denied", "Cannot connect to the Docker daemon", "Cannot connect to Podman")
+                 "mkstemp: Permission denied", "Cannot connect to the Docker daemon", "Cannot connect to Podman",
+                 "cannot open display", "Can't open display", "could not connect to display",
+                 "Failed to connect to Wayland display", "no $DISPLAY environment variable")
 EXIT_CODE_LINE = re.compile(r"\n\[exit code (-?\d+)\]$")
 ADMIN_SOCKETS = ("/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket", "/run/docker.sock",
                  "/var/run/docker.sock", "/run/podman", "/run/containerd", "/run/libvirt", "/var/run/libvirt",
@@ -60,6 +63,10 @@ ADMIN_SOCKETS = ("/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket
 PRIVATE_FOLDERS = (".ssh", ".gnupg")
 MADE_FOLDERS = (".config/autostart", ".config/systemd/user", ".config/environment.d")
 MADE_FILES = (".gitconfig", ".config/git/config")
+MADE_FOR_PROGRAMS = {".config/fish": "fish", ".vim": "vim", ".config/nvim": "nvim",
+                     ".local/share/direnv/allow": "direnv", ".config/gdb": "gdb",
+                     ".local/share/kio/servicemenus": "dolphin"}
+MADE_FILES_FOR_PROGRAMS = {".config/starship.toml": "starship"}
 PRIVATE_MODE = 0o700
 GNUPG_FOLDER = ".gnupg"
 GNUPG_SOCKETS = "S.*"
@@ -73,6 +80,9 @@ AUTO_DEVICES = ("/dev/dri", "/dev/nvidia*", "/dev/kvm", "/dev/fuse", "/dev/bus/u
 RECORDING_DEVICES = ("/dev/snd", "/dev/video*")
 RECORDING_SWITCH = "autoSoundAndCamera"
 AUTO_KEPT_VARIABLES = ("GPG_TTY", "GNUPGHOME", "GH_TOKEN", "GITHUB_TOKEN")
+DISPLAY_VARIABLES = ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "KONSOLE_DBUS_SERVICE", "KONSOLE_DBUS_SESSION",
+                     "KONSOLE_DBUS_WINDOW")
+DISPLAY_COOKIES = (".Xauthority", ".ICEauthority")
 
 
 @dataclass(frozen=True)
@@ -205,23 +215,39 @@ def install_places(root: Path, writable: list[Path]) -> list[Path]:
     return [place for place in found if is_inside_any(place, writable) and not place.is_relative_to(project)]
 
 
-def private_folders(home: Path) -> list[Path]:
-    return [Path(home) / name for name in PRIVATE_FOLDERS if made(Path(home) / name, PRIVATE_MODE)]
+def named_private_folders(home: Path, environ=os.environ) -> list[Path]:
+    chosen_gnupg = [Path(environ["GNUPGHOME"])] if os.path.isabs(environ.get("GNUPGHOME", "")) else []
+    return [*(Path(home) / name for name in PRIVATE_FOLDERS), *chosen_gnupg]
+
+
+def private_folders(home: Path, environ=os.environ) -> list[Path]:
+    return [place for place in named_private_folders(home, environ) if made(place, PRIVATE_MODE)]
+
+
+def for_installed_programs(home: Path, named: dict) -> list[Path]:
+    return [Path(home) / name for name, program in named.items() if shutil.which(program)]
 
 
 def made_later_running_places(home: Path) -> list[Path]:
-    folders = [Path(home) / name for name in MADE_FOLDERS if made(Path(home) / name)]
-    return folders + [Path(home) / name for name in MADE_FILES if made_file(Path(home) / name)]
+    named = [*(Path(home) / name for name in MADE_FOLDERS), *for_installed_programs(home, MADE_FOR_PROGRAMS)]
+    folders = [place for place in named if made(place)]
+    files = [*(Path(home) / name for name in MADE_FILES), *for_installed_programs(home, MADE_FILES_FOR_PROGRAMS)]
+    return folders + [place for place in files if made_file(place)]
+
+
+def folder_entries(folder: Path) -> list[Path]:
+    try:
+        return sorted(folder.iterdir())
+    except OSError:
+        return []
 
 
 def path_folder_programs(home: Path, root: Path, environ) -> list[Path]:
     found = []
     for folder in admin.home_path_folders(home, root, environ):
-        try:
-            entries = sorted(folder.iterdir())
-        except OSError:
-            continue
-        found += [entry for entry in entries if not entry.is_symlink() and entry.is_file()]
+        entries = folder_entries(folder)
+        holds_links = any(entry.is_symlink() for entry in entries)
+        found += [folder] if holds_links else [entry for entry in entries if entry.is_file()]
     return found
 
 
@@ -229,13 +255,15 @@ def later_running_places(root: Path, home: Path, environ, repositories=None) -> 
     home = Path(home)
     hooks, git_files = admin.git_places(root, repositories)
     named = [home / name for name in admin.LATER_RUNNING_FILES + admin.LATER_RUNNING_FOLDERS]
-    found = [*private_folders(home), *made_later_running_places(home), *named, *hooks, *git_files,
-             *admin.python_startup_files(home), *path_folder_programs(home, root, environ)]
+    found = [*private_folders(home, environ), *made_later_running_places(home), *named, *hooks, *git_files,
+             *admin.python_startup_files(home), *path_folder_programs(home, root, environ),
+             *admin.start_file_mentions(home)]
     return [place for place in found if place.exists()]
 
 
 def prepared_places(root: Path, home: Path, environ) -> list[Path]:
-    return [*own_settings_folders(root, home, environ), *private_folders(home), *made_later_running_places(home)]
+    return [*own_settings_folders(root, home, environ), *private_folders(home, environ),
+            *made_later_running_places(home)]
 
 
 def without_nested(places: list[Path]) -> list[Path]:
@@ -280,7 +308,7 @@ def pinned_folders(places: list[Path], writable: list[Path]) -> list[Path]:
 
 def auto_environment(environ) -> dict:
     return {name: value for name, value in environ.items() if name not in SESSION_VARIABLES
-            and (name in AUTO_KEPT_VARIABLES or not is_secret_name(name))}
+            and name not in DISPLAY_VARIABLES and (name in AUTO_KEPT_VARIABLES or not is_secret_name(name))}
 
 
 def records_sound_and_camera() -> bool:
@@ -308,16 +336,29 @@ def agent_sockets(home: Path, environ) -> list[Path]:
     return [*agent, *(Path(found) for folder in gnupg for found in sorted(glob.glob(str(folder / GNUPG_SOCKETS))))]
 
 
+def display_cookies(home: Path, environ) -> list[Path]:
+    named = [Path(environ["XAUTHORITY"])] if os.path.isabs(environ.get("XAUTHORITY", "")) else []
+    return [*(Path(home) / name for name in DISPLAY_COOKIES), *named]
+
+
 def auto_hidden(home: Path, environ) -> list[Path]:
     runtime = runtime_folder(environ)
     sockets = [path for path in (*ADMIN_SOCKETS, *bus_paths(environ.get("DBUS_SESSION_BUS_ADDRESS", "")),
-                                 *agent_sockets(home, environ))
+                                 *agent_sockets(home, environ), *display_cookies(home, environ))
                if not Path(path).is_relative_to(runtime)]
     return [place for place in unique_places([*sockets, X11_SOCKETS]) if not place.is_relative_to(RUN_FOLDER)]
 
 
 def hiding(path: Path) -> list[str]:
     return ["--tmpfs", str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
+
+
+def home_binds(home: Path) -> list[str]:
+    arguments = ["--ro-bind", str(home), str(home)]
+    for entry in folder_entries(home):
+        if not entry.is_symlink():
+            arguments += ["--bind", str(entry), str(entry)]
+    return arguments
 
 
 def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ, repositories=None) -> list[str]:
@@ -328,8 +369,9 @@ def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ, re
     for place in resolver_places():
         arguments += ["--ro-bind", str(place), str(place)]
     writable = auto_writable(root, home)
+    home_place = Path(os.path.realpath(home))
     for place in writable:
-        arguments += ["--bind", str(place), str(place)]
+        arguments += home_binds(place) if place == home_place else ["--bind", str(place), str(place)]
     runtime = runtime_folder(environ)
     if runtime.is_dir():
         arguments += ["--tmpfs", str(runtime)]

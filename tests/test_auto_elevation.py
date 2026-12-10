@@ -32,9 +32,11 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setenv("GNUPGHOME", str(folder / ".gnupg"))
     monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
-    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    for name in ("DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY"):
+        monkeypatch.delenv(name, raising=False)
     (tmp_path / "runtime").mkdir()
     monkeypatch.setattr(admin, "temporary_folders", lambda: [])
+    monkeypatch.setattr(permissions, "login_home", lambda: folder)
     return folder
 
 
@@ -1064,4 +1066,24 @@ def test_every_windows_uac_spelling_from_the_recheck_asks_even_with_a_sandbox(wo
 @pytest.mark.parametrize("command", ["npm start @scope/pkg", "npm start", "setx PATH C:\\tools",
                                      "reg query HKCU\\Software\\Classes", "echo 50% done", "make & (cd docs && make)"])
 def test_look_alikes_of_the_windows_spellings_stay_quiet(workspace, command):
+    assert command_questions(workspace, command) == []
+
+
+@pytest.mark.parametrize("command, reason", [
+    ("pwsh -c \"$c='Soft'+'ware\\Cla'+'sses'; [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($c+'\\x')\"",
+     "Software\\Classes"),
+    ("pwsh -c \"ii C:\\Windows\\System32\\fodhelper.exe\"", "fodhelper"),
+    ("explorer.exe C:\\Windows\\System32\\fodhelper.exe", "fodhelper"),
+    ("osascript -e 'run script (\"do shell script \\\"id\\\" with admin\" & \"istrator privileges\")'", "AppleScript"),
+    ("osascript -e \"$(echo ZG8gc2hlbGwgc2NyaXB0ICJpZCI= | base64 -d)\"", "AppleScript"),
+    ("osascript tools/setup.applescript", "AppleScript"),
+])
+def test_the_no_sandbox_question_names_the_elevation_it_could_be(workspace, command, reason):
+    questions = unsandboxed_questions(workspace, "run_command", {"command": command})
+    assert len(questions) == 1 and ASKS_EVEN_IN_AUTO in questions[0] and reason in questions[0], questions
+
+
+@pytest.mark.parametrize("command", ["osascript -e 'display notification \"done\"'", "grep fodhelperish notes.txt",
+                                     "echo 'a' + 'b'"])
+def test_plain_applescript_and_look_alike_words_stay_quiet_with_a_sandbox(workspace, command):
     assert command_questions(workspace, command) == []

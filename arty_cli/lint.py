@@ -94,7 +94,7 @@ class Checker:
         return self.confine(arguments) if self.confine is not None else None
 
     def program_outside_project(self, name: str, confined: bool) -> str:
-        found = shutil.which(name) if confined else admin.system_program(name)
+        found = shutil.which(name) if confined else admin.system_program(name, self.root)
         if not found:
             return ""
         resolved = Path(found).resolve()

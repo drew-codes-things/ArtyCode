@@ -2,6 +2,7 @@ import base64
 import difflib
 import fnmatch
 import glob
+import importlib
 import itertools
 import json
 import os
@@ -11,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -239,6 +241,9 @@ UNSANDBOXED_CHANGE = "auto without the sandbox asks before changes outside the p
 SSH_RESOLVE_SECONDS = 5
 SSH_USER_SETTING = "user"
 SSH_USER_CONFIG = Path(".ssh") / "config"
+SSH_SYSTEM_CONFIG = "/etc/ssh/ssh_config"
+SSH_BOTH_CONFIGS = "Include \"{user}\"\nInclude \"{system}\"\n"
+SSH_CONFIG_NAME = "ssh_config"
 SSH_INCLUDE = re.compile(r"^[ \t]*include[ \t=]+(.+)$", re.IGNORECASE | re.MULTILINE)
 SSH_MATCH_EXEC = re.compile(r"^[ \t]*match\b.*\bexec\b", re.IGNORECASE | re.MULTILINE)
 MAX_SSH_INCLUDE_DEPTH = 4
@@ -746,7 +751,7 @@ def with_tilde_expanded(path: str, folder) -> str:
 
 
 def git_settings_run_programs(root) -> bool:
-    git = admin.system_program(admin.GIT_PROGRAM)
+    git = admin.system_program(admin.GIT_PROGRAM, Path(root))
     if not git:
         return True
     try:
@@ -1049,6 +1054,12 @@ def ssh_remote_text(arguments: list[str]) -> str:
     return shlex.join(remote) if END_OF_OPTIONS in arguments[:at] else " ".join(remote)
 
 
+def login_home() -> Path:
+    if sys.platform == "win32":
+        return Path.home()
+    return Path(importlib.import_module("pwd").getpwuid(os.getuid()).pw_dir)
+
+
 def ssh_config_texts(path: Path, depth: int = 0) -> list[str]:
     try:
         text = path.read_text(errors="replace")
@@ -1056,7 +1067,7 @@ def ssh_config_texts(path: Path, depth: int = 0) -> list[str]:
         return []
     if depth >= MAX_SSH_INCLUDE_DEPTH:
         return [text]
-    folder = Path.home() / SSH_USER_CONFIG.parent
+    folder = login_home() / SSH_USER_CONFIG.parent
     named = [word for line in SSH_INCLUDE.findall(text) for word in (words_of(line) or line.split())]
     included = [Path(found) for word in named
                 for found in sorted(glob.glob(str(folder / os.path.expanduser(word))))]
@@ -1064,7 +1075,7 @@ def ssh_config_texts(path: Path, depth: int = 0) -> list[str]:
 
 
 def ssh_settings_run_programs() -> bool:
-    return any(SSH_MATCH_EXEC.search(text) for text in ssh_config_texts(Path.home() / SSH_USER_CONFIG))
+    return any(SSH_MATCH_EXEC.search(text) for text in ssh_config_texts(login_home() / SSH_USER_CONFIG))
 
 
 def names_login_user(program: str, arguments: list[str]) -> bool:
@@ -1082,7 +1093,10 @@ def resolved_login_user(host: str, run_shown: Callable[[list[str]], str]) -> str
     ssh = admin.system_program(admin.SSH_PROGRAM)
     if not ssh:
         return ""
-    shown = run_shown([ssh, "-G", admin.END_OF_OPTIONS, host.strip("[]")])
+    with tempfile.TemporaryDirectory() as folder:
+        config = Path(folder) / SSH_CONFIG_NAME
+        config.write_text(SSH_BOTH_CONFIGS.format(user=login_home() / SSH_USER_CONFIG, system=SSH_SYSTEM_CONFIG))
+        shown = run_shown([ssh, "-F", str(config), "-G", admin.END_OF_OPTIONS, host.strip("[]")])
     settings_shown = (line.split(None, 1) for line in shown.splitlines())
     return next((parts[1].strip() for parts in settings_shown if len(parts) == 2 and parts[0] == SSH_USER_SETTING), "")
 
@@ -1832,11 +1846,11 @@ class Gate:
         if self.auto_sandboxed():
             return None
         if is_read_only_command(command) and not background and not names_an_option_by_wildcard(command, folder):
-            return None
+            return self.check_git_settings(command, folder)
         return self.check_command(command, background, folder, UNSANDBOXED_COMMAND)
 
     def later_place_reason(self, place: Path) -> str:
-        private = [Path.home() / name for name in sandbox.PRIVATE_FOLDERS]
+        private = sandbox.named_private_folders(Path.home())
         runs_later = admin.runs_later(place, Path.home(), self.workspace.root)
         return admin.LATER_PLACE.format(path=place) if runs_later or admin.is_own_setting(place, private) else ""
 
@@ -1981,6 +1995,10 @@ class Gate:
                for text in pieces):
             return self.confirm(f"Look outside the project: {command}?", remember=command,
                                 rule=self.command_rule(command))
+        return self.check_git_settings(command, folder)
+
+    def check_git_settings(self, command: str, folder: Path) -> str | None:
+        pieces = [text for _joiner, text in command_pieces(command)]
         runs_git = any(words_of(text)[0].lower() in PROGRAMS_RUNNING_GIT for text in pieces)
         if runs_git and git_settings_run_programs(folder):
             return self.confirm(f"This repository's git settings name a program that git would run. Run: {command}?",

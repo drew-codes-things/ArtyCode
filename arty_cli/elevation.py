@@ -13,6 +13,7 @@ RUN_AS_VERB = re.compile(r"\bverb\b['\"]?\s*[:=]?\s*['\"]?runas\b|['\"]runas['\"
 WINDOWS_SHAPED = re.compile(r"(?<![\w-])(?:cmd|powershell|pwsh|start-process|saps|runas|winget|iex|invoke-expression)"
                             r"(?:\.exe)?(?![\w-])", re.IGNORECASE)
 WINDOWS_ESCAPES = re.compile(r"[\^`'\"]")
+QUOTED_JOIN = re.compile(r"(['\"])\s*\+\s*\1")
 VERB_VALUE = re.compile(r"(?:(?<![\w-])-|\.)verb(?![\w-])\s*[:=]?\s*([^\s;|]*)")
 SAFE_VERBS = {"open", "edit", "print", "printto", "find", "explore", "opennew", "play", "properties", "openas"}
 VERB_EDGES = "(){},"
@@ -43,6 +44,11 @@ HIJACK_KEYS = re.compile(r"software[\\/]+classes[\\/]+(?:ms-settings|mscfile|exe
                          r"currentversion[\\/]+app paths[\\/]+control\.exe")
 AUTO_ELEVATING_PROGRAMS = {"fodhelper", "computerdefaults", "sdclt", "eventvwr", "wsreset", "slui",
                            "changepk"}
+AUTO_ELEVATING_NAMED = re.compile(r"(?<![\w-])(" + "|".join(sorted(AUTO_ELEVATING_PROGRAMS)) + r")(?:\.exe)?(?![\w-])")
+OSASCRIPT_PROGRAM = "osascript"
+OSASCRIPT_CODE_OPTION = "-e"
+OSASCRIPT_VALUE_OPTIONS = ("-l", "-s")
+UNREAD_APPLESCRIPT = re.compile(r"run\s+script|\s&\s|\$\(|`|\bstring\s+id\b|\bcharacter\s+id\b", re.IGNORECASE)
 WINGET_PROGRAM = "winget"
 WINGET_SCOPE = ("--scope",)
 MACHINE_SCOPE = "machine"
@@ -112,6 +118,8 @@ ENCODED_POWERSHELL = "runs PowerShell code that is encoded, so ArtyCode can't re
 HIJACKS_AUTO_ELEVATION = "changes a registry key that Windows programs read when they start as administrator"
 AUTO_ELEVATING = "starts a Windows program that gets administrator rights by itself ({program})"
 MACOS_ADMINISTRATOR_REASON = "runs with administrator privileges"
+UNREAD_APPLESCRIPT_REASON = ("runs AppleScript that ArtyCode can't read in full, and it could ask for administrator "
+                             "privileges")
 NEEDS_ADMINISTRATOR = "needs administrator rights ({program})"
 UNKNOWN_PROGRAM = "ArtyCode can't tell which program this runs, and it could be sudo"
 SHELL_EXECUTED = "starts a program through Shell.Application, which can ask Windows for administrator rights"
@@ -383,12 +391,30 @@ def git_setting_reason(program: str, arguments: list[str]) -> str:
     return GIT_SETTING_ELEVATES.format(program=named) if named else ""
 
 
+def osascript_code(arguments: list[str]) -> list[str]:
+    code, index = [], 0
+    while index < len(arguments):
+        word = arguments[index]
+        if word == OSASCRIPT_CODE_OPTION and index + 1 < len(arguments):
+            code.append(arguments[index + 1])
+        index += 2 if word == OSASCRIPT_CODE_OPTION or word in OSASCRIPT_VALUE_OPTIONS else 1
+    return code
+
+
+def osascript_reason(program: str, arguments: list[str]) -> str:
+    if program != OSASCRIPT_PROGRAM:
+        return ""
+    code = osascript_code(arguments)
+    return UNREAD_APPLESCRIPT_REASON if not code or any(UNREAD_APPLESCRIPT.search(text) for text in code) else ""
+
+
 def run_reason(program: str, arguments: list[str]) -> str:
     if program in ELEVATING_PROGRAMS:
         return admin.USES.format(program=program)
     if program in AUTO_ELEVATING_PROGRAMS:
         return AUTO_ELEVATING.format(program=program)
     return (windows_reason(program, arguments) or winget_reason(program, arguments)
+            or osascript_reason(program, arguments)
             or container_reason(program, arguments) or polkit_reason(program, arguments)
             or git_setting_reason(program, arguments) or admin.remote_reason(program, arguments))
 
@@ -403,7 +429,8 @@ def is_windows_shaped(text: str, platform: str) -> bool:
 
 
 def windows_normalised(text: str) -> str:
-    return UNICODE_DASHES.sub("-", WINDOWS_ESCAPES.sub("", text)).replace("\\", "/").lower()
+    joined = QUOTED_JOIN.sub("", text)
+    return UNICODE_DASHES.sub("-", WINDOWS_ESCAPES.sub("", joined)).replace("\\", "/").lower()
 
 
 def built_program_reason(normalised: str) -> str:
@@ -443,6 +470,9 @@ def windows_text_reason(text: str) -> str:
         return SYSTEM_TASK
     if SHELL_EXECUTE.search(normalised):
         return SHELL_EXECUTED
+    named = AUTO_ELEVATING_NAMED.search(normalised)
+    if named:
+        return AUTO_ELEVATING.format(program=named.group(1))
     if INVOKES_CODE.search(normalised) and FETCHES_CODE.search(normalised):
         return DOWNLOADED_AND_RUN_DIRECTLY
     return ""
