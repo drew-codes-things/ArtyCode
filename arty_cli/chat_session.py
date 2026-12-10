@@ -1,7 +1,10 @@
 import socket
+from datetime import datetime
+from pathlib import Path
 
 from arty_cli import (commands, context, context_view, helpers, hooks, mcp, mcp_sign_in, memory, models, oauth, permissions,
-                      providers, remote, rules, sandbox, screen, sessions, settings, sign_ins, skills, suggest, tools, view)
+                      providers, remote, replay, rules, sandbox, screen, sessions, settings, sign_ins, skills, suggest, tools,
+                      view)
 from arty_cli.conversation import NOTE_ACK, RESUME, SUMMARY_ACK, SUMMARY_LEADS, TODO_MARKS, Conversation
 
 SESSIONS_FOLDER = "sessions"
@@ -10,6 +13,10 @@ THIS_SESSION = "  (this one)"
 RESUME_HINT = "Carry on with one here with /resume <id>, or start with arty-cli --resume <id>."
 NOTE_LEAD = "(I added this note to the project's ARTY.md; follow it from now on:)"
 UNDO_LEAD = "(I undid your last file change with /undo:)"
+SHELL_LEAD = "(I ran `"
+ASIDE_LEADS = (NOTE_LEAD, UNDO_LEAD, SHELL_LEAD)
+REPLAY_FILE = "arty-replay-{stamp}.json"
+REPLAY_STAMP = "%Y%m%d-%H%M%S"
 HELP_GROUPS = (
     ("Asking", {
         "@path": "attach a file (pictures too)",
@@ -25,6 +32,7 @@ HELP_GROUPS = (
         "/clear": "start a fresh conversation",
         "/resume [id]": "pick an earlier conversation in this project and carry on with it",
         "/compact": "swap the conversation for a summary to free up room",
+        "/replay [number|export]": "list the turns, open one to see what broke, or save them with secrets hidden",
     }),
     ("Settings", {
         "/model [number|name]": "list Arty's models, or switch to one (remembered)",
@@ -79,7 +87,7 @@ class Session(Conversation):
     def run_shell(self, command: str) -> None:
         output = tools.run("run_command", {"command": command}, self.workspace)
         self.terminal.show_output(output + "\n")
-        self.messages.append({"role": "user", "content": f"(I ran `{command}` myself. Output:)\n{output}"})
+        self.messages.append({"role": "user", "content": f"{SHELL_LEAD}{command}` myself. Output:)\n{output}"})
         self.messages.append({"role": "assistant", "content": "Noted."})
         self.remember()
 
@@ -171,6 +179,58 @@ class Session(Conversation):
         for entry in listed:
             self.terminal.note(self.session_line(entry))
         self.terminal.note(RESUME_HINT)
+
+    def replay_turns(self) -> list:
+        return replay.timeline(self.saved.path.parent, ASIDE_LEADS)
+
+    def replay_command(self, argument: str) -> None:
+        turns = self.replay_turns()
+        if not turns:
+            self.terminal.note(replay.NO_TURNS)
+            return
+        word, _, rest = argument.partition(" ")
+        if word == "export":
+            self.replay_export(turns, rest.strip())
+        elif not argument:
+            self.show_replay_list(turns)
+        elif argument.isdigit() and 1 <= int(argument) <= len(turns):
+            self.show_replay_turn(turns[int(argument) - 1])
+        else:
+            self.terminal.note(f"No turn {argument}; /replay lists them.", "error")
+
+    def show_replay_list(self, turns: list) -> None:
+        if self.terminal.console:
+            picked = self.terminal.console.choose("Replay which turn?", [(str(turn.number), replay.listed_line(turn))
+                                                                         for turn in turns])
+            if picked:
+                self.show_replay_turn(turns[int(picked) - 1])
+            return
+        for turn in turns:
+            self.terminal.note(replay.listed_line(turn), "error" if turn.status == replay.FAILED else "dim")
+        self.terminal.note("Open one with /replay <number>; /replay export saves them with secrets hidden.")
+
+    def show_replay_turn(self, turn) -> None:
+        for line in replay.detail_lines(turn):
+            self.terminal.note(line, "reset")
+
+    def replay_export(self, turns: list, rest: str) -> None:
+        number, _, file_name = rest.partition(" ")
+        chosen = turns
+        if number.isdigit():
+            if not 1 <= int(number) <= len(turns):
+                self.terminal.note(f"No turn {number}; /replay lists them.", "error")
+                return
+            chosen = [turns[int(number) - 1]]
+        else:
+            file_name = rest
+        default = self.workspace.root / REPLAY_FILE.format(stamp=datetime.now().strftime(REPLAY_STAMP))
+        try:
+            written = replay.export(chosen, Path(file_name.strip()).expanduser() if file_name.strip() else default)
+        except OSError as error:
+            self.terminal.note(f"Couldn't write the replay file: {error}", "error")
+            return
+        self.terminal.note(f"Wrote {len(chosen)} turn{'' if len(chosen) == 1 else 's'} to {written} "
+                           "(secrets hidden; read it before you share it).", "green")
 
     def show_mcp(self) -> None:
         hub = self.extras.hub
@@ -415,6 +475,7 @@ class Session(Conversation):
             "/undo": self.undo,
             "/rewind": lambda: self.rewind(rest.strip()),
             "/resume": lambda: self.resume(rest.strip()),
+            "/replay": lambda: self.replay_command(rest.strip()),
             "/remote": lambda: self.switch_remote(rest.strip()),
             "/rules": lambda: self.set_rules(rest.strip()),
             "/mcp": lambda: self.mcp_command(rest.strip()),
