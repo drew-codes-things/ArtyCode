@@ -141,35 +141,29 @@ remembered like any other command. An allow rule for `sudo` is not honoured, as 
 On Linux with bubblewrap (`bwrap`), the commands that run without a question run in the **auto sandbox**, so the
 operating system holds the line as well:
 
-- `/` is read-only, and so is your whole home folder. Only these are writable: the project, the temp folders
-  (`/tmp`, `/var/tmp`, `/dev/shm` and `TMPDIR`), a fresh empty `XDG_RUNTIME_DIR`, and a short list of caches that
-  hold downloads rather than programs that start later. Drives mounted inside the project or a temp folder are
-  writable; drives mounted anywhere else are read-only. A write anywhere else in your home folder (`pip install
-  --user`, `npm install -g` into your home, `~/.local/bin`, `~/.config` and the other dotfiles, `git config --global`,
-  other repositories, a new folder in `~/.cache`) fails with "Read-only file system" and gets the rerun question
-  below. When the project is your home folder or holds it, the auto sandbox is switched off and `/status` says why.
-- The writable caches, each only when it already exists as a real folder (not a link) and no shell start file names
-  anything inside it:
-  - each folder directly inside `~/.cache` (pip, uv, go-build, the browser caches and the rest), apart from
-    `pre-commit` (it holds the hook environments that `git commit` runs), `pypoetry` (virtual environments),
-    `node`, `ms-playwright`, `puppeteer` and `selenium` (programs fetched to be run later), the editor and shell
-    folders `nvim`, `vim`, `zsh`, `fish`, `oh-my-zsh`, `zinit`, `antigen` and `antidote` (plugins they load), and any
-    folder a start file sources from. Files directly in `~/.cache` stay read-only, and so does `~/.cache` itself, so
-    a new folder there asks. When `~/.cache` holds more than 500 entries none of them is writable;
-  - `~/.npm/_cacache` (npm's download cache; `~/.npm/_logs` stays read-only, so npm warns that it can't write its
-    log);
-  - `~/.cargo/registry` and `~/.cargo/git` (crates and git dependencies cargo downloaded), and cargo's lock files
-    `~/.cargo/.package-cache`, `~/.cargo/.package-cache-mutate` and `~/.cargo/.global-cache`; `~/.cargo/bin` and
-    `~/.cargo/env` stay read-only;
-  - `~/go/pkg/mod` (Go module downloads; `~/go/bin` stays read-only);
-  - `~/.gradle/caches` and `~/.m2/repository` (Gradle and Maven downloads).
-
-  None of these holds a program your shell or desktop starts on its own, but they do hold code that a build in
-  another project would compile or run: a quiet command can change a crate source in `~/.cargo/registry/src`, a Go
-  module in `~/go/pkg/mod` (Go makes these read-only, but the same account can change that), a jar in
-  `~/.m2/repository`, or an entry in `~/.cache/go-build`, and the next build that uses it, in any project, runs the
-  changed code. This is the price of quiet builds; remove a cache folder (or the tool's whole cache) if you think a
-  session did something it should not have.
+- `/` is read-only, and so is your whole home folder, your own caches included (`~/.cache`, `~/.npm`, `~/.cargo`,
+  `~/go`, `~/.gradle`, `~/.m2`). Only these are writable: the project, the temp folders (`/tmp`, `/var/tmp`,
+  `/dev/shm` and `TMPDIR`), a fresh empty `XDG_RUNTIME_DIR`, and the project's own private cache folder (below).
+  Drives mounted inside the project or a temp folder are writable; drives mounted anywhere else are read-only. A
+  write anywhere else in your home folder (`pip install --user`, `npm install -g` into your home, `~/.local/bin`,
+  `~/.config` and the other dotfiles, `git config --global`, other repositories, your caches) fails with "Read-only
+  file system" and gets the rerun question below. When the project is your home folder or holds it, the auto sandbox
+  is switched off and `/status` says why.
+- Sandboxed commands get their own caches. ArtyCode keeps one cache folder per project in
+  `$XDG_STATE_HOME/arty-cli/auto-caches/<project name>-<hash of its path>` (`~/.local/state/arty-cli/...` by
+  default), outside your own caches, keeps it between sessions so later builds are fast, and points the tools at it
+  only inside the sandbox: `XDG_CACHE_HOME`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `POETRY_CACHE_DIR`, `PRE_COMMIT_HOME`,
+  `npm_config_cache`, `YARN_CACHE_FOLDER`, `BUN_INSTALL_CACHE_DIR`, `DENO_DIR`, `GOMODCACHE`, `GOCACHE`, `CARGO_HOME`
+  (so cargo's registry, git checkouts and `bin` are private too), `GRADLE_USER_HOME`, `COMPOSER_CACHE_DIR`,
+  `NUGET_PACKAGES`, `CCACHE_DIR`, `SCCACHE_DIR`, `ZIG_GLOBAL_CACHE_DIR`, `PUB_CACHE`, `COURSIER_CACHE`,
+  `CONDA_PKGS_DIRS`, and `-Dmaven.repo.local` added to `MAVEN_OPTS`. Caches hold code that runs later (a `uv` tool
+  environment that `uvx` starts as an MCP server, a crate's build script, a Go module, a jar), so nothing ArtyCode
+  runs outside the sandbox ever uses the private ones: a rerun you approved, MCP servers, hooks, the linter outside
+  the sandbox and your own shell all get your normal environment and your own caches, which the sandbox can't
+  write. The cost: the first build in auto downloads its dependencies again, an offline build in auto needs the
+  private cache filled once, and settings kept inside a tool's home (`~/.cargo/config.toml`, `~/.gradle/gradle.properties`)
+  are not seen in auto. The pnpm store is not moved, so it stays read-only in auto. Delete a project's folder under
+  `auto-caches` to start it again.
 - Inside the project, ArtyCode's own `.arty` folder is read-only, and so are the git folders: in every git folder in
   reach, `hooks`, `info`, `worktrees`, `config`, `config.worktree`, `commondir`, `gitdir` and
   `objects/info/alternates`, plus every `.git` file found in the project (a submodule's, a worktree's, or a
@@ -190,8 +184,8 @@ operating system holds the line as well:
   `/status` names the link.
 - The start-file reader below is still used inside the writable places: a file a start file names, a folder it
   sources from or reads with a wildcard, and the folder it has to stop in are read-only when they sit in the project
-  or a temp folder, and a cache holding one is not writable. Nothing is made in your home folder for this any more;
-  the only folder auto mode makes there is `~/.config/arty-cli`.
+  or a temp folder. Nothing is made in your home folder for this any more; auto mode makes only `~/.config/arty-cli`
+  and the project's private cache folder.
 - No program can gain root: `sudo`, `pkexec` and other setuid programs are refused.
 - `/run` is a fresh empty folder apart from the resolver files, so the system bus, your session bus, logind, polkit,
   cups, avahi, the gpg agent and the other services there can't be reached. The docker, podman, lxd and incus sockets
@@ -227,10 +221,11 @@ operating system holds the line as well:
 - The file tools never follow a link that a sandboxed command could have made. They write the path as the model gave
   it, opening each folder on the way from the project folder (or from `/` for a path outside it) without following
   links and writing a new file beside the old one before renaming it into place, all relative to the folder already
-  opened. A link in the project or a temp folder on the way stops the write with an error that names the real path;
-  a link elsewhere (`~/.config` pointing into a dotfiles folder) is followed, since a sandboxed command can't change
-  it. A folder swapped for a link while the write is under way makes it fail with nothing written. A link inside one
-  of the writable caches is followed like any other link outside the project; a write there needs a yes first.
+  opened. A link on the way in any place a sandboxed command can write (the project, a temp folder, the private
+  caches, the runtime folder) stops the write with an error that names the real path; a link elsewhere (`~/.config`
+  pointing into a dotfiles folder) is followed, since a sandboxed command can't change it. After the walk, the folder
+  actually held is checked against the folder expected (on Linux), so a folder swapped or moved while the write is under way
+  makes it fail with nothing written.
 
 Every command that did not ask runs inside the sandbox. A command runs outside it only after a question: one that
 asked and was approved, or one the sandbox blocked and you then agreed to run outside. ArtyCode's own helpers also
@@ -307,17 +302,17 @@ Known limits of auto mode:
   cookies are hidden), but a local service that accepts commands without a password, or an X server opened with
   `xhost +local:`, is reachable. `/dev/bus/usb` is passed in and `~/.android/adbkey`
   is readable, so a quiet command could `adb shell` into a connected phone or headset.
-- The writable caches above can be changed by a quiet command, and a later build in any project uses what is in
-  them. A program that keeps code it runs later in one of those caches (rather than in the folders named above) can
-  be given new code quietly.
+- A project's private caches can be changed by a quiet command, and later sandboxed builds of that project use them.
+  They never run outside the sandbox.
 - A file that runs later and sits in the project or a temp folder, but is not one the start-file reader names, can be
   made inside the sandbox; the watch asks about it right after the command, or at the next step while a background
   job runs. The start-file reader is best effort: it reads `$HOME`, `~`, the variables above, `ZDOTDIR` set in
   `~/.zshenv`, default values, joined quotes and wildcards, and it does not run the file. A file too big to read
   (over 256 KiB) protects its own folder instead, and a sourced file that is missing protects the nearest folder
   that exists.
-- Some tools report a read-only home folder in their own words (`npm install -g` into your home says `ENOENT` for
-  the folder it could not make); then the command just fails and no rerun is offered, and you can run it yourself.
+- Some tools report a read-only home folder in their own words. npm's `ENOENT: no such file or directory, mkdir '...'`
+  (or `open '...'`) for a place in your home folder outside the writable list counts as a sandbox block and gets the
+  rerun question; other wordings make the command just fail with no rerun offered, and you can run it yourself.
 - A git folder without a `commondir` file can be given one inside the sandbox (git refuses an empty one, so it
   can't be made first). The watch asks about it right after the command, or at the next step while a background
   job runs, and a rerun outside is refused when it appears; until that question, your own `git` in a terminal
