@@ -69,9 +69,19 @@ back nothing; a page needs a fetch of that same address to have worked). A run t
 `Ran 0 tests`, `running 0 tests`, `No tests found`) does not back "tests pass". Sentences that say something failed or
 was not done, will be done next, tell you what to do ("update X", "the README says to edit X", "once X is updated"),
 or sit inside a closed code block are not claims; a failure word in a side clause ("Fixed it, which failed on zero", "Fixed
-it (it failed before)", "After the first edit failed I updated X") does not cancel a claim. "All tests pass except X" is
-treated as a partial report. After a successful install, "added it to package.json" and similar manifest and lockfile
-claims are backed. Absolute
+it (it failed before)", "After the first edit failed I updated X") does not cancel a claim. Quoted text is not the reply's own
+claim when it repeats a user message or a tool result, follows a lead such as "You wrote:" or "The changelog says:", or
+sits after "says" or "message is"; "Commit a1b2c3 updated X", "You updated X" and "Version 2.1 fixed X" report history.
+"All tests pass except X" is a partial report: it is backed only when some tests passed and the run's failures are the
+ones the reply excepts (the failing test names, or a count such as "one"). After a successful install, "added it to
+package.json" is backed only by `npm`, `yarn`, `pnpm` or `bun` `add`/`install` with a package and no `-g`, by `poetry add`,
+`uv add`, `cargo add` or `go get`, for the files that tool writes (never `requirements.txt`; `pip`, `brew`, `cargo
+install` and dry runs back nothing). A file claim is backed by a command that names the file only when the command can
+write (`cat`, `head`, `grep` and `git diff` cannot). A page claim covers the address the verb is about, not the pages the
+sentence merely mentions; a "searched and found" claim is backed by an address in a successful search result. Dry runs
+(`--dry-run`, `--dry_run`, `-n` for git, rsync and make, `DRY_RUN=1`) and runs that execute no tests (`--collect-only`,
+`--no-run`, `--listTests`) back nothing. /rewind keeps every step that came before the request it goes back to and drops
+the rest. If checking a reply fails for any reason, the check is skipped for that reply and the error is logged. Absolute
 and `~/` paths count as file names. When a claim has no receipt, the model is sent back once per request with each such
 claim and the step it found (a dim `Receipt check:` line shows it), and asked to correct its report; a claim still
 without a receipt after that is shown as a red `No receipt:` line. Receipts hide secrets in commands and output, and
