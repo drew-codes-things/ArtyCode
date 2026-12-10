@@ -1,3 +1,4 @@
+import bisect
 import contextlib
 import contextvars
 import hashlib
@@ -41,9 +42,10 @@ MODEL_WAIT_SECONDS = 5.0
 MENU_ROWS = 8
 CHOICE_ROWS = 10
 CHOICE_FRAME_ROWS = 10
-MAX_KEPT_PAUSES = 200
 BROWSER_ROWS = 18
 MAX_EXPANDED_ROWS = 5000
+MAX_ROW_CHARS = 2000
+TAB_COLUMNS = 4
 COLLAPSED_MARK, EXPANDED_MARK = "▸", "▾"
 STEPS_TITLE = " Steps "
 NO_OUTPUT = "(no output)"
@@ -251,37 +253,72 @@ class Question:
         self.answered.set()
 
 
-@dataclass
-class StepBrowser:
-    steps: list
-    selected: int = 0
-    opened: set = field(default_factory=set)
-    top: int = 0
-    follow: bool = True
-
-    def rows(self) -> tuple[list[tuple[str, int]], dict[int, int]]:
-        rows, headers = [], {}
-        for number, step in enumerate(self.steps):
-            expanded = number in self.opened
-            headers[number] = len(rows)
-            rows.append((self.header(step, expanded), number))
-            if expanded:
-                rows.extend((f"{OUTPUT_INDENT}{line}", number) for line in self.output_rows(step))
-        return rows, headers
-
-    def header(self, step, expanded: bool) -> str:
+class StepEntry:
+    def __init__(self, step):
         outcome, _failed = agent.outcome_line(step.name, step.result)
-        mark = EXPANDED_MARK if expanded else COLLAPSED_MARK
-        pointer = POINTER if self.steps[self.selected] is step else " "
-        return f"{pointer} {mark} {view.concealed(step.label)}  {view.concealed(outcome)}".rstrip()
+        self.step = step
+        self.label = f"{view.concealed(step.label)}  {view.concealed(outcome)}".rstrip()
+        self.rows = None
 
-    def output_rows(self, step) -> list[str]:
-        output, _failed = view.output_of(step.name, step.result)
-        lines = view.concealed(output).splitlines()[:MAX_EXPANDED_ROWS]
-        return lines or [NO_OUTPUT]
+    def output_rows(self) -> list[str]:
+        if self.rows is None:
+            output, _failed = view.output_of(self.step.name, self.step.result)
+            kept = [line[:MAX_ROW_CHARS] for line in output.splitlines()[:MAX_EXPANDED_ROWS]]
+            shown = view.concealed("\n".join(kept)).splitlines()
+            self.rows = [line.expandtabs(TAB_COLUMNS) for line in shown] or [NO_OUTPUT]
+        return self.rows
+
+
+class StepBrowser:
+    def __init__(self, source, selected: int | None = None):
+        self.source = source
+        self.entries: dict[int, StepEntry] = {}
+        self.opened_ids: set[int] = set()
+        self.picked_id: int | None = None
+        self.top = 0
+        self.follow = True
+        if selected is not None:
+            self.selected = selected
+
+    @property
+    def steps(self) -> list:
+        return self.source() if callable(self.source) else self.source
+
+    @property
+    def selected(self) -> int:
+        steps = self.steps
+        for index, step in enumerate(steps):
+            if id(step) == self.picked_id:
+                return index
+        return max(len(steps) - 1, 0)
+
+    @selected.setter
+    def selected(self, index: int) -> None:
+        steps = self.steps
+        self.picked_id = id(steps[min(max(index, 0), len(steps) - 1)]) if steps else None
+
+    @property
+    def opened(self) -> set[int]:
+        return {index for index, step in enumerate(self.steps) if id(step) in self.opened_ids}
+
+    @opened.setter
+    def opened(self, indexes: set[int]) -> None:
+        steps = self.steps
+        self.opened_ids = {id(steps[index]) for index in indexes if 0 <= index < len(steps)}
+
+    def entry(self, step) -> StepEntry:
+        found = self.entries.get(id(step))
+        if found is None:
+            found = self.entries[id(step)] = StepEntry(step)
+        return found
+
+    def forget_gone(self, steps: list) -> None:
+        present = {id(step) for step in steps}
+        self.entries = {key: kept for key, kept in self.entries.items() if key in present}
+        self.opened_ids &= present
 
     def move(self, step: int) -> None:
-        self.selected = min(max(self.selected + step, 0), len(self.steps) - 1)
+        self.selected = self.selected + step
         self.follow = True
 
     def jump(self, first: bool) -> None:
@@ -289,20 +326,36 @@ class StepBrowser:
         self.follow = True
 
     def toggle(self) -> None:
-        self.opened ^= {self.selected}
-        self.follow = True
+        steps = self.steps
+        if steps:
+            self.opened_ids ^= {id(steps[self.selected])}
+            self.follow = True
 
     def scroll(self, direction: int, rows: int) -> None:
         self.top += direction * max(rows - 1, 1)
         self.follow = False
 
     def window(self, rows: int) -> list[tuple[str, int]]:
-        laid_out, headers = self.rows()
-        if self.follow and self.selected in headers:
-            header = headers[self.selected]
-            self.top = min(max(self.top, header - rows + 1), header)
-        self.top = min(max(self.top, 0), max(len(laid_out) - rows, 0))
-        return laid_out[self.top:self.top + rows]
+        steps = self.steps
+        self.forget_gone(steps)
+        picked = self.selected
+        starts, total = [], 0
+        for step in steps:
+            starts.append(total)
+            total += 1 + (len(self.entry(step).output_rows()) if id(step) in self.opened_ids else 0)
+        if self.follow and steps:
+            self.top = min(max(self.top, starts[picked] - rows + 1), starts[picked])
+        self.top = min(max(self.top, 0), max(total - rows, 0))
+        return [self.row_at(steps, starts, picked, place) for place in range(self.top, min(self.top + rows, total))]
+
+    def row_at(self, steps: list, starts: list[int], picked: int, place: int) -> tuple[str, int]:
+        number = bisect.bisect_right(starts, place) - 1
+        entry = self.entry(steps[number])
+        offset = place - starts[number]
+        if offset:
+            return f"{OUTPUT_INDENT}{entry.output_rows()[offset - 1]}", number
+        mark = EXPANDED_MARK if id(steps[number]) in self.opened_ids else COLLAPSED_MARK
+        return f"{POINTER if number == picked else ' '} {mark} {entry.label}", number
 
 
 @dataclass(frozen=True)
@@ -529,7 +582,20 @@ def joined(parts: list[list]) -> list:
 
 
 def fragment_width(fragments) -> int:
-    return sum(len(text) for _style, text, *_rest in fragments)
+    return sum(get_cwidth(text) for _style, text, *_rest in fragments)
+
+
+def clipped_cells(text: str, room: int) -> str:
+    if get_cwidth(text) <= room:
+        return text
+    kept, used = [], 0
+    for character in text:
+        width = get_cwidth(character)
+        if used + width > room - 1:
+            break
+        kept.append(character)
+        used += width
+    return "".join(kept) + look.ELLIPSIS
 
 
 def panel_lines(title: str, body: list, width: int) -> list:
@@ -585,6 +651,7 @@ class Interface:
         self.question = None
         self.browser = None
         self.pauses = []
+        self.status_starts = []
         self.pause_began = None
         self.wants_line = False
         self.draft = ""
@@ -844,10 +911,10 @@ class Interface:
         self.submit(HELP_COMMAND)
 
     def open_browser(self) -> bool:
-        steps = getattr(self.host, "steps", lambda: [])()
-        if not steps or self.question is not None or self.wants_line:
+        source = getattr(self.host, "steps", None)
+        if source is None or not source() or self.question is not None or self.wants_line:
             return False
-        self.browser = StepBrowser(steps, selected=len(steps) - 1)
+        self.browser = StepBrowser(source)
         self.transcript.follow()
         self.redraw()
         return True
@@ -1035,8 +1102,16 @@ class Interface:
 
     def end_pause(self) -> None:
         if self.pause_began is not None:
-            self.pauses = [*self.pauses, (self.pause_began, self.clock())][-MAX_KEPT_PAUSES:]
+            self.pauses = [*self.pauses, (self.pause_began, self.clock())]
             self.pause_began = None
+            self.forget_old_pauses()
+
+    def forget_old_pauses(self) -> None:
+        if not self.status_starts:
+            self.pauses = []
+            return
+        oldest = min(self.status_starts)
+        self.pauses = [(began, ended) for began, ended in self.pauses if ended > oldest]
 
     def paused_since(self, started_at: float) -> float:
         now = self.clock()
@@ -1105,11 +1180,14 @@ class Interface:
     @contextlib.contextmanager
     def showing(self, label: str, started_at: float, tokens):
         before, self.status = self.status, Status(label, started_at, tokens)
+        self.status_starts = [*self.status_starts, started_at]
         self.redraw()
         try:
             yield self
         finally:
             self.status = before
+            self.status_starts = self.status_starts[:-1]
+            self.forget_old_pauses()
             self.redraw()
 
     @contextlib.contextmanager
@@ -1168,9 +1246,8 @@ class Interface:
             return []
         inner = max(self.room() - 2 - 2 * PANEL_PADDING, 1)
         body = []
-        for text, number in browser.window(self.choice_rows(BROWSER_ROWS)):
-            chosen = number == browser.selected and text.startswith(POINTER)
-            body.append([("class:selected" if chosen else "", look.clipped(text, inner))])
+        for text, _number in browser.window(self.choice_rows(BROWSER_ROWS)):
+            body.append([("class:selected" if text.startswith(POINTER) else "", clipped_cells(text, inner))])
         return lines_to_fragments(panel_lines(STEPS_TITLE, body, self.room()))
 
     def prompt_text(self):
