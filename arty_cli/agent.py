@@ -56,6 +56,7 @@ STUCK_FAILING_NOTE = ("You have made the same tool calls several times and they 
                       "Don't make that call again: do it another way (for an edit that keeps missing, replace the "
                       "whole function or rewrite the file), or say what is blocking you.")
 EDITING_TOOLS = ("edit_file", "multi_edit")
+OUTSIDE_TOOLS = ("run_command", *tools.CHANGING_TOOLS)
 UNDO_DEFINITION = tools.function(
     finish.UNDO_TOOL,
     "Put the files you changed back to how they were at the earlier test run that went better. Use it only after "
@@ -486,7 +487,7 @@ def outside_refusal(workspace, paused: bool, gate) -> str:
 
 
 def runs_outside_beside_jobs(name: str, workspace) -> bool:
-    return name == "run_command" and has_running_jobs(workspace) and is_auto_sandboxed(workspace)
+    return name in OUTSIDE_TOOLS and has_running_jobs(workspace) and is_auto_sandboxed(workspace)
 
 
 def outside_result(name: str, arguments: dict, workspace, gate) -> str:
@@ -529,7 +530,8 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
             done.append(activity_line(name, arguments))
         return result
     if name == finish.UNDO_TOOL:
-        result = finish.undo_edits(workspace)
+        with tools.paused_jobs(workspace):
+            result = finish.undo_edits(workspace)
         done.append(f"{name}: {one_line(result)}")
         return result
     recorded = name in RECORDED_TOOLS

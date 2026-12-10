@@ -1493,8 +1493,7 @@ class RuleFile:
                 raise ValueError("its allow rules aren't a list")
             if rule not in allowed:
                 allowed.append(rule)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(table, indent=2) + "\n", encoding="utf-8")
+            tools.write_text_beneath(self.path, json.dumps(table, indent=2) + "\n", self.root)
         except (OSError, ValueError, tools.ToolError) as error:
             self.tell(f"Couldn't save the rule {rule} to {self.path} ({error}); allowed for this session only.")
             return False
@@ -1945,7 +1944,7 @@ class Gate:
 
     def own_settings(self) -> list[Path]:
         root = self.workspace.root
-        installed = sandbox.install_places(root, sandbox.auto_writable(root, Path.home()))
+        installed = sandbox.install_places(root, sandbox.writable_by_owner(root, Path.home()))
         return [settings.config_dir(), root / OWN_SETTINGS_FOLDER, *installed]
 
 

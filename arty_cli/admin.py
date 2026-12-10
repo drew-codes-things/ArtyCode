@@ -408,6 +408,9 @@ SHELL_START_FILES = (".bashrc", ".profile", ".bash_profile", ".bash_login", ".ba
                      ".bash_completion", ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".xprofile", ".xsession",
                      ".xsessionrc", ".config/fish/config.fish")
 FISH_START_FOLDER = ".config/fish/conf.d"
+ZSH_ENVIRONMENT_FILE = ".zshenv"
+ZSH_FOLDER_VARIABLE = "ZDOTDIR"
+ZSH_START_FILES = (".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout")
 FISH_START_FILES = "*.fish"
 MENTION_DEPTH = 8
 MAX_MENTIONING_BYTES = 256 * 1024
@@ -1311,12 +1314,9 @@ def git_environment(environ=os.environ) -> dict:
     return {**environ, **GIT_OWN_SETTINGS_ONLY}
 
 
-def enclosing_git_marker(root: Path) -> Path | None:
-    for folder in (Path(root), *Path(root).parents):
-        marker = folder / GIT_FOLDER
-        if marker.is_dir() or marker.is_file():
-            return marker
-    return None
+def enclosing_git_markers(root: Path) -> list[Path]:
+    markers = [folder / GIT_FOLDER for folder in (Path(root), *Path(root).parents)]
+    return [marker for marker in markers if marker.is_dir() or marker.is_file()]
 
 
 def named_common_folder(own: Path) -> Path | None:
@@ -1327,15 +1327,16 @@ def named_common_folder(own: Path) -> Path | None:
     return real_place(str(own / named)) if named else None
 
 
-def git_folders_found(root: Path) -> list[Path]:
-    marker = enclosing_git_marker(root)
-    if marker is None:
-        return []
+def marked_git_folders(marker: Path) -> list[Path]:
     own = real_place(str(marker)) if marker.is_dir() else linked_git_folder(marker)
     if own is None:
         return []
     common = named_common_folder(own)
-    return list(dict.fromkeys([own, *([common] if common is not None else [])]))
+    return [own, *([common] if common is not None else [])]
+
+
+def git_folders_found(root: Path) -> list[Path]:
+    return list(dict.fromkeys(folder for marker in enclosing_git_markers(root) for folder in marked_git_folders(marker)))
 
 
 def is_git_folder(folder: Path) -> bool:
@@ -1373,6 +1374,8 @@ class RepositorySearch:
     folders: dict = field(default_factory=dict)
     markers: dict = field(default_factory=dict)
     unsearched: set = field(default_factory=set)
+    enclosing: list = field(default_factory=list)
+    marker_files: set = field(default_factory=set)
 
     def git_folders(self) -> list[Path]:
         return list(dict.fromkeys(folder for found in self.markers.values() for folder in found))
@@ -1433,6 +1436,13 @@ def is_bare_repository(folder: Path) -> bool:
         return False
 
 
+def is_plain_file(entry: os.DirEntry) -> bool:
+    try:
+        return entry.is_file(follow_symlinks=False)
+    except OSError:
+        return False
+
+
 def is_searched_folder(entry: os.DirEntry) -> bool:
     try:
         return entry.name not in SKIPPED_SEARCH_FOLDERS and entry.is_dir(follow_symlinks=False)
@@ -1453,6 +1463,7 @@ def scanned_into(search: RepositorySearch, folder: str) -> list[str]:
         search.unsearched.add(folder)
         return []
     marker = next((git_marker_folder(entry) for entry in entries if entry.name == GIT_FOLDER), None)
+    search.marker_files.update(entry.path for entry in entries if entry.name == GIT_FOLDER and is_plain_file(entry))
     bare = is_bare_repository(Path(folder))
     found = [*([marker] if marker is not None else []), *([real_place(folder)] if bare else [])]
     if found:
@@ -1473,7 +1484,8 @@ def searched_from(search: RepositorySearch, starts: list[str]) -> RepositorySear
 
 
 def searched(root: Path) -> RepositorySearch:
-    return searched_from(RepositorySearch(Path(root)), [str(root)])
+    search = RepositorySearch(Path(root), enclosing=git_folders_found(root))
+    return searched_from(search, [str(root)])
 
 
 def may_have_changed(folder: str, seen: tuple[int, int]) -> bool:
@@ -1493,7 +1505,8 @@ def nested_git_folders(root: Path) -> list[Path]:
 
 
 def git_folders_in_reach(root: Path, search: RepositorySearch | None = None) -> list[Path]:
-    found = [*git_folders_found(root), *(search or searched(root)).git_folders()]
+    search = search or searched(root)
+    found = [*search.enclosing, *git_folders_found(root), *search.git_folders()]
     found += [inner for folder in list(found) for inner in inner_git_folders(folder)]
     return list(dict.fromkeys(found))
 
@@ -1638,7 +1651,6 @@ def starting_variables(home: Path, environ) -> dict:
 class StartFileReading:
     files: list = field(default_factory=list)
     folders: list = field(default_factory=list)
-    sourced_missing: list = field(default_factory=list)
 
 
 def line_words(expanded: str) -> list[str]:
@@ -1688,12 +1700,14 @@ def noted_mention(word: str, sources: bool, sourced: bool, reading: StartFileRea
         return None
     reading.files.append(place)
     if sourced and not place.exists():
-        reading.sourced_missing.append(place)
+        reading.folders.append(nearest_existing_folder(place))
     return place if place.is_file() else None
 
 
 def read_start_text(place: Path, home: Path, known: dict, reading: StartFileReading) -> list[tuple[Path, dict]]:
     following, home_prefix = [], str(home) + "/"
+    if is_too_big(place):
+        reading.folders.append(place.parent)
     for raw in mentioning_text(place).splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -1715,8 +1729,9 @@ def read_start_text(place: Path, home: Path, known: dict, reading: StartFileRead
 
 
 def read_start_files(home: Path, environ=os.environ) -> StartFileReading:
-    home, reading, seen = Path(home), StartFileReading(), set()
-    waiting = [(place, 0, starting_variables(home, environ)) for place in shell_start_files(home)]
+    home, seen = Path(home), set()
+    reading = StartFileReading(files=zsh_start_files(home, environ))
+    waiting = [(place, 0, starting_variables(home, environ)) for place in shell_start_files(home, environ)]
     while waiting and len(reading.files) < MAX_MENTIONED_FILES:
         place, depth, known = waiting.pop(0)
         key = real_place(str(place))
@@ -1732,8 +1747,18 @@ def read_start_files(home: Path, environ=os.environ) -> StartFileReading:
                 reading.folders.append(found.parent)
     reading.folders += [place.parent for place, _depth, _known in waiting]
     folders = [folder for folder in dict.fromkeys(reading.folders) if folder != home]
-    return StartFileReading(list(dict.fromkeys(reading.files))[:MAX_MENTIONED_FILES], folders,
-                            list(dict.fromkeys(reading.sourced_missing)))
+    return StartFileReading(list(dict.fromkeys(reading.files))[:MAX_MENTIONED_FILES], folders)
+
+
+def nearest_existing_folder(place: Path) -> Path:
+    return next((folder for folder in place.parents if folder.is_dir()), Path(place.anchor))
+
+
+def is_too_big(place: Path) -> bool:
+    try:
+        return place.is_file() and place.stat().st_size > MAX_MENTIONING_BYTES
+    except OSError:
+        return False
 
 
 def mentioning_text(place: Path) -> str:
@@ -1745,9 +1770,24 @@ def mentioning_text(place: Path) -> str:
         return ""
 
 
-def shell_start_files(home: Path) -> list[Path]:
+def zsh_folder(home: Path, environ) -> Path | None:
+    known = starting_variables(home, environ)
+    for raw in mentioning_text(Path(home) / ZSH_ENVIRONMENT_FILE).splitlines():
+        assigned = SHELL_ASSIGNMENT.match(raw.strip())
+        if assigned:
+            known[assigned.group(1)] = with_variables(assigned.group(3), known)
+    named = known.get(ZSH_FOLDER_VARIABLE, "")
+    return Path(named) if is_resolved_place(named) else None
+
+
+def zsh_start_files(home: Path, environ) -> list[Path]:
+    folder = zsh_folder(home, environ)
+    return [folder / name for name in ZSH_START_FILES] if folder is not None else []
+
+
+def shell_start_files(home: Path, environ=os.environ) -> list[Path]:
     fish = sorted(Path(home, FISH_START_FOLDER).glob(FISH_START_FILES))
-    return [*(Path(home) / name for name in SHELL_START_FILES), *fish]
+    return [*(Path(home) / name for name in SHELL_START_FILES), *fish, *zsh_start_files(home, environ)]
 
 
 def runs_later(place: Path, home: Path, project: Path | None = None) -> bool:

@@ -409,14 +409,14 @@ class Eyes:
         return f"{self.workspace.shown(place)} ({width}x{height}{note})\n{LOOKED_LEAD}\n\n{answer}"
 
     def saved_shot(self, address: str, visit: headless.Visit) -> str:
-        folder = self.workspace.root / SCREENSHOT_FOLDER
-        tools.refuse_linked_place(self.workspace.root, folder)
-        folder.mkdir(parents=True, exist_ok=True)
+        root = self.workspace.root
+        folder = root / SCREENSHOT_FOLDER
+        tools.refuse_linked_place(root, folder)
         ignore = folder / ".gitignore"
         if not ignore.exists():
-            ignore.write_text(IGNORE_EVERYTHING, encoding="utf-8")
+            tools.write_text_beneath(ignore, IGNORE_EVERYTHING, root)
         place = folder / picture_name(address, visit.width)
-        place.write_bytes(visit.picture)
+        tools.write_bytes_beneath(place, visit.picture, root)
         return self.workspace.shown(place)
 
     def screenshot(self, url, width=None, height=None, question=""):

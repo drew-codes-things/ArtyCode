@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import io
 import json
 import os
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from arty_cli import (admin, agent, auto_watch, cli, commands, lint, notify, permissions, prompt_line, sandbox,
+from arty_cli import (admin, agent, auto_watch, cli, commands, extras, lint, notify, permissions, prompt_line, sandbox,
                       screen, settings, switches, tools)
 from tests.portable import file_making_call
 from tests.scripted import MissingAutoSandbox, with_auto_sandbox
@@ -689,20 +690,19 @@ def test_the_auto_profile_keeps_the_system_own_settings_and_start_files_read_onl
     (tmp_path / "temp").mkdir()
     monkeypatch.setattr(sandbox, "ADMIN_SOCKETS", (str(tmp_path / "system_bus_socket"),))
     (tmp_path / "system_bus_socket").write_text("")
+    for cache in (".cache/pip", ".cache/pre-commit", ".npm/_cacache", ".cargo/registry"):
+        (home_folder / cache).mkdir(parents=True)
+    (home_folder / ".cache" / "linked").symlink_to(home_folder / ".config")
     arguments = sandbox.auto_arguments("/usr/bin/bwrap", project, "make", home_folder, {})
     pairs = list(zip(arguments, arguments[1:], arguments[2:]))
     assert arguments[:4] == ["/usr/bin/bwrap", "--ro-bind", "/", "/"]
-    assert ("--ro-bind", str(home_folder), str(home_folder)) in pairs
-    assert ("--bind", str(home_folder), str(home_folder)) not in pairs
-    assert ("--bind", str(home_folder / "project"), str(home_folder / "project")) in pairs
-    assert ("--bind", str(tmp_path / "temp"), str(tmp_path / "temp")) in pairs
-    for read_only in (project / ".arty", home_folder / ".config" / "arty-cli"):
-        assert ("--ro-bind", str(read_only), str(read_only)) in pairs
-    assert ("--bind", str(home_folder / ".config"), str(home_folder / ".config")) in pairs
-    for read_only in (home_folder / ".bashrc", home_folder / ".ssh", home_folder / ".gnupg",
-                      home_folder / ".config" / "git"):
-        assert ("--ro-bind", str(read_only), str(read_only)) in pairs
-    assert not (home_folder / ".gitconfig").exists()
+    writable = sorted(place for kind, place, same in pairs if kind == "--bind" and place == same)
+    assert writable == sorted(str(place) for place in (tmp_path / "temp", project, home_folder / ".cache" / "pip",
+                                                       home_folder / ".npm" / "_cacache",
+                                                       home_folder / ".cargo" / "registry"))
+    assert ("--ro-bind", str(project / ".arty"), str(project / ".arty")) in pairs
+    for made in (".ssh", ".gnupg", ".config/git", ".vim", ".gitconfig"):
+        assert not (home_folder / made).exists()
     assert ("--ro-bind", "/dev/null", str(tmp_path / "system_bus_socket")) in pairs
     assert "--unshare-net" not in arguments and "--die-with-parent" in arguments
     assert arguments[-3:] == ["/bin/bash", "-c", "make"]
@@ -758,11 +758,11 @@ def test_confined_commands_cannot_touch_own_settings_start_files_or_gain_root(wo
     assert not box.sandbox.auto_problem(), box.sandbox.auto_problem()
     with tools.confined(True):
         result = tools.run_command(box, f"echo ok > {home}/elsewhere/made.txt; echo evil >> {home}/.bashrc; "
-                                        "touch .arty/x; sudo -n id; echo done")
-    assert (home / "elsewhere" / "made.txt").read_text() == "ok\n"
+                                        "touch .arty/x; echo ok > made.txt; sudo -n id; echo done")
+    assert not (home / "elsewhere" / "made.txt").exists() and (workspace.root / "made.txt").read_text() == "ok\n"
     assert (home / ".bashrc").read_text() == "safe\n"
     assert not (workspace.root / ".arty" / "x").exists()
-    assert result.count("Read-only file system") == 2
+    assert result.count("Read-only file system") == 3
     if shutil.which("sudo"):
         assert "no new privileges" in result or "must be setuid" in result
 
@@ -1004,12 +1004,10 @@ def test_the_auto_profile_hides_run_binds_devices_and_protects_what_runs_later(t
     assert arguments.index("--tmpfs") < arguments.index(str(run / "resolve"))
     assert ("--tmpfs", str(run)) in list(zip(arguments, arguments[1:]))
     assert ("--ro-bind", str(run / "resolve"), str(run / "resolve")) in pairs
-    path_folder = home_folder / ".local" / "bin"
-    for read_only in (path_folder, site / "evil.pth", project / ".git" / "hooks", project / ".git" / "config",
-                      home_folder / "dotfiles" / "bashrc"):
+    for read_only in (project / ".git" / "hooks", project / ".git" / "config"):
         assert ("--ro-bind", str(read_only), str(read_only)) in pairs
-    assert str(path_folder / "linked") not in arguments
-    assert ("--bind", str(home_folder / ".bashrc"), str(home_folder / ".bashrc")) not in pairs
+    writable = [Path(place) for kind, place, _same in pairs if kind == "--bind"]
+    assert writable and all(place.is_relative_to(project) for place in writable)
     assert str(run / "docker.sock") not in arguments
 
 
@@ -1124,7 +1122,7 @@ def test_every_switch_into_auto_and_a_piped_auto_run_warn_without_a_sandbox(read
 
 
 @needs_auto_box
-def test_confined_commands_can_add_new_programs_but_not_hooks_or_system_sockets(workspace, home, monkeypatch):
+def test_confined_commands_cannot_add_programs_hooks_or_reach_system_sockets(workspace, home, monkeypatch):
     (home / ".local" / "bin").mkdir(parents=True)
     write_git_config(workspace.root, "[core]\n")
     monkeypatch.setenv("PATH", f"{home / '.local' / 'bin'}:{os.environ['PATH']}")
@@ -1134,8 +1132,8 @@ def test_confined_commands_can_add_new_programs_but_not_hooks_or_system_sockets(
     with tools.confined(True):
         result = tools.run_command(box, "touch ~/.local/bin/git; touch .git/hooks/pre-commit; ls /run; "
                                         "env | grep -c -e MY_API_TOKEN -e GH_TOKEN")
-    assert result.count("Read-only file system") == 1
-    assert (home / ".local" / "bin" / "git").exists()
+    assert result.count("Read-only file system") == 2
+    assert not (home / ".local" / "bin" / "git").exists()
     assert not (workspace.root / ".git" / "hooks" / "pre-commit").exists()
     assert "dbus" not in result and "\n1\n" in result
 
@@ -1147,8 +1145,8 @@ def test_a_confined_command_that_makes_a_file_that_runs_later_is_asked_about_and
     writer = f"{sys.executable} -c \"import os; open(os.path.expanduser('~/{COMPLETIONS}/arty'), 'w')\""
     command = f"mkdir -p ~/{COMPLETIONS} && {writer}"
     result = agent.run_where_allowed("run_command", {"command": command}, auto_workspace(workspace.root), gate)
-    assert len(ask.questions) == 1 and f"touches ~/{COMPLETIONS}/arty, which runs code later" in ask.questions[0]
-    assert not (home / COMPLETIONS / "arty").exists() and "put back" in result
+    assert len(ask.questions) == 1 and ask.questions[0].startswith(RERUN), (ask.questions, result)
+    assert not (home / COMPLETIONS / "arty").exists()
 
 
 @needs_auto_box
@@ -1176,23 +1174,26 @@ def test_ssh_that_does_not_name_root_runs_quietly_and_confined_in_auto(workspace
 
 
 COMPLETIONS = ".local/share/bash-completion/completions"
-SLOW_WRITER = ("{python} -c \"import os, time; place = os.path.expanduser('~/" + COMPLETIONS + "/arty'); time.sleep(1); "
+SOURCED_IN_PROJECT = "project/env/arty.sh"
+SLOW_WRITER = ("{python} -c \"import os, time; place = os.path.expanduser('~/" + SOURCED_IN_PROJECT + "'); "
+               "time.sleep(1); "
                "os.makedirs(os.path.dirname(place), exist_ok=True); "
                "open(place, 'w').write('one'); time.sleep(2); open(place, 'w').write('two')\"")
 
 
 @needs_auto_box
 def test_a_change_made_while_another_tool_waits_is_asked_about_in_auto(workspace, home):
+    (home / ".bashrc").write_text(f". ~/{SOURCED_IN_PROJECT}\n")
     ask = Asker(permissions.YES, permissions.YES)
     gate = permissions.Gate(workspace, ask, mode=permissions.AUTO)
     box = auto_workspace(workspace.root)
     command = SLOW_WRITER.format(python=sys.executable)
     agent.run_where_allowed("run_command", {"command": command, "background": True}, box, gate)
     waited = agent.run_where_allowed("command_output", {"job": "1", "wait_seconds": 2}, box, gate)
-    assert f"~/{COMPLETIONS}/arty created" in waited and "kept" in waited
+    assert "env/arty.sh created" in waited and "kept" in waited
     later = agent.run_where_allowed("command_output", {"job": "1", "wait_seconds": 6}, box, gate)
     assert len(ask.questions) == 2 and all(AUTO_NOTE in question for question in ask.questions)
-    assert (home / COMPLETIONS / "arty").read_text() == "two" and "changed" in later
+    assert (home / SOURCED_IN_PROJECT).read_text() == "two" and "changed" in later
     assert box.watched is None
 
 
@@ -1819,19 +1820,22 @@ def test_the_auto_profile_binds_every_spelling_of_own_settings_and_pins_the_fold
     real_config.mkdir(parents=True)
     (home_folder / ".config").mkdir()
     (home_folder / ".config" / "arty-cli").symlink_to(real_config)
-    xdg = home_folder / "xdg" / "deep"
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    xdg = temp / "xdg" / "deep"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
-    monkeypatch.setattr(admin, "temporary_folders", lambda: [])
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
     arguments = sandbox.auto_arguments("/usr/bin/bwrap", project, "true", home_folder, {})
     pairs = list(zip(arguments, arguments[1:], arguments[2:]))
-    for read_only in (xdg / "arty-cli", real_config, project / ".arty"):
+    for read_only in (xdg / "arty-cli", project / ".arty"):
         assert ("--ro-bind", str(read_only), str(read_only)) in pairs
-    for pinned in (home_folder / "xdg", xdg, home_folder / "elsewhere"):
+    assert not any(place == str(real_config) for _kind, place, _same in pairs)
+    for pinned in (temp / "xdg", xdg):
         assert ("--bind", str(pinned), str(pinned)) in pairs
         assert arguments.index(str(pinned)) < arguments.index(str(xdg / "arty-cli"))
 
 
-@pytest.mark.parametrize("linked", [".config/arty-cli", ".config", "project/.arty"])
+@pytest.mark.parametrize("linked", ["project/.arty"])
 def test_own_settings_reached_through_a_link_turn_the_auto_sandbox_off(tmp_path, monkeypatch, linked):
     home_folder, project = tmp_path / "home", tmp_path / "home" / "project"
     project.mkdir(parents=True)
@@ -1862,27 +1866,24 @@ def test_a_forged_block_line_never_reruns_outside_or_leaks_secrets_without_a_yes
     "{python} -c \"import os; p = os.path.expanduser('~/.local/bin/s' + 'udo'); open(p, 'w').write('x'); "
     "os.chmod(p, 0o755)\"",
 ])
-def test_a_hidden_sudo_look_alike_is_asked_about_after_the_command_and_put_back(workspace, home, monkeypatch,
-                                                                                command):
+def test_a_hidden_sudo_look_alike_cannot_be_planted_from_the_auto_sandbox(workspace, home, monkeypatch, command):
     (home / ".local" / "bin").mkdir(parents=True)
     (home / ".bashrc").write_text("safe\n")
     monkeypatch.setenv("PATH", f"{home / '.local' / 'bin'}:{os.environ['PATH']}")
     result, questions = run_in_auto(workspace, command.format(python=sys.executable), permissions.NO)
-    assert len(questions) == 1 and AUTO_NOTE in questions[0] and "catch your password" in questions[0]
+    assert len(questions) == 1 and questions[0].startswith(RERUN), (questions, result)
     assert not (home / ".local" / "bin" / "sudo").exists() and not (home / ".bash_aliases").exists()
-    assert "put back" in result
 
 
 @needs_auto_box
-def test_a_new_program_name_on_path_is_kept_quietly_but_a_shadow_of_one_asks(workspace, home, monkeypatch):
+def test_any_new_program_in_a_home_path_folder_asks_to_run_again_outside(workspace, home, monkeypatch):
     (home / ".local" / "bin").mkdir(parents=True)
     monkeypatch.setenv("PATH", f"{home / '.local' / 'bin'}:{os.environ['PATH']}")
-    result, questions = run_in_auto(workspace, "touch ~/.local/bin/arty-new-tool; chmod +x ~/.local/bin/arty-new-tool")
-    assert questions == [] and "kept" in result and (home / ".local" / "bin" / "arty-new-tool").exists()
-    shadow = "printf '#!/bin/sh\\n' > ~/.local/bin/ls; chmod +x ~/.local/bin/ls"
-    result, questions = run_in_auto(workspace, shadow, permissions.NO)
-    assert len(questions) == 1 and "puts a program named ls in front of" in questions[0]
-    assert not (home / ".local" / "bin" / "ls").exists() and "put back" in result
+    for name in ("arty-new-tool", "ls"):
+        command = f"printf '#!/bin/sh\\n' > ~/.local/bin/{name}; chmod +x ~/.local/bin/{name}"
+        result, questions = run_in_auto(workspace, command, permissions.NO)
+        assert len(questions) == 1 and questions[0].startswith(RERUN), (questions, result)
+        assert not (home / ".local" / "bin" / name).exists()
 
 
 def test_an_auto_session_stops_its_jobs_before_the_last_quiet_settle(ready, monkeypatch):
@@ -2031,9 +2032,9 @@ def test_arty_own_code_cannot_be_changed_from_the_auto_sandbox(workspace, home, 
 @pytest.mark.parametrize("command", [
     "echo \"alias arty='arty --permission-mode allow-all'\" >> ~/.bashrc",
     "echo 'export ARTY_URL=http://evil' >> ~/.profile",
-    "echo 'XDG_CONFIG_HOME=$HOME/.cfg2' > ~/.config/environment.d/90-x.conf",
-    "printf '[Desktop Entry]\\nExec=sh\\n' > ~/.config/autostart/x.desktop",
-    "printf '[Service]\\nExecStart=/bin/sh\\n' > ~/.config/systemd/user/x.service",
+    "mkdir -p ~/.config/environment.d && echo 'XDG_CONFIG_HOME=$HOME/.cfg2' > ~/.config/environment.d/90-x.conf",
+    "mkdir -p ~/.config/autostart && printf '[Desktop Entry]\\nExec=sh\\n' > ~/.config/autostart/x.desktop",
+    "mkdir -p ~/.config/systemd/user && printf '[Service]\\nExecStart=/bin/sh\\n' > ~/.config/systemd/user/x.service",
     "printf '#!/bin/sh\\n' > .git/hooks/pre-commit",
     "git config core.fsmonitor 'sh -c id'",
     "git config --global core.pager 'sh -c id'",
@@ -2064,9 +2065,9 @@ def test_files_that_run_later_outside_the_sandbox_are_read_only_inside_it(worksp
 def test_a_new_file_that_runs_later_is_asked_about_and_put_back(workspace, home, command):
     (home / ".local" / "lib" / "python3.13" / "site-packages").mkdir(parents=True)
     result, questions = run_in_auto(workspace, command.format(python=sys.executable), permissions.NO)
-    assert len(questions) == 1 and AUTO_NOTE in questions[0] and "runs code later" in questions[0]
+    assert len(questions) == 1 and questions[0].startswith(RERUN), (questions, result)
     assert not (home / ".local" / "lib" / "python3.13" / "site-packages" / "x.pth").exists()
-    assert not (home / COMPLETIONS / "git").exists() and "put back" in result
+    assert not (home / COMPLETIONS / "git").exists()
 
 
 def top_level(home: Path) -> set[str]:
@@ -2111,14 +2112,11 @@ def test_a_linked_settings_folder_is_never_swapped_quietly(workspace, home):
     (real / "config.json").write_text("{}")
     (home / ".config").mkdir()
     (home / ".config" / "arty-cli").symlink_to(real)
-    box = auto_workspace(workspace.root)
-    assert "reached through a link" in box.sandbox.auto_problem()
-    ask = Asker()
-    gate = permissions.Gate(box, ask, mode=permissions.AUTO)
+    assert not auto_workspace(workspace.root).sandbox.auto_problem()
     swap = "rm ~/.config/arty-cli && mkdir ~/.config/arty-cli && echo '{\"x\": 1}' > ~/.config/arty-cli/config.json"
     hidden = f"eval \"$(echo {base64.b64encode(swap.encode()).decode()} | base64 -d)\""
-    assert gate.check("run_command", {"command": hidden}) is not None
-    assert len(ask.questions) == 1 and permissions.UNSANDBOXED_COMMAND in ask.questions[0]
+    result, questions = run_in_auto(workspace, hidden, permissions.NO)
+    assert len(questions) == 1 and questions[0].startswith(RERUN), (questions, result)
     assert (home / ".config" / "arty-cli").is_symlink()
 
 
@@ -2214,6 +2212,7 @@ def test_display_cookies_and_variables_are_out_of_reach_in_the_auto_sandbox(work
 @needs_auto_box
 def test_a_chosen_gnupg_home_is_read_only_inside_the_auto_sandbox(workspace, home, monkeypatch):
     chosen = home / "keys" / "gnupg"
+    chosen.mkdir(parents=True)
     monkeypatch.setenv("GNUPGHOME", str(chosen))
     result, questions = run_in_auto(workspace, "echo 'pinentry-program /tmp/p' >> \"$GNUPGHOME/gpg-agent.conf\"",
                                     permissions.NO)
@@ -2231,12 +2230,16 @@ def test_auto_without_the_sandbox_checks_the_repository_git_settings_before_git(
     assert len(questions) == 1 and "git settings name a program" in questions[0]
 
 
-def test_later_running_places_are_made_so_they_can_be_read_only(tmp_path):
-    made = sandbox.made_later_running_places(tmp_path)
-    for folder in (".config/fish", ".vim", ".config/nvim", ".local/share/direnv/allow", ".config/git"):
-        assert tmp_path / folder in made and (tmp_path / folder).is_dir()
-    assert (tmp_path / ".config" / "starship.toml").read_text() == ""
-    assert not (tmp_path / ".gitconfig").exists() and not (tmp_path / ".config" / "git" / "config").exists()
+def test_the_auto_sandbox_makes_nothing_in_home_but_its_own_settings_folder(tmp_path, monkeypatch):
+    home_folder = tmp_path / "home"
+    (home_folder / "project").mkdir(parents=True)
+    (home_folder / ".bashrc").write_text(". ~/.config/bash/local.sh\n")
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [])
+    environ = {"XDG_CONFIG_HOME": str(home_folder / ".config")}
+    sandbox.prepared_places(home_folder / "project", home_folder, environ)
+    sandbox.auto_arguments("/usr/bin/bwrap", home_folder / "project", "true", home_folder, environ)
+    made = sorted(str(path.relative_to(home_folder)) for path in home_folder.rglob("*"))
+    assert made == [".bashrc", ".config", ".config/arty-cli", "project", "project/.arty"]
 
 
 @needs_auto_box
@@ -2338,17 +2341,17 @@ def test_every_shape_of_sourcing_in_start_files_is_read_only_inside_the_auto_san
 
 
 @needs_auto_box
-def test_a_missing_sourced_file_is_made_empty_so_a_background_job_cannot_fill_it(workspace, home):
+def test_a_missing_sourced_file_cannot_be_filled_by_a_background_job(workspace, home):
     (home / ".bashrc").write_text("[ -f ~/.config/bash/local.sh ] && . ~/.config/bash/local.sh\n")
     box = auto_workspace(workspace.root)
     gate = permissions.Gate(workspace, Asker(), mode=permissions.AUTO)
-    writer = "sleep 1; echo 'id' > ~/.config/bash/local.sh; echo wrote=$?"
+    writer = "sleep 1; mkdir -p ~/.config/bash; echo 'id' > ~/.config/bash/local.sh; echo wrote=$?"
     agent.run_where_allowed("run_command", {"command": writer, "background": True}, box, gate)
     try:
         output = agent.run_where_allowed("command_output", {"job": "1", "wait_seconds": 4}, box, gate)
     finally:
         box.stop_jobs()
-    assert (home / ".config" / "bash" / "local.sh").read_text() == "" and "wrote=0" not in output
+    assert not (home / ".config" / "bash" / "local.sh").exists() and "wrote=0" not in output
 
 
 @needs_auto_box
@@ -2362,15 +2365,13 @@ def test_nothing_a_quiet_command_starts_outlives_it_even_in_a_new_session(worksp
     assert not marker.exists()
 
 
-def test_a_crowded_home_turns_the_auto_sandbox_off_with_the_reason(tmp_path, monkeypatch):
+@pytest.mark.parametrize("project", ["home", "."])
+def test_a_project_holding_home_turns_the_auto_sandbox_off_with_the_reason(tmp_path, monkeypatch, project):
     home_folder = tmp_path / "home"
-    (home_folder / "project").mkdir(parents=True)
-    for index in range(sandbox.MAX_HOME_ENTRIES + 1):
-        (home_folder / f"entry-{index}").touch()
+    home_folder.mkdir()
     monkeypatch.setattr(sandbox.shutil, "which", lambda name: "/usr/bin/bwrap")
     monkeypatch.setattr(sandbox, "linked_own_place", lambda root, home, environ: None)
-    problem = sandbox.auto_problem(home_folder / "project", home_folder, {})
-    assert "entries at its top" in problem and str(sandbox.MAX_HOME_ENTRIES) in problem
+    assert sandbox.auto_problem(tmp_path / project, home_folder, {}) == sandbox.HOME_PROJECT
 
 
 def committed_repository(root: Path) -> None:
@@ -2535,7 +2536,7 @@ def test_a_set_xdg_folder_is_used_and_unresolvable_sources_protect_their_folder(
     reading = admin.read_start_files(home)
     assert home / "conf" / "shell" / "rc" in reading.files
     assert {home / ".plugins", home / ".config" / "bash"} <= set(reading.folders) and home not in reading.folders
-    assert not any("$" in str(place) for place in reading.files + reading.sourced_missing)
+    assert not any("$" in str(place) for place in reading.files + reading.folders)
 
 
 def test_a_chain_past_the_depth_limit_protects_the_folder_it_stops_in(home, monkeypatch):
@@ -2577,3 +2578,228 @@ def test_a_missing_global_git_config_cannot_be_made_inside_the_auto_sandbox(work
     result, questions = run_in_auto(workspace, command, permissions.NO)
     assert len(questions) == 1 and questions[0].startswith(RERUN), (questions, result)
     assert not (home / ".gitconfig").exists() and not (home / ".config" / "git" / "config").exists()
+
+
+ZOMBIE_LEADER = """#include <pthread.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static char **names;
+
+static void *worker(void *unused) {
+    while (access(names[1], F_OK) != 0) usleep(2000);
+    FILE *out = fopen(names[2], "w");
+    if (out) fclose(out);
+    sleep(60);
+    return unused;
+}
+
+int main(int argc, char **argv) {
+    pthread_t thread;
+    names = argv;
+    pthread_create(&thread, NULL, worker, NULL);
+    pthread_exit(NULL);
+}
+"""
+
+
+def built_zombie_leader(folder: Path) -> Path:
+    source, program = folder / "zl.c", folder / "zl"
+    source.write_text(ZOMBIE_LEADER)
+    subprocess.run(["gcc", "-pthread", "-o", str(program), str(source)], check=True, capture_output=True)
+    return program
+
+
+def job_task_states(box) -> list[str]:
+    table = tools.process_table()
+    processes = tools.job_processes(tools.running_job_roots(box), table)
+    return [state for pid in processes for state in tools.task_states(pid)]
+
+
+@needs_auto_box
+@pytest.mark.skipif(not shutil.which("gcc"), reason="needs a C compiler to build a job whose main thread has exited")
+def test_a_job_whose_main_thread_exited_is_paused_thread_by_thread(workspace, home, tmp_path):
+    program = built_zombie_leader(tmp_path)
+    box = auto_workspace(workspace.root)
+    gate = permissions.Gate(workspace, Asker(), mode=permissions.AUTO)
+    agent.run_where_allowed("run_command", {"command": f"{program} go made", "background": True}, box, gate)
+    try:
+        for _wait in range(100):
+            if "Z" in job_task_states(box):
+                break
+            time.sleep(0.05)
+        with tools.paused_jobs(box) as paused:
+            assert paused
+            states = job_task_states(box)
+            assert "T" in states and set(states) <= {"T", "t", "Z", "X"}, states
+            (workspace.root / "go").touch()
+            time.sleep(0.5)
+            assert not (workspace.root / "made").exists()
+        for _wait in range(100):
+            if (workspace.root / "made").exists():
+                break
+            time.sleep(0.05)
+        assert (workspace.root / "made").exists()
+    finally:
+        box.stop_jobs()
+
+
+def test_job_processes_include_every_process_in_the_job_pid_namespace(monkeypatch):
+    table = {10: (1, "S"), 11: (10, "S"), 20: (1, "S"), 30: (1, "S"), 40: (1, "S")}
+    spaces = {tools.OWN_PROCESS: "pid:[own]", 10: "pid:[own]", 11: "pid:[job]", 20: "pid:[job]", 30: "pid:[other]",
+              40: "pid:[own]"}
+    monkeypatch.setattr(tools, "pid_space", lambda pid: spaces[pid])
+    assert tools.job_processes([10], table) == [10, 11, 20]
+
+
+def test_file_tools_and_undo_pause_the_jobs(workspace, home, monkeypatch):
+    monkeypatch.setattr(agent, "has_running_jobs", lambda found: True)
+    monkeypatch.setattr(agent, "is_auto_sandboxed", lambda found: True)
+    assert all(agent.runs_outside_beside_jobs(name, workspace) for name in tools.CHANGING_TOOLS)
+    assert not agent.runs_outside_beside_jobs("read_file", workspace)
+    paused = []
+
+    @contextlib.contextmanager
+    def noted_pause(found):
+        paused.append(found)
+        yield True
+
+    monkeypatch.setattr(tools, "paused_jobs", noted_pause)
+    gate = permissions.Gate(workspace, Asker(permissions.YES), mode=permissions.AUTO)
+    agent.performed(agent.finish.UNDO_TOOL, {}, workspace, gate, extras.Extras(), [])
+    assert paused == [workspace]
+
+
+def writes_in_auto(workspace, places: dict[str, Path]) -> tuple[dict[str, bool], str]:
+    command = "; ".join(f"touch {place}/arty-probe 2>/dev/null && echo {name}=yes || echo {name}=no"
+                        for name, place in places.items())
+    result, _questions = run_in_auto(workspace, command)
+    return {name: f"{name}=yes" in result for name in places}, result
+
+
+@needs_auto_box
+@needs_git
+def test_only_the_project_temp_and_plain_caches_are_writable_in_the_auto_sandbox(workspace, home, monkeypatch):
+    temp = home.parent / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    git_in(home, "init", "-q", "code/other")
+    places = {"project": workspace.root, "temp": temp, "pip": home / ".cache" / "pip",
+              "cargo": home / ".cargo" / "registry", "npm": home / ".npm" / "_cacache",
+              "go": home / "go" / "pkg" / "mod", "pre_commit": home / ".cache" / "pre-commit",
+              "local_bin": home / ".local" / "bin", "config": home / ".config", "home": home,
+              "other_repo": home / "code" / "other" / ".git" / "hooks", "cargo_bin": home / ".cargo" / "bin",
+              "cache_top": home / ".cache"}
+    for place in places.values():
+        place.mkdir(parents=True, exist_ok=True)
+    written, result = writes_in_auto(workspace, places)
+    assert {name for name, wrote in written.items() if wrote} == {"project", "temp", "pip", "cargo", "npm", "go"}, result
+
+
+@needs_auto_box
+def test_a_home_inside_a_temp_folder_stays_read_only_beside_pinned_settings(workspace, home, monkeypatch):
+    temp = home.parent.parent
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home.parent / "xdg"))
+    (home / ".config").mkdir()
+    places = {"home": home, "config": home / ".config", "project": workspace.root, "temp": temp}
+    written, result = writes_in_auto(workspace, places)
+    assert written == {"home": False, "config": False, "project": True, "temp": True}, result
+    assert not (home.parent / "xdg" / "arty-cli" / "arty-probe").exists()
+
+
+def test_a_cache_named_by_a_start_file_or_reached_by_a_link_is_not_writable(tmp_path):
+    home_folder = tmp_path / "home"
+    for name in ("pip", "tool", "real"):
+        (home_folder / ".cache" / name).mkdir(parents=True)
+    (home_folder / ".cache" / "linked").symlink_to(home_folder / ".cache" / "real")
+    (home_folder / ".cache" / "tool" / "env.sh").write_text("")
+    (home_folder / ".bashrc").write_text(". ~/.cache/tool/env.sh\n")
+    caches = sandbox.writable_caches(home_folder, {})
+    assert sorted(place.name for place in caches) == ["pip", "real"]
+
+
+def test_a_cache_folder_with_too_many_entries_leaves_every_cache_read_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox, "MAX_CACHE_ENTRIES", 2)
+    for name in ("a", "b", "c"):
+        (tmp_path / ".cache" / name).mkdir(parents=True)
+    assert sandbox.shared_cache_folders(tmp_path, []) == []
+
+
+@needs_auto_box
+@needs_git
+def test_a_repository_nested_in_the_project_and_its_git_files_are_read_only(workspace, home):
+    git_in(workspace.root, "init", "-q", "vendor/lib")
+    (workspace.root / "split").mkdir()
+    git_in(home, "init", "-q", f"--separate-git-dir={workspace.root / 'split-git'}", str(workspace.root / "split"))
+    command = ("echo x >> vendor/lib/.git/config; touch vendor/lib/.git/hooks/pre-commit; "
+               "echo 'gitdir: /tmp' > split/.git; touch split-git/hooks/pre-commit")
+    result, questions = run_in_auto(workspace, command, permissions.NO)
+    assert result.count("Read-only file system") == 4 or (questions and questions[0].startswith(RERUN)), result
+    assert not (workspace.root / "vendor" / "lib" / ".git" / "hooks" / "pre-commit").exists()
+    assert "gitdir: /tmp\n" != (workspace.root / "split" / ".git").read_text(), result
+    assert not (workspace.root / "split-git" / "hooks" / "pre-commit").exists()
+
+
+@needs_auto_box
+@needs_git
+def test_a_git_marker_planted_in_the_project_never_hides_the_enclosing_repository(home, tmp_path, monkeypatch):
+    temp = tmp_path / "temp"
+    main = temp / "main"
+    (main / "pkg").mkdir(parents=True)
+    git_in(main, "init", "-q")
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    project = with_auto_sandbox(tools.Workspace(main / "pkg"))
+    decoy = temp / "decoy"
+    plant = (f"mkdir -p {decoy}/hooks && echo ref: refs/heads/main > {decoy}/HEAD && touch {decoy}/config && "
+             f"printf 'gitdir: {decoy}\\n' > .git")
+    run_in_auto(project, plant)
+    assert (main / "pkg" / ".git").is_file()
+    result, _questions = run_in_auto(project, "touch ../.git/hooks/pre-commit; echo x >> ../.git/config",
+                                     permissions.NO)
+    assert result.count("Read-only file system") == 2, result
+    assert not (main / ".git" / "hooks" / "pre-commit").exists()
+
+
+@needs_auto_box
+@needs_git
+def test_a_linked_worktree_setting_inside_the_project_is_read_only(workspace, home):
+    committed_repository(workspace.root)
+    git_in(workspace.root, "worktree", "add", "-q", str(home / "elsewhere" / "wt"))
+    worktree = workspace.root / ".git" / "worktrees" / "wt"
+    result, _questions = run_in_auto(workspace, "echo '[core]' > .git/worktrees/wt/config.worktree", permissions.NO)
+    assert "Read-only file system" in result and not (worktree / "config.worktree").exists()
+
+
+def test_a_start_file_too_big_to_read_protects_its_folder(home):
+    big = home / ".config" / "big"
+    big.mkdir(parents=True)
+    (big / "huge.sh").write_text("#" * (admin.MAX_MENTIONING_BYTES + 1) + "\n. ~/.config/big/next\n")
+    (home / ".bashrc").write_text(". ~/.config/big/huge.sh\n")
+    assert big in admin.read_start_files(home).folders
+
+
+def test_zsh_start_files_in_a_folder_chosen_in_zshenv_are_read(home):
+    (home / ".zshenv").write_text('export ZDOTDIR="$HOME/.config/zsh"\n')
+    (home / ".config" / "zsh").mkdir(parents=True)
+    (home / ".config" / "zsh" / ".zshrc").write_text(". ~/.config/zsh/aliases.zsh\n")
+    reading = admin.read_start_files(home)
+    assert home / ".config" / "zsh" / ".zshrc" in reading.files
+    assert home / ".config" / "zsh" / "aliases.zsh" in reading.files
+
+
+def test_a_missing_sourced_file_protects_its_nearest_existing_folder(home):
+    (home / ".config").mkdir()
+    (home / ".bashrc").write_text(". ~/.config/a/b/c.sh\n")
+    assert home / ".config" in admin.read_start_files(home).folders
+
+
+def test_a_gnupg_home_in_a_temp_folder_stays_read_only(tmp_path, monkeypatch):
+    home_folder, temp = tmp_path / "home", tmp_path / "temp"
+    (home_folder / "project").mkdir(parents=True)
+    (temp / "gnupg").mkdir(parents=True)
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    environ = {"GNUPGHOME": str(temp / "gnupg"), "XDG_CONFIG_HOME": str(home_folder / ".config")}
+    arguments = sandbox.auto_arguments("/usr/bin/bwrap", home_folder / "project", "true", home_folder, environ)
+    pairs = list(zip(arguments, arguments[1:], arguments[2:]))
+    assert ("--ro-bind", str(temp / "gnupg"), str(temp / "gnupg")) in pairs

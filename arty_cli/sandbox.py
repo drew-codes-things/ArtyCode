@@ -65,14 +65,17 @@ ADMIN_SOCKETS = ("/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket
                  "/run/systemd/private", "/run/systemd/io.systemd.Manager", "/run/polkit-1",
                  "/run/systemd/seats", "/run/systemd/sessions", "/run/systemd/users")
 PRIVATE_FOLDERS = (".ssh", ".gnupg")
-MADE_FOLDERS = (".config/autostart", ".config/systemd/user", ".config/environment.d", ".config/fish", ".vim",
-                ".config/nvim", ".config/gdb", ".config/git", ".local/share/direnv/allow",
-                ".local/share/kio/servicemenus")
-MADE_FILES = (".config/starship.toml",)
-MAX_HOME_ENTRIES = 500
-CROWDED_HOME = ("your home folder holds {count} entries at its top, more than the {most} the auto sandbox binds one by "
-                "one")
-PRIVATE_MODE = 0o700
+WRITABLE_BIND = "--bind"
+READ_ONLY_BIND = "--ro-bind"
+SHARED_CACHE = ".cache"
+CACHE_PLACES = (".npm/_cacache", ".cargo/registry", ".cargo/git", "go/pkg/mod", ".gradle/caches", ".m2/repository")
+CACHE_LOCK_FILES = (".cargo/.package-cache", ".cargo/.package-cache-mutate", ".cargo/.global-cache")
+CACHES_KEPT_READ_ONLY = ("pre-commit", "pypoetry", "node", "ms-playwright", "puppeteer", "selenium", "nvim", "vim",
+                         "zsh", "fish", "oh-my-zsh", "zinit", "antigen", "antidote")
+MAX_CACHE_ENTRIES = 500
+GIT_WORKTREES = "worktrees"
+HOME_PROJECT = ("the project is your home folder or holds it, so the auto sandbox can't keep the rest of your home "
+                "folder read-only")
 GNUPG_FOLDER = ".gnupg"
 GNUPG_SOCKETS = "S.*"
 LINKED_OWN_PLACE = ("ArtyCode's own files are reached through a link ({path}) that a command in the sandbox could "
@@ -173,25 +176,18 @@ def unique_places(paths) -> list[Path]:
     return sorted(dict.fromkeys(found), key=lambda place: len(place.parts))
 
 
+def writable_by_owner(root: Path, home: Path) -> list[Path]:
+    return unique_places([home, *auto_writable(root, home)])
+
+
 def auto_writable(root: Path, home: Path) -> list[Path]:
     project = [] if admin.is_system_place(Path(os.path.realpath(root))) else [root]
-    return unique_places([home, *admin.temporary_folders(), *project])
+    return unique_places([*admin.temporary_folders(), *project])
 
 
-def made(place: Path, mode: int = 0o777) -> bool:
+def made(place: Path) -> bool:
     try:
-        place.mkdir(mode=mode, parents=True, exist_ok=True)
-    except OSError:
-        return False
-    return True
-
-
-def made_file(place: Path) -> bool:
-    if place.exists():
-        return True
-    try:
-        place.parent.mkdir(parents=True, exist_ok=True)
-        place.touch()
+        place.mkdir(parents=True, exist_ok=True)
     except OSError:
         return False
     return True
@@ -225,25 +221,6 @@ def named_private_folders(home: Path, environ=os.environ) -> list[Path]:
     return [*(Path(home) / name for name in PRIVATE_FOLDERS), *chosen_gnupg]
 
 
-def private_folders(home: Path, environ=os.environ) -> list[Path]:
-    return [place for place in named_private_folders(home, environ) if made(place, PRIVATE_MODE)]
-
-
-def is_below_home(place: Path, home: Path) -> bool:
-    return place.is_relative_to(home) and place.parent != home and place != home
-
-
-def made_later_running_places(home: Path, reading: admin.StartFileReading | None = None) -> list[Path]:
-    home = Path(home)
-    reading = reading or admin.read_start_files(home)
-    named = [*(home / name for name in MADE_FOLDERS), *(place for place in reading.folders
-                                                        if is_below_home(place, home))]
-    folders = [place for place in named if made(place)]
-    files = [*(home / name for name in MADE_FILES), *(place for place in reading.sourced_missing
-                                                      if is_below_home(place, home))]
-    return folders + [place for place in files if made_file(place)]
-
-
 def folder_entries(folder: Path) -> list[Path]:
     try:
         return sorted(folder.iterdir())
@@ -251,70 +228,100 @@ def folder_entries(folder: Path) -> list[Path]:
         return []
 
 
-def path_folder_programs(home: Path, root: Path, environ) -> list[Path]:
-    found = []
-    for folder in admin.home_path_folders(home, root, environ):
-        entries = folder_entries(folder)
-        holds_links = any(entry.is_symlink() for entry in entries)
-        found += [folder] if holds_links else [entry for entry in entries if entry.is_file()]
-    return found
-
-
 def holds_project(place: Path, root: Path) -> bool:
     return Path(os.path.realpath(root)).is_relative_to(Path(os.path.realpath(place)))
 
 
+def git_markers(repositories: admin.RepositorySearch | None) -> list[Path]:
+    return [Path(found) for found in sorted(repositories.marker_files)] if repositories is not None else []
+
+
 def later_running_places(root: Path, home: Path, environ, repositories=None) -> list[Path]:
     home = Path(home)
-    reading = admin.read_start_files(home)
+    reading = admin.read_start_files(home, environ)
     hooks, git_files = admin.git_places(root, repositories)
-    named = [home / name for name in admin.LATER_RUNNING_FILES + admin.LATER_RUNNING_FOLDERS]
-    infos = [hook.parent / admin.GIT_INFO for hook in hooks]
-    found = [*private_folders(home, environ), *made_later_running_places(home, reading), *named, *hooks, *infos,
-             *git_files, *admin.python_startup_files(home), *path_folder_programs(home, root, environ),
+    git_folders = [hook.parent / name for hook in hooks for name in (admin.GIT_INFO, GIT_WORKTREES)]
+    found = [*named_private_folders(home, environ), *hooks, *git_folders, *git_files, *git_markers(repositories),
              *reading.files, *reading.folders, *admin.path_link_holders(environ)]
     return [place for place in found if place.exists() and place != home and not holds_project(place, root)]
 
 
+def plain_home_place(home: Path, name: str) -> Path | None:
+    place = Path(os.path.realpath(home)) / name
+    return place if place.exists() and os.path.realpath(place) == str(place) else None
+
+
+def is_named_by(place: Path, named: list[Path]) -> bool:
+    return any(found.is_relative_to(place) for found in named)
+
+
+def shared_cache_folders(home: Path, named: list[Path]) -> list[Path]:
+    cache = plain_home_place(home, SHARED_CACHE)
+    entries = folder_entries(cache) if cache is not None and cache.is_dir() else []
+    if len(entries) > MAX_CACHE_ENTRIES:
+        return []
+    return [entry for entry in entries if entry.is_dir() and not entry.is_symlink()
+            and entry.name not in CACHES_KEPT_READ_ONLY and not is_named_by(entry, named)]
+
+
+def writable_caches(home: Path, environ=os.environ) -> list[Path]:
+    reading = admin.read_start_files(home, environ)
+    named = [Path(os.path.realpath(place)) for place in [*reading.files, *reading.folders]]
+    found = [plain_home_place(home, name) for name in CACHE_PLACES + CACHE_LOCK_FILES]
+    tools_caches = [place for place in found if place is not None and not is_named_by(place, named)]
+    return [*shared_cache_folders(home, named), *tools_caches]
+
+
 def prepared_places(root: Path, home: Path, environ) -> list[Path]:
-    return [*own_settings_folders(root, home, environ), *private_folders(home, environ),
-            *made_later_running_places(home)]
+    return own_settings_folders(root, home, environ)
 
 
 def without_nested(places: list[Path]) -> list[Path]:
     return [place for place in places if not any(place != other and place.is_relative_to(other) for other in places)]
 
 
-def auto_protected_places(root: Path, home: Path, environ, writable: list[Path], repositories=None) -> list[Path]:
+def auto_protected_places(root: Path, home: Path, environ, binds: list[tuple[Path, str]],
+                          repositories=None) -> list[Path]:
     later = later_running_places(root, home, environ, repositories)
+    writable = [place for place, kind in binds if kind == WRITABLE_BIND]
     own = [*own_settings_folders(root, home, environ), *install_places(root, writable)]
     found = unique_places([*own, *later])
-    return without_nested([place for place in found if is_inside_any(place, writable)])
+    return without_nested([place for place in found if is_writable_in(place, binds)])
 
 
-def linked_part(place: Path, writable: list[Path]) -> Path | None:
+def linked_part(place: Path, binds: list[tuple[Path, str]]) -> Path | None:
     for part in (*reversed(place.parents), place):
         holder = Path(os.path.realpath(part.parent))
-        if part.is_symlink() and is_inside_any(holder, writable):
+        if part.is_symlink() and is_writable_in(holder, binds):
             return part
     return None
 
 
 def linked_own_place(root: Path, home: Path, environ) -> Path | None:
-    writable = auto_writable(root, home)
+    binds = auto_binds(root, home, environ)
     named = [*named_own_settings(root, home, environ), *named_install_places()]
-    return next((part for part in (linked_part(place, writable) for place in named) if part), None)
+    return next((part for part in (linked_part(place, binds) for place in named) if part), None)
 
 
-def holding_folder(place: Path, writable: list[Path]) -> Path | None:
-    holders = [folder for folder in writable if place != folder and place.is_relative_to(folder)]
-    return max(holders, key=lambda folder: len(folder.parts), default=None)
+def deepest_bind(place: Path, binds: list[tuple[Path, str]], strictly: bool = False) -> tuple[Path, str] | None:
+    holders = [bind for bind in binds if place.is_relative_to(bind[0]) and not (strictly and place == bind[0])]
+    return max(holders, key=lambda bind: len(bind[0].parts), default=None)
 
 
-def pinned_folders(places: list[Path], writable: list[Path]) -> list[Path]:
+def is_writable_in(place: Path, binds: list[tuple[Path, str]]) -> bool:
+    found = deepest_bind(place, binds)
+    return found is not None and found[1] == WRITABLE_BIND
+
+
+def holding_folder(place: Path, binds: list[tuple[Path, str]]) -> Path | None:
+    found = deepest_bind(place, binds, strictly=True)
+    return found[0] if found is not None and found[1] == WRITABLE_BIND else None
+
+
+def pinned_folders(places: list[Path], binds: list[tuple[Path, str]]) -> list[Path]:
     found = []
     for place in places:
-        holder = holding_folder(place, writable)
+        holder = holding_folder(place, binds)
         if holder is not None:
             found += [parent for parent in place.parents if parent != holder and parent.is_relative_to(holder)]
     outside = [folder for folder in dict.fromkeys(found) if not is_inside_any(folder, places)]
@@ -364,16 +371,21 @@ def auto_hidden(home: Path, environ) -> list[Path]:
     return [place for place in unique_places([*sockets, X11_SOCKETS]) if not place.is_relative_to(RUN_FOLDER)]
 
 
+def is_below_any(place: Path, folders: list[Path]) -> bool:
+    return any(place != folder and place.is_relative_to(folder) for folder in folders)
+
+
 def hiding(path: Path) -> list[str]:
     return ["--tmpfs", str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
 
 
-def home_binds(home: Path) -> list[str]:
-    arguments = ["--ro-bind", str(home), str(home)]
-    for entry in folder_entries(home):
-        if not entry.is_symlink():
-            arguments += ["--bind", str(entry), str(entry)]
-    return arguments
+def auto_binds(root: Path, home: Path, environ) -> list[tuple[Path, str]]:
+    writable = auto_writable(root, home)
+    home_place = Path(os.path.realpath(home))
+    binds = [(place, WRITABLE_BIND) for place in writable]
+    binds += [(home_place, READ_ONLY_BIND)] if is_inside_any(home_place, writable) else []
+    binds += [(place, WRITABLE_BIND) for place in writable_caches(home, environ)]
+    return sorted(binds, key=lambda bind: len(bind[0].parts))
 
 
 def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ, repositories=None) -> list[str]:
@@ -383,20 +395,18 @@ def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ, re
     arguments += ["--proc", "/proc", "--tmpfs", str(RUN_FOLDER)]
     for place in resolver_places():
         arguments += ["--ro-bind", str(place), str(place)]
-    writable = auto_writable(root, home)
-    home_place = Path(os.path.realpath(home))
-    for place in writable:
-        arguments += home_binds(place) if place == home_place else ["--bind", str(place), str(place)]
+    binds = auto_binds(root, home, environ)
+    mounts = [(place, [kind, str(place), str(place)]) for place, kind in binds]
     runtime = runtime_folder(environ)
-    if runtime.is_dir():
-        arguments += ["--tmpfs", str(runtime)]
-    protected = auto_protected_places(root, home, environ, writable, repositories)
-    for place in pinned_folders(protected, writable):
-        arguments += ["--bind", str(place), str(place)]
-    for place in protected:
-        arguments += ["--ro-bind", str(place), str(place)]
-    for path in auto_hidden(home, environ):
-        arguments += hiding(path)
+    mounts += [(runtime, ["--tmpfs", str(runtime)])] if runtime.is_dir() else []
+    protected = auto_protected_places(root, home, environ, binds, repositories)
+    mounts += [(place, [WRITABLE_BIND, str(place), str(place)]) for place in pinned_folders(protected, binds)]
+    mounts += [(place, [READ_ONLY_BIND, str(place), str(place)]) for place in protected]
+    hidden = auto_hidden(home, environ)
+    mounts = [mount for mount in mounts if not is_below_any(mount[0], hidden)]
+    mounts += [(path, hiding(path)) for path in hidden]
+    for _place, words in sorted(mounts, key=lambda mount: len(mount[0].parts)):
+        arguments += words
     return arguments + LINUX_ISOLATION + ["--chdir", str(root), LINUX_SHELL, "-c", command]
 
 
@@ -409,9 +419,8 @@ def auto_problem(root: Path, home: Path, environ=os.environ, repositories=None) 
     linked = linked_own_place(root, home, environ)
     if linked is not None:
         return LINKED_OWN_PLACE.format(path=linked)
-    count = len(folder_entries(Path(home)))
-    if count > MAX_HOME_ENTRIES:
-        return CROWDED_HOME.format(count=count, most=MAX_HOME_ENTRIES)
+    if holds_project(Path(root), home):
+        return HOME_PROJECT
     probe = auto_arguments(bwrap, root, "true", home, environ, repositories)
     try:
         finished = subprocess.run(probe, capture_output=True, text=True, timeout=PROBE_SECONDS, errors="replace")

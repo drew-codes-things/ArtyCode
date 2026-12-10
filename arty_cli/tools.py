@@ -2,6 +2,7 @@ import collections
 import contextlib
 import contextvars
 import difflib
+import errno
 import fnmatch
 import hashlib
 import json
@@ -9,6 +10,7 @@ import os
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -18,7 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import webfetch
+from arty_cli import admin, webfetch
 
 DEFAULT_RESULT_CHARS = 16_000
 AVERAGE_LINE_CHARS = 40
@@ -75,6 +77,15 @@ MAX_ECHO_LINES = 30
 NOT_FOUND = "old_text was not found"
 BARE_MISS = f"{NOT_FOUND}; read the file again and copy the text exactly"
 LINKED_PLACE = "{place} is a link (to {target}), so ArtyCode doesn't write through it"
+LINKED_WHILE_WRITING = ("a folder on the way to {place} is a link or changed while ArtyCode was writing, so nothing was "
+                        "written")
+HELD_FOLDER_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+NO_LINK_FOLDER_FLAGS = HELD_FOLDER_FLAGS | getattr(os, "O_NOFOLLOW", 0)
+LINK_ERRORS = (errno.ELOOP, errno.ENOTDIR)
+WRITES_BENEATH = sys.platform != "win32" and os.open in os.supports_dir_fd
+MAX_LINK_HOPS = 40
+LINK_IN_REACH = ("{place} goes through a link in a folder that sandboxed commands can change, so nothing was written; "
+                 "use the real path {real}")
 ALREADY_MADE_LEAD = "new_text is already in the file"
 ALREADY_MADE = (f"{NOT_FOUND}, but {ALREADY_MADE_LEAD} at lines {{first}}-{{last}}, so this change is already made. "
                 "Don't send it again: run the tests or make the next change. Those lines now:\n{numbered}\n")
@@ -207,18 +218,21 @@ class Workspace:
             return f"Didn't undo the change to {shown}: it changed again after Arty changed it."
         self.checkpoints.pop()
         if last.before is None:
-            last.path.unlink()
+            remove_beneath(last.path, self.root)
             self.seen.pop(last.path, None)
             return f"Undid the creation of {shown} (removed it)."
-        write_text(last.path, last.before)
+        write_text_beneath(last.path, last.before, self.root)
         self.note_seen(last.path, last.before)
         return f"Undid the last change to {shown}."
 
     def resolve(self, path: str) -> Path:
+        return self.as_written(path).resolve()
+
+    def as_written(self, path: str) -> Path:
         if not path:
             raise ToolError("a path is needed")
         given = Path(os.path.expanduser(path))
-        return (given if given.is_absolute() else self.root / given).resolve()
+        return Path(os.path.normpath(given if given.is_absolute() else self.root / given))
 
     def contains(self, path: str) -> bool:
         return self.resolve(path).is_relative_to(self.root)
@@ -260,18 +274,126 @@ def refuse_linked_place(root: Path, place: Path) -> None:
                                             target=Path(place).resolve()))
 
 
-def write_text(path: Path, text: str) -> None:
+def is_changeable_by_jobs(folder: Path, root: Path | None) -> bool:
+    places = [*admin.temporary_folders(), *([root] if root is not None else [])]
+    real = Path(os.path.realpath(folder))
+    return any(real.is_relative_to(Path(os.path.realpath(place))) for place in places)
+
+
+def written_place(path: Path, root: Path | None) -> Path:
+    current, waiting, hops = Path(path.anchor), list(Path(path).parts[1:]), 0
+    while waiting:
+        part = waiting.pop(0)
+        if part in ("", "."):
+            continue
+        step = current.parent if part == ".." else current / part
+        if part == ".." or not step.is_symlink():
+            current = step
+            continue
+        hops += 1
+        if hops > MAX_LINK_HOPS or is_changeable_by_jobs(current, root):
+            raise ToolError(LINK_IN_REACH.format(place=path, real=os.path.realpath(path)))
+        target = Path(os.readlink(step))
+        current = Path(target.anchor) if target.is_absolute() else current
+        waiting = [*target.parts[1:], *waiting] if target.is_absolute() else [*target.parts, *waiting]
+    return current
+
+
+def writing_root(path: Path, root: Path | None) -> tuple[Path, tuple[str, ...]]:
+    if root is not None and Path(path).is_relative_to(root):
+        return Path(root), Path(path).relative_to(root).parts
+    return Path(Path(path).anchor), Path(path).parts[1:]
+
+
+def next_held_folder(held: int, part: str, make: bool, place: Path) -> int:
+    try:
+        try:
+            return os.open(part, NO_LINK_FOLDER_FLAGS, dir_fd=held)
+        except FileNotFoundError:
+            if not make:
+                raise
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(part, dir_fd=held)
+        return os.open(part, NO_LINK_FOLDER_FLAGS, dir_fd=held)
+    except OSError as error:
+        if error.errno in LINK_ERRORS:
+            raise ToolError(LINKED_WHILE_WRITING.format(place=place)) from None
+        raise
+    finally:
+        os.close(held)
+
+
+@contextlib.contextmanager
+def held_parent(path: Path, root: Path | None, make: bool):
+    base, parts = writing_root(written_place(Path(path), root), root)
+    held = os.open(base, HELD_FOLDER_FLAGS)
+    for part in parts[:-1]:
+        held = next_held_folder(held, part, make, path)
+    try:
+        yield held, parts[-1]
+    finally:
+        os.close(held)
+
+
+def existing_mode(name: str, held: int, place: Path) -> int | None:
+    try:
+        found = os.stat(name, dir_fd=held, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(found.st_mode):
+        raise ToolError(LINKED_WHILE_WRITING.format(place=place))
+    return found.st_mode & 0o7777
+
+
+def write_bytes_beneath(path: Path, data: bytes, root: Path | None = None) -> None:
+    if not WRITES_BENEATH:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        write_plain_bytes(Path(path), data)
+        return
+    with held_parent(Path(path), root, True) as (held, name):
+        mode = existing_mode(name, held, path)
+        temporary = f".{name}.{uuid.uuid4().hex}.arty-tmp"
+        handle = os.open(temporary, TEMPORARY_FILE_FLAGS | getattr(os, "O_NOFOLLOW", 0), NEW_FILE_MODE, dir_fd=held)
+        try:
+            with os.fdopen(handle, "wb") as written:
+                written.write(data)
+                if mode is not None:
+                    os.fchmod(written.fileno(), mode)
+            os.replace(temporary, name, src_dir_fd=held, dst_dir_fd=held)
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=held)
+            raise
+
+
+def write_text_beneath(path: Path, text: str, root: Path | None = None) -> None:
+    write_bytes_beneath(path, text.encode("utf-8"), root)
+
+
+def remove_beneath(path: Path, root: Path | None = None) -> None:
+    if not WRITES_BENEATH:
+        Path(path).unlink()
+        return
+    with held_parent(Path(path), root, False) as (held, name):
+        os.unlink(name, dir_fd=held)
+
+
+def write_plain_bytes(path: Path, data: bytes) -> None:
     mode = path.stat().st_mode & 0o7777 if path.exists() else None
     temporary = created_beside(path)
     try:
-        with open(temporary, "w", encoding="utf-8", newline="") as handle:
-            handle.write(text)
+        with open(temporary, "wb") as handle:
+            handle.write(data)
         if mode is not None:
             os.chmod(temporary, mode)
         os.replace(temporary, path)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def write_text(path: Path, text: str) -> None:
+    write_plain_bytes(Path(path), text.encode("utf-8"))
 
 
 def uses_windows_line_ends(text: str) -> bool:
@@ -755,8 +877,7 @@ def changed_file(workspace, name: str, arguments: dict) -> tuple[Path, str, str]
     existed = target.exists()
     if existed:
         workspace.check_fresh(target, before)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    write_text(target, after)
+    write_text_beneath(workspace.as_written(str(arguments.get("path", ""))), after, workspace.root)
     workspace.record_change(target, before if existed else None, after)
     return target, before, after
 
@@ -942,7 +1063,9 @@ def stop(process: subprocess.Popen) -> None:
 PROCESS_FOLDER = Path("/proc")
 PAUSE_PASSES = 100
 PAUSE_SETTLE_SECONDS = 0.01
-NOT_RUNNING_STATES = ("T", "t", "Z", "X")
+STOPPED_STATES = ("T", "t")
+EXITED_STATES = ("Z", "X")
+OWN_PROCESS = "self"
 
 
 def process_table() -> dict[int, tuple[int, str]] | None:
@@ -981,12 +1104,47 @@ def signalled(pid: int, wanted: signal.Signals) -> None:
         pass
 
 
+def pid_space(pid: int | str) -> str:
+    try:
+        return os.readlink(PROCESS_FOLDER / str(pid) / "ns" / "pid")
+    except OSError:
+        return ""
+
+
+def job_processes(roots: list[int], table: dict[int, tuple[int, str]]) -> list[int]:
+    tree = [pid for root in roots for pid in process_tree(root, table)]
+    own = pid_space(OWN_PROCESS)
+    spaces = {space for space in map(pid_space, tree) if space and space != own}
+    members = [pid for pid in table if pid_space(pid) in spaces]
+    return list(dict.fromkeys([*tree, *members]))
+
+
+def task_states(pid: int) -> list[str]:
+    tasks = PROCESS_FOLDER / str(pid) / "task"
+    try:
+        names = os.listdir(tasks)
+    except OSError:
+        return []
+    states = []
+    for name in names:
+        try:
+            text = (tasks / name / "stat").read_text()
+        except OSError:
+            continue
+        states.append(text[text.rindex(")") + 2])
+    return states
+
+
+def can_run(pid: int) -> bool:
+    return any(state not in STOPPED_STATES + EXITED_STATES for state in task_states(pid))
+
+
 def stopped_trees(roots: list[int]) -> bool:
     for _attempt in range(PAUSE_PASSES):
         table = process_table()
         if table is None:
             return False
-        running = [pid for root in roots for pid in process_tree(root, table) if table[pid][1] not in NOT_RUNNING_STATES]
+        running = [pid for pid in job_processes(roots, table) if can_run(pid)]
         if not running:
             return True
         for pid in running:
@@ -997,7 +1155,7 @@ def stopped_trees(roots: list[int]) -> bool:
 
 def resumed_trees(roots: list[int]) -> None:
     table = process_table() or {}
-    for pid in (pid for root in roots for pid in process_tree(root, table)):
+    for pid in job_processes(roots, table):
         signalled(pid, signal.SIGCONT)
 
 

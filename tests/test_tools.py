@@ -4,7 +4,9 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -428,10 +430,10 @@ def test_writes_replace_the_file_in_one_step_and_leave_nothing_beside_it(tmp_pat
     tools.run("read_file", {"path": "run.sh"}, workspace)
     replaced = []
     real_replace = tools.os.replace
-    monkeypatch.setattr(tools.os, "replace", lambda source, destination: (replaced.append(destination),
-                                                                           real_replace(source, destination)))
+    monkeypatch.setattr(tools.os, "replace", lambda source, destination, **folders: (
+        replaced.append(destination), real_replace(source, destination, **folders)))
     tools.run("write_file", {"path": "run.sh", "content": "echo two\n", "overwrite": True}, workspace)
-    assert replaced == [target] and target.read_text() == "echo two\n"
+    assert [Path(name).name for name in replaced] == [target.name] and target.read_text() == "echo two\n"
     assert sorted(path.name for path in tmp_path.iterdir()) == ["run.sh"]
 
 
@@ -832,3 +834,85 @@ def test_a_powershell_command_leaves_the_users_console_code_page_alone(workspace
         console.SetConsoleOutputCP(original)
     assert BEYOND_ASCII in output
     assert left == OEM_UNITED_STATES
+
+
+CURRENT_FOLDER = -100
+RENAME_EXCHANGE = 2
+linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is a Linux call")
+
+
+def exchanged(first: Path, second: Path) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(CURRENT_FOLDER, bytes(first), CURRENT_FOLDER, bytes(second), RENAME_EXCHANGE) != 0:
+        raise OSError(ctypes.get_errno(), f"renameat2 {first} {second}")
+
+
+@pytest.fixture
+def swappable(workspace, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("own-settings")
+    (workspace.root / "d").mkdir()
+    (workspace.root / "d_link").symlink_to(outside)
+    return workspace.root / "d", workspace.root / "d_link", outside
+
+
+@linux_only
+@pytest.mark.parametrize("name, arguments", [
+    ("write_file", {"path": "d/settings.json", "content": "{}"}),
+    ("write_file", {"path": "d/new/settings.json", "content": "{}"}),
+])
+def test_a_folder_swapped_for_a_link_after_the_check_is_never_written_through(workspace, swappable, monkeypatch, name,
+                                                                              arguments):
+    real, link, outside = swappable
+    real_planned = tools.planned_change
+
+    def swapped_after_planning(*details):
+        planned = real_planned(*details)
+        exchanged(real, link)
+        return planned
+
+    monkeypatch.setattr(tools, "planned_change", swapped_after_planning)
+    result = tools.run(name, arguments, workspace)
+    assert "goes through a link" in result or "is a link" in result, result
+    assert list(outside.iterdir()) == []
+
+
+@linux_only
+def test_a_folder_swapped_back_and_forth_while_writing_never_lets_a_write_land_outside(workspace, swappable):
+    real, link, outside = swappable
+    stop = threading.Event()
+
+    def keep_swapping():
+        while not stop.is_set():
+            exchanged(real, link)
+
+    swapper = threading.Thread(target=keep_swapping)
+    swapper.start()
+    try:
+        results = {tools.run("write_file", {"path": "d/settings.json", "content": "{}", "overwrite": True},
+                             workspace)[:20] for _attempt in range(300)}
+    finally:
+        stop.set()
+        swapper.join()
+    assert list(outside.iterdir()) == [], results
+
+
+def test_a_link_inside_the_project_is_not_written_through(workspace, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("elsewhere")
+    (workspace.root / "linked").symlink_to(outside)
+    (workspace.root / "note.txt").symlink_to(outside / "note.txt")
+    for path in ("linked/a.txt", "note.txt"):
+        result = tools.run("write_file", {"path": path, "content": "x"}, workspace)
+        assert "goes through a link" in result and str(outside) in result
+    assert list(outside.iterdir()) == []
+
+
+def test_a_link_outside_the_project_and_temp_folders_is_followed(workspace, tmp_path_factory, monkeypatch):
+    dotfiles = tmp_path_factory.mktemp("dotfiles")
+    home = tmp_path_factory.mktemp("home")
+    (home / ".config").symlink_to(dotfiles)
+    monkeypatch.setattr(tools.admin, "temporary_folders", lambda: [])
+    tools.write_text_beneath(home / ".config" / "app" / "settings.json", "{}", workspace.root)
+    assert (dotfiles / "app" / "settings.json").read_text() == "{}" and (home / ".config").is_symlink()
+    monkeypatch.setattr(tools.admin, "temporary_folders", lambda: [home])
+    with pytest.raises(tools.ToolError, match="goes through a link"):
+        tools.write_text_beneath(home / ".config" / "app" / "other.json", "{}", workspace.root)
