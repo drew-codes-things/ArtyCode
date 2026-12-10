@@ -187,8 +187,9 @@ Every command is in [Use](docs/usage.md#in-the-chat), and every key in
   `-EncodedCommand`, the UAC bypass registry keys and changes under `Program Files`, `Windows` or `HKLM`; on Linux it
   runs the rest in a sandbox where `/`, ArtyCode's own settings and code, `~/.ssh`, `~/.gnupg`, the top of your home
   folder and the files that run code later (start files and what they load, git hooks and settings, programs on
-  `PATH`) are read-only, agents are out of reach and root
-  can't be gained, and asks before running a blocked command outside it; without that sandbox (Windows, macOS) auto
+  `PATH`) are read-only, agents are out of reach, root
+  can't be gained and nothing a command starts outlives it unless it is a tracked background job, and asks before
+  running a blocked command outside it; without that sandbox (Windows, macOS) auto
   asks before every command that is not look-only; see [Auto mode](docs/permissions.md#auto-mode)), `plan` (look and plan
   only) and `allow-all` (only for a folder you can throw away).
 - Saved rules in `settings.json` or a trusted project's `.arty/settings.json` allow or forbid tools and commands. Deny

@@ -89,7 +89,10 @@ What asks in auto:
 - **Root over ssh**: `ssh`, `scp`, `sftp` and `rsync` as root (`root@host`, `-l root`, `-o User=root`, also behind
   `bash -c` or `env`), and to a host whose ssh settings log in as root (`User root` under its `Host`). The settings
   are read the way ssh reads them: `~/.ssh/config` in the home folder of your account (not `$HOME`), then
-  `/etc/ssh/ssh_config`, through `ssh -G`.
+  `/etc/ssh/ssh_config`, through `ssh -G`. Both files, and every file they `Include`, are first copied into a fresh
+  folder inside ArtyCode's own config folder (read-only in the auto sandbox), the copies are checked for `Match exec`,
+  and `ssh -G` reads only the copies, so a background job can't change what it reads after the check. Settings with
+  `Match exec` anywhere in them ask.
 - **Downloading code and running it**: a pipe from `curl` or `wget` into `sh`, `bash`, `zsh`, `dash`, `ksh`,
   `python`, `perl`, `ruby`, `node` or `php` reading the code from its input (also through `tee`, `( )` or `{ }`, or
   with `bash -s` or `python3 -`); a download in `$( )` or backticks given to `sh -c`, `bash -c`, `python3 -c`,
@@ -156,22 +159,33 @@ operating system holds the line as well:
 - What runs later outside the sandbox is read-only too: the start files that exist (`~/.bashrc`, `~/.profile`,
   `~/.zshrc`, `~/.bash_profile` and the rest of the watched list below, a linked dotfile at its real place), every
   file in your home folder that a shell start file names (`. "$HOME/.cargo/env"`, `\. "$NVM_DIR/nvm.sh"`,
-  `eval "$(~/.local/bin/zoxide init bash)"`, read with `$HOME`, `~` and the variables the file sets, three levels
-  deep), `~/.config/fish`, `~/.config/environment.d`, `~/.config/autostart`, `~/.config/systemd/user`, `~/.vim`,
+  `eval "$(~/.local/bin/zoxide init bash)"`, `. "$HOME/.lo""calrc"`, read with `$HOME`, `~` and the variables set so
+  far, carried into the files they source, three levels deep), the folder of a wildcard a start file reads
+  (`for rc in ~/.bashrc.d/*` makes `~/.bashrc.d` read-only, and makes it first when missing), a folder a start file
+  loops over or sources from, and, when a `source` or `.` line names a path that can't be worked out
+  (`. "$PLUGIN_DIR/x.sh"`), the whole folder of the file that holds that line (not the home folder itself). A file
+  that a start file sources but that does not exist yet (`[ -f ~/.config/bash/local.sh ] && . ~/.config/bash/local.sh`)
+  is made empty first when it sits below the top of your home folder, so it can't be filled inside the sandbox.
+  Also read-only: `~/.config/fish`, `~/.config/environment.d`, `~/.config/autostart`, `~/.config/systemd/user`, `~/.vim`,
   `~/.config/nvim`, `~/.config/starship.toml`, direnv's allow list (`~/.local/share/direnv/allow`), KDE service menus
   and the other watched folders, `~/.ssh`, `~/.gnupg` and a `GNUPGHOME` elsewhere as a whole, `~/.gitconfig` and
   `~/.config/git/config`, the `hooks` folder and settings files of every git folder in reach, the `.pth` and start-up
   files in the Python user site, and every program that is already in a `PATH` folder in your home folder. A home
   `PATH` folder that holds a link (`~/.local/bin/arty` pointing into ArtyCode's environment) is read-only as a whole,
-  since a link can't be protected on its own. `~/.ssh`, `~/.gnupg`, `~/.gitconfig`, `~/.config/git/config`,
-  `~/.config/environment.d`, `~/.config/autostart` and `~/.config/systemd/user` are made first when missing, and so
-  are `~/.config/fish`, `~/.vim`, `~/.config/nvim`, `~/.config/gdb`, direnv's allow list, the KDE service menu
-  folder and an empty `~/.config/starship.toml` when the program that reads them is installed. A write to any of
+  since a link can't be protected on its own, and so is the folder holding any link on the way to a `PATH` folder
+  (`~/.local` when `~/.local/sys` points at `/usr/bin` and is on `PATH`). `~/.ssh`, `~/.gnupg`, `~/.gitconfig`,
+  `~/.config/git/config`, `~/.config/environment.d`, `~/.config/autostart`, `~/.config/systemd/user`,
+  `~/.config/fish`, `~/.vim`, `~/.config/nvim`, `~/.config/gdb`, direnv's allow list, the KDE service menu folder and
+  an empty `~/.config/starship.toml` are made first when missing, whether or not the program that reads them is
+  installed, so a background job can't make one between the command and the next check. A write to any of
   these fails with "Read-only file system" or "Device or resource busy" and can only happen after the question below.
   A project's `.envrc` stays writable; direnv runs it only once it is on the allow list. A new program name in a home
   `PATH` folder without links is fine, so `pip install --user` and `cargo install` still work without a question
-  there; in a `PATH` folder that holds a link they ask, and `git config --global`, `git remote add` and editing
-  `~/.bashrc` ask too.
+  there; in a `PATH` folder that holds a link they ask, and `git config --global` and editing `~/.bashrc` ask too.
+  The project's own `.git/config` and `.git/config.worktree` stay writable, so `git config core.autocrlf false` and
+  `git remote add` are quiet; a change there to a setting that runs a program (`core.fsmonitor`, `core.hooksPath`,
+  `core.sshCommand`, `core.pager`, filters, `!` aliases, `diff.external` and the rest) asks right after the command
+  and is put back on No. The project's `.git/hooks` stays read-only.
 - No program can gain root: `sudo`, `pkexec` and other setuid programs are refused.
 - `/run` is a fresh empty folder apart from the resolver files, so the system bus, your session bus, logind, polkit,
   cups, avahi, the gpg agent and the other services there can't be reached. The docker, podman, lxd and incus sockets
@@ -187,8 +201,15 @@ operating system holds the line as well:
   environment (a command that needs a display fails with "cannot open display" and gets the question below), apart from `GPG_TTY`, `GNUPGHOME`, `GH_TOKEN` and
   `GITHUB_TOKEN`, so `git push` over https and `gh` keep working. `~/.ssh` is readable, since git over ssh needs the
   keys, but not writable.
-- Each command has its own process list, so it can't see or reach other processes. Anything a command leaves running
-  with `&` is stopped when it finishes, and the model is told to start servers with `background: true` instead.
+- Each command has its own process list, so it can't see or reach other processes. When the command returns, its
+  whole process list ends with it: anything it left running with `&`, `nohup`, `setsid` or a double fork is stopped,
+  and the model is told to start servers with `background: true` instead. A background job lives only while ArtyCode
+  tracks it (`stop_command`, leaving auto and ending the session stop it), and runs beside later tool calls on
+  purpose, so a dev server stays up. ArtyCode's own checks outside the sandbox therefore never read anything the
+  sandbox can write: their programs, the ssh settings they read and the browser's profile all sit where a quiet
+  command can't change them.
+- A home folder with more than 500 entries at its top would be bound one entry at a time; the auto sandbox is
+  switched off instead, `/status` says why, and auto asks before every command that is not look-only.
 
 Every command that did not ask runs inside the sandbox. A command runs outside it only after a question: one that
 asked and was approved, or one the sandbox blocked and you then agreed to run outside. ArtyCode's own helpers also
@@ -196,7 +217,11 @@ keep out of reach of what a quiet command writes: the linter it runs after an ed
 otherwise (the linter without a sandbox, `notify-send`, the `git` behind `/review`, the git check of look-only commands,
 the watch's own git and `ssh -G`) programs are taken only from `PATH` folders outside your home folder, the temp
 folders, the project and the current folder, which your account can't change (so a project's `.venv/bin` or a
-direnv `PATH_add bin` is never used), plus ArtyCode's own environment when it is not inside the project. MCP servers and hooks run the programs you named, found on your `PATH` as usual; the programs already in
+direnv `PATH_add bin` is never used), plus ArtyCode's own environment when it is not inside the project. Every link
+on the way to the program is followed, the folder holding each link must pass the same test, and the program is run
+by its real path. The headless browser behind the page check is found the same way (the `ARTY_BROWSER` setting
+names it outright), and its profile and the pictures it shrinks are kept in `XDG_RUNTIME_DIR/arty-cli-browser`
+(hidden in the sandbox) or ArtyCode's own config folder. MCP servers and hooks run the programs you named, found on your `PATH` as usual; the programs already in
 your home `PATH` folders are read-only in the sandbox and a new one that would shadow another asks (below).
 
 Before the first sandboxed command ArtyCode notes the files that run code later, the `PATH` folders in your home
@@ -257,10 +282,11 @@ Known limits of auto mode:
   cookies are hidden), but a local service that accepts commands without a password, or an X server opened with
   `xhost +local:`, is reachable. `/dev/bus/usb` is passed in and `~/.android/adbkey`
   is readable, so a quiet command could `adb shell` into a connected phone or headset.
-- A file that runs later but does not exist yet and sits below the top of your home folder (`~/.config/nvim/init.lua`
-  without `nvim` installed, a fish `conf.d` file without `fish`, a file a start file names that is missing) can be
-  made inside the sandbox; the watch asks about it right after the command, or at the next step while a background
-  job runs.
+- A file that runs later but does not exist yet, sits below the top of your home folder and is not in a folder made
+  read-only above (a file a start file names without sourcing it) can be made inside the sandbox; the watch asks
+  about it right after the command, or at the next step while a background job runs. The start-file reader is best
+  effort: it reads `$HOME`, `~`, variables set before the line, joined quotes and wildcards, and it does not run the
+  file, so a path built by a command (`. "$(find ~ -name x)"`) is caught only through the folder rule above.
 - The ssh settings are read from `~/.ssh/config` and `/etc/ssh/ssh_config`; a command that names its own settings
   file (`ssh -F cfg`) is resolved against the default ones.
 - An MCP server or hook whose program was never installed is looked up on `PATH` when it starts, so a quiet command
