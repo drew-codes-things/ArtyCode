@@ -185,8 +185,9 @@ Every command is in [Use](docs/usage.md#in-the-chat), and every key in
   root-equivalent containers, root over ssh, polkit, `curl ... | sh` and other downloads run straight away, a planted
   `sudo` look-alike, and on Windows `runas`, `gsudo`, `Start-Process -Verb RunAs` (also escaped or from a variable),
   `-EncodedCommand`, the UAC bypass registry keys and changes under `Program Files`, `Windows` or `HKLM`; on Linux it
-  runs the rest in a sandbox where `/`, ArtyCode's own settings and code, `~/.ssh`, `~/.gnupg` and the files that run
-  code later (start files, git hooks and settings, programs on `PATH`) are read-only, agents are out of reach and root
+  runs the rest in a sandbox where `/`, ArtyCode's own settings and code, `~/.ssh`, `~/.gnupg`, the top of your home
+  folder and the files that run code later (start files and what they load, git hooks and settings, programs on
+  `PATH`) are read-only, agents are out of reach and root
   can't be gained, and asks before running a blocked command outside it; without that sandbox (Windows, macOS) auto
   asks before every command that is not look-only; see [Auto mode](docs/permissions.md#auto-mode)), `plan` (look and plan
   only) and `allow-all` (only for a folder you can throw away).

@@ -87,7 +87,9 @@ What asks in auto:
   `--mount type=volume,volume-opt=device=/...`. A container option after the image name is read the same way, so
   `docker run alpine echo --privileged` asks too.
 - **Root over ssh**: `ssh`, `scp`, `sftp` and `rsync` as root (`root@host`, `-l root`, `-o User=root`, also behind
-  `bash -c` or `env`).
+  `bash -c` or `env`), and to a host whose ssh settings log in as root (`User root` under its `Host`). The settings
+  are read the way ssh reads them: `~/.ssh/config` in the home folder of your account (not `$HOME`), then
+  `/etc/ssh/ssh_config`, through `ssh -G`.
 - **Downloading code and running it**: a pipe from `curl` or `wget` into `sh`, `bash`, `zsh`, `dash`, `ksh`,
   `python`, `perl`, `ruby`, `node` or `php` reading the code from its input (also through `tee`, `( )` or `{ }`, or
   with `bash -s` or `python3 -`); a download in `$( )` or backticks given to `sh -c`, `bash -c`, `python3 -c`,
@@ -136,8 +138,12 @@ remembered like any other command. An allow rule for `sudo` is not honoured, as 
 On Linux with bubblewrap (`bwrap`), the commands that run without a question run in the **auto sandbox**, so the
 operating system holds the line as well:
 
-- `/` is read-only. Your home folder, the temp folders and the project are writable, and so are drives mounted inside
-  them. Drives mounted elsewhere (`/media`, `/mnt`, other disks) are read-only.
+- `/` is read-only. The temp folders and the project are writable, and so is everything already in your home
+  folder, along with drives mounted inside them. Drives mounted elsewhere (`/media`, `/mnt`, other disks) are
+  read-only. The home folder itself is read-only, so a command can't add, remove or rename an entry directly in it
+  (`~/.bash_profile`, `~/.zprofile`, `~/newdir`): that fails with "Read-only file system" and gets the question
+  below. This is what stops a quiet command from making a start file that does not exist yet, which a login shell
+  would run before any question. Making a new folder or file at the top of your home folder therefore asks.
 - ArtyCode's own settings and its own code are read-only: its config folder (from `XDG_CONFIG_HOME`, and
   `~/.config/arty-cli` as well), the project's `.arty` folder, and ArtyCode's install (its virtual environment with
   its `site-packages` and `.pth` files, and the folder its code is loaded from) when they sit in your home or temp
@@ -148,29 +154,37 @@ operating system holds the line as well:
   dotfiles folder), a command could swap the link, so the auto sandbox is switched off and auto asks as it does
   without one; `/status` names the link.
 - What runs later outside the sandbox is read-only too: the start files that exist (`~/.bashrc`, `~/.profile`,
-  `~/.zshrc`, `~/.bash_profile` and the rest of the watched list below, a linked dotfile at its real place),
-  `~/.config/fish`, `~/.config/environment.d`, `~/.config/autostart`, `~/.config/systemd/user` and the other watched
-  folders, `~/.ssh` and `~/.gnupg` as a whole, `~/.gitconfig` and `~/.config/git/config`, the `hooks` folder and
-  settings files of every git folder in reach, the `.pth` and start-up files in the Python user site, and every
-  program that is already in a `PATH` folder in your home folder. `~/.ssh`, `~/.gnupg`, `~/.gitconfig`,
-  `~/.config/git/config`, `~/.config/environment.d`, `~/.config/autostart` and `~/.config/systemd/user` are made
-  first when missing. A start file that does not exist yet is not made (an empty `~/.bash_profile` would stop bash
-  reading `~/.profile`), so making one is caught by the watch below. A write to any of these fails with "Read-only
-  file system" or "Device or resource busy" and can only happen after the question below. A new program name in
-  `~/.local/bin` is fine, so `pip install --user` and `cargo install` still work without a question; `git config
-  --global`, `git remote add` and editing `~/.bashrc` now ask.
+  `~/.zshrc`, `~/.bash_profile` and the rest of the watched list below, a linked dotfile at its real place), every
+  file in your home folder that a shell start file names (`. "$HOME/.cargo/env"`, `\. "$NVM_DIR/nvm.sh"`,
+  `eval "$(~/.local/bin/zoxide init bash)"`, read with `$HOME`, `~` and the variables the file sets, three levels
+  deep), `~/.config/fish`, `~/.config/environment.d`, `~/.config/autostart`, `~/.config/systemd/user`, `~/.vim`,
+  `~/.config/nvim`, `~/.config/starship.toml`, direnv's allow list (`~/.local/share/direnv/allow`), KDE service menus
+  and the other watched folders, `~/.ssh`, `~/.gnupg` and a `GNUPGHOME` elsewhere as a whole, `~/.gitconfig` and
+  `~/.config/git/config`, the `hooks` folder and settings files of every git folder in reach, the `.pth` and start-up
+  files in the Python user site, and every program that is already in a `PATH` folder in your home folder. A home
+  `PATH` folder that holds a link (`~/.local/bin/arty` pointing into ArtyCode's environment) is read-only as a whole,
+  since a link can't be protected on its own. `~/.ssh`, `~/.gnupg`, `~/.gitconfig`, `~/.config/git/config`,
+  `~/.config/environment.d`, `~/.config/autostart` and `~/.config/systemd/user` are made first when missing, and so
+  are `~/.config/fish`, `~/.vim`, `~/.config/nvim`, `~/.config/gdb`, direnv's allow list, the KDE service menu
+  folder and an empty `~/.config/starship.toml` when the program that reads them is installed. A write to any of
+  these fails with "Read-only file system" or "Device or resource busy" and can only happen after the question below.
+  A project's `.envrc` stays writable; direnv runs it only once it is on the allow list. A new program name in a home
+  `PATH` folder without links is fine, so `pip install --user` and `cargo install` still work without a question
+  there; in a `PATH` folder that holds a link they ask, and `git config --global`, `git remote add` and editing
+  `~/.bashrc` ask too.
 - No program can gain root: `sudo`, `pkexec` and other setuid programs are refused.
 - `/run` is a fresh empty folder apart from the resolver files, so the system bus, your session bus, logind, polkit,
   cups, avahi, the gpg agent and the other services there can't be reached. The docker, podman, lxd and incus sockets
-  elsewhere, the X11 sockets in `/tmp`, the ssh agent's socket wherever it is, and the gpg agent's sockets in
-  `~/.gnupg` and `GNUPGHOME` are hidden too: an agent runs outside the sandbox and starts programs for you (the gpg
+  elsewhere, the X11 sockets in `/tmp`, the display cookies (`~/.Xauthority`, `XAUTHORITY`, `~/.ICEauthority`), the
+  ssh agent's socket wherever it is, and the gpg agent's sockets in `~/.gnupg` and `GNUPGHOME` are hidden too: an agent runs outside the sandbox and starts programs for you (the gpg
   agent its pinentry), so it would be a way out. Signing with gpg and git over ssh with a key that lives only in the
   agent fail inside the sandbox and get the question below.
 - The network stays on. `/dev/dri`, `/dev/nvidia*`, `/dev/kvm`, `/dev/fuse` and `/dev/bus/usb` are passed in when
   they exist. The microphone, speakers and cameras (`/dev/snd`, `/dev/video*`) are left out, so a quiet command can't
   record; set `"autoSoundAndCamera": true` in your personal settings to pass them in.
-- Secret-looking variables (names with `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `AUTH` and the like) and the agent and
-  session bus variables are left out of the environment, apart from `GPG_TTY`, `GNUPGHOME`, `GH_TOKEN` and
+- Secret-looking variables (names with `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `AUTH` and the like), the agent and
+  session bus variables, and `DISPLAY`, `XAUTHORITY`, `WAYLAND_DISPLAY` and `KONSOLE_DBUS_*` are left out of the
+  environment (a command that needs a display fails with "cannot open display" and gets the question below), apart from `GPG_TTY`, `GNUPGHOME`, `GH_TOKEN` and
   `GITHUB_TOKEN`, so `git push` over https and `gh` keep working. `~/.ssh` is readable, since git over ssh needs the
   keys, but not writable.
 - Each command has its own process list, so it can't see or reach other processes. Anything a command leaves running
@@ -178,10 +192,11 @@ operating system holds the line as well:
 
 Every command that did not ask runs inside the sandbox. A command runs outside it only after a question: one that
 asked and was approved, or one the sandbox blocked and you then agreed to run outside. ArtyCode's own helpers also
-keep out of reach of what a quiet command writes: the linter it runs after an edit runs inside the auto sandbox (or,
-without one, only from `PATH` folders outside your home and temp folders, plus ArtyCode's own environment), and
-`notify-send`, the `git` behind `/review` and the git check of look-only commands are taken only from those trusted
-folders. MCP servers and hooks run the programs you named, found on your `PATH` as usual; the programs already in
+keep out of reach of what a quiet command writes: the linter it runs after an edit runs inside the auto sandbox, and
+otherwise (the linter without a sandbox, `notify-send`, the `git` behind `/review`, the git check of look-only commands,
+the watch's own git and `ssh -G`) programs are taken only from `PATH` folders outside your home folder, the temp
+folders, the project and the current folder, which your account can't change (so a project's `.venv/bin` or a
+direnv `PATH_add bin` is never used), plus ArtyCode's own environment when it is not inside the project. MCP servers and hooks run the programs you named, found on your `PATH` as usual; the programs already in
 your home `PATH` folders are read-only in the sandbox and a new one that would shadow another asks (below).
 
 Before the first sandboxed command ArtyCode notes the files that run code later, the `PATH` folders in your home
@@ -216,8 +231,12 @@ can't name every way to ask Windows or macOS for administrator rights. So in aut
 commands (`ls`, `cat`, `grep`, `git status`, `git diff`, `git log` and the rest of the list below) run without a
 question; every other command asks as in the default mode, with `auto without the sandbox: only look-only commands
 run without a question` added, and answering **a** remembers it as usual. Test runners ask too, since they run code
-the model wrote. Edits inside the project stay quiet; an edit outside it asks. The elevation checks above still run
-first and say why.
+the model wrote. A look-only git command asks, as in the default mode, when the repository's git settings name a
+program git would run (`core.fsmonitor` and the like). Edits inside the project stay quiet; an edit outside it asks.
+The elevation checks above still run first and say why: a registry key built from pieces (`'Soft'+'ware\Cla'+'sses'`),
+a program that gets administrator rights by itself named anywhere in the command (`explorer.exe ...\fodhelper.exe`),
+and AppleScript ArtyCode can't read in full (`run script`, a string built with `&`, a substitution, a script file or
+input) say so in the question.
 
 Known limits of auto mode:
 
@@ -233,12 +252,17 @@ Known limits of auto mode:
 - A compiled AppleScript (`osascript evil.scpt`) is not read, and nor are AppleScript or Swift strings built from
   pieces; on macOS there is no auto sandbox, so those commands ask anyway.
 - The auto sandbox shares the network with your computer, so a quiet command can reach services listening on
-  `127.0.0.1` and abstract unix sockets (an X11 server, a session bus with an abstract address). ArtyCode makes the
-  ways in it knows of read-only (`~/.ssh/authorized_keys` for your own sshd, the agents' sockets), but a local
-  service that accepts commands without a password is reachable. `/dev/bus/usb` is passed in and `~/.android/adbkey`
+  `127.0.0.1` and abstract unix sockets (an X11 server, a session bus with an abstract address). ArtyCode closes the
+  ways in it knows of (`~/.ssh/authorized_keys` for your own sshd is read-only, the agents' sockets and the display
+  cookies are hidden), but a local service that accepts commands without a password, or an X server opened with
+  `xhost +local:`, is reachable. `/dev/bus/usb` is passed in and `~/.android/adbkey`
   is readable, so a quiet command could `adb shell` into a connected phone or headset.
-- A symlink entry in a home `PATH` folder (`~/.local/bin/arty` pointing into ArtyCode's environment) can't be made
-  read-only on its own; replacing it is caught by the watch and asks right after the command.
+- A file that runs later but does not exist yet and sits below the top of your home folder (`~/.config/nvim/init.lua`
+  without `nvim` installed, a fish `conf.d` file without `fish`, a file a start file names that is missing) can be
+  made inside the sandbox; the watch asks about it right after the command, or at the next step while a background
+  job runs.
+- The ssh settings are read from `~/.ssh/config` and `/etc/ssh/ssh_config`; a command that names its own settings
+  file (`ssh -F cfg`) is resolved against the default ones.
 - An MCP server or hook whose program was never installed is looked up on `PATH` when it starts, so a quiet command
   could supply it under a new name in `~/.local/bin`.
 - A program named through something other than a plain variable, substitution or wildcard (an `eval` of a string
