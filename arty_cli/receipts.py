@@ -356,10 +356,17 @@ def file_record(workspace, name: str, arguments: dict) -> dict | None:
             "before": digest_on_disk(target), "after": after_digest, "lines": len(after.splitlines())}
 
 
+def command_text(arguments: dict) -> str:
+    command = arguments.get("command")
+    if command is None or isinstance(command, str):
+        return command or ""
+    return json.dumps(command, default=str)
+
+
 def planned_record(workspace, name: str, arguments: dict) -> dict | None:
     if name in tools.CHANGING_TOOLS:
         return file_record(workspace, name, arguments)
-    detail = arguments.get("command") if name == COMMAND_TOOL else json.dumps(arguments, default=str)
+    detail = command_text(arguments) if name == COMMAND_TOOL else json.dumps(arguments, default=str)
     keep_hashes = name == COMMAND_TOOL and bool(GIT_COMMAND.match(detail or ""))
     return {"tool": name, "target": summarised(detail or name, COMMAND_CHARS, keep_hashes)}
 

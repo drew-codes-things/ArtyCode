@@ -970,3 +970,12 @@ def test_other_plain_key_names_hide_values_that_are_not_code(text):
 ])
 def test_code_like_values_of_plain_key_names_are_kept(command):
     assert receipts.scrubbed(command) == command
+
+
+def test_a_command_the_model_sends_as_a_list_is_journaled_and_does_not_end_the_turn(project):
+    brain = ScriptedBrain([[("run_command", {"command": ["touch", "a.txt"]})], "Done."])
+    session = session_for(project, brain)
+    assert session.ask("make a file")
+    record = receipts.planned_record(session.workspace, "run_command", {"command": ["touch", "a.txt"]})
+    assert record["target"] == '["touch", "a.txt"]'
+    assert receipts.planned_record(session.workspace, "run_command", {})["target"] == "run_command"
