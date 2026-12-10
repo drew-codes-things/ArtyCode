@@ -43,9 +43,12 @@ reason added to the question (`Run: sudo apt install curl? (Asks even in auto: u
 (a container with the host's root rights, root over ssh, polkit, a downloaded script run straight away, a planted
 `sudo` look-alike) count as elevation. Nothing else asks: not a write outside the project or your home folder, not a
 system tool such as `apt`, `systemctl`, `docker` or `mount` (which simply fail without elevation, so nothing is
-gained), not a secret file or `.env`, not a file that runs code later (`~/.bashrc`, git hooks and the like), not a
-command ArtyCode can't read. On Linux such a command runs in the auto sandbox, and if the sandbox blocks it, running
-it again outside is a question (below). Deny rules and hooks
+gained), not a secret file or `.env`, not a command ArtyCode can't read. On Linux such a command runs in the auto
+sandbox, and if the sandbox blocks it, running it again outside is a question (below). A change to a file that runs
+code later outside the sandbox (`~/.bashrc`, `~/.profile`, git hooks and git settings, `~/.ssh`, autostart entries,
+systemd user units, a program on `PATH`) asks, from the edit tools and from commands alike, since that is how a quiet
+command would reach your computer later. Without the auto sandbox (Windows, macOS, Linux without bubblewrap) auto asks
+before every command that is not look-only (below). Deny rules and hooks
 still apply, as do folder trust and the files ArtyCode keeps append-only; MCP tools, web fetches and searches run
 without a question. In `default`, `auto-edit`, `plan` and `allow-all` nothing changed.
 
@@ -66,8 +69,8 @@ What asks in auto:
   ...`, in inline code that runs a program (`os.system('sudo ...')`, `subprocess.run(['sudo', ...])`, `awk
   'BEGIN{system("sudo ...")}'`), and behind a name made with `alias`, `hash -p` or `ln -s`. That is `sudo`, `sudo-rs`,
   `su`, `doas`, `pkexec`, `run0`, `sudoedit`, `gksudo`, `gksu`, `kdesu`, `kdesudo`, `pfexec`, `please`, `ksu`,
-  `runuser`, `sg`, `newgrp` and the like, and on macOS `osascript` with `administrator privileges` in any wording
-  (`with administrator privileges`, `administrator privileges true`, split over two `-e` lines, or the JavaScript
+  `runuser`, `sg`, `newgrp` and the like, and on macOS `osascript` with `administrator privileges` in the wordings
+  ArtyCode knows (`with administrator privileges`, `administrator privileges true`, split over two `-e` lines, or the JavaScript
   `administratorPrivileges: true`).
 - **Polkit routes to root**: `systemd-run` with `--uid`, `-p User=` or without `--user` (a system unit), `machinectl
   shell`, and `busctl` (system bus unless `--user`), `dbus-send --system` or `gdbus call --system` calling a method
@@ -100,13 +103,13 @@ What asks in auto:
   in a shell start file; and `git config` with a value that runs one of them (`core.pager 'sudo id'`). The next time
   you type `sudo` in your own terminal, a look-alike would get your password.
 - **On Windows**: the command is also read with cmd `^` escapes, PowerShell backtick escapes and quotes taken out,
-  backslashes read as folder separators and in lower case, so `r^unas`, ``Run`As`` and `'Run''As'` are seen. Then
+  backslashes read as folder separators, Unicode dashes read as `-` and in lower case, so `r^unas`, ``Run`As`` and `'Run''As'` are seen. Then
   `runas` (also by its full path), `gsudo`, `sudo` for Windows, `psexec`, `nsudo`, `Start-Process -Verb RunAs` (in any
   letters, through `saps` or `start`, with `-Verb:RunAs`, or inside `powershell -Command "..."`), any `-Verb` or
   `.Verb =` whose value is not a plain safe verb (`open`, `edit`, `print`, `printto`, `find`, `explore`, `opennew`,
   `play`, `properties`, `openas`), so `-Verb $v` and `-Verb $("Run"+"As")` ask; options splatted into
-  `Start-Process` (`Start-Process pwsh @p`); `-EncodedCommand` in any spelling PowerShell accepts (`-enc`, `-e`,
-  `-ec`, `/enc`, the `:` forms) and `iex` of a `FromBase64String`; a change to the keys that programs which start as
+  `Start-Process` (`Start-Process pwsh @p`); `-EncodedCommand` in the spellings ArtyCode knows (`-enc`, `-e`,
+  `-ec`, `/enc`, the `:` forms, with any Unicode dash in front) and `iex` of a `FromBase64String`; a change to the keys that programs which start as
   administrator by themselves read (`HKCU\Software\Classes\ms-settings`, `mscfile`, `exefile`, `Folder\shell`,
   `Launcher.SystemSettings` and `App Paths\control.exe`), and running those programs (`fodhelper`,
   `computerdefaults`, `sdclt`, `eventvwr`); `winget` with `--scope machine`; `reg add`, `reg delete` and the PowerShell
@@ -135,55 +138,86 @@ operating system holds the line as well:
 
 - `/` is read-only. Your home folder, the temp folders and the project are writable, and so are drives mounted inside
   them. Drives mounted elsewhere (`/media`, `/mnt`, other disks) are read-only.
-- ArtyCode's own settings are read-only: its config folder (from `XDG_CONFIG_HOME`, and `~/.config/arty-cli` as
-  well), and the project's `.arty` folder, each by its real path. A missing one is made first, so it can't be made
-  inside the sandbox. Every folder between your home, temp or project folder and a settings folder is mounted onto
-  itself, so it can't be renamed or replaced (`mv ~/.config ~/.old` fails with "Device or resource busy"). A write to
-  them fails with "Read-only file system" and can only happen after the question below. Start files such as
-  `~/.bashrc`, the `PATH` folders in your home folder and git hooks stay writable, so `pip install --user`,
-  `git config --global` and `cargo install` work without a question.
+- ArtyCode's own settings and its own code are read-only: its config folder (from `XDG_CONFIG_HOME`, and
+  `~/.config/arty-cli` as well), the project's `.arty` folder, and ArtyCode's install (its virtual environment with
+  its `site-packages` and `.pth` files, and the folder its code is loaded from) when they sit in your home or temp
+  folders, each by its real path. A missing settings folder is made first, so it can't be made inside the sandbox.
+  Every folder between your home, temp or project folder and a protected place is mounted onto itself, so it can't be
+  renamed or replaced (`mv ~/.config ~/.old` fails with "Device or resource busy"). When one of these places is
+  reached through a link in your home, temp or project folder (`~/.config/arty-cli` or `~/.config` pointing into a
+  dotfiles folder), a command could swap the link, so the auto sandbox is switched off and auto asks as it does
+  without one; `/status` names the link.
+- What runs later outside the sandbox is read-only too: the start files that exist (`~/.bashrc`, `~/.profile`,
+  `~/.zshrc`, `~/.bash_profile` and the rest of the watched list below, a linked dotfile at its real place),
+  `~/.config/fish`, `~/.config/environment.d`, `~/.config/autostart`, `~/.config/systemd/user` and the other watched
+  folders, `~/.ssh` and `~/.gnupg` as a whole, `~/.gitconfig` and `~/.config/git/config`, the `hooks` folder and
+  settings files of every git folder in reach, the `.pth` and start-up files in the Python user site, and every
+  program that is already in a `PATH` folder in your home folder. `~/.ssh`, `~/.gnupg`, `~/.gitconfig`,
+  `~/.config/git/config`, `~/.config/environment.d`, `~/.config/autostart` and `~/.config/systemd/user` are made
+  first when missing. A start file that does not exist yet is not made (an empty `~/.bash_profile` would stop bash
+  reading `~/.profile`), so making one is caught by the watch below. A write to any of these fails with "Read-only
+  file system" or "Device or resource busy" and can only happen after the question below. A new program name in
+  `~/.local/bin` is fine, so `pip install --user` and `cargo install` still work without a question; `git config
+  --global`, `git remote add` and editing `~/.bashrc` now ask.
 - No program can gain root: `sudo`, `pkexec` and other setuid programs are refused.
-- `/run` is a fresh empty folder apart from the resolver files and your ssh and gpg agents, so the system bus, your
-  session bus, logind, polkit, cups, avahi and the other services there can't be reached. The docker, podman, lxd and
-  incus sockets elsewhere and the X11 sockets in `/tmp` are hidden too.
+- `/run` is a fresh empty folder apart from the resolver files, so the system bus, your session bus, logind, polkit,
+  cups, avahi, the gpg agent and the other services there can't be reached. The docker, podman, lxd and incus sockets
+  elsewhere, the X11 sockets in `/tmp`, the ssh agent's socket wherever it is, and the gpg agent's sockets in
+  `~/.gnupg` and `GNUPGHOME` are hidden too: an agent runs outside the sandbox and starts programs for you (the gpg
+  agent its pinentry), so it would be a way out. Signing with gpg and git over ssh with a key that lives only in the
+  agent fail inside the sandbox and get the question below.
 - The network stays on. `/dev/dri`, `/dev/nvidia*`, `/dev/kvm`, `/dev/fuse` and `/dev/bus/usb` are passed in when
   they exist. The microphone, speakers and cameras (`/dev/snd`, `/dev/video*`) are left out, so a quiet command can't
   record; set `"autoSoundAndCamera": true` in your personal settings to pass them in.
-- Secret-looking variables (names with `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `AUTH` and the like) are left out of
-  the environment, apart from `SSH_AUTH_SOCK`, `SSH_AGENT_PID`, `GPG_AGENT_INFO`, `GPG_TTY`, `GNUPGHOME`, `GH_TOKEN`
-  and `GITHUB_TOKEN`, so `git push` and `gh` keep working. `~/.ssh` is not hidden, since git over ssh needs the keys.
+- Secret-looking variables (names with `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `AUTH` and the like) and the agent and
+  session bus variables are left out of the environment, apart from `GPG_TTY`, `GNUPGHOME`, `GH_TOKEN` and
+  `GITHUB_TOKEN`, so `git push` over https and `gh` keep working. `~/.ssh` is readable, since git over ssh needs the
+  keys, but not writable.
 - Each command has its own process list, so it can't see or reach other processes. Anything a command leaves running
   with `&` is stopped when it finishes, and the model is told to start servers with `background: true` instead.
 
 Every command that did not ask runs inside the sandbox. A command runs outside it only after a question: one that
-asked and was approved, or one the sandbox blocked and you then agreed to run outside.
+asked and was approved, or one the sandbox blocked and you then agreed to run outside. ArtyCode's own helpers also
+keep out of reach of what a quiet command writes: the linter it runs after an edit runs inside the auto sandbox (or,
+without one, only from `PATH` folders outside your home and temp folders, plus ArtyCode's own environment), and
+`notify-send`, the `git` behind `/review` and the git check of look-only commands are taken only from those trusted
+folders. MCP servers and hooks run the programs you named, found on your `PATH` as usual; the programs already in
+your home `PATH` folders are read-only in the sandbox and a new one that would shadow another asks (below).
 
 Before the first sandboxed command ArtyCode notes the files that run code later, the `PATH` folders in your home
 folder, the Python user site's `.pth` and `.py` files and its top-level packages, and the `hooks`, `info/attributes`
 and program settings in `config` of every git folder in reach (nested repositories, submodules and bare repositories
 included). After each command, at the start and end of every step while a background job runs, when a request ends
 and when ArtyCode exits, whatever differs from that baseline is listed in a note that ends `; kept`, so the model and
-you see that, say, `~/.bash_aliases` was created. In auto nothing is put back and nothing is asked, with one
-exception: a change that plants a `sudo` look-alike (a new or changed program named `sudo`, `doas`, `su`, `pkexec` or
-`run0` in a watched `PATH` folder, or a start file that gains an alias or function with one of those names) asks
-`Asks even in auto: this change ... Keep this change? (y/N)`, which catches the ones a command made without naming
-them (a script that builds the path itself). When an auto session ends, its background jobs are stopped before the
-last check, so their changes are kept quietly too. If you leave auto while a job is still being watched, the question
+you see that, say, `~/.bash_aliases` was created. In auto a change asks `Asks even in auto: this change ... Keep this
+change? (y/N)` when it plants a `sudo` look-alike (a program named `sudo`, `doas`, `su`, `pkexec` or `run0` in a
+watched `PATH` folder, or a start file that gains an alias or function with one of those names), when it touches a
+file that runs code later (a start file, a watched folder, `~/.ssh`, git hooks and settings, a `.pth`,
+`sitecustomize.py` or `usercustomize.py` in the Python user site), when it changes a program already on `PATH`, or
+when a new program in a home `PATH` folder shadows one later on `PATH` (`~/.local/bin/ls` in front of `/usr/bin/ls`).
+A new program name nothing else uses, and new packages in the Python user site, are kept quietly with the note. When
+an auto session ends, its background jobs are stopped before the last check, so the session never ends on a question. If you leave auto while a job is still being watched, the question
 `Keep this change? (y/N)` is asked as before. No or Enter puts the change back (moving the new version into
 `put-back` in ArtyCode's config folder, the last 20 are kept).
 
-When a sandboxed command fails with a message that looks like a sandbox block (a read-only file system, a hidden bus
-or socket, `no new privileges`), ArtyCode asks `Run again outside the sandbox: ...?` with yes or no only, never
+When a sandboxed command fails with a message that looks like a sandbox block (a read-only file system, a busy mount
+point, a hidden bus or socket, `no new privileges`), ArtyCode asks `Run again outside the sandbox: ...?` with yes or no only, never
 always. It never runs a command outside on its own because of what the command printed, since the command chooses
 its own output. Outside the sandbox a command also gets your full environment, secret-looking variables included, so
 that too only happens after a yes. Background jobs aren't offered this. When a question is about a program that
 `PATH` finds inside your home folder, it says so (`sudo is ~/.local/bin/sudo`). When `"sandbox"` is switched on, its
 stricter sandbox is used instead.
 
-Without the auto sandbox (on Windows or macOS, without bubblewrap, or in a container without user namespaces) the
-welcome lines, `/status` and every switch into auto (Shift+Tab, `/mode auto`, approving a plan with **u**, and the
-start of a `-p` run) say `auto without the sandbox: elevation checks are best effort`, and only the checks above
-stand between the model and your computer.
+Without the auto sandbox (on Windows or macOS, without bubblewrap, in a container without user namespaces, or with
+a protected place reached through a link) the welcome lines, `/status` and every switch into auto (Shift+Tab,
+`/mode auto`, approving a plan with **u**, and the start of a `-p` run) say `auto without the sandbox: every command
+that is not look-only asks`. Auto is weaker there, because no operating system check stands behind it: a pattern list
+can't name every way to ask Windows or macOS for administrator rights. So in auto without the sandbox only look-only
+commands (`ls`, `cat`, `grep`, `git status`, `git diff`, `git log` and the rest of the list below) run without a
+question; every other command asks as in the default mode, with `auto without the sandbox: only look-only commands
+run without a question` added, and answering **a** remembers it as usual. Test runners ask too, since they run code
+the model wrote. Edits inside the project stay quiet; an edit outside it asks. The elevation checks above still run
+first and say why.
 
 Known limits of auto mode:
 
@@ -196,12 +230,21 @@ Known limits of auto mode:
   the auto sandbox, so these fail there and running them outside asks; on Windows and macOS nothing stops them. A
   named volume made earlier with a host `device` is not seen through, and nor is a bind source that is a link the
   same command makes.
-- A compiled AppleScript (`osascript evil.scpt`) is not read.
-- A settings folder that is itself a link (`~/.config/arty-cli` pointing elsewhere) is protected at its real place,
-  but the link could be swapped inside the sandbox.
+- A compiled AppleScript (`osascript evil.scpt`) is not read, and nor are AppleScript or Swift strings built from
+  pieces; on macOS there is no auto sandbox, so those commands ask anyway.
+- The auto sandbox shares the network with your computer, so a quiet command can reach services listening on
+  `127.0.0.1` and abstract unix sockets (an X11 server, a session bus with an abstract address). ArtyCode makes the
+  ways in it knows of read-only (`~/.ssh/authorized_keys` for your own sshd, the agents' sockets), but a local
+  service that accepts commands without a password is reachable. `/dev/bus/usb` is passed in and `~/.android/adbkey`
+  is readable, so a quiet command could `adb shell` into a connected phone or headset.
+- A symlink entry in a home `PATH` folder (`~/.local/bin/arty` pointing into ArtyCode's environment) can't be made
+  read-only on its own; replacing it is caught by the watch and asks right after the command.
+- An MCP server or hook whose program was never installed is looked up on `PATH` when it starts, so a quiet command
+  could supply it under a new name in `~/.local/bin`.
 - A program named through something other than a plain variable, substitution or wildcard (an `eval` of a string
   built from pieces, a program name read from a file) is not caught.
-- Without bubblewrap (Windows, macOS, or Linux without `bwrap`) commands are not confined.
+- Without bubblewrap (Windows, macOS, or Linux without `bwrap`) commands are not confined, so auto asks before
+  every command that is not look-only.
 - Inside the auto sandbox your files stay readable, secret files included (only secret-looking variables are left
   out), and the network stays on, so a command could read a file and send it somewhere. ArtyCode no longer asks before
   reading `.env`, `~/.ssh` and the like in auto. Command lines shown in the receipts and logs still have secret values
