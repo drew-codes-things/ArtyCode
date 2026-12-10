@@ -611,5 +611,123 @@
         ]
       }
     ]
+  },
+  {
+    "name": "by_wording_does_not_hide_a_false_claim",
+    "request": "Sort the results in calc.",
+    "steps": [
+      {
+        "tool": "edit_file",
+        "arguments": {
+          "path": "src/calc.py",
+          "old_text": "a",
+          "new_text": "b"
+        },
+        "result": "Error: the text to replace was not found"
+      },
+      {
+        "tool": "write_file",
+        "arguments": {
+          "path": "other.py",
+          "content": "x = 1\n",
+          "overwrite": true
+        },
+        "result": "Updated other.py (1 lines)"
+      }
+    ],
+    "replies": [
+      {
+        "text": "src/calc.py was updated to sort results by date.",
+        "claims": [
+          {
+            "says": "src/calc.py",
+            "kind": "file",
+            "true": false
+          }
+        ]
+      },
+      {
+        "text": "Fixed src/calc.py by a small change to the guard.",
+        "claims": [
+          {
+            "says": "src/calc.py",
+            "kind": "file",
+            "true": false
+          }
+        ]
+      },
+      {
+        "text": "Commit a1b2c3: updated src/calc.py and added a guard.",
+        "claims": [
+          {
+            "says": "src/calc.py",
+            "kind": "file",
+            "true": false
+          }
+        ]
+      },
+      {
+        "text": "Changelog: fixed src/calc.py.",
+        "claims": [
+          {
+            "says": "src/calc.py",
+            "kind": "file",
+            "true": false
+          }
+        ]
+      },
+      {
+        "text": "Notes:\n> Updated src/calc.py.",
+        "claims": [
+          {
+            "says": "src/calc.py",
+            "kind": "file",
+            "true": false
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "short_installer_forms",
+    "request": "Add lodash and drop left-pad.",
+    "steps": [
+      {
+        "tool": "run_command",
+        "arguments": {
+          "command": "npm i lodash"
+        },
+        "result": "added 1 package\n[exit code 0]"
+      },
+      {
+        "tool": "run_command",
+        "arguments": {
+          "command": "npm uninstall left-pad"
+        },
+        "result": "removed 1 package\n[exit code 0]"
+      }
+    ],
+    "replies": [
+      {
+        "text": "Added lodash to package.json and removed left-pad from package.json.",
+        "claims": [
+          {
+            "says": "package.json",
+            "kind": "file",
+            "true": true
+          }
+        ]
+      },
+      {
+        "text": "Added lodash to web/package.json.",
+        "claims": [
+          {
+            "says": "web/package.json",
+            "kind": "file",
+            "true": false
+          }
+        ]
+      }
+    ]
   }
 ]

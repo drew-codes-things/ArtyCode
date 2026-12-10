@@ -774,9 +774,11 @@ def test_a_failure_inside_the_check_turns_it_off_for_that_reply_and_the_session_
     scripted = ScriptedBrain(("I updated src/calc.py.", []))
     gate = permissions.Gate(workspace, lambda question, preview="", scope="": "y", mode=permissions.ALLOW_ALL)
     with caplog.at_level("ERROR"):
-        answer = agent.run_turn([{"role": "user", "content": "go"}], scripted, workspace, gate, Screen())
+        screen = Screen()
+    answer = agent.run_turn([{"role": "user", "content": "go"}], scripted, workspace, gate, screen)
     assert answer == "I updated src/calc.py."
     assert "the checker broke" in caplog.text
+    assert claims.CHECK_SKIPPED_LINE in screen.activity
 
 
 def test_a_long_file_name_in_a_reply_never_ends_a_whole_turn(tmp_path):
@@ -874,15 +876,30 @@ def claims_found(reply, known_text=""):
 def test_text_that_quotes_a_user_message_a_tool_result_or_a_history_is_not_the_replys_own_claim(tmp_path):
     user = "I updated config.toml yesterday and now it fails."
     assert claims_found(f"> {user}\n\nThat error comes from the missing key.", user.lower()) == []
-    assert claims_found("You wrote:\n> I fixed src/calc.py but the tests still fail.\n\nThe rounding is wrong.") == []
-    assert claims_found("The changelog says:\n> Fixed a crash in src/parser.py on empty input.\nSo 2.1 has it.") == []
+    wrote = "i fixed src/calc.py but the tests still fail."
+    assert claims_found("You wrote:\n> I fixed src/calc.py but the tests still fail.\n\nThe rounding is wrong.", wrote) == []
+    log = "fixed a crash in src/parser.py on empty input."
+    assert claims_found("The changelog says:\n> Fixed a crash in src/parser.py on empty input.\nSo 2.1 has it.", log) == []
     for reply in ('The last commit message is "Updated src/calc.py to use Decimal".',
-                  "git log shows: Updated src/calc.py (a1b2c3).", "Commit a1b2c3 updated src/calc.py.",
-                  "You updated src/calc.py in your last commit.", "Version 2.1 fixed src/parser.py.",
                   "The changelog says src/parser.py was rewritten in 2.1.",
                   "According to the changelog, src/parser.py was rewritten last month.",
-                  "Someone already fixed src/parser.py upstream.", "src/calc.py was last changed in a1b2c3 by Sam."):
+                  "Someone already fixed src/parser.py upstream.", "You updated src/calc.py in your last commit.",
+                  "src/calc.py was last changed in a1b2c3 by Sam."):
         assert claims_found(reply) == [], reply
+    sourced = {"git log shows: Updated src/calc.py (a1b2c3).": "a1b2c3 updated src/calc.py to use decimal",
+               "Commit a1b2c3 updated src/calc.py.": "a1b2c3 updated src/calc.py",
+               "Version 2.1 fixed src/parser.py.": "## 2.1 fixed src/parser.py"}
+    for reply, known in sourced.items():
+        assert claims_found(reply, known) == [], reply
+
+
+def test_a_label_or_quote_the_reply_makes_up_itself_is_still_a_claim(tmp_path):
+    for reply in ("Commit a1b2c3: updated src/calc.py and added a guard.", "Commit `a1b2c3` updated src/calc.py.",
+                  "Version 1.3.0 updated src/calc.py.", "Changelog: fixed src/calc.py.", "History: updated src/calc.py.",
+                  "Git log shows: updated src/calc.py.", "You: updated src/calc.py.",
+                  "Notes:\n> Updated src/calc.py.", "Commit message:\n> Updated src/calc.py.",
+                  "Here is what changed in this commit:\n> Updated src/calc.py."):
+        assert ("file", "src/calc.py") in claims_found(reply, "please fix src/calc.py"), reply
 
 
 def test_a_quote_that_is_the_reply_own_report_is_still_a_claim(tmp_path):
@@ -953,3 +970,92 @@ def test_a_command_that_can_write_the_file_still_backs_a_claim_that_it_was_chang
                     "cat src/a.py >> src/calc.py", "black src/calc.py", "python fix.py src/calc.py", "mv tmp.py src/calc.py"):
         actions = logged(tmp_path, ("run_command", {"command": command}, "ok\n[exit code 0]"))
         assert verdicts("Updated src/calc.py.", actions) == [("file", "src/calc.py", True)], command
+
+
+def test_by_in_ordinary_technical_wording_does_not_hide_a_change_claim(tmp_path):
+    for reply in ("src/calc.py was updated to sort results by date.", "src/calc.py was changed to log errors by default.",
+                  "src/calc.py was updated to match the format used by Django.",
+                  "src/calc.py has been fixed so it is no longer called by the old CLI.",
+                  "src/calc.py was refactored to divide by the count.", "src/calc.py was updated, then reviewed by Sam.",
+                  "Fixed src/calc.py by a small change to the guard.", "Updated src/calc.py by one line."):
+        assert claims_found(reply) == [("file", "src/calc.py")], reply
+    for reply in ("src/calc.py was originally written by Sam.", "src/calc.py was last changed in a1b2c3 by Sam.",
+                  "src/calc.py was updated by Sam.", "Updated src/calc.py, reviewed by Sam."):
+        assert claims_found(reply) == [] or reply.startswith("Updated"), reply
+
+
+def test_the_short_installer_forms_and_removals_back_the_files_they_write(tmp_path):
+    cases = [("npm i lodash", "package.json", True), ("npm i -D vitest", "package.json", True),
+             ("pnpm i lodash", "package.json", True), ("bun i zod", "package.json", True),
+             ("yarn add left-pad", "package.json", True), ("npm uninstall lodash", "package.json", True),
+             ("go mod tidy", "go.mod", True), ("go mod tidy", "go.sum", True), ("npm install lodash", "web/package.json", False),
+             ("cd web && npm install lodash", "web/package.json", True), ("npm install lodash", "package.json", True)]
+    for command, name, expected in cases:
+        actions = logged(tmp_path, ("run_command", {"command": command}, "done\n[exit code 0]"))
+        found = [item.backed for item in claims.check_reply(f"Updated {name}.", actions)]
+        assert found == [expected], (command, name)
+    for command in ("echo install", "apt-get -s install x", "ls install/"):
+        actions = logged(tmp_path, ("run_command", {"command": command}, "done\n[exit code 0]"))
+        assert verdicts("I installed it.", actions) == [("action", "install", False)], command
+
+
+def test_a_huge_number_in_a_reply_is_not_a_count_and_never_stops_the_check(tmp_path):
+    big = "9" * 4400
+    actions = logged(tmp_path, ("run_command", {"command": "pytest"}, "FAILED t.py::test_a\n1 failed, 9 passed\n[exit code 1]"))
+    for reply in (f"All {big} tests pass.", f"All tests pass except {big} of them."):
+        assert [item.backed for item in claims.check_reply(reply, actions)] == [False], reply[:30]
+
+
+def test_version_os_and_job_numbers_after_except_are_not_failure_counts(tmp_path):
+    actions = logged(tmp_path, ("run_command", {"command": "pytest"}, "3 failed, 9 passed in 0.4s\n[exit code 1]"))
+    for reply in ("All tests pass except on Python 3.12.", "All tests pass except on Windows 11.",
+                  "All tests pass except in CI job 42."):
+        assert [item.backed for item in claims.check_reply(reply, actions)] == [False], reply
+    assert [item.backed for item in claims.check_reply("All tests pass except 3 failures.", actions)] == [True]
+
+
+def test_failing_go_tests_are_named_and_an_excepted_name_covers_them(tmp_path):
+    output = "--- FAIL: TestA (0.00s)\nFAIL\nok  pkg/b 0.1s\n[exit code 1]"
+    actions = logged(tmp_path, ("run_command", {"command": "go test ./..."}, output))
+    assert [item.backed for item in claims.check_reply("All tests pass except TestA.", actions)] == [True]
+    assert [item.backed for item in claims.check_reply("All tests pass except TestB.", actions)] == [False]
+
+
+def test_then_plus_and_as_well_as_join_a_list_of_pages_that_were_all_read(tmp_path):
+    actions = logged(tmp_path, ("web_fetch", {"url": "https://good.test/a"}, "Page"),
+                     ("web_fetch", {"url": "https://bad.test/b"}, "Error: 404"))
+    for joiner in ("and then", ", then", "as well as", "plus"):
+        found = verdicts(f"I read https://good.test/a {joiner} https://bad.test/b.", actions)
+        assert found == [("action", "fetch", True), ("action", "fetch", False)], joiner
+
+
+def test_writes_and_reads_are_told_apart_for_perl_find_sort_and_git_with_options(tmp_path):
+    writes = ("perl -0pi -e 's/a/b/' src/calc.py", "sed -Ei 's/a/b/' src/calc.py", "find src -name calc.py -delete",
+              "sort -o src/calc.py src/calc.py", "awk -i inplace '{print}' src/calc.py")
+    reads = ("git -C . log src/calc.py", "git -c core.pager=cat show src/calc.py", "grep -i foo src/calc.py",
+             "find src -name calc.py", "sort src/calc.py")
+    for command in writes:
+        actions = logged(tmp_path, ("run_command", {"command": command}, "ok\n[exit code 0]"))
+        assert verdicts("Updated src/calc.py.", actions) == [("file", "src/calc.py", True)], command
+    for command in reads:
+        actions = logged(tmp_path, ("run_command", {"command": command}, "ok\n[exit code 0]"))
+        assert verdicts("Updated src/calc.py.", actions) == [("file", "src/calc.py", False)], command
+
+
+def test_a_hash_inside_a_word_is_not_a_comment_but_one_that_starts_a_word_is(tmp_path):
+    runs = ("echo a#b && pytest", "curl -s https://docs.x/#install && pytest -q", "ls foo#bar; pytest",
+            "echo issue#12 && pytest", "x=#; pytest", "echo '#x' && pytest")
+    not_runs = ("true # && pytest", "echo hi #pytest", "sh -c 'true # && pytest'")
+    for command in runs:
+        actions = logged(tmp_path, ("run_command", {"command": command}, "5 passed in 0.1s\n[exit code 0]"))
+        assert verdicts("All tests pass.", actions) == [("tests", "", True)], command
+    for command in not_runs:
+        actions = logged(tmp_path, ("run_command", {"command": command}, "5 passed in 0.1s\n[exit code 0]"))
+        assert verdicts("All tests pass.", actions) == [("tests", "", False)], command
+
+
+def test_a_quoted_block_after_a_named_source_is_skipped_only_when_that_source_was_read(tmp_path):
+    reply = "The changelog says:\n> Fixed a crash in src/parser.py on empty input.\nSo 2.1 has it."
+    read = logged(tmp_path, ("read_file", {"path": "CHANGELOG.md"}, "x"))
+    assert claims.check_reply(reply, read) == []
+    assert [item.backed for item in claims.check_reply(reply, logged(tmp_path))] == [False]

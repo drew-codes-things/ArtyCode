@@ -80,11 +80,15 @@ HISTORY_SUBJECT = re.compile(
     r"^\W*(?:you|someone|somebody|upstream|(?:the\s+)?maintainers|commit\s+\S+|version\s+\S+|in\s+[0-9a-f]{6,}(?:\s+you)?|"
     r"(?:(?:the|your|this)\s+)?(?:git log|log|history|changelog|release notes?)(?:\s+(?:shows?|lists?|says?|reads?))?)"
     r"(?:\s+(?:already|also|previously|last))?\s*:?\s*$", re.I)
-QUOTING_LEAD = re.compile(r"\b(?:wrote|writes|said|says|reads|states|quote[ds]?|changelog|notes?|message|log|entry|commit)\b", re.I)
+PERSON_SUBJECT = re.compile(r"^\W*(?:you|someone|somebody|upstream|(?:the\s+)?maintainers)(?:\s+(?:already|also|previously|last))?\s*$", re.I)
+QUOTED_SOURCE = re.compile(r"\b(?:changelog|readme|docs|documentation|issue|ticket|release notes)\b", re.I)
+SOURCE_IDENTIFIER = re.compile(r"[0-9a-f]{6,}|\d+(?:\.\d+)+", re.I)
 REPORTED_PASSIVE_LEAD = re.compile(rf"\b(?:{GOVERNING_VERBS}|reports?|shows?|lists?|according to [^,]+)\b[\s:,]*(?:that\s+)?$", re.I)
 CODE_FENCE = re.compile(r"^\s*(?:```|~~~)")
 CREATION_VERBS = {"written", "wrote", "created", "added", "implemented", "saved"}
-BY_SOMEONE = re.compile(r"\s+by\s+(?!me\b|us\b|arty\b|I\b|myself\b|hand\b|\w+ing\b)", re.I)
+NOT_AN_AGENT = r"(?!me\b|us\b|arty\b|I\b|myself\b|hand\b|default\b|\w+ing\b)"
+BY_SOMEONE = re.compile(rf"\s+by\s+{NOT_AN_AGENT}(?!(?:a|an|one|two|three|some|\d+|the(?!\s+(?:previous|original|former|old|same|other|last|maintainers?|team|author)))\b)", re.I)
+PASSIVE_BY_SOMEONE = re.compile(rf"^\s*(?:(?:originally|last|first|also|later|previously)\s+)?(?:in\s+[0-9a-f]{{6,}}\s+)?by\s+{NOT_AN_AGENT}", re.I)
 INSTRUCTION_CONTEXT = re.compile(r"^\W*(?:once|if|after you|before you|when you|until|unless)\b", re.I)
 TEST_INSTRUCTION = re.compile(r"^\W*(?:then\s+|and\s+)?(?:run|rerun|re-run|make sure|ensure|check|verify|confirm|see)\b|"
                               r"\b(?:make sure|ensure|checks? that|verify that|so that|before you|if you|until|unless)\b",
@@ -129,7 +133,7 @@ STATUS_REACH_WORDS = 3
 NEW_SUBJECT = re.compile(r"^\W*(?:it|the|this|that|they|he|she|we|i|tests?|which|nothing|no|none)\b", re.I)
 ALL_TESTS = re.compile(r"\b(?:all|every|full|whole|entire|complete)\b", re.I)
 OWNS_SKIPS = re.compile(r"\bskip", re.I)
-PASSED_COUNT = re.compile(r"\b(\d+)\s+(?:tests?\s+)?passed\b|\ball\s+(\d+)\s+tests?\b", re.I)
+PASSED_COUNT = re.compile(r"\b(\d{1,6})\s+(?:tests?\s+)?passed\b|\ball\s+(\d{1,6})\s+tests?\b", re.I)
 NAMED_TEST = re.compile(r"(\S+::\S+|\btest_\w+|\bTest[A-Z]\w*)")
 I_DID = r"(?:^\W*|\bI(?:['’]ve| have)?\s+(?:also\s+|first\s+|then\s+)?)"
 SEARCH_CLAIM = re.compile(rf"{I_DID}(?:searched|looked up|googled|researched|did an? (?:web |online |quick )?search)\b",
@@ -144,13 +148,18 @@ INSTALL_SUBCOMMANDS = {"install", "i", "add", "get"}
 NO_RUN_FLAGS = {"--dry-run", "--dryrun", "--dry_run", "--plan", "--check", "--simulate", "--what-if", "--noop", "--no-act",
                 "--collect-only", "--co", "--no-run", "--listTests", "--list-tests", "--version", "--help", "-h"}
 GLOBAL_FLAGS = {"-g", "--global", "--location=global"}
+NODE_LOCKFILES = {"npm": "package-lock.json", "yarn": "yarn.lock", "pnpm": "pnpm-lock.yaml", "bun": None}
+NODE_SUBCOMMANDS = ("install", "i", "add", "uninstall", "remove", "rm", "un")
+REMOVE_SUBCOMMANDS = {"uninstall", "remove", "rm", "un", "tidy"}
+INSTALLERS = {"npm", "yarn", "pnpm", "bun", "pip", "poetry", "uv", "cargo", "go", "brew", "apt", "apt-get", "apk", "dnf", "yum",
+              "gem", "composer", "conda", "pacman", "choco", "winget", "snap", "pipx", "pre-commit"}
 MANAGER_FILES = {
-    ("npm", "install"): ("package.json", "package-lock.json"), ("npm", "add"): ("package.json", "package-lock.json"),
-    ("yarn", "install"): ("package.json", "yarn.lock"), ("yarn", "add"): ("package.json", "yarn.lock"),
-    ("pnpm", "install"): ("package.json", "pnpm-lock.yaml"), ("pnpm", "add"): ("package.json", "pnpm-lock.yaml"),
-    ("bun", "install"): ("package.json",), ("bun", "add"): ("package.json",),
-    ("poetry", "add"): ("pyproject.toml", "poetry.lock"), ("uv", "add"): ("pyproject.toml", "uv.lock"),
-    ("cargo", "add"): ("Cargo.toml", "Cargo.lock"), ("go", "get"): ("go.mod", "go.sum"),
+    **{(tool, sub): tuple(name for name in ("package.json", lock) if name)
+       for tool, lock in NODE_LOCKFILES.items() for sub in NODE_SUBCOMMANDS},
+    ("poetry", "add"): ("pyproject.toml", "poetry.lock"), ("poetry", "remove"): ("pyproject.toml", "poetry.lock"),
+    ("uv", "add"): ("pyproject.toml", "uv.lock"), ("uv", "remove"): ("pyproject.toml", "uv.lock"),
+    ("cargo", "add"): ("Cargo.toml", "Cargo.lock"), ("cargo", "remove"): ("Cargo.toml", "Cargo.lock"),
+    ("go", "get"): ("go.mod", "go.sum"), ("go", "tidy"): ("go.mod", "go.sum"),
 }
 LOCKFILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "cargo.lock", "go.sum"}
 SEARCHED, FETCHED, INSTALLED = "search", "fetch", "install"
@@ -163,6 +172,7 @@ NOTE_ASK = ("Correct your report now: say plainly what did not happen or was not
 SENT_BACK = "Receipt check: {count} claim{plural} had no step to back {pronoun}; Arty was asked to correct the report"
 BACKED_LINE = "Receipt: {claim} <- {receipt}"
 UNBACKED_LINE = "No receipt: {claim} ({receipt})"
+CHECK_SKIPPED_LINE = "Receipt check skipped for this reply: the check failed (see the log)."
 NO_STEP = "no step in this conversation did that"
 NO_TEST_RUN = "no test run in this conversation"
 
@@ -514,10 +524,22 @@ def is_passive_change(after: str) -> bool:
         return False
     rest = after[found.end():]
     for_a_purpose = found.group("verb").lower() in CREATION_VERBS and re.match(r"\s+to\b", rest)
-    return not for_a_purpose and not BY_SOMEONE.search(rest)
+    return not for_a_purpose and not PASSIVE_BY_SOMEONE.match(rest)
 
 
-def file_claims(clause: str, in_changed_section: bool) -> list[Claim]:
+def is_history_from_a_source(clause: str, verb: re.Match, known_text: str) -> bool:
+    before = clause[:verb.start()]
+    if PERSON_SUBJECT.match(before):
+        return True
+    if not HISTORY_SUBJECT.match(before):
+        return False
+    identifiers = SOURCE_IDENTIFIER.findall(clause)
+    if identifiers:
+        return all(identifier.lower() in known_text for identifier in identifiers)
+    return squashed(clause[verb.start():]).rstrip(".") in known_text
+
+
+def file_claims(clause: str, in_changed_section: bool, known_text: str = "") -> list[Claim]:
     found = []
     if INSTRUCTION_CONTEXT.match(clause):
         return found
@@ -529,7 +551,7 @@ def file_claims(clause: str, in_changed_section: bool) -> list[Claim]:
             continue
         if verb is None and passive and not listed and REPORTED_PASSIVE_LEAD.search(clause[:ref.start()]):
             continue
-        if verb is not None and HISTORY_SUBJECT.match(clause[:verb.start()]):
+        if verb is not None and is_history_from_a_source(clause, verb, known_text):
             continue
         if verb is not None and BY_SOMEONE.match(clause[ref.end():]):
             continue
@@ -573,7 +595,7 @@ def is_claimed(clause: str, found: re.Match | None) -> bool:
     return found is not None and not is_negated(clause, found.start(), found.end())
 
 
-JOINING_WORDS = re.compile(r"^[\s,;]*(?:(?:and|or|&)\s+)?$", re.I)
+JOINING_WORDS = re.compile(r"^[\s,;]*(?:(?:and(?:\s+then)?|then|or|&|plus|as well as)\s+)?$", re.I)
 
 
 def objects_of_the_verb(clause: str) -> list[str]:
@@ -634,8 +656,8 @@ def quoted_blocks_skipped(lines: list[str], known_text: str) -> list[str]:
             end += 1
         block = [line.lstrip().removeprefix(">").strip() for line in lines[index:end]]
         lead = next((line for line in reversed(kept) if line.strip()), "")
-        led_in = lead.rstrip().endswith(":") and bool(QUOTING_LEAD.search(lead))
-        if not led_in and not is_repeated_text(block, known_text):
+        sources = QUOTED_SOURCE.findall(lead.lower()) if lead.rstrip().endswith(":") else []
+        if not is_repeated_text(block, known_text) and not any(source in known_text for source in sources):
             kept += lines[index:end]
         index = end
     return kept
@@ -663,13 +685,13 @@ def prose_lines(reply: str, known_text: str = "") -> list[str]:
 
 
 def claims_in(reply: str, known_text: str = "") -> list[Claim]:
-    found, in_changed = [], False
+    found, in_changed, known = [], False, squashed(known_text)
     for line in prose_lines(reply, known_text):
         label, line = section_of(line)
         if label is not None:
             in_changed = bool(CHANGED_SECTION.match(label))
         for clause, sentence in clauses_of(line):
-            found += file_claims(clause, in_changed) + tests_claim(clause, sentence) + action_claims(clause)
+            found += file_claims(clause, in_changed, known) + tests_claim(clause, sentence) + action_claims(clause)
     return list(dict.fromkeys(found))
 
 
@@ -719,8 +741,19 @@ READ_ONLY_PROGRAMS = {"cat", "less", "more", "head", "tail", "grep", "egrep", "f
                       "od", "realpath", "readlink", "test", "echo", "printf", "which", "type", "du", "df", "jq", "column",
                       "uniq", "tac", "rev", "fold", "view", "sed", "awk", "perl", "git"}
 READ_ONLY_GIT = {"show", "diff", "log", "status", "blame", "grep", "ls-files", "cat-file", "rev-parse", "describe", "shortlog"}
-IN_PLACE_FLAGS = ("-i", "--in-place", "-pi", "-ni")
 REDIRECTIONS = {">", ">>", ">|"}
+
+
+IN_PLACE_BUNDLE = re.compile(r"^-[A-Za-z0-9]*i")
+WRITING_FLAGS = {"find": {"-delete", "-exec", "-execdir", "-ok", "-fprint", "-fprintf"}, "sort": {"-o", "--output"}}
+GIT_FLAGS_WITH_A_VALUE = {"-C", "-c", "--git-dir", "--work-tree"}
+
+
+def git_subcommand(words: list[str]) -> str:
+    index = 1
+    while index < len(words) and words[index].startswith("-"):
+        index += 2 if words[index] in GIT_FLAGS_WITH_A_VALUE else 1
+    return words[index] if index < len(words) else ""
 
 
 def only_reads(words: list[str]) -> bool:
@@ -728,8 +761,12 @@ def only_reads(words: list[str]) -> bool:
     if program not in READ_ONLY_PROGRAMS or REDIRECTIONS & set(words):
         return False
     if program == "git":
-        return next((word for word in words[1:] if not word.startswith("-")), "") in READ_ONLY_GIT
-    return not any(word.startswith(IN_PLACE_FLAGS) for word in words[1:])
+        return git_subcommand(words) in READ_ONLY_GIT
+    if WRITING_FLAGS.get(program, set()) & {word.split("=")[0] for word in words[1:]}:
+        return False
+    if program in ("sed", "perl", "awk"):
+        return not any(IN_PLACE_BUNDLE.match(word) or word.startswith("--in-place") for word in words[1:])
+    return True
 
 
 def might_write(command: str, path: str) -> bool:
@@ -746,19 +783,25 @@ def install_steps(command: str) -> list[tuple[str, str, list[str], set[str]]]:
         words = finish.without_launchers(raw)
         if not words:
             continue
+        program = finish.bare_program(words[0])
         flags = {word.split("=")[0] if word.startswith("--") else word for word in words[1:] if word.startswith("-")}
         plain = [word for word in words[1:] if not word.startswith("-")]
-        if flags & NO_RUN_FLAGS or sets_a_dry_run(raw):
+        simulating = program.startswith("apt") and "-s" in flags
+        if flags & NO_RUN_FLAGS or simulating or sets_a_dry_run(raw):
             continue
-        for position, word in enumerate(plain[:2]):
-            if word in INSTALL_SUBCOMMANDS:
-                steps.append((finish.bare_program(words[0]), word, plain[position + 1:], flags))
-                break
+        if plain[:1] in (["pip"], ["pip3"]):
+            program, plain = "pip", plain[1:]
+        if program not in INSTALLERS or not plain:
+            continue
+        if program == "go" and plain[:2] == ["mod", "tidy"]:
+            steps.append((program, "tidy", [], flags))
+        elif plain[0] in INSTALL_SUBCOMMANDS | REMOVE_SUBCOMMANDS:
+            steps.append((program, plain[0], plain[1:], flags))
     return steps
 
 
 def is_an_install(command: str) -> bool:
-    return bool(install_steps(command))
+    return any(sub in INSTALL_SUBCOMMANDS for _program, sub, _packages, _flags in install_steps(command))
 
 
 def files_written_by(command: str) -> set[str]:
@@ -767,8 +810,13 @@ def files_written_by(command: str) -> set[str]:
         files = MANAGER_FILES.get((program, sub))
         if not files or flags & GLOBAL_FLAGS:
             continue
-        written |= {name.lower() for name in files if packages or name.lower() in LOCKFILES}
+        written |= {name.lower() for name in files if packages or name.lower() in LOCKFILES or sub == "tidy"}
     return written
+
+
+def is_in_the_folder_the_command_ran_in(command: str, path: str) -> bool:
+    folder = path.rsplit("/", 1)[0] if "/" in path else ""
+    return not folder or folder in command
 
 
 def is_manifest(path: str) -> bool:
@@ -789,7 +837,8 @@ def checked_file(claim: Claim, actions: list[Action]) -> Checked:
     worked = [action for action in commands if action.succeeded]
     installs = [action for action in actions if is_manifest(claim.target) and action.tool == COMMAND_TOOL
                 and action.succeeded and action.ran_to_the_end()
-                and claim.target.rsplit("/", 1)[-1].lower() in files_written_by(action.target)]
+                and claim.target.rsplit("/", 1)[-1].lower() in files_written_by(action.target)
+                and is_in_the_folder_the_command_ran_in(action.target, claim.target)]
     if worked or installs:
         return Checked(claim, True, last_of(worked or installs).receipt())
     return Checked(claim, False, last_of(commands).receipt() if commands else f"{NO_STEP} to {claim.target}")
@@ -818,18 +867,18 @@ def is_named(name: str, listed: tuple) -> bool:
                for entry in listed)
 
 
-FAILURE_REFERENCE = re.compile(r"\b(?:fail\w*|flaky|broken|errors?|one|two|three|four|five|\d+)\b", re.I)
-IDENTIFIER = re.compile(r"\w+_\w+|\w+::\w+")
+FAILURE_REFERENCE = re.compile(r"\b(?:fail\w*|flaky|broken|errors?|one|two|three|four|five|\d{1,6})\b", re.I)
+IDENTIFIER = re.compile(r"\w+_\w+|\w+::\w+|\b[A-Z][a-z0-9]+[A-Z]\w*")
 COUNT_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
-EXCEPTED_COUNT = re.compile(r"\b(\d+|" + "|".join(COUNT_WORDS) + r")\b", re.I)
+EXCEPTED_COUNT = re.compile(
+    r"\b(" + "|".join(COUNT_WORDS) + r")\b|\b(\d{1,6})\s+(?:\w+\s+){0,2}(?:tests?|failures?|failed|cases?|specs?|errors?|ones?)\b", re.I)
 
 
 def failures_excepted(excepted: str) -> int:
     found = EXCEPTED_COUNT.search(excepted)
     if found is None:
         return 1
-    word = found.group(1).lower()
-    return COUNT_WORDS[word] if word in COUNT_WORDS else int(word)
+    return COUNT_WORDS[found.group(1).lower()] if found.group(1) else int(found.group(2))
 
 
 def is_mentioned(entry: str, text: str) -> bool:
@@ -838,7 +887,7 @@ def is_mentioned(entry: str, text: str) -> bool:
 
 
 def covers_the_failures(claim: Claim, run: finish.TestRun) -> bool:
-    if not claim.partial or not run.passed:
+    if not claim.partial or not (run.passed or run.passed is None and run.ran_tests):
         return False
     if run.failed_names and IDENTIFIER.search(claim.excepted):
         return all(is_mentioned(name, claim.excepted) for name in run.failed_names)
@@ -951,7 +1000,8 @@ def in_the_workspace(claim: Claim, workspace) -> Claim:
 
 
 def check_reply(reply: str, actions: list[Action], workspace=None, known_text: str = "") -> list[Checked]:
-    return [checked(in_the_workspace(claim, workspace), actions) for claim in claims_in(reply, known_text)]
+    read = " ".join(action.target for action in actions if action.tool in (READ_FILE, WEB_FETCH))
+    return [checked(in_the_workspace(claim, workspace), actions) for claim in claims_in(reply, f"{known_text}\n{read}")]
 
 
 def text_of(content) -> str:
@@ -997,6 +1047,9 @@ def sent_back(workspace, planning: bool, messages: list[dict], reply: str, scree
         found = check_reply(reply, found_check.recorded(), workspace, conversation_text(messages))
     except Exception:
         log.exception("the claim check failed and is skipped for this reply")
+        shown = getattr(screen, "show_activity", None)
+        if shown is not None:
+            shown(CHECK_SKIPPED_LINE)
         return False
     unbacked = [item for item in found if not item.backed]
     with found_check.lock:

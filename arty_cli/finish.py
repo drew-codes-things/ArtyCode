@@ -37,6 +37,7 @@ SHOWN_NOTE = "Finish check: the last test run still fails ({summary}), so Arty w
 PASSED_COUNT = re.compile(r"\b(\d+) passed\b", re.I)
 TESTS_RAN = re.compile(r"\b\d+ (?:passed|failed)\b|\bRan \d+ tests?\b|^--- (?:PASS|FAIL):|^ok\s", re.I | re.M)
 FAILED_NAMES = (re.compile(r"^(?:FAILED|ERROR) ([^\s(]\S*)"), re.compile(r"^(?:FAIL|ERROR): (\S+)"),
+                re.compile(r"^\s*--- FAIL: (\S+)"),
                 re.compile(r"^\s*[\u2715\u00d7] (.+?)(?: \(\d+ m?s\))?$"))
 MAX_NAMED_TESTS = 8
 UNDO_TOOL = "undo_edits"
@@ -82,22 +83,39 @@ class GoodRun:
     last_change: object
 
 
-WORD_PUNCTUATION = "".join(mark for mark in string.punctuation if mark not in "();<>|&'\"\\#")
+WORD_PUNCTUATION = "".join(mark for mark in string.punctuation if mark not in "();<>|&'\"\\")
 SEPARATOR_TOKEN = re.compile(r"^[;&|()]+$")
 SHELL_COMMAND_FLAG = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
 NOT_RUNNING_FLAGS = {"--collect-only", "--co", "--no-run", "--listTests", "--list-tests", "--version", "--help", "-h",
                      "--dry-run", "--dryrun", "--dry_run"}
 
 
+WORD_STARTERS = " \t;&|()"
+
+
+def without_comment(line: str) -> str:
+    quote, previous = "", " "
+    for index, char in enumerate(line):
+        if quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and previous in WORD_STARTERS:
+            return line[:index]
+        previous = char
+    return line
+
+
 def command_words(piece: str) -> list[str]:
     try:
-        return shlex.split(piece.replace("\\", "/"), comments=True)
+        return shlex.split(without_comment(piece.replace("\\", "/")))
     except ValueError:
         return piece.split()
 
 
 def lexed_pieces(line: str) -> list[list[str]]:
-    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+    lexer = shlex.shlex(without_comment(line), posix=True, punctuation_chars=True)
+    lexer.commenters = ""
     lexer.wordchars += WORD_PUNCTUATION
     try:
         tokens = list(lexer)
