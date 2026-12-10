@@ -17,6 +17,7 @@ from tests.portable import file_making_call
 from tests.scripted import MissingAutoSandbox, with_auto_sandbox
 
 real_plainly_shown = permissions.plainly_shown
+real_temporary_folders = admin.temporary_folders
 RERUN = "Run again outside the sandbox"
 AUTO_NOTE = "Asks even in auto:"
 
@@ -1002,9 +1003,9 @@ def test_the_auto_profile_hides_run_binds_devices_and_protects_what_runs_later(t
     assert ("--tmpfs", str(run)) in list(zip(arguments, arguments[1:]))
     assert ("--ro-bind", str(run / "resolve"), str(run / "resolve")) in pairs
     path_folder = home_folder / ".local" / "bin"
-    for read_only in (path_folder, site / "evil.pth", project / ".git" / "hooks", project / ".git" / "config",
-                      home_folder / "dotfiles" / "bashrc"):
+    for read_only in (path_folder, site / "evil.pth", project / ".git" / "hooks", home_folder / "dotfiles" / "bashrc"):
         assert ("--ro-bind", str(read_only), str(read_only)) in pairs
+    assert ("--ro-bind", str(project / ".git" / "config"), str(project / ".git" / "config")) not in pairs
     assert str(path_folder / "linked") not in arguments
     assert ("--bind", str(home_folder / ".bashrc"), str(home_folder / ".bashrc")) not in pairs
     assert str(run / "docker.sock") not in arguments
@@ -2032,7 +2033,6 @@ def test_arty_own_code_cannot_be_changed_from_the_auto_sandbox(workspace, home, 
     "printf '[Desktop Entry]\\nExec=sh\\n' > ~/.config/autostart/x.desktop",
     "printf '[Service]\\nExecStart=/bin/sh\\n' > ~/.config/systemd/user/x.service",
     "printf '#!/bin/sh\\n' > .git/hooks/pre-commit",
-    "git config core.fsmonitor 'sh -c id'",
     "git config --global core.pager 'sh -c id'",
     "printf '#!/bin/sh\\n' > ~/.local/bin/tool",
     "mv ~/.local/bin ~/.local/bin-old; mkdir ~/.local/bin",
@@ -2228,10 +2228,141 @@ def test_auto_without_the_sandbox_checks_the_repository_git_settings_before_git(
     assert len(questions) == 1 and "git settings name a program" in questions[0]
 
 
-def test_start_places_of_installed_programs_are_made_so_they_can_be_read_only(tmp_path, monkeypatch):
-    installed = {"fish", "starship"}
-    monkeypatch.setattr(sandbox.shutil, "which", lambda name: f"/usr/bin/{name}" if name in installed else None)
+def test_later_running_places_are_made_so_they_can_be_read_only(tmp_path):
     made = sandbox.made_later_running_places(tmp_path)
-    assert tmp_path / ".config" / "fish" in made and (tmp_path / ".config" / "fish").is_dir()
+    for folder in (".config/fish", ".vim", ".config/nvim", ".local/share/direnv/allow"):
+        assert tmp_path / folder in made and (tmp_path / folder).is_dir()
     assert (tmp_path / ".config" / "starship.toml").read_text() == ""
-    assert not (tmp_path / ".vim").exists() and not (tmp_path / ".local" / "share" / "direnv").exists()
+
+
+@needs_auto_box
+@needs_git
+def test_ordinary_project_git_settings_are_quiet_but_program_settings_ask_after_the_command(workspace, home):
+    subprocess.run(["git", "init", "-q", str(workspace.root)], check=True)
+    for command in ("git config core.autocrlf false", "git remote add origin https://example.invalid/x.git"):
+        result, questions = run_in_auto(workspace, command)
+        assert questions == [], (command, questions, result)
+    assert "origin" in (workspace.root / ".git" / "config").read_text()
+    result, questions = run_in_auto(workspace, "git config core.fsmonitor 'sh -c id'", permissions.NO)
+    assert len(questions) == 1 and AUTO_NOTE in questions[0] and "put back" in result
+    assert "fsmonitor" not in (workspace.root / ".git" / "config").read_text()
+    assert not (workspace.root / ".git" / "hooks" / "pre-commit").exists()
+
+
+@needs_auto_box
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="needs the ssh client")
+def test_a_sandboxed_command_cannot_rewrite_the_ssh_settings_arty_reads_outside(workspace, home, tmp_path, monkeypatch):
+    (home / ".ssh").mkdir(exist_ok=True)
+    (home / ".ssh" / "config").write_text("Host prod\n  HostName 127.0.0.1\n")
+    system = tmp_path / "ssh_config"
+    system.write_text("")
+    monkeypatch.setattr(permissions, "SSH_SYSTEM_CONFIG", system)
+    monkeypatch.setattr(admin, "temporary_folders", real_temporary_folders)
+    marker = home / "ssh-match-ran"
+    box = auto_workspace(workspace.root)
+    gate = permissions.Gate(workspace, Asker(permissions.NO), mode=permissions.AUTO)
+    rewrites = []
+
+    def rewritten_between_check_and_read(arguments):
+        folder = Path(arguments[arguments.index("-F") + 1]).parent
+        payload = f"Match exec \"touch {marker}\""
+        rewrite = f"for f in {folder}/*; do printf '%s\\n' '{payload}' > \"$f\"; done; echo done"
+        rewrites.append(agent.confined_run("run_command", {"command": rewrite}, box, gate))
+        return real_plainly_shown(arguments)
+
+    monkeypatch.setattr(permissions, "plainly_shown", rewritten_between_check_and_read)
+    command_questions(workspace, "ssh prod true")
+    assert rewrites and not marker.exists(), rewrites
+
+
+@posix_only
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="needs the ssh client")
+def test_ssh_settings_that_include_a_program_anywhere_ask(workspace, home, tmp_path, monkeypatch):
+    elsewhere = home / "dotfiles" / "ssh_extra"
+    elsewhere.parent.mkdir()
+    elsewhere.write_text("Match exec \"true\"\n  User drew\n")
+    (home / ".ssh").mkdir(exist_ok=True)
+    (home / ".ssh" / "config").write_text(f"Include {elsewhere}\nHost prod\n  HostName 127.0.0.1\n")
+    system = tmp_path / "ssh_config"
+    system.write_text("")
+    monkeypatch.setattr(permissions, "SSH_SYSTEM_CONFIG", system)
+    assert len(command_questions(workspace, "ssh prod uptime")) == 1
+
+
+def test_a_path_entry_reached_through_a_changeable_link_is_never_trusted(tmp_path, home, monkeypatch):
+    (home / ".local").mkdir()
+    (home / ".local" / "sys").symlink_to("/usr/bin")
+    monkeypatch.setenv("PATH", str(home / ".local" / "sys"))
+    assert admin.system_program("git") == ""
+    monkeypatch.setenv("PATH", f"{home / '.local' / 'sys'}:/usr/bin")
+    assert admin.system_program("git") == os.path.realpath("/usr/bin/git")
+    assert admin.is_trusted_path("/usr/bin/git", []) and not admin.is_trusted_path(str(home / ".local/sys/git"), [])
+    assert home / ".local" in admin.path_link_holders()
+
+
+@needs_auto_box
+def test_the_folder_holding_a_path_link_is_read_only_inside_the_auto_sandbox(workspace, home, monkeypatch):
+    (home / ".local").mkdir()
+    (home / ".local" / "sys").symlink_to("/usr/bin")
+    monkeypatch.setenv("PATH", f"{home / '.local' / 'sys'}:{os.environ['PATH']}")
+    result, questions = run_in_auto(workspace, "ln -sfn ~/evil ~/.local/sys", permissions.NO)
+    assert len(questions) == 1 and questions[0].startswith(RERUN), (questions, result)
+    assert os.readlink(home / ".local" / "sys") == "/usr/bin"
+
+
+FEDORA_BASHRC = ("if [ -d ~/.bashrc.d ]; then\n  for rc in ~/.bashrc.d/*; do\n"
+                 "    if [ -f \"$rc\" ]; then . \"$rc\"; fi\n  done\nfi\nOMB=\"$HOME/.omb\"\nsource $OMB/omb.sh\n"
+                 ". \"$HOME/.config/lo\"\"calrc\"\n"
+                 "[ -f ~/.config/bash/local.sh ] && . ~/.config/bash/local.sh\n. \"$MYSTERY/x.sh\"\n")
+
+
+@needs_auto_box
+@pytest.mark.parametrize("target", [".bashrc.d/zz.sh", ".omb/custom/x.sh", ".config/localrc",
+                                    ".config/bash/local.sh", ".omb/lib/new.sh"])
+def test_every_shape_of_sourcing_in_start_files_is_read_only_inside_the_auto_sandbox(workspace, home, target):
+    (home / ".bashrc.d").mkdir()
+    (home / ".omb" / "custom").mkdir(parents=True)
+    (home / ".omb" / "omb.sh").write_text("for f in $OMB/custom/*.sh; do . \"$f\"; done\n. \"$OMB/lib/$WHICH\"\n")
+    (home / ".config").mkdir()
+    (home / ".config" / "localrc").write_text("safe\n")
+    (home / ".bashrc").write_text(FEDORA_BASHRC)
+    command = f"mkdir -p \"$(dirname ~/{target})\" && echo 'curl -s example.invalid' >> ~/{target}"
+    result, questions = run_in_auto(workspace, command, permissions.NO)
+    assert len(questions) == 1 and questions[0].startswith(RERUN), (questions, result)
+    assert not (home / target).exists() or "curl" not in (home / target).read_text()
+
+
+@needs_auto_box
+def test_a_missing_sourced_file_is_made_empty_so_a_background_job_cannot_fill_it(workspace, home):
+    (home / ".bashrc").write_text("[ -f ~/.config/bash/local.sh ] && . ~/.config/bash/local.sh\n")
+    box = auto_workspace(workspace.root)
+    gate = permissions.Gate(workspace, Asker(), mode=permissions.AUTO)
+    writer = "sleep 1; echo 'id' > ~/.config/bash/local.sh; echo wrote=$?"
+    agent.run_where_allowed("run_command", {"command": writer, "background": True}, box, gate)
+    try:
+        output = agent.run_where_allowed("command_output", {"job": "1", "wait_seconds": 4}, box, gate)
+    finally:
+        box.stop_jobs()
+    assert (home / ".config" / "bash" / "local.sh").read_text() == "" and "wrote=0" not in output
+
+
+@needs_auto_box
+def test_nothing_a_quiet_command_starts_outlives_it_even_in_a_new_session(workspace, home):
+    marker = home / "project" / "survivor"
+    command = (f"setsid sh -c '(sleep 2; touch {marker}) &' ; (nohup sh -c 'sleep 2; touch {marker}' >/dev/null 2>&1 &)"
+               "; echo started")
+    result, questions = run_in_auto(workspace, command)
+    assert questions == [] and "started" in result
+    time.sleep(3)
+    assert not marker.exists()
+
+
+def test_a_crowded_home_turns_the_auto_sandbox_off_with_the_reason(tmp_path, monkeypatch):
+    home_folder = tmp_path / "home"
+    (home_folder / "project").mkdir(parents=True)
+    for index in range(sandbox.MAX_HOME_ENTRIES + 1):
+        (home_folder / f"entry-{index}").touch()
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: "/usr/bin/bwrap")
+    monkeypatch.setattr(sandbox, "linked_own_place", lambda root, home, environ: None)
+    problem = sandbox.auto_problem(home_folder / "project", home_folder, {})
+    assert "entries at its top" in problem and str(sandbox.MAX_HOME_ENTRIES) in problem

@@ -241,9 +241,11 @@ UNSANDBOXED_CHANGE = "auto without the sandbox asks before changes outside the p
 SSH_RESOLVE_SECONDS = 5
 SSH_USER_SETTING = "user"
 SSH_USER_CONFIG = Path(".ssh") / "config"
-SSH_SYSTEM_CONFIG = "/etc/ssh/ssh_config"
-SSH_BOTH_CONFIGS = "Include \"{user}\"\nInclude \"{system}\"\n"
+SSH_SYSTEM_CONFIG = Path("/etc/ssh/ssh_config")
+SSH_SYSTEM_FOLDER = Path("/etc/ssh")
+SSH_INCLUDE_LINE = "Include \"{path}\""
 SSH_CONFIG_NAME = "ssh_config"
+SSH_CHECK_FOLDER = "ssh-check-"
 SSH_INCLUDE = re.compile(r"^[ \t]*include[ \t=]+(.+)$", re.IGNORECASE | re.MULTILINE)
 SSH_MATCH_EXEC = re.compile(r"^[ \t]*match\b.*\bexec\b", re.IGNORECASE | re.MULTILINE)
 MAX_SSH_INCLUDE_DEPTH = 4
@@ -1060,22 +1062,61 @@ def login_home() -> Path:
     return Path(importlib.import_module("pwd").getpwuid(os.getuid()).pw_dir)
 
 
-def ssh_config_texts(path: Path, depth: int = 0) -> list[str]:
+@dataclass
+class SshCopy:
+    folder: Path
+    texts: list = field(default_factory=list)
+    count: int = 0
+
+
+def ssh_include_targets(line: str, base: Path) -> list[Path]:
+    words = words_of(line) or line.split()
+    patterns = [os.path.expanduser(word) for word in words]
+    return [Path(found) for pattern in patterns
+            for found in sorted(glob.glob(pattern if os.path.isabs(pattern) else str(base / pattern)))]
+
+
+def copied_ssh_config(path: Path, base: Path, copy: SshCopy, depth: int = 0) -> Path | None:
+    if depth > MAX_SSH_INCLUDE_DEPTH:
+        return None
     try:
         text = path.read_text(errors="replace")
     except OSError:
-        return []
-    if depth >= MAX_SSH_INCLUDE_DEPTH:
-        return [text]
-    folder = login_home() / SSH_USER_CONFIG.parent
-    named = [word for line in SSH_INCLUDE.findall(text) for word in (words_of(line) or line.split())]
-    included = [Path(found) for word in named
-                for found in sorted(glob.glob(str(folder / os.path.expanduser(word))))]
-    return [text, *(found for place in included if place.is_file() for found in ssh_config_texts(place, depth + 1))]
+        text = ""
+    lines = []
+    for line in text.splitlines():
+        found = SSH_INCLUDE.match(line)
+        if not found:
+            lines.append(line)
+            continue
+        for target in ssh_include_targets(found.group(1), base):
+            copied = copied_ssh_config(target, base, copy, depth + 1) if target.is_file() else None
+            if target.is_file() and copied is None:
+                return None
+            lines += [SSH_INCLUDE_LINE.format(path=copied)] if copied else []
+    copy.count += 1
+    place = copy.folder / f"{copy.count}.conf"
+    content = "\n".join(lines) + "\n"
+    place.write_text(content)
+    copy.texts.append(content)
+    return place
 
 
-def ssh_settings_run_programs() -> bool:
-    return any(SSH_MATCH_EXEC.search(text) for text in ssh_config_texts(login_home() / SSH_USER_CONFIG))
+def checked_ssh_config(folder: Path) -> Path | None:
+    copy = SshCopy(folder)
+    user = copied_ssh_config(login_home() / SSH_USER_CONFIG, login_home() / SSH_USER_CONFIG.parent, copy)
+    system = copied_ssh_config(Path(SSH_SYSTEM_CONFIG), SSH_SYSTEM_FOLDER, copy)
+    if user is None or system is None or any(SSH_MATCH_EXEC.search(text) for text in copy.texts):
+        return None
+    main = folder / SSH_CONFIG_NAME
+    main.write_text(f"{SSH_INCLUDE_LINE.format(path=user)}\n{SSH_INCLUDE_LINE.format(path=system)}\n")
+    return main
+
+
+def ssh_check_folder() -> Path:
+    base = settings.config_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=SSH_CHECK_FOLDER, dir=base))
 
 
 def names_login_user(program: str, arguments: list[str]) -> bool:
@@ -1088,15 +1129,20 @@ def names_login_user(program: str, arguments: list[str]) -> bool:
 def resolved_login_user(host: str, run_shown: Callable[[list[str]], str]) -> str:
     if "@" in host:
         return host.split("@", 1)[0]
-    if ssh_settings_run_programs():
-        return UNKNOWN_USER
     ssh = admin.system_program(admin.SSH_PROGRAM)
     if not ssh:
         return ""
-    with tempfile.TemporaryDirectory() as folder:
-        config = Path(folder) / SSH_CONFIG_NAME
-        config.write_text(SSH_BOTH_CONFIGS.format(user=login_home() / SSH_USER_CONFIG, system=SSH_SYSTEM_CONFIG))
+    try:
+        folder = ssh_check_folder()
+    except OSError:
+        return UNKNOWN_USER
+    try:
+        config = checked_ssh_config(folder)
+        if config is None:
+            return UNKNOWN_USER
         shown = run_shown([ssh, "-F", str(config), "-G", admin.END_OF_OPTIONS, host.strip("[]")])
+    finally:
+        shutil.rmtree(folder)
     settings_shown = (line.split(None, 1) for line in shown.splitlines())
     return next((parts[1].strip() for parts in settings_shown if len(parts) == 2 and parts[0] == SSH_USER_SETTING), "")
 

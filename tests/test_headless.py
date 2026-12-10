@@ -5,16 +5,28 @@ import socket
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 from pathlib import Path
 
 import pytest
 
-from arty_cli import eyes, headless
+from arty_cli import admin, eyes, headless
 
 needs_posix_programs = pytest.mark.skipif(sys.platform == "win32", reason="the fake browser is a POSIX script")
 needs_browser = pytest.mark.skipif(headless.find_browser() is None, reason="no Chrome, Edge or Chromium installed")
+
+
+@pytest.fixture(autouse=True)
+def private_places(tmp_path, monkeypatch):
+    (tmp_path / "runtime").mkdir()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+
+@pytest.fixture
+def stand_ins_trusted(monkeypatch):
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [])
+    monkeypatch.setattr(admin, "user_can_change", lambda place: False)
 
 
 def fake_program(folder: Path, name: str, body: str) -> Path:
@@ -26,14 +38,14 @@ def fake_program(folder: Path, name: str, body: str) -> Path:
 
 
 @needs_posix_programs
-def test_a_browser_on_the_path_is_found(tmp_path, monkeypatch):
+def test_a_browser_on_the_path_is_found(tmp_path, monkeypatch, stand_ins_trusted):
     program = fake_program(tmp_path / "bin", "chromium", "")
     monkeypatch.setenv("PATH", str(tmp_path / "bin"))
     assert headless.find_browser({}) == str(program)
 
 
 @needs_posix_programs
-def test_a_vendors_chrome_on_the_path_comes_before_chromium(tmp_path, monkeypatch):
+def test_a_vendors_chrome_on_the_path_comes_before_chromium(tmp_path, monkeypatch, stand_ins_trusted):
     fake_program(tmp_path / "bin", "chromium", "")
     chrome = fake_program(tmp_path / "bin", "acme-chrome-stable", "")
     monkeypatch.setenv("PATH", str(tmp_path / "bin"))
@@ -46,6 +58,20 @@ def test_the_browser_setting_wins_over_the_path(tmp_path, monkeypatch):
     chosen = fake_program(tmp_path / "other", "my-browser", "")
     monkeypatch.setenv("PATH", str(tmp_path / "bin"))
     assert headless.find_browser({headless.BROWSER_SETTING: str(chosen)}) == str(chosen)
+
+
+@needs_posix_programs
+def test_a_browser_planted_in_a_folder_a_command_can_change_is_never_found(tmp_path, monkeypatch):
+    fake_program(tmp_path / "bin", "chromium", "")
+    fake_program(tmp_path / "bin", "acme-chrome", "")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    assert headless.find_browser({}, platform="linux") is None
+
+
+def test_browser_profiles_live_where_the_auto_sandbox_cannot_write(tmp_path, monkeypatch):
+    assert headless.private_base() == tmp_path / "runtime" / headless.RUNTIME_BROWSER_FOLDER
+    monkeypatch.delenv("XDG_RUNTIME_DIR")
+    assert headless.private_base() == tmp_path / "config" / "arty-cli" / headless.PRIVATE_BROWSER_FOLDER
 
 
 def test_no_browser_is_none(tmp_path, monkeypatch):
@@ -92,14 +118,14 @@ def test_a_browser_that_stops_at_once_is_reported_and_its_profile_removed(tmp_pa
                            "sys.stderr.write('no display here')\nsys.exit(3)\n")
     temporary = tmp_path / "temporary"
     temporary.mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(temporary))
     with pytest.raises(headless.HeadlessError, match=r"exit code 3\).*no display here"):
         with headless.Browser(str(program)):
             pass
     arguments = json.loads(seen.read_text())
     profile = next(argument for argument in arguments if argument.startswith("--user-data-dir="))
-    assert profile.startswith(f"--user-data-dir={temporary}")
-    assert list(temporary.iterdir()) == []
+    assert profile.startswith(f"--user-data-dir={temporary / headless.RUNTIME_BROWSER_FOLDER}")
+    assert list((temporary / headless.RUNTIME_BROWSER_FOLDER).iterdir()) == []
 
 
 @needs_posix_programs
@@ -107,14 +133,14 @@ def test_a_browser_that_never_gets_ready_is_stopped(tmp_path, monkeypatch):
     program = fake_program(tmp_path / "bin", "chrome", "import time\ntime.sleep(60)\n")
     temporary = tmp_path / "temporary"
     temporary.mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(temporary))
     monkeypatch.setattr(headless, "LAUNCH_SECONDS", 0.5)
     browser = headless.Browser(str(program))
     with pytest.raises(headless.HeadlessError, match="wasn't ready"):
         with browser:
             pass
     assert browser.process is None
-    assert list(temporary.iterdir()) == []
+    assert list((temporary / headless.RUNTIME_BROWSER_FOLDER).iterdir()) == []
 
 
 def server_frame(payload: bytes, opcode: int = headless.TEXT, final: bool = True) -> bytes:
@@ -299,7 +325,7 @@ def test_a_real_headless_browser_opens_a_local_page_and_cleans_up(tmp_path, monk
     page.write_text(BROKEN_PAGE)
     temporary = tmp_path / "temporary"
     temporary.mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(temporary))
     browser = headless.Browser(headless.find_browser())
     with browser as opened:
         visit = headless.visit(opened, page.as_uri(), 640, 480)
@@ -309,5 +335,5 @@ def test_a_real_headless_browser_opens_a_local_page_and_cleans_up(tmp_path, monk
     assert any("missing.png" in request for request in visit.failed_requests)
     assert eyes.picture_facts(visit.picture) == (eyes.PNG, 640, 480)
     assert browser.leftover == ""
-    assert list(temporary.iterdir()) == []
+    assert list((temporary / headless.RUNTIME_BROWSER_FOLDER).iterdir()) == []
     assert chrome_processes_using(str(temporary)) == []

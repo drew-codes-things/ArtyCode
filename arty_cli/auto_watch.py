@@ -247,10 +247,11 @@ def taken(root: Path, home: Path | None = None, environ=os.environ,
     home = Path(home) if home else Path.home()
     budget = Budget(MAX_TOTAL_KEPT_BYTES)
     hooks, git_files = current_git_places(root, repositories)
-    files = (*(home / name for name in admin.LATER_RUNNING_FILES), *admin.start_file_mentions(home),
+    reading = admin.read_start_files(home)
+    files = (*(home / name for name in admin.LATER_RUNNING_FILES), *reading.files,
              *capped_python_files(home, budget), *git_files)
     folders = (*(home / name for name in admin.LATER_RUNNING_FOLDERS), *admin.home_path_folders(home, root, environ),
-               *hooks)
+               *(folder for folder in reading.folders if folder != home), *hooks)
     return snapshot_of(root, home, files, folders, config_files(git_files), budget, repositories)
 
 

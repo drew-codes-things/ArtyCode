@@ -5,7 +5,6 @@ import re
 import shutil
 import ssl
 import struct
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -161,7 +160,7 @@ def needs_shrinking(kind: str, width: int, height: int, size: int) -> bool:
 
 
 def shrunk_picture(program: str, data: bytes, kind: str, width: int, height: int) -> tuple[bytes, str]:
-    folder = Path(tempfile.mkdtemp(prefix=headless.PROFILE_PREFIX))
+    folder = headless.private_folder()
     try:
         extension = EXTENSIONS[kind]
         (folder / f"picture{extension}").write_bytes(data)

@@ -416,6 +416,10 @@ MAX_MENTIONED_FILES = 200
 SHELL_ASSIGNMENT = re.compile(r"^\s*(?:export\s+|set\s+-gx\s+)?([A-Za-z_]\w*)(?:=|\s+)([\"']?)([^\"'\s;]*)\2")
 SHELL_VARIABLE = re.compile(r"\$\{?([A-Za-z_]\w*)\}?")
 HOME_TILDE = re.compile(r"(?<![\w/~])~/")
+SOURCING_WORDS = ("source", ".")
+LOOPING_WORD = "for"
+UNRESOLVED_SHELL = re.compile(r"[$`]")
+GLOB_PATTERN = re.compile(r"[*?\[]")
 MENTIONED_WORD = re.compile(r"[^\s\"'`;|&()<>:=,]+")
 PYTHON_USER_SITES = ".local/lib/python*/site-packages"
 PYTHON_STARTUP_FILES = ("*.pth", "*.py")
@@ -1226,6 +1230,9 @@ def git_folders(root: Path) -> tuple[Path, Path] | None:
     return real_place(str(own)), real_place(str(common))
 
 
+MAX_LINK_HOPS = 40
+
+
 def own_program_folder(projects: list[Path]) -> list[str]:
     if sys.prefix == sys.base_prefix:
         return []
@@ -1239,17 +1246,64 @@ def user_can_change(place: Path) -> bool:
     return any(os.access(folder, os.W_OK) for folder in (place, *place.parents) if folder.exists())
 
 
-def is_trusted_program_folder(entry: str, writable: list[Path]) -> bool:
-    place = real_place(entry)
+def is_trusted_folder(place: Path, writable: list[Path]) -> bool:
     return not any(is_within(place, folder) for folder in writable) and not user_can_change(place)
 
 
-def system_program(name: str, project: Path | None = None, environ=os.environ) -> str:
+def is_trusted_path(path: str, writable: list[Path], hops: int = 0) -> bool:
+    if hops > MAX_LINK_HOPS:
+        return False
+    parts = Path(os.path.normpath(path)).parts
+    current = Path(parts[0])
+    for index, part in enumerate(parts[1:], start=1):
+        step = current / part
+        if os.path.islink(step):
+            if not is_trusted_folder(real_place(str(current)), writable):
+                return False
+            target = Path(os.path.normpath(current / os.readlink(step)))
+            return is_trusted_path(str(target.joinpath(*parts[index + 1:])), writable, hops + 1)
+        current = step
+    return is_trusted_folder(current.parent, writable)
+
+
+def link_holders(path: str, hops: int = 0) -> list[Path]:
+    if hops > MAX_LINK_HOPS:
+        return []
+    parts = Path(os.path.normpath(path)).parts
+    current = Path(parts[0])
+    for index, part in enumerate(parts[1:], start=1):
+        step = current / part
+        if os.path.islink(step):
+            target = Path(os.path.normpath(current / os.readlink(step)))
+            return [real_place(str(current)), *link_holders(str(target.joinpath(*parts[index + 1:])), hops + 1)]
+        current = step
+    return []
+
+
+def path_link_holders(environ=os.environ) -> list[Path]:
+    entries = [os.path.expanduser(entry) for entry in environ.get("PATH", "").split(os.pathsep)]
+    return list(dict.fromkeys(holder for entry in entries if os.path.isabs(entry) for holder in link_holders(entry)))
+
+
+def changeable_places(project: Path | None = None) -> tuple[list[Path], list[Path]]:
     projects = [real_place(str(place)) for place in dict.fromkeys([Path.cwd(), *([project] if project else [])])]
-    writable = [*writable_folders(Path.cwd()), *projects, *(writable_folders(project) if project else [])]
+    return [*writable_folders(Path.cwd()), *projects, *(writable_folders(project) if project else [])], projects
+
+
+def trusted_program(path: str, project: Path | None = None) -> str:
+    writable, _projects = changeable_places(project)
+    return os.path.realpath(path) if is_trusted_path(path, writable) else ""
+
+
+def system_program(name: str, project: Path | None = None, environ=os.environ) -> str:
+    writable, projects = changeable_places(project)
     entries = [entry for entry in environ.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)]
-    trusted = [entry for entry in entries if is_trusted_program_folder(entry, writable)]
-    return program_in(name, [*trusted, *own_program_folder(projects)], environ)
+    for entry in entries:
+        found = program_in(name, [entry], environ)
+        if found and is_trusted_path(found, writable):
+            return os.path.realpath(found)
+    own = program_in(name, own_program_folder(projects), environ)
+    return os.path.realpath(own) if own else ""
 
 
 def program_names(name: str, environ=os.environ) -> list[str]:
@@ -1535,18 +1589,88 @@ def with_variables(text: str, known: dict) -> str:
         known["HOME"] + "/", text))
 
 
-def mentioned_home_paths(text: str, home: Path) -> list[Path]:
-    known, found = {"HOME": str(home)}, []
-    for raw in text.splitlines():
+@dataclass
+class StartFileReading:
+    files: list = field(default_factory=list)
+    folders: list = field(default_factory=list)
+    sourced_missing: list = field(default_factory=list)
+
+
+def line_words(expanded: str) -> list[str]:
+    try:
+        return shlex.split(expanded, comments=True)
+    except ValueError:
+        return MENTIONED_WORD.findall(expanded)
+
+
+def word_parts(word: str) -> list[str]:
+    return MENTIONED_WORD.findall(word)
+
+
+def sourced_operands(words: list[str]) -> list[str]:
+    return [words[index + 1] for index, word in enumerate(words[:-1]) if word in SOURCING_WORDS]
+
+
+def is_resolved_place(word: str) -> bool:
+    return os.path.isabs(word) and not UNRESOLVED_SHELL.search(word)
+
+
+def glob_folder(word: str) -> Path:
+    prefix = word[:GLOB_PATTERN.search(word).start()]
+    return Path(prefix) if prefix.endswith("/") else Path(prefix).parent
+
+
+def noted_mention(word: str, sources: bool, sourced: bool, reading: StartFileReading) -> Path | None:
+    place = Path(word)
+    if GLOB_PATTERN.search(word):
+        reading.folders.append(glob_folder(word))
+        return None
+    if place.is_dir():
+        if sources:
+            reading.folders.append(place)
+        return None
+    reading.files.append(place)
+    if sourced and not place.exists():
+        reading.sourced_missing.append(place)
+    return place if place.is_file() else None
+
+
+def read_start_text(place: Path, home: Path, known: dict, reading: StartFileReading) -> list[tuple[Path, dict]]:
+    following, home_prefix = [], str(home) + "/"
+    for raw in mentioning_text(place).splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        expanded = with_variables(line, known)
         assigned = SHELL_ASSIGNMENT.match(line)
         if assigned:
             known[assigned.group(1)] = with_variables(assigned.group(3), known)
-        found += [Path(word) for word in MENTIONED_WORD.findall(expanded) if word.startswith(str(home) + "/")]
-    return found
+        words = line_words(with_variables(line, known))
+        operands = sourced_operands(words)
+        if any(not is_resolved_place(operand) for operand in operands) and place.parent != home:
+            reading.folders.append(place.parent)
+        sources = bool(operands) or LOOPING_WORD in words
+        for word in words:
+            for part in (part for part in word_parts(word) if part.startswith(home_prefix)):
+                found = noted_mention(part, sources, part in operands, reading)
+                if found is not None:
+                    following.append((found, dict(known)))
+    return following
+
+
+def read_start_files(home: Path) -> StartFileReading:
+    home, reading, seen = Path(home), StartFileReading(), set()
+    waiting = [(place, 0, {"HOME": str(home)}) for place in shell_start_files(home)]
+    while waiting and len(reading.files) < MAX_MENTIONED_FILES:
+        place, depth, known = waiting.pop(0)
+        key = real_place(str(place))
+        if key in seen:
+            continue
+        seen.add(key)
+        for found, carried in read_start_text(place, home, known, reading):
+            if depth + 1 < MENTION_DEPTH and real_place(str(found)) not in seen:
+                waiting.append((found, depth + 1, carried))
+    return StartFileReading(list(dict.fromkeys(reading.files))[:MAX_MENTIONED_FILES],
+                            list(dict.fromkeys(reading.folders)), list(dict.fromkeys(reading.sourced_missing)))
 
 
 def mentioning_text(place: Path) -> str:
@@ -1563,28 +1687,12 @@ def shell_start_files(home: Path) -> list[Path]:
     return [*(Path(home) / name for name in SHELL_START_FILES), *fish]
 
 
-def start_file_mentions(home: Path) -> list[Path]:
-    home = Path(home)
-    seen, found, waiting = set(), [], [(place, 0) for place in shell_start_files(home)]
-    while waiting and len(found) < MAX_MENTIONED_FILES:
-        place, depth = waiting.pop(0)
-        key = real_place(str(place))
-        if key in seen:
-            continue
-        seen.add(key)
-        for mentioned in mentioned_home_paths(mentioning_text(place), home):
-            if mentioned.is_dir() or real_place(str(mentioned)) in seen:
-                continue
-            found.append(mentioned)
-            if depth + 1 < MENTION_DEPTH:
-                waiting.append((mentioned, depth + 1))
-    return list(dict.fromkeys(found))[:MAX_MENTIONED_FILES]
-
-
 def runs_later(place: Path, home: Path, project: Path | None = None) -> bool:
     files = [real_place(str(Path(home) / name)) for name in LATER_RUNNING_FILES]
-    files += [real_place(str(found)) for found in start_file_mentions(home)]
+    reading = read_start_files(home)
+    files += [real_place(str(found)) for found in reading.files]
     folders = [real_place(str(Path(home) / name)) for name in LATER_RUNNING_FOLDERS]
+    folders += [real_place(str(found)) for found in reading.folders]
     folders += home_path_folders(home, project) if project is not None else []
     if any(compared(place) == compared(file) for file in files) or any(is_within(place, folder) for folder in folders):
         return True

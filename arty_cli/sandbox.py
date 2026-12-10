@@ -21,6 +21,7 @@ SECRET_FILES = admin.SECRET_HOME_FILES
 SECRET_PATTERNS = admin.SECRET_HOME_PATTERNS
 GIT_FOLDER = admin.GIT_FOLDER
 PROTECTED_GIT_PARTS = ("config", "config.worktree", "hooks", "info")
+PROJECT_GIT_SETTINGS = ("config", "config.worktree")
 ARTY_FOLDER = ".arty"
 CONFIG_FOLDER = ".config"
 LINUX_ISOLATION = ["--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session"]
@@ -61,12 +62,12 @@ ADMIN_SOCKETS = ("/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket
                  "/run/systemd/private", "/run/systemd/io.systemd.Manager", "/run/polkit-1",
                  "/run/systemd/seats", "/run/systemd/sessions", "/run/systemd/users")
 PRIVATE_FOLDERS = (".ssh", ".gnupg")
-MADE_FOLDERS = (".config/autostart", ".config/systemd/user", ".config/environment.d")
-MADE_FILES = (".gitconfig", ".config/git/config")
-MADE_FOR_PROGRAMS = {".config/fish": "fish", ".vim": "vim", ".config/nvim": "nvim",
-                     ".local/share/direnv/allow": "direnv", ".config/gdb": "gdb",
-                     ".local/share/kio/servicemenus": "dolphin"}
-MADE_FILES_FOR_PROGRAMS = {".config/starship.toml": "starship"}
+MADE_FOLDERS = (".config/autostart", ".config/systemd/user", ".config/environment.d", ".config/fish", ".vim",
+                ".config/nvim", ".config/gdb", ".local/share/direnv/allow", ".local/share/kio/servicemenus")
+MADE_FILES = (".gitconfig", ".config/git/config", ".config/starship.toml")
+MAX_HOME_ENTRIES = 500
+CROWDED_HOME = ("your home folder holds {count} entries at its top, more than the {most} the auto sandbox binds one by "
+                "one")
 PRIVATE_MODE = 0o700
 GNUPG_FOLDER = ".gnupg"
 GNUPG_SOCKETS = "S.*"
@@ -224,14 +225,18 @@ def private_folders(home: Path, environ=os.environ) -> list[Path]:
     return [place for place in named_private_folders(home, environ) if made(place, PRIVATE_MODE)]
 
 
-def for_installed_programs(home: Path, named: dict) -> list[Path]:
-    return [Path(home) / name for name, program in named.items() if shutil.which(program)]
+def is_below_home(place: Path, home: Path) -> bool:
+    return place.is_relative_to(home) and place.parent != home and place != home
 
 
-def made_later_running_places(home: Path) -> list[Path]:
-    named = [*(Path(home) / name for name in MADE_FOLDERS), *for_installed_programs(home, MADE_FOR_PROGRAMS)]
+def made_later_running_places(home: Path, reading: admin.StartFileReading | None = None) -> list[Path]:
+    home = Path(home)
+    reading = reading or admin.read_start_files(home)
+    named = [*(home / name for name in MADE_FOLDERS), *(place for place in reading.folders
+                                                        if is_below_home(place, home))]
     folders = [place for place in named if made(place)]
-    files = [*(Path(home) / name for name in MADE_FILES), *for_installed_programs(home, MADE_FILES_FOR_PROGRAMS)]
+    files = [*(home / name for name in MADE_FILES), *(place for place in reading.sourced_missing
+                                                      if is_below_home(place, home))]
     return folders + [place for place in files if made_file(place)]
 
 
@@ -251,14 +256,25 @@ def path_folder_programs(home: Path, root: Path, environ) -> list[Path]:
     return found
 
 
+def is_project_git_setting(place: Path, root: Path) -> bool:
+    own_git = Path(os.path.realpath(Path(root) / GIT_FOLDER))
+    return own_git.is_dir() and Path(os.path.realpath(place.parent)) == own_git and place.name in PROJECT_GIT_SETTINGS
+
+
+def holds_project(place: Path, root: Path) -> bool:
+    return Path(os.path.realpath(root)).is_relative_to(Path(os.path.realpath(place)))
+
+
 def later_running_places(root: Path, home: Path, environ, repositories=None) -> list[Path]:
     home = Path(home)
+    reading = admin.read_start_files(home)
     hooks, git_files = admin.git_places(root, repositories)
     named = [home / name for name in admin.LATER_RUNNING_FILES + admin.LATER_RUNNING_FOLDERS]
-    found = [*private_folders(home, environ), *made_later_running_places(home), *named, *hooks, *git_files,
-             *admin.python_startup_files(home), *path_folder_programs(home, root, environ),
-             *admin.start_file_mentions(home)]
-    return [place for place in found if place.exists()]
+    found = [*private_folders(home, environ), *made_later_running_places(home, reading), *named, *hooks,
+             *(place for place in git_files if not is_project_git_setting(place, root)),
+             *admin.python_startup_files(home), *path_folder_programs(home, root, environ), *reading.files,
+             *reading.folders, *admin.path_link_holders(environ)]
+    return [place for place in found if place.exists() and not holds_project(place, root)]
 
 
 def prepared_places(root: Path, home: Path, environ) -> list[Path]:
@@ -394,6 +410,9 @@ def auto_problem(root: Path, home: Path, environ=os.environ, repositories=None) 
     linked = linked_own_place(root, home, environ)
     if linked is not None:
         return LINKED_OWN_PLACE.format(path=linked)
+    count = len(folder_entries(Path(home)))
+    if count > MAX_HOME_ENTRIES:
+        return CROWDED_HOME.format(count=count, most=MAX_HOME_ENTRIES)
     probe = auto_arguments(bwrap, root, "true", home, environ, repositories)
     try:
         finished = subprocess.run(probe, capture_output=True, text=True, timeout=PROBE_SECONDS, errors="replace")
