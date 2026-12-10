@@ -291,7 +291,7 @@ class Terminal:
 
     def show_activity(self, line: str) -> None:
         self.end_line()
-        for shown in self.err_lines(f"  · {view.readable(line)}", OUTCOME_HANG):
+        for shown in self.err_lines(f"  · {view.concealed(line)}", OUTCOME_HANG):
             self.err.write(self.paint(shown, "dim") + "\n")
         self.err.flush()
 

@@ -10,7 +10,8 @@ SHOWN_DIFF_ROWS = 12
 EXPAND_HINT = "ctrl+o or /last to see all"
 EXIT_LINE = re.compile(r"^\[exit code (-?\d+)\]$")
 CONTROL_SEQUENCE = re.compile(r"(?:\033[P\]X^_]|[\x90\x98\x9d\x9e\x9f])[^\x07\x1b\x9c]*(?:\x07|\033\\|\x9c)?"
-                              r"|(?:\033\[|\x9b)[0-?]*[ -/]*[@-~]|\033[@-_]|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+                              r"|(?:\033\[|\x9b)[0-?]*[ -/]*[@-~]|\033[@-_]|[\x00-\x08\x0b-\x1f\x7f-\x9f]"
+                              r"|[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 TEXT_MARK = "● "
 NO_STEP_YET = "No step has run yet, so there's nothing to show."
 LONG_TURN_SECONDS = 30
@@ -18,7 +19,18 @@ FINISHED_TITLE = "ArtyCode finished"
 
 
 MASK = "•••"
+MASK_SENTINEL, STASH_OPEN, STASH_CLOSE = "\ue000", "\ue002", "\ue003"
+SENTINEL_STRIPPER = {ord(mark): None for mark in (MASK_SENTINEL, STASH_OPEN, STASH_CLOSE)}
+STASH_REFERENCE = re.compile(f"{STASH_OPEN}(\\d+){STASH_CLOSE}")
+STASHED_SHAPES = re.compile(r"\[hidden\]|\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b")
+PRIVATE_KEY_BLOCK = re.compile(r"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----).*?(-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S)
 JSON_WEB_TOKEN = re.compile(r"eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+")
+JSON_SECRET_VALUE = re.compile(r"(\"[\w.-]{0,40}(?:password|passwd|secret|token|api[_-]?key|private[_-]?key)[\w.-]{0,40}\"\s{0,200}:"
+                               r"\s{0,200})(?:\"(?:[^\"\\]|\\.)*\"|[^\s,}\]]+)", re.I)
+NETRC_PASSWORD = re.compile(r"(\b(?:machine\s+\S+\s+|default\s+)(?:login\s+\S+\s+)?password\s+)\S+")
+PGPASS_PASSWORD = re.compile(r"(?m)^(\s*[^\s:#]+:(?:\d+|\*):[^\s:]+:[^\s:]+:)\S{6,}$")
+BARE_AWS_SECRET = re.compile(r"(?m)^(\s*(?:[\w ]{0,30}[:=]\s*)?)(?=[A-Za-z0-9/+]*\d)(?=[A-Za-z0-9/+]*[a-z])"
+                             r"(?=[A-Za-z0-9/+]*[A-Z])[A-Za-z0-9/+]{40}[ \t]*$")
 
 
 @dataclass(frozen=True)
@@ -34,8 +46,29 @@ def readable(text: str) -> str:
 
 
 def concealed(text: str) -> str:
-    hidden = JSON_WEB_TOKEN.sub(receipts.HIDDEN, text)
-    return receipts.scrubbed(readable(hidden), limit=max(len(hidden), 1)).replace(receipts.HIDDEN, MASK)
+    text = readable(text).translate(SENTINEL_STRIPPER)
+    text = PRIVATE_KEY_BLOCK.sub(hidden_private_key, text)
+    for pattern in (JSON_WEB_TOKEN, JSON_SECRET_VALUE, NETRC_PASSWORD, PGPASS_PASSWORD, BARE_AWS_SECRET):
+        text = pattern.sub(masked_value, text)
+    stashed: list[str] = []
+    text = STASHED_SHAPES.sub(lambda found: stash(stashed, found.group(0)), text)
+    text = receipts.scrubbed(text, keep_git_hashes=True, limit=max(len(text), 1))
+    text = text.replace(receipts.HIDDEN, MASK).replace(MASK_SENTINEL, MASK)
+    return STASH_REFERENCE.sub(lambda found: stashed[int(found.group(1))], text)
+
+
+def stash(stashed: list[str], shape: str) -> str:
+    stashed.append(shape)
+    return f"{STASH_OPEN}{len(stashed) - 1}{STASH_CLOSE}"
+
+
+def masked_value(found) -> str:
+    kept = found.group(1) if found.re.groups else ""
+    return kept + MASK_SENTINEL
+
+
+def hidden_private_key(found) -> str:
+    return f"{found.group(1)}\n{MASK_SENTINEL}\n{found.group(2)}"
 
 
 def output_of(name: str, result: str) -> tuple[str, bool]:
