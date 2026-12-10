@@ -79,12 +79,14 @@ SHORTCUTS_HINT = "  enter for every command (/help) · esc or ? to close"
 PLACEHOLDER = "Ask Arty to fix, explain or build something"
 SHORT_PLACEHOLDER = "Ask Arty anything"
 SHORT_CHOICE_HINT = "  ↑↓ · enter to confirm · esc to refuse"
-SEARCH_HINT = "  ↑↓ or j k to move · home end · type to filter · enter to switch · esc or q to cancel"
+SEARCH_HINT = "  ↑↓ home end to move · type to filter · enter to switch · esc to cancel"
 SHORT_SEARCH_HINT = "  ↑↓ · type to filter · enter · esc"
 FILTER_LABEL = "Filter: "
 NOTHING_MATCHES = "  nothing matches; backspace to widen the filter"
-CHOICE_MOVES = {"j": 1, "k": -1}
 CANCEL_LETTER = "q"
+DRAFT_EDITING_KEYS = (("delete",), ("backspace",), ("c-h",), ("c-d",), ("c-w",), ("c-u",), ("c-k",), ("c-y",), ("c-t",),
+                      ("c-_",), ("c-z",), ("escape", "d"), ("escape", "backspace"), ("escape", "t"), ("escape", "u"),
+                      ("escape", "l"), ("escape", "c"), ("escape", "\\"), ("escape", "y"))
 SHORT_SHORTCUTS_HINT = "  enter for /help · esc to close"
 CHOICE_HANG = 4
 SHORTEST_LABEL = 16
@@ -220,12 +222,28 @@ class Question:
 
     def shown(self) -> list[int]:
         wanted = self.typed_filter.lower()
-        return [index for index, (key, meaning) in enumerate(self.choices) if wanted in f"{key} {meaning}".lower()]
+        listed = self.numbered(wanted)
+        found = [index for index, (key, meaning) in enumerate(self.choices)
+                 if wanted in f"{key} {meaning}".lower() or index == listed]
+        return found
+
+    def numbered(self, wanted: str) -> int | None:
+        keys = self.keys()
+        return keys.index(wanted) if wanted.isdigit() and wanted in keys else None
+
+    def named(self, wanted: str) -> int | None:
+        return next((index for index, (_key, meaning) in enumerate(self.choices)
+                     if meaning.lower().split()[:1] == [wanted]), None)
 
     def refilter(self, typed_filter: str) -> None:
         self.typed_filter = typed_filter
-        shown = self.shown()
-        if self.selected not in shown:
+        shown, wanted = self.shown(), typed_filter.lower()
+        preferred = self.numbered(wanted)
+        if preferred is None:
+            preferred = self.named(wanted)
+        if preferred in shown:
+            self.selected = preferred
+        elif self.selected not in shown:
             self.selected = shown[0] if shown else None
 
     def settle(self, answer: str) -> None:
@@ -606,6 +624,7 @@ class Interface:
         self.buffer = Buffer(multiline=True, completer=ThreadedCompleter(Suggestions(self.host)),
                              complete_while_typing=True, history=history)
         self.buffer.on_text_changed += lambda _buffer: self.close_shortcuts()
+        self.buffer.on_completions_changed += lambda _buffer: self.drop_completions_under_question()
         search = SearchToolbar()
         typed = BufferControl(buffer=self.buffer, search_buffer_control=search.control,
                               input_processors=[Placeholder(self.placeholder)])
@@ -686,6 +705,8 @@ class Interface:
         keys.add(SHORTCUTS_MARK, filter=typing & shortcuts_open)(lambda event: self.close_shortcuts())
         keys.add("escape", filter=typing & shortcuts_open)(lambda event: self.close_shortcuts())
         keys.add("enter", filter=typing & shortcuts_open)(lambda event: self.ask_for_help())
+        for editing_key in DRAFT_EDITING_KEYS:
+            keys.add(*editing_key, filter=asking | browsing)(lambda event: None)
         keys.add("up", filter=browsing)(lambda event: self.move_step(-1))
         keys.add("down", filter=browsing)(lambda event: self.move_step(1))
         keys.add("home", filter=browsing)(lambda event: self.jump_step(first=True))
@@ -701,6 +722,10 @@ class Interface:
         keys.add("end", filter=asking)(lambda event: self.heeds_key() and self.jump_choice(first=False))
         keys.add("backspace", filter=asking)(lambda event: self.heeds_key() and self.erase_filter())
         keys.add("c-h", filter=asking)(lambda event: self.heeds_key() and self.erase_filter())
+        keys.add("c-u", filter=asking)(lambda event: self.heeds_key() and self.clear_filter())
+        keys.add("c-w", filter=asking)(lambda event: self.heeds_key() and self.erase_filter_word())
+        keys.add(Keys.BracketedPaste, filter=asking)(lambda event: self.heeds_key() and self.paste_into_filter(event.data))
+        keys.add(Keys.BracketedPaste, filter=browsing)(lambda event: None)
         keys.add(Keys.Any, filter=asking)(lambda event: self.heeds_key() and self.pick_choice(event.data))
         return keys
 
@@ -956,12 +981,24 @@ class Interface:
             question.refilter(question.typed_filter[:-1])
 
     def search_choice(self, question: Question, typed: str) -> None:
-        if not question.typed_filter and typed == CANCEL_LETTER:
-            self.refuse()
-        elif not question.typed_filter and typed in CHOICE_MOVES:
-            self.move_choice(CHOICE_MOVES[typed])
-        elif typed.isprintable():
+        if typed.isprintable():
             question.refilter(question.typed_filter + typed)
+
+    def paste_into_filter(self, text: str) -> None:
+        question = self.question
+        if question is not None and question.searchable:
+            flat = "".join(character for character in text if character.isprintable())
+            question.refilter(question.typed_filter + flat)
+
+    def clear_filter(self) -> None:
+        question = self.question
+        if question is not None and question.searchable:
+            question.refilter("")
+
+    def erase_filter_word(self) -> None:
+        question = self.question
+        if question is not None and question.searchable:
+            question.refilter(question.typed_filter.rstrip().rpartition(" ")[0])
 
     def pick_choice(self, typed: str) -> None:
         question = self.question
@@ -988,6 +1025,10 @@ class Interface:
         if question is not None:
             question.settle(text)
 
+    def drop_completions_under_question(self) -> None:
+        if self.question is not None:
+            self.buffer.complete_state = None
+
     def begin_pause(self) -> None:
         if self.pause_began is None:
             self.pause_began = self.clock()
@@ -1006,6 +1047,7 @@ class Interface:
         self.begin_pause()
         self.browser = None
         self.question = Question(text, list(choices), opened_at=self.clock(), searchable=searchable)
+        self.drop_completions_under_question()
         if start is not None and start in self.question.keys():
             self.question.selected = self.question.keys().index(start)
         self.in_loop(self.drop_typed_ahead)

@@ -373,6 +373,7 @@ def test_a_list_that_arrives_while_a_question_is_open_leaves_it_alone(started):
     interface.host.models = lambda: MODELS if arrived else {}
     typed.send_text("/model")
     assert until(lambda: typed_text(interface) == "/model")
+    until(lambda: interface.buffer.complete_state is not None, 2)
     interface.open_question("Run it?", [("y", "yes"), ("n", "no")])
     arrived.append(True)
     interface.refresh_menu()
@@ -963,13 +964,6 @@ def test_down_and_up_move_the_highlight_and_enter_picks_it(started):
     assert interface.wait_answer(3) == "3"
 
 
-def test_j_and_k_move_like_the_arrows(started):
-    interface, typed = started
-    open_model_picker(interface)
-    settle_keys(typed, "jjk\r")
-    assert interface.wait_answer(3) == "3"
-
-
 def test_home_and_end_jump_to_the_first_and_last_model(started):
     interface, typed = started
     open_model_picker(interface)
@@ -1026,19 +1020,8 @@ def test_enter_with_nothing_matching_picks_nothing(started):
     assert interface.wait_answer(0.3) is None
 
 
-def test_j_k_and_q_are_filter_letters_once_a_filter_has_begun(started):
+def test_escape_cancels_without_choosing(started):
     interface, typed = started
-    open_model_picker(interface)
-    settle_keys(typed, "own/sk")
-    assert interface.question.typed_filter == "own/sk"
-
-
-def test_q_and_escape_cancel_without_choosing(started):
-    interface, typed = started
-    open_model_picker(interface)
-    settle_keys(typed, "q")
-    assert interface.wait_answer(3) == ""
-    interface.close_question()
     open_model_picker(interface)
     settle_keys(typed, ESCAPE)
     assert interface.wait_answer(3) == ""
