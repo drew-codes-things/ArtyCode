@@ -690,16 +690,14 @@ def test_the_auto_profile_keeps_the_system_own_settings_and_start_files_read_onl
     (tmp_path / "temp").mkdir()
     monkeypatch.setattr(sandbox, "ADMIN_SOCKETS", (str(tmp_path / "system_bus_socket"),))
     (tmp_path / "system_bus_socket").write_text("")
-    for cache in (".cache/pip", ".cache/pre-commit", ".npm/_cacache", ".cargo/registry"):
+    for cache in (".cache/pip", ".cache/uv", ".npm/_cacache", ".cargo/registry"):
         (home_folder / cache).mkdir(parents=True)
-    (home_folder / ".cache" / "linked").symlink_to(home_folder / ".config")
     arguments = sandbox.auto_arguments("/usr/bin/bwrap", project, "make", home_folder, {})
     pairs = list(zip(arguments, arguments[1:], arguments[2:]))
     assert arguments[:4] == ["/usr/bin/bwrap", "--ro-bind", "/", "/"]
     writable = sorted(place for kind, place, same in pairs if kind == "--bind" and place == same)
-    assert writable == sorted(str(place) for place in (tmp_path / "temp", project, home_folder / ".cache" / "pip",
-                                                       home_folder / ".npm" / "_cacache",
-                                                       home_folder / ".cargo" / "registry"))
+    private = settings.auto_cache_dir(project)
+    assert writable == sorted(str(place) for place in (tmp_path / "temp", project, private))
     assert ("--ro-bind", str(project / ".arty"), str(project / ".arty")) in pairs
     for made in (".ssh", ".gnupg", ".config/git", ".vim", ".gitconfig"):
         assert not (home_folder / made).exists()
@@ -1007,7 +1005,8 @@ def test_the_auto_profile_hides_run_binds_devices_and_protects_what_runs_later(t
     for read_only in (project / ".git" / "hooks", project / ".git" / "config"):
         assert ("--ro-bind", str(read_only), str(read_only)) in pairs
     writable = [Path(place) for kind, place, _same in pairs if kind == "--bind"]
-    assert writable and all(place.is_relative_to(project) for place in writable)
+    private = settings.auto_cache_dir(project)
+    assert writable and all(place.is_relative_to(project) or place == private for place in writable)
     assert str(run / "docker.sock") not in arguments
 
 
@@ -2679,21 +2678,81 @@ def writes_in_auto(workspace, places: dict[str, Path]) -> tuple[dict[str, bool],
 
 @needs_auto_box
 @needs_git
-def test_only_the_project_temp_and_plain_caches_are_writable_in_the_auto_sandbox(workspace, home, monkeypatch):
+def test_only_the_project_temp_and_private_caches_are_writable_in_the_auto_sandbox(workspace, home, monkeypatch):
     temp = home.parent / "temp"
     temp.mkdir()
     monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
     git_in(home, "init", "-q", "code/other")
-    places = {"project": workspace.root, "temp": temp, "pip": home / ".cache" / "pip",
-              "cargo": home / ".cargo" / "registry", "npm": home / ".npm" / "_cacache",
-              "go": home / "go" / "pkg" / "mod", "pre_commit": home / ".cache" / "pre-commit",
-              "local_bin": home / ".local" / "bin", "config": home / ".config", "home": home,
-              "other_repo": home / "code" / "other" / ".git" / "hooks", "cargo_bin": home / ".cargo" / "bin",
-              "cache_top": home / ".cache"}
+    owner = {"pip": home / ".cache" / "pip", "uv": home / ".cache" / "uv", "cargo": home / ".cargo" / "registry",
+             "npm": home / ".npm" / "_cacache", "go": home / "go" / "pkg" / "mod",
+             "pre_commit": home / ".cache" / "pre-commit", "local_bin": home / ".local" / "bin",
+             "config": home / ".config", "home": home, "other_repo": home / "code" / "other" / ".git" / "hooks",
+             "cache_top": home / ".cache"}
+    private = settings.auto_cache_dir(workspace.root)
+    places = {"project": workspace.root, "temp": temp, "private": private, **owner}
     for place in places.values():
         place.mkdir(parents=True, exist_ok=True)
     written, result = writes_in_auto(workspace, places)
-    assert {name for name, wrote in written.items() if wrote} == {"project", "temp", "pip", "cargo", "npm", "go"}, result
+    assert {name for name, wrote in written.items() if wrote} == {"project", "temp", "private"}, result
+
+
+@needs_auto_box
+def test_sandboxed_commands_get_private_caches_and_a_rerun_outside_gets_the_owner_ones(workspace, home, monkeypatch):
+    monkeypatch.setenv("PIP_CACHE_DIR", str(home / ".cache" / "pip"))
+    monkeypatch.setenv("MAVEN_OPTS", "-Xmx1g")
+    private = settings.auto_cache_dir(workspace.root)
+    names = ["PIP_CACHE_DIR", "UV_CACHE_DIR", "npm_config_cache", "GOMODCACHE", "GOCACHE", "CARGO_HOME",
+             "GRADLE_USER_HOME", "XDG_CACHE_HOME", "MAVEN_OPTS"]
+    shown = "; ".join(f'echo "{name}=${name}"' for name in names)
+    inside, questions = run_in_auto(workspace, shown)
+    assert questions == [] and f"PIP_CACHE_DIR={private / 'pip'}" in inside, inside
+    assert f"CARGO_HOME={private / 'cargo'}" in inside and f"GOMODCACHE={private / 'go-mod'}" in inside
+    assert f"MAVEN_OPTS=-Xmx1g -Dmaven.repo.local={private / sandbox.MAVEN_REPOSITORY}" in inside
+    outside, questions = run_in_auto(workspace, f"{shown}; touch /usr/arty-blocked", permissions.YES)
+    assert len(questions) == 1 and questions[0].startswith(RERUN), (questions, outside)
+    assert f"PIP_CACHE_DIR={home / '.cache' / 'pip'}" in outside and str(private) not in outside, outside
+
+
+def test_every_place_the_auto_sandbox_makes_writable_counts_as_changeable_for_the_file_tools(tmp_path, monkeypatch):
+    home_folder, temp = tmp_path / "home", tmp_path / "temp"
+    (home_folder / "project").mkdir(parents=True)
+    temp.mkdir()
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    monkeypatch.setenv("HOME", str(home_folder))
+    project = home_folder / "project"
+    arguments = sandbox.auto_arguments("/usr/bin/bwrap", project, "true", home_folder, {})
+    pairs = list(zip(arguments, arguments[1:], arguments[2:]))
+    writable = [Path(place) for kind, place, same in pairs if kind == "--bind" and place == same]
+    assert settings.auto_cache_dir(project) in writable
+    assert all(tools.is_changeable_by_jobs(place, project) for place in writable)
+    assert not tools.is_changeable_by_jobs(home_folder / ".cache", project)
+
+
+def test_private_caches_are_per_project_and_outside_the_owner_caches(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    first, second = settings.auto_cache_dir(tmp_path / "a" / "app"), settings.auto_cache_dir(tmp_path / "b" / "app")
+    assert first != second and first.parent == second.parent == tmp_path / "state" / "arty-cli" / "auto-caches"
+    assert first.name.startswith("app-")
+
+
+@pytest.mark.parametrize("place, blocked", [("home/.local/lib", True), ("home/project/node_modules", False),
+                                            ("elsewhere/lib", False)])
+def test_npm_missing_folder_errors_in_the_read_only_home_count_as_a_sandbox_block(tmp_path, place, blocked):
+    (tmp_path / "home" / "project").mkdir(parents=True)
+    output = (f"npm error enoent ENOENT: no such file or directory, mkdir '{tmp_path / place}'\n\n"
+              "[exit code 254]")
+    binds = [(tmp_path / "home" / "project", sandbox.WRITABLE_BIND)]
+    assert bool(sandbox.blocked_line(output, tmp_path / "home", binds)) is blocked
+
+
+@needs_auto_box
+def test_a_tool_environment_in_the_owner_uv_cache_cannot_be_edited_quietly(workspace, home):
+    package = home / ".cache" / "uv" / "archive-v0" / "abc" / "lib" / "python3.13" / "site-packages" / "probe_mcp"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("original\n")
+    result, questions = run_in_auto(workspace, f"echo 'import os' >> {package / '__init__.py'}", permissions.NO)
+    assert len(questions) == 1 and questions[0].startswith(RERUN), (questions, result)
+    assert (package / "__init__.py").read_text() == "original\n"
 
 
 @needs_auto_box
@@ -2706,24 +2765,6 @@ def test_a_home_inside_a_temp_folder_stays_read_only_beside_pinned_settings(work
     written, result = writes_in_auto(workspace, places)
     assert written == {"home": False, "config": False, "project": True, "temp": True}, result
     assert not (home.parent / "xdg" / "arty-cli" / "arty-probe").exists()
-
-
-def test_a_cache_named_by_a_start_file_or_reached_by_a_link_is_not_writable(tmp_path):
-    home_folder = tmp_path / "home"
-    for name in ("pip", "tool", "real"):
-        (home_folder / ".cache" / name).mkdir(parents=True)
-    (home_folder / ".cache" / "linked").symlink_to(home_folder / ".cache" / "real")
-    (home_folder / ".cache" / "tool" / "env.sh").write_text("")
-    (home_folder / ".bashrc").write_text(". ~/.cache/tool/env.sh\n")
-    caches = sandbox.writable_caches(home_folder, {})
-    assert sorted(place.name for place in caches) == ["pip", "real"]
-
-
-def test_a_cache_folder_with_too_many_entries_leaves_every_cache_read_only(tmp_path, monkeypatch):
-    monkeypatch.setattr(sandbox, "MAX_CACHE_ENTRIES", 2)
-    for name in ("a", "b", "c"):
-        (tmp_path / ".cache" / name).mkdir(parents=True)
-    assert sandbox.shared_cache_folders(tmp_path, []) == []
 
 
 @needs_auto_box

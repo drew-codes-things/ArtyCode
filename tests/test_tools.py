@@ -916,3 +916,31 @@ def test_a_link_outside_the_project_and_temp_folders_is_followed(workspace, tmp_
     monkeypatch.setattr(tools.admin, "temporary_folders", lambda: [home])
     with pytest.raises(tools.ToolError, match="goes through a link"):
         tools.write_text_beneath(home / ".config" / "app" / "other.json", "{}", workspace.root)
+
+
+def test_a_link_in_the_private_cache_folder_is_not_written_through(workspace, tmp_path_factory, monkeypatch):
+    monkeypatch.setattr(tools.admin, "temporary_folders", lambda: [])
+    own = tmp_path_factory.mktemp("own-settings")
+    cache = tools.private_cache(workspace.root)
+    (cache / "d_link").symlink_to(own)
+    with pytest.raises(tools.ToolError, match="goes through a link"):
+        tools.write_text_beneath(cache / "d_link" / "settings.json", "{}", workspace.root)
+    assert list(own.iterdir()) == []
+
+
+@linux_only
+def test_a_folder_moved_away_while_held_stops_the_write(workspace, tmp_path_factory, monkeypatch):
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    (workspace.root / "d").mkdir()
+    real_next = tools.next_held_folder
+
+    def moved_after_opening(held, part, make, place):
+        opened = real_next(held, part, make, place)
+        if part == "d":
+            os.rename(workspace.root / "d", elsewhere / "d")
+        return opened
+
+    monkeypatch.setattr(tools, "next_held_folder", moved_after_opening)
+    with pytest.raises(tools.ToolError, match="changed while ArtyCode was writing"):
+        tools.write_text_beneath(workspace.root / "d" / "sub" / "f.txt", "x", workspace.root)
+    assert not (elsewhere / "d" / "sub" / "f.txt").exists()

@@ -58,6 +58,7 @@ BLOCKED_SIGNS = ("Read-only file system", "Device or resource busy", "no new pri
                  "cannot open display", "Can't open display", "could not connect to display",
                  "Failed to connect to Wayland display", "no $DISPLAY environment variable")
 EXIT_CODE_LINE = re.compile(r"\n\[exit code (-?\d+)\]$")
+MISSING_WRITE_PLACE = re.compile(r"ENOENT: no such file or directory, (?:mkdir|open) '(/[^']+)'")
 ADMIN_SOCKETS = ("/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket", "/run/docker.sock",
                  "/var/run/docker.sock", "/run/podman", "/run/containerd", "/run/libvirt", "/var/run/libvirt",
                  "/run/incus", "/var/lib/incus/unix.socket", "/var/lib/lxd/unix.socket",
@@ -67,12 +68,15 @@ ADMIN_SOCKETS = ("/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket
 PRIVATE_FOLDERS = (".ssh", ".gnupg")
 WRITABLE_BIND = "--bind"
 READ_ONLY_BIND = "--ro-bind"
-SHARED_CACHE = ".cache"
-CACHE_PLACES = (".npm/_cacache", ".cargo/registry", ".cargo/git", "go/pkg/mod", ".gradle/caches", ".m2/repository")
-CACHE_LOCK_FILES = (".cargo/.package-cache", ".cargo/.package-cache-mutate", ".cargo/.global-cache")
-CACHES_KEPT_READ_ONLY = ("pre-commit", "pypoetry", "node", "ms-playwright", "puppeteer", "selenium", "nvim", "vim",
-                         "zsh", "fish", "oh-my-zsh", "zinit", "antigen", "antidote")
-MAX_CACHE_ENTRIES = 500
+PRIVATE_CACHES = (("XDG_CACHE_HOME", "xdg"), ("PIP_CACHE_DIR", "pip"), ("UV_CACHE_DIR", "uv"),
+                  ("POETRY_CACHE_DIR", "poetry"), ("PRE_COMMIT_HOME", "pre-commit"), ("npm_config_cache", "npm"),
+                  ("YARN_CACHE_FOLDER", "yarn"), ("BUN_INSTALL_CACHE_DIR", "bun"), ("DENO_DIR", "deno"),
+                  ("GOMODCACHE", "go-mod"), ("GOCACHE", "go-build"), ("CARGO_HOME", "cargo"),
+                  ("GRADLE_USER_HOME", "gradle"), ("COMPOSER_CACHE_DIR", "composer"), ("NUGET_PACKAGES", "nuget"),
+                  ("CCACHE_DIR", "ccache"), ("SCCACHE_DIR", "sccache"), ("ZIG_GLOBAL_CACHE_DIR", "zig"),
+                  ("PUB_CACHE", "dart-pub"), ("COURSIER_CACHE", "coursier"), ("CONDA_PKGS_DIRS", "conda-pkgs"))
+MAVEN_OPTIONS = "MAVEN_OPTS"
+MAVEN_REPOSITORY = "maven-repository"
 GIT_WORKTREES = "worktrees"
 HOME_PROJECT = ("the project is your home folder or holds it, so the auto sandbox can't keep the rest of your home "
                 "folder read-only")
@@ -181,8 +185,7 @@ def writable_by_owner(root: Path, home: Path) -> list[Path]:
 
 
 def auto_writable(root: Path, home: Path) -> list[Path]:
-    project = [] if admin.is_system_place(Path(os.path.realpath(root))) else [root]
-    return unique_places([*admin.temporary_folders(), *project])
+    return tools.jobs_writable_roots(root)
 
 
 def made(place: Path) -> bool:
@@ -221,13 +224,6 @@ def named_private_folders(home: Path, environ=os.environ) -> list[Path]:
     return [*(Path(home) / name for name in PRIVATE_FOLDERS), *chosen_gnupg]
 
 
-def folder_entries(folder: Path) -> list[Path]:
-    try:
-        return sorted(folder.iterdir())
-    except OSError:
-        return []
-
-
 def holds_project(place: Path, root: Path) -> bool:
     return Path(os.path.realpath(root)).is_relative_to(Path(os.path.realpath(place)))
 
@@ -244,32 +240,6 @@ def later_running_places(root: Path, home: Path, environ, repositories=None) -> 
     found = [*named_private_folders(home, environ), *hooks, *git_folders, *git_files, *git_markers(repositories),
              *reading.files, *reading.folders, *admin.path_link_holders(environ)]
     return [place for place in found if place.exists() and place != home and not holds_project(place, root)]
-
-
-def plain_home_place(home: Path, name: str) -> Path | None:
-    place = Path(os.path.realpath(home)) / name
-    return place if place.exists() and os.path.realpath(place) == str(place) else None
-
-
-def is_named_by(place: Path, named: list[Path]) -> bool:
-    return any(found.is_relative_to(place) for found in named)
-
-
-def shared_cache_folders(home: Path, named: list[Path]) -> list[Path]:
-    cache = plain_home_place(home, SHARED_CACHE)
-    entries = folder_entries(cache) if cache is not None and cache.is_dir() else []
-    if len(entries) > MAX_CACHE_ENTRIES:
-        return []
-    return [entry for entry in entries if entry.is_dir() and not entry.is_symlink()
-            and entry.name not in CACHES_KEPT_READ_ONLY and not is_named_by(entry, named)]
-
-
-def writable_caches(home: Path, environ=os.environ) -> list[Path]:
-    reading = admin.read_start_files(home, environ)
-    named = [Path(os.path.realpath(place)) for place in [*reading.files, *reading.folders]]
-    found = [plain_home_place(home, name) for name in CACHE_PLACES + CACHE_LOCK_FILES]
-    tools_caches = [place for place in found if place is not None and not is_named_by(place, named)]
-    return [*shared_cache_folders(home, named), *tools_caches]
 
 
 def prepared_places(root: Path, home: Path, environ) -> list[Path]:
@@ -298,7 +268,7 @@ def linked_part(place: Path, binds: list[tuple[Path, str]]) -> Path | None:
 
 
 def linked_own_place(root: Path, home: Path, environ) -> Path | None:
-    binds = auto_binds(root, home, environ)
+    binds = auto_binds(root, home)
     named = [*named_own_settings(root, home, environ), *named_install_places()]
     return next((part for part in (linked_part(place, binds) for place in named) if part), None)
 
@@ -328,9 +298,11 @@ def pinned_folders(places: list[Path], binds: list[tuple[Path, str]]) -> list[Pa
     return sorted(outside, key=lambda folder: len(folder.parts))
 
 
-def auto_environment(environ) -> dict:
-    return {name: value for name, value in environ.items() if name not in SESSION_VARIABLES
+def auto_environment(environ, root: Path | None = None) -> dict:
+    kept = {name: value for name, value in environ.items() if name not in SESSION_VARIABLES
             and name not in DISPLAY_VARIABLES and (name in AUTO_KEPT_VARIABLES or not is_secret_name(name))}
+    cache = tools.private_cache(root) if root is not None else None
+    return {**kept, **private_cache_variables(cache, environ)} if cache is not None else kept
 
 
 def records_sound_and_camera() -> bool:
@@ -349,7 +321,7 @@ def resolver_places() -> list[Path]:
 
 
 def runtime_folder(environ) -> Path:
-    return Path(environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    return settings.runtime_dir(environ)
 
 
 def agent_sockets(home: Path, environ) -> list[Path]:
@@ -379,13 +351,16 @@ def hiding(path: Path) -> list[str]:
     return ["--tmpfs", str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
 
 
-def auto_binds(root: Path, home: Path, environ) -> list[tuple[Path, str]]:
-    writable = auto_writable(root, home)
-    home_place = Path(os.path.realpath(home))
-    binds = [(place, WRITABLE_BIND) for place in writable]
-    binds += [(home_place, READ_ONLY_BIND)] if is_inside_any(home_place, writable) else []
-    binds += [(place, WRITABLE_BIND) for place in writable_caches(home, environ)]
-    return sorted(binds, key=lambda bind: len(bind[0].parts))
+def private_cache_variables(cache: Path, environ) -> dict:
+    named = {name: str(cache / folder) for name, folder in PRIVATE_CACHES}
+    maven = f"-Dmaven.repo.local={cache / MAVEN_REPOSITORY}"
+    named[MAVEN_OPTIONS] = " ".join(part for part in (environ.get(MAVEN_OPTIONS, ""), maven) if part)
+    return named
+
+
+def auto_binds(root: Path, home: Path) -> list[tuple[Path, str]]:
+    return [(place, WRITABLE_BIND if writable else READ_ONLY_BIND) for place, writable in
+            tools.jobs_binds(root, home)]
 
 
 def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ, repositories=None) -> list[str]:
@@ -395,7 +370,7 @@ def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ, re
     arguments += ["--proc", "/proc", "--tmpfs", str(RUN_FOLDER)]
     for place in resolver_places():
         arguments += ["--ro-bind", str(place), str(place)]
-    binds = auto_binds(root, home, environ)
+    binds = auto_binds(root, home)
     mounts = [(place, [kind, str(place), str(place)]) for place, kind in binds]
     runtime = runtime_folder(environ)
     mounts += [(runtime, ["--tmpfs", str(runtime)])] if runtime.is_dir() else []
@@ -431,11 +406,23 @@ def auto_problem(root: Path, home: Path, environ=os.environ, repositories=None) 
     return ""
 
 
-def blocked_line(result: str) -> str:
+def is_read_only_home_place(path: str, home: Path, binds: list[tuple[Path, str]]) -> bool:
+    place = Path(os.path.realpath(path))
+    return place.is_relative_to(Path(os.path.realpath(home))) and not is_writable_in(place, binds)
+
+
+def is_blocked(line: str, home: Path | None, binds: list[tuple[Path, str]]) -> bool:
+    if any(sign in line for sign in BLOCKED_SIGNS):
+        return True
+    missing = MISSING_WRITE_PLACE.search(line)
+    return bool(missing and home is not None and is_read_only_home_place(missing.group(1), home, binds))
+
+
+def blocked_line(result: str, home: Path | None = None, binds: list[tuple[Path, str]] = ()) -> str:
     ended = EXIT_CODE_LINE.search(result)
     if not ended or ended.group(1) == "0":
         return ""
-    found = next((line for line in result.splitlines() if any(sign in line for sign in BLOCKED_SIGNS)), "")
+    found = next((line for line in result.splitlines() if is_blocked(line, home, list(binds))), "")
     return found.strip()[:MAX_BLOCKED_LINE]
 
 
@@ -559,7 +546,7 @@ class Sandbox:
             return None
         wrapped = auto_arguments(shutil.which("bwrap"), self.root, shlex.join(arguments), self.home, os.environ,
                                  self.repositories())
-        return wrapped, auto_environment(os.environ)
+        return wrapped, auto_environment(os.environ, self.root)
 
     def start(self, command: str, confined: bool = False, **options):
         if sys.platform == "win32" and self.active:
@@ -571,4 +558,5 @@ class Sandbox:
             return None
         confining = auto_arguments(shutil.which("bwrap"), self.root, command, self.home, os.environ,
                                    self.repositories())
-        return subprocess.Popen(confining, start_new_session=True, env=auto_environment(os.environ), **options)
+        environment = auto_environment(os.environ, self.root)
+        return subprocess.Popen(confining, start_new_session=True, env=environment, **options)

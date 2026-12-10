@@ -20,7 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import admin, webfetch
+from arty_cli import admin, settings, webfetch
 
 DEFAULT_RESULT_CHARS = 16_000
 AVERAGE_LINE_CHARS = 40
@@ -84,6 +84,7 @@ NO_LINK_FOLDER_FLAGS = HELD_FOLDER_FLAGS | getattr(os, "O_NOFOLLOW", 0)
 LINK_ERRORS = (errno.ELOOP, errno.ENOTDIR)
 WRITES_BENEATH = sys.platform != "win32" and os.open in os.supports_dir_fd
 MAX_LINK_HOPS = 40
+OPEN_FOLDER_LINKS = Path("/proc/self/fd")
 LINK_IN_REACH = ("{place} goes through a link in a folder that sandboxed commands can change, so nothing was written; "
                  "use the real path {real}")
 ALREADY_MADE_LEAD = "new_text is already in the file"
@@ -274,10 +275,51 @@ def refuse_linked_place(root: Path, place: Path) -> None:
                                             target=Path(place).resolve()))
 
 
+def real_existing(paths) -> list[Path]:
+    found = [Path(os.path.realpath(path)) for path in paths if Path(path).exists()]
+    return sorted(dict.fromkeys(found), key=lambda place: len(place.parts))
+
+
+def jobs_writable_roots(root: Path | None) -> list[Path]:
+    project = [] if root is None or admin.is_system_place(Path(os.path.realpath(root))) else [root]
+    return real_existing([*admin.temporary_folders(), *project])
+
+
+def private_cache(root: Path) -> Path | None:
+    place = settings.auto_cache_dir(root)
+    try:
+        place.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return Path(os.path.realpath(place))
+
+
+def home_binds(root: Path | None, home: Path) -> list[tuple[Path, bool]]:
+    writable = jobs_writable_roots(root)
+    home_place = Path(os.path.realpath(home))
+    held = [(home_place, False)] if any(home_place.is_relative_to(place) for place in writable) else []
+    return [(place, True) for place in writable] + held
+
+
+def by_depth(binds: list[tuple[Path, bool]]) -> list[tuple[Path, bool]]:
+    return sorted(binds, key=lambda bind: len(bind[0].parts))
+
+
+def jobs_binds(root: Path | None, home: Path) -> list[tuple[Path, bool]]:
+    cache = private_cache(root) if root is not None else None
+    return by_depth(home_binds(root, home) + ([(cache, True)] if cache is not None else []))
+
+
+def is_writable_for_jobs(place: Path, binds: list[tuple[Path, bool]]) -> bool:
+    holders = [bind for bind in binds if place.is_relative_to(bind[0])]
+    deepest = max(holders, key=lambda bind: len(bind[0].parts), default=None)
+    return deepest is not None and deepest[1]
+
+
 def is_changeable_by_jobs(folder: Path, root: Path | None) -> bool:
-    places = [*admin.temporary_folders(), *([root] if root is not None else [])]
-    real = Path(os.path.realpath(folder))
-    return any(real.is_relative_to(Path(os.path.realpath(place))) for place in places)
+    named = [settings.auto_caches_dir(), settings.runtime_dir()]
+    binds = by_depth(home_binds(root, Path.home()) + [(Path(os.path.realpath(place)), True) for place in named])
+    return is_writable_for_jobs(Path(os.path.realpath(folder)), binds)
 
 
 def written_place(path: Path, root: Path | None) -> Path:
@@ -330,9 +372,23 @@ def held_parent(path: Path, root: Path | None, make: bool):
     for part in parts[:-1]:
         held = next_held_folder(held, part, make, path)
     try:
+        refuse_moved_folder(held, Path(base, *parts[:-1]), path)
         yield held, parts[-1]
     finally:
         os.close(held)
+
+
+def held_folder_place(held: int) -> Path | None:
+    try:
+        return Path(os.readlink(OPEN_FOLDER_LINKS / str(held)))
+    except OSError:
+        return None
+
+
+def refuse_moved_folder(held: int, expected: Path, place: Path) -> None:
+    found = held_folder_place(held)
+    if found is not None and found != Path(os.path.realpath(expected)):
+        raise ToolError(LINKED_WHILE_WRITING.format(place=place))
 
 
 def existing_mode(name: str, held: int, place: Path) -> int | None:

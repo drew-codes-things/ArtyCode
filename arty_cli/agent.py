@@ -462,7 +462,8 @@ def confined_run(name: str, arguments: dict, workspace, gate) -> str:
         return result + note
     command = str(arguments.get("command") or "")
     ending = f"\n[{sandbox.ENDED_WITH_COMMAND}]" if leaves_processes_behind(command) else ""
-    line = sandbox.blocked_line(result)
+    home = workspace.sandbox.home
+    line = sandbox.blocked_line(result, home, sandbox.auto_binds(workspace.root, home))
     if not line:
         return result + note + ending
     with tools.paused_jobs(workspace) as paused:
