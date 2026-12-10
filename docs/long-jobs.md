@@ -63,11 +63,20 @@ or `-t` selections it ran, or the whole suite) and its counts; it is not backed 
 last file change, ran only part of the suite while the reply says all tests pass, skipped tests that the reply calls
 all passing or names as passing, or shows another number passed than the reply says. A claim that it searched, looked
 up, fetched or read a page, ran a quoted command or installed something needs that kind of step to have worked (a
-quoted command needs to have run to the end, whatever its exit code). Sentences that say something failed, was not done
-or will be done next are not claims. When a claim has no receipt, the model is sent back once per request with each
-such claim and the step it found (a dim `Receipt check:` line shows it), and asked to correct its report; a claim still
-without a receipt after that is shown as a red `No receipt:` line. Plan mode replies are not checked. The claims are
-found by wording, so a claim phrased in a way ArtyCode doesn't recognise gets no receipt and is not checked. The same
+quoted command needs to have run to the end, whatever its exit code, and the exit code must be the one ArtyCode added
+at the end of the result, never one printed by the command; a timed-out command, a stopped job and a job still running
+back nothing; a page needs a fetch of that same address to have worked). A run that ran no tests (`[no test files]`,
+`Ran 0 tests`, `running 0 tests`, `No tests found`) does not back "tests pass". Sentences that say something failed or
+was not done, will be done next, tell you what to do, quote someone, or sit inside a code block or a `>` quote are not
+claims; a failure word later in the same sentence ("Fixed it, which failed on zero") does not cancel a claim. Absolute
+and `~/` paths count as file names. When a claim has no receipt, the model is sent back once per request with each such
+claim and the step it found (a dim `Receipt check:` line shows it), and asked to correct its report; a claim still
+without a receipt after that is shown as a red `No receipt:` line. Receipts hide secrets in commands and output, and
+every line is printed without terminal escape sequences. Plan mode replies are not checked, and /clear and /rewind empty
+the log. Claims are found in common English completion wording only (changed, updated, fixed, adjusted, tweaked, "tests
+pass", "all checks pass" and similar); other languages, rarer paraphrases and a claim spread over two sentences get no
+receipt and are not checked. Test commands it knows include pytest, unittest, jest, vitest, mocha, `npm`, `yarn`,
+`pnpm`, `go`, `cargo`, `mvn`, `gradle`, `make test` and `make check`, and test scripts named `test.sh`. The same
 `finish_check` setting turns this off.
 
 Test runs are also compared within a request. When files were changed since the best run of the same test command so

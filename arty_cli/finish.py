@@ -8,6 +8,9 @@ TEST_MODULES = {"pytest", "unittest", "tox", "nox"}
 TEST_TASK_RUNNERS = {"npm", "yarn", "pnpm", "bun", "deno", "go", "cargo", "make", "dotnet", "mvn", "gradle",
                      "gradlew", "mix", "swift"}
 TEST_TASK = re.compile(r"test\b")
+CHECK_TASK_RUNNERS = {"make", "gradle", "gradlew"}
+SHELLS = {"bash", "sh", "zsh", "dash"}
+TEST_SCRIPT = re.compile(r"(?:run[_-]?)?tests?\.(?:sh|bash|zsh)$", re.I)
 PYTHON_PROGRAM = re.compile(r"(?:python[\d.]*|py)$")
 LAUNCHERS = {"env", "time", "command", "exec", "nice", "nohup", "npx", "bunx", "pnpx", "xvfb-run", "timeout"}
 TWO_WORD_LAUNCHERS = {("uv", "run"), ("poetry", "run"), ("pipenv", "run"), ("pdm", "run"), ("rye", "run"),
@@ -125,6 +128,22 @@ def python_module_of(arguments: list[str]) -> str:
     return ""
 
 
+def task_words(rest: list[str]) -> list[str]:
+    task = list(rest)
+    while task and task[0].startswith("-"):
+        task = task[1:]
+    return task[1:] if task[:1] == ["run"] else task
+
+
+def is_test_task(program: str, word: str) -> bool:
+    runs_check = program in CHECK_TASK_RUNNERS and word == "check"
+    return bool(TEST_TASK.match(word)) or runs_check or bare_program(word) in TEST_PROGRAMS
+
+
+def is_test_script(word: str) -> bool:
+    return bool(TEST_SCRIPT.match(bare_program(word)))
+
+
 def runs_tests(words: list[str]) -> bool:
     words = without_launchers(words)
     if not words:
@@ -135,9 +154,11 @@ def runs_tests(words: list[str]) -> bool:
     if PYTHON_PROGRAM.match(program):
         return python_module_of(rest) in TEST_MODULES
     if program in TEST_TASK_RUNNERS:
-        task = rest[1:] if rest[:1] == ["run"] else rest
-        return bool(task) and bool(TEST_TASK.match(task[0]))
-    return False
+        task = task_words(rest)
+        return bool(task) and is_test_task(program, task[0])
+    if program in SHELLS:
+        return is_test_script(next((word for word in rest if not word.startswith("-")), ""))
+    return is_test_script(program)
 
 
 def counted_failures(line: str) -> int | None:

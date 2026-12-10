@@ -7,8 +7,8 @@ from pathlib import Path
 from arty_cli import extras as extras_module
 from arty_cli import rules
 
-from arty_cli import (agent, brain, context, memory, mentions, models, offering, permissions, prompts, providers,
-                      prune, receipts, remote, sandbox, settings, skills, speed, tools)
+from arty_cli import (agent, brain, claims, context, memory, mentions, models, offering, permissions, prompts,
+                      providers, prune, receipts, remote, sandbox, settings, skills, speed, tools)
 from arty_cli.screen import ERROR_MARK
 
 NOTE_MARK = "#"
@@ -448,6 +448,7 @@ class Conversation:
         number = int(choice)
         turn = turns[number - 1]
         self.files_back_to(turn.checkpoints)
+        claims.forget(self.workspace)
         del self.messages[turn.index:]
         self.scoped_from(self.messages)
         self.touched = self.paths_in_steps()
@@ -488,6 +489,7 @@ class Conversation:
         self.messages = self.fresh()
         self.turns = []
         self.touched = set()
+        claims.forget(self.workspace)
         self.forget_scoped()
         self.start_hook(CLEAR)
         self.terminal.note("Fresh conversation.")
