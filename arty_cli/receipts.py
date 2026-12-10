@@ -11,6 +11,7 @@ from pathlib import Path
 from arty_cli import settings, tools
 
 STARTED, COMPLETED, FAILED, SETTLED, STOPPED = "started", "completed", "failed", "settled", "stopped"
+BOUNDARY = "boundary"
 ENDED_STEPS = (COMPLETED, FAILED, SETTLED)
 INTERRUPTED = "KeyboardInterrupt"
 QUIT = "SystemExit"
@@ -78,8 +79,15 @@ COOKIE_HEADER = r"(?:set-)?cookie\s{0,3}:\s{0,3}"
 COOKIE_LINES = (re.compile(rf"('\s{{0,3}}{COOKIE_HEADER})[^\r\n']{{1,500}}", re.I),
                 re.compile(rf"(\"\s{{0,3}}{COOKIE_HEADER})(?:\\.|[^\"\\\r\n]){{1,500}}", re.I),
                 re.compile(rf"((?<![\"'])\b{COOKIE_HEADER})[^\r\n]{{1,500}}", re.I))
-SECRET_QUERY = re.compile(r"([?&](?:key|token|secret|password|passwd|api[_-]?key|access[_-]?token|auth|sig|signature)=)"
+SECRET_QUERY = re.compile(r"([?&](?:key|token|secret|password|passwd|api[_-]?key|access[_-]?token|auth|sig|signature|code)=)"
                           r"[^&\s\"']+", re.I)
+PRIVATE_KEY_BLOCK = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?"
+                               r"(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S)
+NETRC_PASSWORD = re.compile(r"(\bmachine\s+\S+\s+(?:login\s+\S+\s+)?password\s+)\S+")
+HTML_INPUT = re.compile(r"<input\b[^>]*>", re.I)
+HTML_SECRET_NAME = re.compile(r"\bname\s*=\s*[\"']?[\w-]*(?:pass|secret|token|pwd)", re.I)
+HTML_VALUE = re.compile(r"(\bvalue\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s>]+)", re.I)
+URL_TOKEN_USERINFO = re.compile(r"(\b[a-z][a-z0-9+.-]{0,20}://)[^\s/@:]{12,}(?=@)", re.I)
 BEARER_SECRET = re.compile(r"\b(bearer|basic)(\s{1,3})([A-Za-z0-9._~+/=-]{12,})", re.I)
 KNOWN_TOKEN = re.compile(r"\b(?:(?:sk|pk|rk)-[A-Za-z0-9]|(?:sk|pk|rk)_(?:live|test)_|(?:sk|pk|rk)_(?=[-_A-Za-z0-9]*\d)|"
                          r"ghp|gho|ghu|ghs|github_pat|glpat|glrt|xox[abprs]|AKIA)[-_A-Za-z0-9]{11,}")
@@ -210,8 +218,17 @@ def hide_discord_token(found) -> str:
     return found.group(0)
 
 
+def hide_html_secret(found) -> str:
+    tag = found.group(0)
+    return HTML_VALUE.sub(lambda value: value.group(1) + HIDDEN, tag) if HTML_SECRET_NAME.search(tag) else tag
+
+
 def scrubbed(text: str, keep_git_hashes: bool = False) -> str:
+    text = PRIVATE_KEY_BLOCK.sub(HIDDEN, text)
     text = tools.clipped(text, MAX_SCRUBBED_INPUT_CHARS)
+    text = HTML_INPUT.sub(hide_html_secret, text)
+    text = NETRC_PASSWORD.sub(keep_group, text)
+    text = URL_TOKEN_USERINFO.sub(lambda found: found.group(1) + HIDDEN, text)
     for pattern in (DIGEST_AUTH, DIGEST_AUTH_IN_DOUBLE_QUOTES):
         text = pattern.sub(keep_group, text)
     for pattern in (KEYED_SECRET, EXACT_SECRET_FLAG, KEYED_FLAG):
@@ -329,6 +346,9 @@ class Journal:
 
     def stop(self, number: str, error: BaseException) -> None:
         self.append_quietly({"id": number, "step": STOPPED, "reason": type(error).__name__})
+
+    def mark_boundary(self) -> None:
+        self.append_quietly({"id": uuid.uuid4().hex[:RECEIPT_ID_CHARS], "step": BOUNDARY})
 
     def settle(self, number: str, verdict: str) -> None:
         self.append_quietly({"id": number, "step": SETTLED, "verdict": verdict})

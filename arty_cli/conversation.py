@@ -421,10 +421,16 @@ class Conversation:
             index = kept = index + 1 + len(calls)
         return kept
 
+    def mark_history_boundary(self) -> None:
+        journal = getattr(self.workspace, "receipts", None)
+        if journal is not None:
+            journal.mark_boundary()
+
     def abandon_turn(self, done: list[str], reason: str) -> None:
         self.tell_remote({"type": "error", "text": reason})
         kept = self.finished_upto()
         if not done and not self.compacted_in_turn and kept == self.turn_start + 1:
+            self.mark_history_boundary()
             del self.messages[self.turn_start:]
             self.terminal.note(f"{reason} That request was dropped from the conversation.", "error")
             return
@@ -452,6 +458,7 @@ class Conversation:
         self.files_back_to(turn.checkpoints)
         claims.forget_after(self.workspace, turn.steps)
         del self.messages[turn.index:]
+        self.mark_history_boundary()
         self.scoped_from(self.messages)
         self.touched = self.paths_in_steps()
         self.turns = turns[:number - 1]
@@ -488,6 +495,7 @@ class Conversation:
             self.messages.append({"role": "assistant", "content": NOTE_ACK})
 
     def clear(self) -> None:
+        self.mark_history_boundary()
         self.messages = self.fresh()
         self.turns = []
         self.touched = set()
@@ -613,6 +621,7 @@ class Conversation:
             summary = NO_SUMMARY_LEAD
         parts = (COMPACTED_LEAD, summary, self.work_so_far(), self.carried_state(messages))
         carry_on = "\n\n".join(part for part in parts if part)
+        self.mark_history_boundary()
         messages[:] = self.fresh() + [{"role": "user", "content": carry_on}]
         self.forget_scoped()
         self.turns = []
@@ -629,6 +638,7 @@ class Conversation:
         if instructions is None:
             return False
         summary = self.summary_of(self.messages, instructions)
+        self.mark_history_boundary()
         self.messages = self.fresh() + [{"role": "user", "content": f"{SUMMARY_LEAD}\n{summary}"},
                                         {"role": "assistant", "content": SUMMARY_ACK}]
         self.forget_scoped()

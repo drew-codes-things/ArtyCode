@@ -1,5 +1,4 @@
 import socket
-from datetime import datetime
 from pathlib import Path
 
 from arty_cli import (commands, context, context_view, helpers, hooks, mcp, mcp_sign_in, memory, models, oauth, permissions,
@@ -15,8 +14,6 @@ NOTE_LEAD = "(I added this note to the project's ARTY.md; follow it from now on:
 UNDO_LEAD = "(I undid your last file change with /undo:)"
 SHELL_LEAD = "(I ran `"
 ASIDE_LEADS = (NOTE_LEAD, UNDO_LEAD, SHELL_LEAD)
-REPLAY_FILE = "arty-replay-{stamp}.json"
-REPLAY_STAMP = "%Y%m%d-%H%M%S"
 HELP_GROUPS = (
     ("Asking", {
         "@path": "attach a file (pictures too)",
@@ -181,7 +178,11 @@ class Session(Conversation):
         self.terminal.note(RESUME_HINT)
 
     def replay_turns(self) -> list:
-        return replay.timeline(self.saved.path.parent, ASIDE_LEADS)
+        problems = []
+        turns = replay.timeline(self.saved.path.parent, self.workspace.root, ASIDE_LEADS, problems)
+        for problem in problems:
+            self.terminal.note(problem, "error")
+        return turns
 
     def replay_command(self, argument: str) -> None:
         turns = self.replay_turns()
@@ -213,22 +214,35 @@ class Session(Conversation):
         for line in replay.detail_lines(turn):
             self.terminal.note(line, "reset")
 
+    def replay_target(self, file_name: str) -> Path:
+        if not file_name:
+            return replay.default_export_path()
+        wanted = Path(file_name).expanduser()
+        return wanted if wanted.is_absolute() else self.workspace.root / wanted
+
     def replay_export(self, turns: list, rest: str) -> None:
-        number, _, file_name = rest.partition(" ")
+        words = rest.split()
+        overwrite = bool(words) and words[-1] == replay.OVERWRITE_WORD
+        words = words[:-1] if overwrite else words
         chosen = turns
-        if number.isdigit():
-            if not 1 <= int(number) <= len(turns):
-                self.terminal.note(f"No turn {number}; /replay lists them.", "error")
+        if words and words[0].isdigit():
+            if not 1 <= int(words[0]) <= len(turns):
+                self.terminal.note(f"No turn {words[0]}; /replay lists them.", "error")
                 return
-            chosen = [turns[int(number) - 1]]
-        else:
-            file_name = rest
-        default = self.workspace.root / REPLAY_FILE.format(stamp=datetime.now().strftime(REPLAY_STAMP))
+            chosen, words = [turns[int(words[0]) - 1]], words[1:]
+        target = self.replay_target(" ".join(words))
+        created = replay.missing_folders(target)
         try:
-            written = replay.export(chosen, Path(file_name.strip()).expanduser() if file_name.strip() else default)
+            written = replay.export(chosen, target, overwrite)
+        except FileExistsError:
+            self.terminal.note(f"{target} already exists. To replace it, name it again with the word "
+                               f"{replay.OVERWRITE_WORD} at the end.", "error")
+            return
         except OSError as error:
             self.terminal.note(f"Couldn't write the replay file: {error}", "error")
             return
+        if created:
+            self.terminal.note(f"Created folder {created[0]} (private to you).")
         self.terminal.note(f"Wrote {len(chosen)} turn{'' if len(chosen) == 1 else 's'} to {written} "
                            "(secrets hidden; read it before you share it).", "green")
 

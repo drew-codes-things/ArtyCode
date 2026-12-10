@@ -1,11 +1,13 @@
 import dataclasses
 import json
+import os
 import re
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from arty_cli import agent, checks, claims, conversation, finish, receipts, settings, tools
+from arty_cli import agent, checks, claims, conversation, finish, permissions, prune, receipts, settings, tools
 
 PASSED, FAILED, INCOMPLETE = "passed", "failed", "incomplete"
 FINISHED, STEP_FAILED, UNFINISHED = "finished", "failed", "unfinished"
@@ -13,15 +15,28 @@ MATCHES_THE_CHANGE = "matches the change"
 AS_BEFORE = "as before the change"
 MATCHES_NEITHER = "matches neither the old file nor the change"
 UNREADABLE_ON_DISK = "can't be read"
+NOT_CHECKABLE = "can't be checked, its name was hidden"
 REQUEST_NOT_SAVED = "(request not saved)"
+REQUEST_CLEARED = "(earlier request, no longer in the conversation)"
+RESULT_HIDDEN = "result hidden to save room"
 EXPORT_FORMAT, EXPORT_VERSION = "arty-replay", 1
 MAX_SESSIONS = 20
+MAX_TURNS = 300
+MAX_RESULT_CHARS = 200_000
+MAX_JOURNAL_ENTRIES = 3_000
+MAX_STEPS_PER_TURN = 200
 REQUEST_CHARS = 100
 OUTCOME_CHARS = 160
 TAIL_CHARS = 1_200
+PRIVATE_FOLDER_MODE = 0o700
+OVERWRITE_WORD = "overwrite"
+REPLAYS_FOLDER = "replays"
+EXPORT_FILE = "arty-replay-{stamp}.json"
+EXPORT_STAMP = "%Y%m%d-%H%M%S-%f"
 SESSION_STEM = re.compile(r"^(?P<stem>[^.]+)(?:\.json|\.receipts\.jsonl)$")
-ENV_ASSIGNMENT = re.compile(r"(?m)^([ \t]*(?:export[ \t]+)?[A-Z][A-Z0-9_]{2,}[ \t]*=[ \t]*)"
+ENV_ASSIGNMENT = re.compile(r"(?<![\w./=-])((?:export[ \t]+)?[A-Z][A-Z0-9_]+[ \t]*=[ \t]*)"
                             r"(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)")
+STUB_EXIT_CODE = re.compile(r"exit code (-?\d+)")
 PROGRAM_LEADS = (checks.FINISH_LEAD, claims.NOTE_LEAD, finish.WORSE_LEAD, agent.STOP_HOOK_LEAD,
                  agent.SUBAGENT_STOP_LEAD, agent.NOTHING_CHANGED_YET, agent.STUCK_NOTE, agent.STUCK_FAILING_NOTE,
                  agent.ANCHOR_LEAD, conversation.STEER_LEAD, conversation.SCOPED_LEAD, conversation.START_CONTEXT_LEAD,
@@ -31,7 +46,8 @@ NO_TURNS = "Nothing to replay yet: no conversation in this project has run a ste
 NO_GOOD_CHECK = "No earlier passing check in this timeline."
 INCOMPLETE_NOTE = ("This turn is incomplete: ArtyCode stopped before it was saved, so only what is on disk and in the "
                    "action journal is shown.")
-UNSAVED_NOTE = "Recovered from the action journal; the request and the model's reply were never saved."
+UNSAVED_NOTE = "Recovered from the action journal: these steps are not in the saved conversation."
+SKIPPED_SESSION = "Skipped session {stem} in the replay: {error}"
 
 
 @dataclass(frozen=True)
@@ -54,12 +70,17 @@ class Step:
     on_disk: str = ""
     tail: str = ""
     test: finish.TestRun | None = None
+    read_only: bool = False
 
     def is_problem(self) -> bool:
-        return self.state != FINISHED
+        return self.state != FINISHED and not (self.state == STEP_FAILED and self.read_only)
 
     def changes_a_file(self) -> bool:
         return self.tool in tools.CHANGING_TOOLS
+
+    def is_a_change_made(self) -> bool:
+        return self.changes_a_file() and (self.state == FINISHED
+                                          or (self.state == UNFINISHED and self.on_disk == MATCHES_THE_CHANGE))
 
 
 @dataclass(frozen=True)
@@ -78,9 +99,8 @@ class Turn:
     def changed_paths(self) -> tuple:
         seen = []
         for step in self.steps:
-            shown = step.path or step.target
-            if step.changes_a_file() and shown not in seen:
-                seen.append(shown)
+            if step.is_a_change_made() and step.path not in seen:
+                seen.append(step.path)
         return tuple(seen)
 
 
@@ -98,12 +118,23 @@ class RawTurn:
     steps: list
 
 
-def redacted(text: str) -> str:
+def redacted(text) -> str:
     return ENV_ASSIGNMENT.sub(lambda found: found.group(1) + receipts.HIDDEN, receipts.scrubbed(str(text)))
 
 
-def one_line(text: str, limit: int) -> str:
+def one_line(text, limit: int) -> str:
     return tools.clipped(" ".join(redacted(text).split()), limit)
+
+
+def display_path(path, root) -> str:
+    text = str(path or "")
+    if not text:
+        return ""
+    normal = os.path.normpath(text)
+    for base, prefix in ((root, ""), (Path.home(), "~/")):
+        if base and normal.startswith(os.path.normpath(str(base)) + os.sep):
+            return redacted(prefix + normal[len(os.path.normpath(str(base))) + 1:])
+    return redacted(text)
 
 
 def is_program_note(text: str, extra_leads: tuple) -> bool:
@@ -114,28 +145,45 @@ def text_of(message: dict) -> str:
     content = message.get("content")
     if isinstance(content, str):
         return content
-    return " ".join(part.get("text", "") for part in content or [] if isinstance(part, dict))
+    if not isinstance(content, list):
+        return ""
+    return " ".join(part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str))
 
 
-def arguments_of(call: dict) -> dict:
+def call_name(call) -> str:
+    function = call.get("function") if isinstance(call, dict) else None
+    name = function.get("name") if isinstance(function, dict) else None
+    return name if isinstance(name, str) else ""
+
+
+def arguments_of(call) -> dict:
+    function = call.get("function") if isinstance(call, dict) else None
+    given = function.get("arguments") if isinstance(function, dict) else None
     try:
-        found = json.loads((call.get("function") or {}).get("arguments") or "{}")
-    except (ValueError, TypeError):
+        found = json.loads(given or "{}") if isinstance(given, str) else given
+    except ValueError:
         return {}
     return found if isinstance(found, dict) else {}
 
 
-def results_after(messages: list, index: int) -> dict:
-    found = {}
-    for message in messages[index + 1:]:
+def results_for(messages: list, index: int, calls: list) -> list:
+    following = []
+    for position in range(index + 1, len(messages)):
+        message = messages[position]
         if not isinstance(message, dict) or message.get("role") != "tool":
             break
-        found[message.get("tool_call_id")] = str(message.get("content") or "")
-    return found
+        following.append(message)
+    contents = [str(message.get("content") or "") for message in following]
+    if len(following) == len(calls):
+        return contents
+    by_id = {message.get("tool_call_id"): content for message, content in zip(following, contents)}
+    return [by_id.get(call.get("id")) if isinstance(call, dict) and call.get("id") else None for call in calls]
 
 
-def raw_turns_from(messages: list, extra_leads: tuple) -> list[RawTurn]:
+def raw_turns_from(messages, extra_leads: tuple) -> list[RawTurn]:
     turns: list[RawTurn] = []
+    if not isinstance(messages, list):
+        return turns
     for index, message in enumerate(messages):
         if not isinstance(message, dict):
             continue
@@ -143,61 +191,90 @@ def raw_turns_from(messages: list, extra_leads: tuple) -> list[RawTurn]:
         text = text_of(message).strip() if role == "user" else ""
         if role == "user" and text and not is_program_note(text, extra_leads):
             turns.append(RawTurn(text, []))
-        elif role == "assistant" and turns:
-            results = results_after(messages, index)
-            for call in message.get("tool_calls") or []:
-                name = (call.get("function") or {}).get("name") or ""
-                turns[-1].steps.append(RawStep(name, arguments_of(call), results.get(call.get("id"))))
+        elif role == "assistant":
+            calls = message.get("tool_calls")
+            calls = calls if isinstance(calls, list) else []
+            if calls and not turns:
+                turns.append(RawTurn(REQUEST_CLEARED, []))
+            for call, result in zip(calls, results_for(messages, index, calls)):
+                turns[-1].steps.append(RawStep(call_name(call), arguments_of(call), result))
     return turns
 
 
-def journal_steps(records: list[dict]) -> list[dict]:
-    started = {}
+def journal_events(records: list[dict]) -> tuple:
+    entries, boundaries, by_id = [], 0, {}
     for record in records:
-        number = record["id"]
-        if record.get("step") == receipts.STARTED:
-            started[number] = {"start": record, "end": None, "settled": None}
-        elif number in started and record.get("step") in receipts.ENDED_STEPS + (receipts.STOPPED,):
-            slot = "settled" if record["step"] == receipts.SETTLED else "end"
-            started[number][slot] = record
-    return list(started.values())
+        kind = record.get("step")
+        if kind == receipts.BOUNDARY:
+            boundaries = len(entries)
+        elif kind == receipts.STARTED:
+            entry = {"start": record, "end": None, "settled": None, "seq": len(entries)}
+            by_id[record["id"]] = entry
+            entries.append(entry)
+        elif record["id"] in by_id and kind in receipts.ENDED_STEPS + (receipts.STOPPED,):
+            by_id[record["id"]]["settled" if kind == receipts.SETTLED else "end"] = record
+    return entries, boundaries
 
 
-def journal_key(entry: dict) -> tuple:
-    start = entry["start"]
-    return start.get("tool"), start.get("target")
+def text_field(record: dict, name: str) -> str:
+    found = record.get(name)
+    return found if isinstance(found, str) else ""
 
 
-def raw_key(step: RawStep) -> tuple:
+def path_keys(path, roots: tuple) -> tuple:
+    text = str(path or "")
+    if not text:
+        return ()
+    if not roots:
+        return (os.path.basename(os.path.normpath(text)),)
+    if os.path.isabs(text):
+        return (os.path.normpath(text),)
+    return tuple(os.path.normpath(os.path.join(root, text)) for root in roots)
+
+
+def roots_of(root) -> tuple:
+    if root is None:
+        return ()
+    plain = os.path.normpath(str(root))
+    return tuple(dict.fromkeys((plain, os.path.realpath(plain))))
+
+
+def step_keys(step: RawStep, roots: tuple, command_tools: set) -> tuple:
     if step.tool in tools.CHANGING_TOOLS:
-        return step.tool, None
+        return tuple((step.tool, key) for key in path_keys(step.arguments.get("path"), roots))
+    if step.tool not in command_tools:
+        return ()
     planned = receipts.planned_record(None, step.tool, step.arguments)
-    return step.tool, (planned or {}).get("target")
+    return ((step.tool, (planned or {}).get("target")),)
 
 
-def path_matches(step: RawStep, entry: dict) -> bool:
-    wanted = str(step.arguments.get("path") or "").replace("\\", "/").lstrip("./")
-    recorded = str(entry["start"].get("path") or "").replace("\\", "/")
-    return bool(wanted) and recorded.endswith(wanted)
+def entry_key(entry: dict, roots: tuple) -> tuple:
+    start = entry["start"]
+    tool = start.get("tool")
+    if tool in tools.CHANGING_TOOLS:
+        found = path_keys(text_field(start, "path"), roots)
+        return tool, found[0] if found else None
+    return tool, start.get("target")
 
 
-def same_action(step: RawStep, entry: dict) -> bool:
-    if step.tool != entry["start"].get("tool"):
-        return False
-    if step.tool in tools.CHANGING_TOOLS:
-        return path_matches(step, entry)
-    return raw_key(step) == journal_key(entry)
-
-
-def attach_journal(turns: list[RawTurn], entries: list[dict]) -> list[dict]:
+def attach_journal(turns: list[RawTurn], entries: list[dict], roots: tuple) -> list[dict]:
     flat = [step for turn in turns for step in turn.steps]
+    first_keyed = max(0, len(flat) - MAX_JOURNAL_ENTRIES)
+    command_tools = {entry["start"].get("tool") for entry in entries
+                     if entry["start"].get("tool") not in tools.CHANGING_TOOLS}
+    queues = defaultdict(deque)
+    for index in range(first_keyed, len(flat)):
+        for key in step_keys(flat[index], roots, command_tools):
+            queues[key].append(index)
     cursor, leftovers = 0, []
     for entry in entries:
-        found = next((index for index in range(cursor, len(flat)) if flat[index].journal is None
-                      and same_action(flat[index], entry)), None)
-        if found is None:
+        queue = queues.get(entry_key(entry, roots))
+        while queue and (queue[0] < cursor or flat[queue[0]].journal is not None):
+            queue.popleft()
+        if not queue:
             leftovers.append(entry)
             continue
+        found = queue.popleft()
         flat[found].journal = entry
         cursor = found + 1
     return leftovers
@@ -210,16 +287,30 @@ def journal_state(entry: dict | None) -> str:
     return STEP_FAILED if end.get("step") == receipts.FAILED else FINISHED
 
 
-def exit_code_in(tool: str, text: str) -> int | None:
-    return claims.final_exit_code(tool, text)[0]
+def exit_code_in(tool: str, text) -> int | None:
+    return claims.final_exit_code(tool, text)[0] if isinstance(text, str) else None
+
+
+def is_quiet_command(step: RawStep) -> bool:
+    command = step.arguments.get("command")
+    return step.tool == claims.COMMAND_TOOL and isinstance(command, str) and permissions.is_read_only_command(command)
+
+
+def step_from_stub(step: RawStep) -> tuple:
+    found = STUB_EXIT_CODE.search(step.result)
+    exit_code = int(found.group(1)) if found else None
+    journal = journal_state(step.journal) if step.journal is not None else None
+    state = journal or (STEP_FAILED if exit_code not in (None, 0) else FINISHED)
+    return state, exit_code, RESULT_HIDDEN, "", None
 
 
 def step_from_result(step: RawStep, command: str) -> tuple:
-    exit_code = exit_code_in(step.tool, step.result)
-    run = finish.test_run_of(command, step.result) if step.tool == claims.COMMAND_TOOL else None
-    succeeded = claims.did_succeed(step.tool, step.result, True, exit_code)
+    result = step.result[-MAX_RESULT_CHARS:]
+    exit_code = exit_code_in(step.tool, result)
+    run = finish.test_run_of(command, result) if step.tool == claims.COMMAND_TOOL else None
+    succeeded = claims.did_succeed(step.tool, result, True, exit_code)
     failed = run.failed if run is not None else not succeeded
-    outcome = run.summary if run is not None and run.failed else claims.first_line(step.result)
+    outcome = run.summary if run is not None and run.failed else claims.first_line(result)
     tail = run.tail if run is not None and run.failed else ""
     return (STEP_FAILED if failed else FINISHED), exit_code, outcome, tail, run
 
@@ -230,44 +321,56 @@ def step_from_journal(step: RawStep) -> tuple:
     return journal_state(entry), exit_code_in(step.tool, summary), summary, "", None
 
 
-def shown_target(step: RawStep, entry: dict | None) -> str:
+def shown_target(step: RawStep, root) -> str:
     if step.tool == claims.COMMAND_TOOL:
-        return one_line(str(step.arguments.get("command") or ""), receipts.COMMAND_CHARS)
+        return one_line(receipts.command_text(step.arguments), receipts.COMMAND_CHARS)
     if step.tool in tools.CHANGING_TOOLS:
-        recorded = (entry or {}).get("start", {}).get("target", "")
-        return redacted(receipts.scrubbed_name(str(step.arguments.get("path") or recorded)))
+        return display_path(step.arguments.get("path"), root)
     return one_line(json.dumps(step.arguments, default=str), receipts.COMMAND_CHARS)
 
 
-def built_step(step: RawStep) -> Step:
-    command = str(step.arguments.get("command") or "")
-    state, exit_code, outcome, tail, run = (step_from_result(step, command) if step.result is not None
-                                            else step_from_journal(step))
-    path = redacted(str((step.journal or {}).get("start", {}).get("path") or "")) if step.journal else ""
-    return Step(step.tool, shown_target(step, step.journal), state, exit_code, one_line(outcome, OUTCOME_CHARS),
-                path, "", tools.clipped(redacted(tail), TAIL_CHARS), run)
+def journal_path(step: RawStep, root) -> str:
+    start = (step.journal or {}).get("start", {})
+    return display_path(text_field(start, "path"), root) if step.journal else ""
 
 
-def step_from_leftover(entry: dict) -> Step:
-    raw = RawStep(entry["start"].get("tool") or "", {}, None, entry)
+def built_step(step: RawStep, root) -> Step:
+    command = receipts.command_text(step.arguments) if step.tool == claims.COMMAND_TOOL else ""
+    if step.result is None:
+        state, exit_code, outcome, tail, run = step_from_journal(step)
+    elif prune.is_stub(step.result):
+        state, exit_code, outcome, tail, run = step_from_stub(step)
+    else:
+        state, exit_code, outcome, tail, run = step_from_result(step, command)
+    target = shown_target(step, root)
+    path = target if step.tool in tools.CHANGING_TOOLS else ""
+    return Step(step.tool, target, state, exit_code, one_line(outcome, OUTCOME_CHARS), path, "",
+                tools.clipped(redacted(tail), TAIL_CHARS), run, is_quiet_command(step))
+
+
+def step_from_leftover(entry: dict, root) -> Step:
     start = entry["start"]
-    if raw.tool == claims.COMMAND_TOOL:
-        raw.arguments = {"command": str(start.get("target") or "")}
-    elif raw.tool in tools.CHANGING_TOOLS:
-        raw.arguments = {"path": str(start.get("target") or "").strip('"')}
-    state, exit_code, outcome, tail, _run = step_from_journal(raw)
-    return Step(raw.tool, shown_target(raw, entry), state, exit_code, one_line(outcome, OUTCOME_CHARS),
-                redacted(str(start.get("path") or "")), "", tail)
+    tool = start.get("tool") if isinstance(start.get("tool"), str) else ""
+    raw = RawStep(tool, {}, None, entry)
+    state, exit_code, outcome, _tail, _run = step_from_journal(raw)
+    if tool in tools.CHANGING_TOOLS:
+        target = display_path(text_field(start, "path") or text_field(start, "target").strip('"'), root)
+        return Step(tool, target, state, exit_code, one_line(outcome, OUTCOME_CHARS), target)
+    return Step(tool, one_line(text_field(start, "target"), receipts.COMMAND_CHARS), state, exit_code,
+                one_line(outcome, OUTCOME_CHARS))
 
 
 def disk_state(entry: dict) -> str:
     start = entry["start"]
-    if not start.get("path") or "after" not in start:
+    path, after = text_field(start, "path"), start.get("after")
+    if not path or not isinstance(after, str):
         return ""
-    current = receipts.digest_on_disk(Path(start["path"]))
+    if start.get("path_hidden"):
+        return NOT_CHECKABLE
+    current = receipts.digest_on_disk(Path(path))
     if current == receipts.UNREADABLE:
         return UNREADABLE_ON_DISK
-    if current == start.get("after"):
+    if current == after:
         return MATCHES_THE_CHANGE
     return AS_BEFORE if current == start.get("before") else MATCHES_NEITHER
 
@@ -278,9 +381,15 @@ def with_disk_states(steps: list[Step], entries: list) -> list[Step]:
 
 
 def unrecovered(steps: list[Step]) -> list[Step]:
-    return [step for index, step in enumerate(steps) if step.state == STEP_FAILED
-            and not any(later.state == FINISHED and (later.tool, later.target) == (step.tool, step.target)
-                        for later in steps[index + 1:])]
+    recovered = set()
+    open_failures = []
+    for step in reversed(steps):
+        key = (step.tool, step.target)
+        if step.state == FINISHED:
+            recovered.add(key)
+        elif step.state == STEP_FAILED and key not in recovered:
+            open_failures.append(step)
+    return open_failures
 
 
 def last_runs(steps: list[Step]) -> list[Step]:
@@ -293,9 +402,9 @@ def last_runs(steps: list[Step]) -> list[Step]:
 
 def has_failed(steps: list[Step]) -> bool:
     runs = last_runs(steps)
-    if runs and any(step.test.failed for step in runs):
+    if any(step.test.failed for step in runs):
         return True
-    open_failures = unrecovered([step for step in steps if step.test is None])
+    open_failures = [step for step in unrecovered([step for step in steps if step.test is None]) if step.is_problem()]
     return any(step.changes_a_file() or not runs for step in open_failures)
 
 
@@ -327,8 +436,7 @@ def assembled_turn(number: int, session: str, request: str, steps: list[Step], e
     if status == INCOMPLETE:
         steps = with_disk_states(steps, entries)
     shown_good, good = good_before_the_trouble(steps, good, number, session)
-    turn = Turn(number, session, redacted(request), status, saved, tuple(steps), shown_good)
-    return turn, good
+    return Turn(number, session, redacted(request), status, saved, tuple(steps), shown_good), good
 
 
 def read_messages(path: Path) -> list:
@@ -347,24 +455,83 @@ def session_stems(folder: Path) -> list[str]:
     return sorted(found)[-MAX_SESSIONS:]
 
 
-def timeline(folder: Path, extra_leads: tuple = ()) -> list[Turn]:
-    folder = Path(folder)
-    turns, good = [], None
+def kept_steps(raw: RawTurn) -> list[RawStep]:
+    found = [step for step in raw.steps if step.tool in tools.CHANGING_TOOLS or step.tool in claims.COMMAND_TOOLS
+             or step.journal is not None]
+    return found[-MAX_STEPS_PER_TURN:]
+
+
+def leftover_runs(leftovers: list[dict], matched: set) -> list[list[dict]]:
+    runs, current, last = [], [], None
+    for entry in leftovers:
+        if current and any(number in matched for number in range(last + 1, entry["seq"])):
+            runs.append(current)
+            current = []
+        current.append(entry)
+        last = entry["seq"]
+    return runs + ([current] if current else [])
+
+
+def positions_of(raw_turns: list[RawTurn], history_end: float) -> list[float]:
+    known = []
+    for raw in raw_turns:
+        seqs = [step.journal["seq"] for step in raw.steps if step.journal is not None]
+        known.append(float(min(seqs)) if seqs else None)
+    anywhere = [position for position in known if position is not None]
+    following = (min(anywhere) - 0.75) if anywhere else history_end
+    filled, last = [], None
+    for position in known:
+        last = position if position is not None else (last if last is not None else following)
+        filled.append(last)
+    return filled
+
+
+def placed_items(raw_turns: list[RawTurn], leftovers: list[dict], boundaries: int) -> list[tuple]:
+    matched = {step.journal["seq"] for turn in raw_turns for step in turn.steps if step.journal is not None}
+    history = [entry for entry in leftovers if entry["seq"] < boundaries]
+    runs = leftover_runs(history, matched)
+    history_end = max((run[-1]["seq"] for run in runs), default=-1) + 0.5
+    items = [(position, "turn", raw) for position, raw in zip(positions_of(raw_turns, history_end), raw_turns)]
+    items += [(run[0]["seq"] - 0.5, "history", run) for run in runs]
+    lost = [entry for entry in leftovers if entry["seq"] >= boundaries]
+    if lost:
+        items.append((float("inf"), "lost", lost))
+    return sorted(items, key=lambda item: item[0])
+
+
+def session_items(folder: Path, stem: str, extra_leads: tuple, roots: tuple) -> list[tuple]:
+    raw_turns = raw_turns_from(read_messages(folder / f"{stem}.json"), extra_leads)
+    entries, boundaries = journal_events(receipts.Journal(folder / f"{stem}{receipts.RECEIPT_SUFFIX}").records())
+    entries = entries[-MAX_JOURNAL_ENTRIES:]
+    leftovers = attach_journal(raw_turns, entries, roots)
+    return [(stem, kind, payload) for _position, kind, payload in placed_items(raw_turns, leftovers, boundaries)]
+
+
+def turn_from_item(item: tuple, number: int, good: GoodCheck | None, root) -> tuple:
+    stem, kind, payload = item
+    if kind == "turn":
+        kept = kept_steps(payload)
+        return assembled_turn(number, stem, payload.request, [built_step(step, root) for step in kept],
+                              [step.journal for step in kept], True, good)
+    payload = payload[-MAX_STEPS_PER_TURN:]
+    steps = [step_from_leftover(entry, root) for entry in payload]
+    request, saved = (REQUEST_CLEARED, True) if kind == "history" else (REQUEST_NOT_SAVED, False)
+    return assembled_turn(number, stem, request, steps, payload, saved, good)
+
+
+def timeline(folder: Path, root=None, extra_leads: tuple = (), problems: list | None = None) -> list[Turn]:
+    folder, roots = Path(folder), roots_of(root)
+    items = []
     for stem in session_stems(folder):
-        raw_turns = [turn for turn in raw_turns_from(read_messages(folder / f"{stem}.json"), tuple(extra_leads))]
-        entries = journal_steps(receipts.Journal(folder / f"{stem}{receipts.RECEIPT_SUFFIX}").records())
-        leftovers = attach_journal(raw_turns, entries)
-        for raw in raw_turns:
-            steps = [built_step(step) for step in raw.steps if step.tool in tools.CHANGING_TOOLS
-                     or step.tool in claims.COMMAND_TOOLS or step.journal is not None]
-            kept = [step.journal for step in raw.steps if step.tool in tools.CHANGING_TOOLS
-                    or step.tool in claims.COMMAND_TOOLS or step.journal is not None]
-            turn, good = assembled_turn(len(turns) + 1, stem, raw.request, steps, kept, True, good)
-            turns.append(turn)
-        if leftovers:
-            lost, good = assembled_turn(len(turns) + 1, stem, REQUEST_NOT_SAVED,
-                                        [step_from_leftover(entry) for entry in leftovers], leftovers, False, good)
-            turns.append(lost)
+        try:
+            items += session_items(folder, stem, tuple(extra_leads), roots)
+        except Exception as error:
+            if problems is not None:
+                problems.append(SKIPPED_SESSION.format(stem=stem, error=error))
+    turns, good = [], None
+    for number, item in enumerate(items[-MAX_TURNS:], 1):
+        turn, good = turn_from_item(item, number, good, root)
+        turns.append(turn)
     return turns
 
 
@@ -378,7 +545,7 @@ def step_lines(step: Step) -> list[str]:
     if not step.changes_a_file():
         lines = [f"  {step.tool}: {step.target}", f"    {step.state}, {code}"]
     else:
-        lines = [f"  {step.tool}: {step.path or step.target}", f"    {step.state}"]
+        lines = [f"  {step.tool}: {step.target}", f"    {step.state}"]
     if step.outcome:
         lines.append(f"    {step.outcome}")
     if step.on_disk:
@@ -420,9 +587,31 @@ def exported_turn(turn: Turn) -> dict:
             "steps": [exported_step(step) for step in turn.steps], "last_good": good}
 
 
-def export(turns: list[Turn], target: Path) -> Path:
+def missing_folders(target: Path) -> list[Path]:
+    missing = []
+    folder = Path(target).parent
+    while not folder.exists() and folder != folder.parent:
+        missing.append(folder)
+        folder = folder.parent
+    return missing[::-1]
+
+
+def make_private_folders(target: Path) -> None:
+    for folder in missing_folders(target):
+        folder.mkdir(mode=PRIVATE_FOLDER_MODE, exist_ok=True)
+        folder.chmod(PRIVATE_FOLDER_MODE)
+
+
+def default_export_path() -> Path:
+    stamp = datetime.now().strftime(EXPORT_STAMP)
+    return settings.state_dir() / REPLAYS_FOLDER / EXPORT_FILE.format(stamp=stamp)
+
+
+def export(turns: list[Turn], target: Path, overwrite: bool = False) -> Path:
     target = Path(target)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists() and not overwrite:
+        raise FileExistsError(f"{target} already exists")
+    make_private_folders(target)
     document = {"format": EXPORT_FORMAT, "version": EXPORT_VERSION,
                 "exported": datetime.now().isoformat(timespec="seconds"),
                 "turns": [exported_turn(turn) for turn in turns]}
