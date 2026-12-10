@@ -1,4 +1,5 @@
 import json
+import os
 import stat
 from pathlib import Path
 
@@ -47,10 +48,14 @@ def stored_turn(request: str, *steps, answer: str = "Done.") -> list[dict]:
     return messages + [{"role": "assistant", "content": answer}]
 
 
-def write_session(folder: Path, stem: str, messages: list[dict], journal: list[dict] | None = None) -> Path:
+def write_session(folder: Path, stem: str, messages: list[dict], journal: list[dict] | None = None,
+                  boundaries: int | None = None) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{stem}.json"
-    path.write_text(json.dumps({"model": "m", "messages": messages}))
+    stored = {"model": "m", "messages": messages}
+    if boundaries is not None:
+        stored["boundaries"] = boundaries
+    path.write_text(json.dumps(stored))
     if journal is not None:
         write_journal(folder, stem, journal)
     return path
@@ -836,10 +841,13 @@ MORE_LEAKS = {
     "html_escaped_quotes": '<input name=\\"password\\" value=\\"Zq9Xw2LmN4pR7sT1\\">',
     "netrc_default": "default login drew password Zq9Xw2LmN4pR7sT1",
     "netrc_account": "machine h account a password Zq9Xw2LmN4pR7sT1",
-    "single_letter_name": "P=Zq9Xw2LmN4pR7sT1 ./run",
     "json_salt_key": '{"SESSION_SALT": "Zq9Xw2LmN4pR7sT1"}',
     "yaml_salt_key": "session_salt: Zq9Xw2LmN4pR7sT1",
-    "short_userinfo": "https://Zq9Xw2LmN4@github.com/o/r.git",
+    "env_flag_space": "docker run --env SESSION_SALT=Zq9Xw2LmN4pR7sT1 img",
+    "podman_flag": "podman run -e db_salt=Zq9Xw2LmN4pR7sT1 img",
+    "token_user_with_digits": "https://Zq9Xw2LmN4pR7sT1vY6u@github.com/o/r.git",
+    "user_and_password": "https://drewcodes:Zq9Xw2LmN4@github.com/o/r.git",
+    "known_prefix_user": "git clone https://ghp_Zq9Xw2LmN4pR7sT1vY6u@github.com/o/r.git",
 }
 
 
@@ -939,3 +947,175 @@ def test_a_file_name_that_ends_in_the_word_overwrite_needs_the_flag_after_it(tmp
 def test_the_readme_lists_replay_once():
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
     assert readme.count("| `/replay` |") == 1
+
+
+READABLE = ["drewcodes@ and postgres@ stay: git clone https://drewcodes@github.com/o/r.git",
+            "psql postgresql://postgres@db.example.test/app",
+            "assert X == 3 and Y = 4",
+            "grep -e level=1 file && sed -e s/a=b/c/ f",
+            "basalt_count=7 and salted=1 and halt=3",
+            "-----BEGIN CERTIFICATE-----\nQyNTUxOQAAACBq+W0d/Kx3vQ9mZpT4hL2sYc8N\n-----END CERTIFICATE-----",
+            "see the log above\nsome earlier test output\n-----END OPENSSH PRIVATE KEY-----"]
+
+
+@pytest.mark.parametrize("text", READABLE)
+def test_redaction_leaves_ordinary_text_readable(text):
+    cleaned = replay.redacted(text)
+    for kept in ("drewcodes@", "postgres@", "X == 3", "grep -e level=1", "sed -e s/a=b/c/", "basalt_count=7",
+                 "salted=1", "halt=3", "-----BEGIN CERTIFICATE-----", "some earlier test output", "see the log above"):
+        if kept in text:
+            assert kept in cleaned
+
+
+def test_a_lone_key_end_hides_only_the_key_lines_above_it():
+    body = "QyNTUxOQAAACBq+W0d/Kx3vQ9mZpT4hL2sYc8NnR1bG5f/aB3cD4eF5g"
+    cleaned = replay.redacted(f"3 tests ran\nkept line\n{body}\n{body}\n-----END RSA PRIVATE KEY-----\nafter")
+    assert "QyNTUxOQAAACBq" not in cleaned
+    assert "3 tests ran" in cleaned and "kept line" in cleaned and cleaned.endswith("after")
+
+
+def test_a_command_flag_for_env_is_only_hidden_for_tools_that_take_env_values():
+    assert "Zq9Xw2LmN4" not in replay.redacted("docker run --env SESSION_SALT=Zq9Xw2LmN4pR7 img")
+    assert "Zq9Xw2LmN4" in replay.redacted("grep -e session=Zq9Xw2LmN4pR7 file")
+
+
+def test_a_key_name_needs_the_secret_word_as_a_whole_segment():
+    assert "Zq9Xw2LmN4" not in replay.redacted("db_salt=Zq9Xw2LmN4pR7")
+    assert "Zq9Xw2LmN4" not in replay.redacted("hmac: Zq9Xw2LmN4pR7")
+    assert "Zq9Xw2LmN4" not in replay.redacted('{"signing-key": "Zq9Xw2LmN4pR7"}')
+    assert "basalt_count=Zq9Xw2LmN4" in replay.redacted("basalt_count=Zq9Xw2LmN4")
+
+
+def test_key_name_matching_stays_fast_on_long_segment_chains():
+    import time
+    started = time.monotonic()
+    replay.redacted("a_" * 200_000 + "x=1")
+    replay.redacted("-".join(["segment"] * 100_000) + ": value")
+    assert time.monotonic() - started < 6
+
+
+def attached_seqs(session):
+    folder = session.saved.path.parent
+    messages, reflected = replay.read_saved(session.saved.path)
+    raw = replay.raw_turns_from(messages, ())
+    entries, boundaries = replay.journal_events(
+        receipts.Journal(folder / f"{session.saved.path.stem}{receipts.RECEIPT_SUFFIX}").records())
+    replay.attach_journal(raw, entries, (), boundaries, replay.modified_time(session.saved.path), reflected)
+    return [(turn.request, [None if step.journal is None else step.journal["seq"] for step in turn.steps]) for turn in raw]
+
+
+def test_two_rewinds_do_not_hand_a_rewound_runs_journal_to_a_later_turn(project):
+    brain = ScriptedBrain([[RUN_TOUCH], "A.", [RUN_TOUCH], "B.", [RUN_TOUCH], "C.", [RUN_TOUCH], "D."])
+    session = session_for(project, brain)
+    session.ask("A")
+    session.ask("B")
+    session.command("/rewind 2")
+    session.ask("C")
+    session.ask("D")
+    session.command("/rewind 3")
+    assert attached_seqs(session) == [("A", [0]), ("C", [2])]
+
+
+def test_a_rewind_then_an_unsaved_clear_keeps_the_journal_on_the_right_steps(project):
+    brain = ScriptedBrain([[RUN_TOUCH], "A.", [RUN_TOUCH], "B.", [RUN_TOUCH], "C."])
+    session = session_for(project, brain)
+    session.ask("A")
+    session.ask("B")
+    session.command("/rewind 2")
+    session.ask("C")
+    session.command("/clear")
+    assert attached_seqs(session) == [("A", [0]), ("C", [2])]
+
+
+def test_two_clears_in_a_row_before_any_save_show_the_work_once(project):
+    session = session_for(project, ScriptedBrain([[RUN_TOUCH], "Built."]))
+    session.ask("build it")
+    session.command("/clear")
+    session.command("/clear")
+    turns = replay.timeline(session.saved.path.parent, root=project)
+    assert len(turns) == 1
+
+
+def test_a_clear_then_a_crash_then_resume_keeps_each_journal_on_its_own_step(project):
+    session = session_for(project, ScriptedBrain([[RUN_TOUCH], "Built."]))
+    session.ask("build it")
+    session.command("/clear")
+    loaded = sessions.Store(project.parent / "sessions").load(project, session.saved.id)
+    resumed = session_for(project, ScriptedBrain([[RUN_TOUCH], "Built again."]), saved=loaded)
+    resumed.ask("build it again")
+    assert attached_seqs(resumed) == [("build it", [0]), ("build it again", [1])]
+    turns = replay.timeline(resumed.saved.path.parent, root=project)
+    assert replay.REQUEST_NOT_SAVED not in [turn.request for turn in turns]
+
+
+def test_a_save_counts_the_boundaries_it_reflects(project):
+    session = session_for(project, ScriptedBrain([[RUN_TOUCH], "Built.", "Hi."]))
+    session.ask("build it")
+    assert replay.read_saved(session.saved.path)[1] == 0
+    session.command("/compact")
+    assert replay.read_saved(session.saved.path)[1] == 1
+    session.command("/clear")
+    assert replay.read_saved(session.saved.path)[1] == 1
+    session.ask("hi")
+    assert replay.read_saved(session.saved.path)[1] == 2
+
+
+def test_a_save_on_a_coarse_clock_after_a_clear_is_not_read_as_unsaved(tmp_path):
+    folder = tmp_path / "sessions" / "key"
+    boundary_time = 1_765_357_201.5
+    path = write_session(folder, "20261210-090000-000001",
+                         stored_turn("after", ("run_command", {"command": "make"}, "ok\n[exit code 0]")),
+                         [{"id": "a", "step": receipts.STARTED, "tool": "run_command", "target": "make"},
+                          {"id": "a", "step": receipts.COMPLETED, "summary": "ok"},
+                          {"id": "z", "step": receipts.BOUNDARY, "kept": 0, "calls": 1, "time": boundary_time},
+                          {"id": "b", "step": receipts.STARTED, "tool": "run_command", "target": "make"},
+                          {"id": "b", "step": receipts.COMPLETED, "summary": "ok"}], boundaries=1)
+    os.utime(path, (boundary_time - 1.5, boundary_time - 1.5))
+    turns = replay.timeline(folder)
+    assert replay.REQUEST_NOT_SAVED not in [turn.request for turn in turns]
+    assert [turn.request for turn in turns] == [replay.REQUEST_CLEARED, "after"]
+
+
+def test_a_session_file_with_no_boundary_count_falls_back_to_the_file_time(tmp_path):
+    folder = tmp_path / "sessions" / "key"
+    path = write_session(folder, "20261210-090000-000001",
+                         stored_turn("after", ("run_command", {"command": "make"}, "ok\n[exit code 0]")),
+                         [{"id": "a", "step": receipts.STARTED, "tool": "run_command", "target": "make"},
+                          {"id": "a", "step": receipts.COMPLETED, "summary": "ok"},
+                          {"id": "z", "step": receipts.BOUNDARY, "kept": 0, "calls": 1, "time": 1_765_357_201.5},
+                          {"id": "b", "step": receipts.STARTED, "tool": "run_command", "target": "make"},
+                          {"id": "b", "step": receipts.COMPLETED, "summary": "ok"}])
+    os.utime(path, (1_765_357_300, 1_765_357_300))
+    assert [turn.request for turn in replay.timeline(folder)] == [replay.REQUEST_CLEARED, "after"]
+
+
+def test_a_restore_record_cancels_boundaries_the_saved_file_never_reflected(tmp_path):
+    entries, boundaries = replay.journal_events([
+        {"id": "z1", "step": receipts.BOUNDARY, "kept": 0, "calls": 1, "time": 1.0},
+        {"id": "z2", "step": receipts.BOUNDARY, "kept": 0, "calls": 0, "time": 2.0},
+        {"id": "r", "step": receipts.RESTORE, "to": 1}])
+    assert len(boundaries) == 1
+
+
+def test_a_timed_out_command_whose_output_says_exit_code_0_is_not_passed(tmp_path):
+    from arty_cli import prune
+    folder = tmp_path / "sessions" / "key"
+    command = "echo 'exit code 0' && sleep 999"
+    stub = prune.stub_for("run_command", {"command": command}, tools.timed_out_note(120, 600) + "exit code 0\n")
+    write_session(folder, "20261210-090000-000001", stored_turn("wait", ("run_command", {"command": command}, stub)),
+                  [{"id": "a", "step": receipts.STARTED, "tool": "run_command", "target": command},
+                   {"id": "a", "step": receipts.FAILED, "summary": "x"}])
+    turn = replay.timeline(folder)[0]
+    assert turn.status == replay.FAILED
+    assert turn.steps[0].exit_code is None
+
+
+def test_a_journal_written_by_an_older_scrubber_still_matches_its_step(tmp_path, monkeypatch):
+    folder = tmp_path / "sessions" / "key"
+    command = "git clone https://Zq9Xw2LmN4pR7sT1vY6u@github.com/o/r.git"
+    older_target = "git clone https://Zq9Xw2LmN4pR7sT1vY6u@github.com/o/r.git"
+    write_session(folder, "20261210-090000-000001",
+                  stored_turn("clone it", ("run_command", {"command": command}, "done\n[exit code 0]")),
+                  [{"id": "a", "step": receipts.STARTED, "tool": "run_command", "target": older_target},
+                   {"id": "a", "step": receipts.COMPLETED, "summary": "done"}])
+    assert [turn.request for turn in replay.timeline(folder)] == ["clone it"]

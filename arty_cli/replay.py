@@ -36,11 +36,13 @@ EXPORT_FILE = "arty-replay-{stamp}.json"
 EXPORT_STAMP = "%Y%m%d-%H%M%S-%f"
 SESSION_STEM = re.compile(r"^(?P<stem>[^.]+)(?:\.json|\.receipts\.jsonl)$")
 VALUE = r"(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)"
-ENV_ASSIGNMENT = re.compile(r"(?<![\w./=-])((?:export[ \t]+)?[A-Z][A-Z0-9_]*[ \t]*=[ \t]*)" + VALUE)
-ENV_FLAG = re.compile(r"(?<![\w-])((?:--env=|-e[ \t]*)[A-Za-z_][A-Za-z0-9_]*=)" + VALUE)
-SECRETISH_KEY = re.compile(r"(?<![\w.-])([\"']?[\w.-]*(?:salt|hmac|pepper|private[_-]?key|signing[_-]?key)[\w.-]*[\"']?"
+ENV_ASSIGNMENT = re.compile(r"(?<![\w./=-])((?:export[ \t]+)?[A-Z][A-Z0-9_]+[ \t]*=[ \t]*)" + VALUE)
+ENV_TAKING_TOOLS = "docker|podman|nerdctl|env|kubectl|compose"
+ENV_FLAG = re.compile(rf"(\b(?:{ENV_TAKING_TOOLS})\b[^\n|;&]{{0,300}}?(?:--env[= ]|(?<![\w-])-e[ \t]*)[A-Za-z_][A-Za-z0-9_]*=)" + VALUE)
+SECRET_KEY_WORDS = "salt|hmac|pepper|private[_-]?key|signing[_-]?key"
+SECRETISH_KEY = re.compile(rf"(?<![\w.-])([\"']?(?:[A-Za-z0-9]+[_.-])*(?:{SECRET_KEY_WORDS})(?:[_.-][A-Za-z0-9]+)*[\"']?"
                            r"[ \t]*[:=][ \t]*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s,}]+)", re.I)
-STUB_EXIT_CODE = re.compile(r"exit code (-?\d+)")
+STUB_EXIT_CODE = re.compile(r"exit code (-?\d+)\)\. Do it again")
 PROGRAM_LEADS = (checks.FINISH_LEAD, claims.NOTE_LEAD, finish.WORSE_LEAD, agent.STOP_HOOK_LEAD,
                  agent.SUBAGENT_STOP_LEAD, agent.NOTHING_CHANGED_YET, agent.STUCK_NOTE, agent.STUCK_FAILING_NOTE,
                  agent.ANCHOR_LEAD, conversation.STEER_LEAD, conversation.SCOPED_LEAD, conversation.START_CONTEXT_LEAD,
@@ -216,6 +218,8 @@ def journal_events(records: list[dict]) -> tuple:
         if kind == receipts.BOUNDARY:
             boundaries.append({"count": len(entries), "kept": whole_number(record.get("kept")),
                                "calls": whole_number(record.get("calls")), "time": number_of(record.get("time"))})
+        elif kind == receipts.RESTORE:
+            boundaries = boundaries[:whole_number(record.get("to"))]
         elif kind == receipts.STARTED:
             entry = {"start": record, "end": None, "settled": None, "seq": len(entries)}
             by_id[record["id"]] = entry
@@ -265,13 +269,20 @@ def step_keys(step: RawStep, roots: tuple, command_tools: set) -> tuple:
     return ((step.tool, (planned or {}).get("target")),)
 
 
+def current_target(tool, target) -> object:
+    if not isinstance(target, str):
+        return target
+    keeps_hashes = tool == claims.COMMAND_TOOL and bool(receipts.GIT_COMMAND.match(target))
+    return receipts.summarised(target, receipts.COMMAND_CHARS, keeps_hashes)
+
+
 def entry_key(entry: dict, roots: tuple) -> tuple:
     start = entry["start"]
     tool = start.get("tool")
     if tool in tools.CHANGING_TOOLS:
         found = path_keys(text_field(start, "path"), roots)
         return tool, found[0] if found else None
-    return tool, start.get("target")
+    return tool, current_target(tool, start.get("target"))
 
 
 def kept_before(boundary: dict | None, json_time: float) -> int:
@@ -280,8 +291,27 @@ def kept_before(boundary: dict | None, json_time: float) -> int:
     return boundary["calls"] if json_time < boundary["time"] else boundary["kept"]
 
 
+def counted_range(seq: int, boundaries: list, reflected: int) -> tuple | None:
+    reflected = min(reflected, len(boundaries))
+    segment = sum(1 for boundary in boundaries if boundary["count"] <= seq)
+    if segment > reflected:
+        return None
+    lower = boundaries[segment - 1]["kept"] if segment else 0
+    later = [boundary["kept"] for boundary in boundaries[segment:reflected]]
+    return lower, (min(later) if later else float("inf"))
+
+
+def uncounted_range(seq: int, boundaries: list, json_time: float) -> tuple:
+    last = boundaries[-1] if boundaries else None
+    kept = kept_before(last, json_time)
+    if last is not None and seq < last["count"]:
+        return 0, kept
+    return kept, float("inf")
+
+
 def attach_journal(turns: list[RawTurn], entries: list[dict], roots: tuple, boundaries: list | None = None,
-                   json_time: float = 0.0) -> list[dict]:
+                   json_time: float = 0.0, reflected: int | None = None) -> list[dict]:
+    boundaries = boundaries or []
     flat = [step for turn in turns for step in turn.steps]
     first_keyed = max(0, len(flat) - MAX_JOURNAL_ENTRIES)
     command_tools = {entry["start"].get("tool") for entry in entries
@@ -290,16 +320,19 @@ def attach_journal(turns: list[RawTurn], entries: list[dict], roots: tuple, boun
     for index in range(first_keyed, len(flat)):
         for key in step_keys(flat[index], roots, command_tools):
             queues[key].append(index)
-    last = (boundaries or [None])[-1]
-    kept = kept_before(last, json_time)
     cursor, leftovers = 0, []
     for entry in entries:
-        before_boundary = last is not None and entry["seq"] < last["count"]
-        cursor = cursor if before_boundary else max(cursor, kept)
+        allowed = (counted_range(entry["seq"], boundaries, reflected) if reflected is not None
+                   else uncounted_range(entry["seq"], boundaries, json_time))
         queue = queues.get(entry_key(entry, roots))
+        if allowed is None or queue is None:
+            leftovers.append(entry)
+            continue
+        lower, upper = allowed
+        cursor = max(cursor, lower)
         while queue and (queue[0] < cursor or flat[queue[0]].journal is not None):
             queue.popleft()
-        if not queue or (before_boundary and queue[0] >= kept):
+        if not queue or queue[0] >= upper:
             leftovers.append(entry)
             continue
         found = queue.popleft()
@@ -467,13 +500,17 @@ def assembled_turn(number: int, session: str, request: str, steps: list[Step], e
     return Turn(number, session, redacted(request), status, saved, tuple(steps), shown_good), good
 
 
-def read_messages(path: Path) -> list:
+def read_saved(path: Path) -> tuple:
     try:
         stored = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return []
-    messages = stored.get("messages") if isinstance(stored, dict) else None
-    return messages if isinstance(messages, list) else []
+        return [], None
+    if not isinstance(stored, dict):
+        return [], None
+    messages = stored.get("messages")
+    reflected = stored.get("boundaries")
+    counted = reflected if isinstance(reflected, int) and not isinstance(reflected, bool) and reflected >= 0 else None
+    return (messages if isinstance(messages, list) else []), counted
 
 
 def session_stems(folder: Path) -> list[str]:
@@ -537,10 +574,11 @@ def modified_time(path: Path) -> float:
 
 def session_items(folder: Path, stem: str, extra_leads: tuple, roots: tuple) -> list[tuple]:
     saved_path = folder / f"{stem}.json"
-    raw_turns = raw_turns_from(read_messages(saved_path), extra_leads)
+    messages, reflected = read_saved(saved_path)
+    raw_turns = raw_turns_from(messages, extra_leads)
     entries, boundaries = journal_events(receipts.Journal(folder / f"{stem}{receipts.RECEIPT_SUFFIX}").records())
     entries = entries[-MAX_JOURNAL_ENTRIES:]
-    leftovers = attach_journal(raw_turns, entries, roots, boundaries, modified_time(saved_path))
+    leftovers = attach_journal(raw_turns, entries, roots, boundaries, modified_time(saved_path), reflected)
     return [(stem, kind, payload) for _position, kind, payload in placed_items(raw_turns, leftovers, boundaries)]
 
 

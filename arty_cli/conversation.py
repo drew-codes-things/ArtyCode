@@ -157,6 +157,7 @@ class Conversation:
         self.scoped_seen: set[Path] = set()
         self.scoped_active: list[Path] = []
         self.scoped_loads: list[ScopedLoad] = []
+        self.boundaries = 0
         self.search_was_cut = search_was_cut
         self.known_notes = {Path(path): digest for path, digest in (approved_notes or {}).items()}
         self.notice_situational_tools("")
@@ -166,6 +167,7 @@ class Conversation:
     def settle_unfinished_actions(self) -> None:
         self.workspace.receipts = receipts.Journal.beside(self.saved, self.terminal.note)
         journal = self.workspace.receipts
+        self.adopt_saved_boundaries(journal)
         findings = receipts.unfinished_findings(journal) if journal else []
         groups = [([found for found in findings if found.stopped], receipts.stopped_lead),
                   ([found for found in findings if found.errored], receipts.errored_lead),
@@ -179,6 +181,14 @@ class Conversation:
             self.messages.append({"role": "user", "content": receipts.note_for_model(findings)})
             self.remember()
             receipts.settle(journal, findings)
+
+    def adopt_saved_boundaries(self, journal) -> None:
+        effective = journal.boundary_count() if journal is not None else 0
+        reflected = getattr(self.saved, "boundaries", None)
+        if reflected is not None and reflected < effective:
+            journal.mark_restore(reflected)
+            effective = reflected
+        self.boundaries = effective
 
     def report_findings(self, findings: list, lead) -> None:
         self.terminal.note(lead(findings), receipts.lead_colour(findings))
@@ -292,7 +302,7 @@ class Conversation:
     def remember(self) -> None:
         self.saved.save(self.messages, self.client.model, todos=self.workspace.todos,
                         checkpoints=self.workspace.checkpoints,
-                        scoped_loads=[load.stored() for load in self.scoped_loads])
+                        scoped_loads=[load.stored() for load in self.scoped_loads], boundaries=self.boundaries)
 
     def offered(self) -> list[dict]:
         return agent.offered_definitions(self.extras, self.situational)
@@ -429,6 +439,7 @@ class Conversation:
     def mark_history_boundary(self, kept_messages: list | None = None) -> None:
         journal = getattr(self.workspace, "receipts", None)
         if journal is not None:
+            self.boundaries += 1
             kept = 0 if kept_messages is None else saved_calls_in(kept_messages)
             journal.mark_boundary(kept, saved_calls_in(self.messages))
 

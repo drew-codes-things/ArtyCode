@@ -12,7 +12,7 @@ from pathlib import Path
 from arty_cli import settings, tools
 
 STARTED, COMPLETED, FAILED, SETTLED, STOPPED = "started", "completed", "failed", "settled", "stopped"
-BOUNDARY = "boundary"
+BOUNDARY, RESTORE = "boundary", "restore"
 ENDED_STEPS = (COMPLETED, FAILED, SETTLED)
 INTERRUPTED = "KeyboardInterrupt"
 QUIT = "SystemExit"
@@ -84,13 +84,15 @@ SECRET_QUERY = re.compile(r"([?&](?:key|token|secret|password|passwd|api[_-]?key
                           r"[^&\s\"']+", re.I)
 PRIVATE_KEY_BLOCK = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?"
                                r"(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S)
-LONE_KEY_END = re.compile(r"\A.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", re.S)
 PUTTY_KEY = re.compile(r"PuTTY-User-Key-File-\d+:.*?(?:Private-MAC:[^\n]*|\Z)", re.S)
 NETRC_PASSWORD = re.compile(r"(\b(?:machine\s+\S+|default)\s+(?:(?:login|account)\s+\S+\s+)*password\s+)\S+")
 HTML_INPUT = re.compile(r"<input\b[^>]*>", re.I)
 HTML_SECRET_NAME = re.compile(r"\b(?:name\s*=\s*\\*[\"']?[\w-]*(?:pass|secret|token|pwd)|type\s*=\s*\\*[\"']?password)", re.I)
 HTML_VALUE = re.compile(r"(\bvalue\s*=\s*)(?:\\+\"[^\"\\]*\\+\"|\"[^\"]*\"|'[^']*'|[^\s>]+)", re.I)
-URL_TOKEN_USERINFO = re.compile(r"(\b[a-z][a-z0-9+.-]{0,20}://)[^\s/@:]{6,}(?=@)", re.I)
+MIN_TOKEN_USER_CHARS = 20
+URL_TOKEN_USERINFO = re.compile(rf"(\b[a-z][a-z0-9+.-]{{0,20}}://)([^\s/@:]{{{MIN_TOKEN_USER_CHARS},}})(?=@)", re.I)
+BASE64_LINE = re.compile(r"[A-Za-z0-9+/=]{16,}[ \t]*")
+LONE_KEY_END_LINE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 BEARER_SECRET = re.compile(r"\b(bearer|basic)(\s{1,3})([A-Za-z0-9._~+/=-]{12,})", re.I)
 KNOWN_TOKEN = re.compile(r"\b(?:(?:sk|pk|rk)-[A-Za-z0-9]|(?:sk|pk|rk)_(?:live|test)_|(?:sk|pk|rk)_(?=[-_A-Za-z0-9]*\d)|"
                          r"ghp|gho|ghu|ghs|github_pat|glpat|glrt|xox[abprs]|AKIA)[-_A-Za-z0-9]{11,}")
@@ -221,6 +223,31 @@ def hide_discord_token(found) -> str:
     return found.group(0)
 
 
+def hide_token_user(found) -> str:
+    user = found.group(2)
+    looks_like_token = bool(re.search(r"[A-Za-z]", user) and re.search(r"\d", user))
+    return found.group(1) + (HIDDEN if looks_like_token else user)
+
+
+def base64_lines_above(text: str, end: int) -> int:
+    start = end
+    while start > 0 and text[start - 1] == "\n":
+        line_start = text.rfind("\n", 0, start - 1) + 1
+        if not BASE64_LINE.fullmatch(text[line_start:start - 1]):
+            break
+        start = line_start
+    return start
+
+
+def hide_lone_key_ends(text: str) -> str:
+    result, position = [], 0
+    for found in LONE_KEY_END_LINE.finditer(text):
+        start = max(base64_lines_above(text, found.start()), position)
+        result += [text[position:start], HIDDEN]
+        position = found.end()
+    return "".join(result) + text[position:] if result else text
+
+
 def hide_html_secret(found) -> str:
     tag = found.group(0)
     return HTML_VALUE.sub(lambda value: value.group(1) + HIDDEN, tag) if HTML_SECRET_NAME.search(tag) else tag
@@ -228,12 +255,12 @@ def hide_html_secret(found) -> str:
 
 def scrubbed(text: str, keep_git_hashes: bool = False) -> str:
     text = PRIVATE_KEY_BLOCK.sub(HIDDEN, text)
-    text = LONE_KEY_END.sub(HIDDEN, text)
+    text = hide_lone_key_ends(text)
     text = PUTTY_KEY.sub(HIDDEN, text)
     text = tools.clipped(text, MAX_SCRUBBED_INPUT_CHARS)
     text = HTML_INPUT.sub(hide_html_secret, text)
     text = NETRC_PASSWORD.sub(keep_group, text)
-    text = URL_TOKEN_USERINFO.sub(lambda found: found.group(1) + HIDDEN, text)
+    text = URL_TOKEN_USERINFO.sub(hide_token_user, text)
     for pattern in (DIGEST_AUTH, DIGEST_AUTH_IN_DOUBLE_QUOTES):
         text = pattern.sub(keep_group, text)
     for pattern in (KEYED_SECRET, EXACT_SECRET_FLAG, KEYED_FLAG):
@@ -355,6 +382,18 @@ class Journal:
     def mark_boundary(self, kept: int, calls: int) -> None:
         self.append_quietly({"id": uuid.uuid4().hex[:RECEIPT_ID_CHARS], "step": BOUNDARY, "kept": kept, "calls": calls,
                              "time": time.time()})
+
+    def mark_restore(self, boundaries: int) -> None:
+        self.append_quietly({"id": uuid.uuid4().hex[:RECEIPT_ID_CHARS], "step": RESTORE, "to": boundaries})
+
+    def boundary_count(self) -> int:
+        count = 0
+        for record in self.records():
+            if record.get("step") == BOUNDARY:
+                count += 1
+            elif record.get("step") == RESTORE and isinstance(record.get("to"), int):
+                count = min(count, max(record["to"], 0))
+        return count
 
     def settle(self, number: str, verdict: str) -> None:
         self.append_quietly({"id": number, "step": SETTLED, "verdict": verdict})
