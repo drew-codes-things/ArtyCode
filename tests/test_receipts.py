@@ -6,6 +6,7 @@ import time
 import pytest
 
 from arty_cli import receipts, sessions, tools
+from tests.scaling import assert_grows_linearly
 from tests.scripted import ScriptedBrain, project, session_for
 
 EDIT = ("edit_file", {"path": "calc.py", "old_text": "a - b", "new_text": "a + b"})
@@ -819,10 +820,12 @@ def test_a_quoted_cookie_header_leaves_the_rest_of_the_command():
 
 
 def test_long_runs_of_dashes_are_scrubbed_fast():
-    started = time.monotonic()
-    for text in ("-" * 4_000, "--" + "a-" * 2_000, "--" + "-a" * 2_000, "--" + "a" * 3_000 + "-" * 900):
-        receipts.scrubbed(text)
-    assert time.monotonic() - started < 0.2
+    def work(size):
+        for text in ("-" * size, "--" + "a-" * (size // 2), "--" + "-a" * (size // 2),
+                     "--" + "a" * (size * 3 // 4) + "-" * (size // 4)):
+            receipts.scrubbed(text)
+
+    assert_grows_linearly(work, 1_000)
 
 
 @pytest.mark.parametrize("command", [

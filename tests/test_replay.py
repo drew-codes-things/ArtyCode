@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from arty_cli import receipts, replay, sessions, tools
+from tests.scaling import assert_grows_linearly
 from tests.scripted import ScriptedBrain, project, session_for
 
 ORIGINAL = "def add(a, b):\n    return a - b\n"
@@ -953,7 +954,7 @@ READABLE = ["drewcodes@ and postgres@ stay: git clone https://drewcodes@github.c
             "psql postgresql://postgres@db.example.test/app",
             "assert X == 3 and Y = 4",
             "grep -e level=1 file && sed -e s/a=b/c/ f",
-            "basalt_count=7 and salted=1 and halt=3",
+            "basalt_count=7 and saltine=1 and halt=3",
             "-----BEGIN CERTIFICATE-----\nQyNTUxOQAAACBq+W0d/Kx3vQ9mZpT4hL2sYc8N\n-----END CERTIFICATE-----",
             "see the log above\nsome earlier test output\n-----END OPENSSH PRIVATE KEY-----"]
 
@@ -962,7 +963,7 @@ READABLE = ["drewcodes@ and postgres@ stay: git clone https://drewcodes@github.c
 def test_redaction_leaves_ordinary_text_readable(text):
     cleaned = replay.redacted(text)
     for kept in ("drewcodes@", "postgres@", "X == 3", "grep -e level=1", "sed -e s/a=b/c/", "basalt_count=7",
-                 "salted=1", "halt=3", "-----BEGIN CERTIFICATE-----", "some earlier test output", "see the log above"):
+                 "saltine=1", "halt=3", "-----BEGIN CERTIFICATE-----", "some earlier test output", "see the log above"):
         if kept in text:
             assert kept in cleaned
 
@@ -1164,11 +1165,11 @@ def test_names_that_only_contain_the_letters_stay_readable(sample):
 
 
 def test_key_name_matching_is_linear_on_long_chains_called_directly():
-    import time
-    started = time.monotonic()
-    replay.KEYED_VALUE.sub(replay.hide_secret_key_value, "salt-" * 16_000 + ": value")
-    replay.KEYED_VALUE.sub(replay.hide_secret_key_value, "a_" * 16_000 + "salt=value")
-    assert time.monotonic() - started < 1
+    def work(size):
+        replay.KEYED_VALUE.sub(replay.hide_secret_key_value, "salt-" * size + ": value")
+        replay.KEYED_VALUE.sub(replay.hide_secret_key_value, "a_" * size + "salt=value")
+
+    assert_grows_linearly(work, 4_000)
 
 
 def test_an_unsaved_clear_then_lost_work_then_resume_leaves_the_lost_run_out_of_the_rerun(project, monkeypatch):
@@ -1217,12 +1218,12 @@ def test_a_spaced_env_flag_on_another_command_is_left_alone():
 
 
 def test_env_flag_matching_is_linear_on_repeated_tools():
-    import time
-    started = time.monotonic()
-    replay.hide_tool_env_values("docker " * 16_000)
-    replay.hide_tool_env_values("docker -e " * 16_000)
-    replay.hide_tool_env_values("docker\n" * 16_000 + "-e A=b")
-    assert time.monotonic() - started < 2
+    def work(size):
+        replay.hide_tool_env_values("docker " * size)
+        replay.hide_tool_env_values("docker -e " * size)
+        replay.hide_tool_env_values("docker\n" * size + "-e A=b")
+
+    assert_grows_linearly(work, 4_000)
 
 
 @pytest.mark.parametrize("url, hidden", [
@@ -1301,6 +1302,11 @@ def test_lowercase_joined_names_with_the_secret_word_anywhere_are_hidden(name):
     assert "Zq9Xw2LmN4" not in replay.redacted(f"{name}=Zq9Xw2LmN4")
 
 
-@pytest.mark.parametrize("name", ["basalt", "basalt_count", "asphalt_color", "salted", "peppermint"])
+@pytest.mark.parametrize("name", ["salted_hash", "peppered_hash", "dbSaltedValue", "saltedpassword", "pepperedvalue"])
+def test_salted_and_peppered_names_can_hold_hashes_so_they_are_hidden(name):
+    assert "Zq9Xw2LmN4" not in replay.redacted(f"{name}=Zq9Xw2LmN4")
+
+
+@pytest.mark.parametrize("name", ["basalt", "basalt_count", "asphalt_color", "peppermint", "saltine"])
 def test_ordinary_words_that_hold_the_letters_stay_readable_as_names(name):
     assert "Zq9Xw2LmN4" in replay.redacted(f"{name}=Zq9Xw2LmN4")
