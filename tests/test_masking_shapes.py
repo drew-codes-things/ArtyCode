@@ -457,6 +457,9 @@ def quoted_header_without_a_footer_shapes() -> dict[str, tuple[str, list[str]]]:
         "implicit concatenation": ('KEY = (\n    "' + header + '"\n' + "".join(f'    "{row}"\n' for row in rows), rows),
         "escaped newlines": ('KEY = (\n    "' + header + '\\n"\n' + "".join(f'    "{row}\\n"\n' for row in rows), rows),
         "single quotes": ("KEY = [\n    '" + header + "',\n" + "".join(f"    '{row}',\n" for row in rows), rows),
+        "last line cut before its quote": ('KEY = (\n    "' + header + '"\n' + "".join(f'    "{row}"\n' for row in rows[:-1])
+                                           + f'    "{rows[-1]}', rows),
+        "quote glued after the header": (header + '"\n' + "".join(f'"{row}",\n' for row in rows[:-1]) + f'"{rows[-1]},\n', rows),
     }
 
 
