@@ -263,6 +263,9 @@ class SessionHost:
     def expand(self) -> None:
         self.session.terminal.show_last()
 
+    def steps(self) -> list:
+        return self.session.terminal.step_log
+
     def mode(self) -> str:
         return self.session.gate.mode
 

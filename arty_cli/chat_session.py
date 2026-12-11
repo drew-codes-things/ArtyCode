@@ -544,9 +544,12 @@ class Session(Conversation):
     def pick_model(self, listed: models.Choices) -> None:
         offered = [(str(number), models.picker_text(choice, self.client.model))
                    for number, choice in enumerate(listed.listed, 1)]
-        picked = self.terminal.console.choose(f"Model: {self.client.model}. Switch to which?", offered)
+        current = next((str(number) for number, choice in enumerate(listed.listed, 1)
+                        if choice.model == self.client.model), None)
+        picked = self.terminal.console.choose(f"Model: {self.client.model}. Switch to which?", offered,
+                                              searchable=True, start=current)
         if picked:
-            self.change_model(picked)
+            self.switch_to(listed.pick(picked))
 
     def show_models(self) -> None:
         listed = self.loaded_models()
@@ -560,12 +563,12 @@ class Session(Conversation):
             return
         answer = input("Number or name (Enter keeps the current model): ").strip()
         if answer:
-            self.change_model(answer)
+            self.switch_to(self.chosen(answer, listed))
 
-    def chosen(self, wanted: str) -> models.Choice | None:
+    def chosen(self, wanted: str, listed: models.Choices | None = None) -> models.Choice | None:
         if not wanted.isdigit():
             return models.Choice(wanted, "")
-        listed = self.listing.choices or self.loaded_models()
+        listed = listed or self.listing.choices or self.loaded_models()
         picked = listed.pick(wanted)
         if picked is None:
             self.terminal.note(f"Pick a number from 1-{len(listed.listed)}; /model shows the list.", "error")
@@ -575,7 +578,9 @@ class Session(Conversation):
         if not wanted:
             self.show_models()
             return
-        choice = self.chosen(wanted)
+        self.switch_to(self.chosen(wanted))
+
+    def switch_to(self, choice: models.Choice | None) -> None:
         if choice is None:
             return
         self.client.model = choice.model

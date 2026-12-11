@@ -1,8 +1,9 @@
+import bisect
 import re
 import threading
 from dataclasses import dataclass
 
-from arty_cli import agent, look, notify, permissions, tools, wrap
+from arty_cli import agent, look, notify, permissions, receipts, tools, wrap
 
 OUTPUT_TOOLS = ("run_command", "command_output", "search", "list_files")
 SHOWN_OUTPUT_ROWS = 3
@@ -10,11 +11,53 @@ SHOWN_DIFF_ROWS = 12
 EXPAND_HINT = "ctrl+o or /last to see all"
 EXIT_LINE = re.compile(r"^\[exit code (-?\d+)\]$")
 CONTROL_SEQUENCE = re.compile(r"(?:\033[P\]X^_]|[\x90\x98\x9d\x9e\x9f])[^\x07\x1b\x9c]*(?:\x07|\033\\|\x9c)?"
-                              r"|(?:\033\[|\x9b)[0-?]*[ -/]*[@-~]|\033[@-_]|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+                              r"|(?:\033\[|\x9b)[0-?]*[ -/]*[@-~]|\033[@-_]|[\x00-\x08\x0b-\x1f\x7f-\x9f]"
+                              r"|[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 TEXT_MARK = "● "
 NO_STEP_YET = "No step has run yet, so there's nothing to show."
 LONG_TURN_SECONDS = 30
 FINISHED_TITLE = "ArtyCode finished"
+
+
+MASK = "•••"
+MASK_SENTINEL, STASH_OPEN, STASH_CLOSE = "\ue000", "\ue002", "\ue003"
+SENTINEL_STRIPPER = {ord(mark): None for mark in (MASK_SENTINEL, STASH_OPEN, STASH_CLOSE)}
+STASH_REFERENCE = re.compile(f"{STASH_OPEN}(\\d+){STASH_CLOSE}")
+STASHED_SHAPES = re.compile(r"\[hidden\]|\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b"
+                            r"|\"tokenizer[\w.-]{0,40}\"[ \t]{0,20}:[ \t]{0,20}\"[^\"\n]{0,200}\""
+                            r"|\"[\w.-]{0,80}\"[ \t]{0,20}:[ \t]{0,20}(?:-?\d+(?:\.\d+)?|true|false|null)(?![\w.])")
+PRIVATE_KEY_LABEL = r"[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?"
+PRIVATE_KEY_HEADER = re.compile(rf"-----BEGIN {PRIVATE_KEY_LABEL}-----")
+PRIVATE_KEY_FOOTER = re.compile(rf"-----END {PRIVATE_KEY_LABEL}-----")
+ESCAPED_NEWLINE_START = re.compile(r"\\r?\\n")
+NUMBERED_LINES = re.compile(r"(?:\r?\n[ \t]{0,12}\d{1,9}\t[^\n]*)+")
+QUOTED_HEADER_NEIGHBOURS = frozenset("\"'`)]}>,;")
+JSON_WEB_TOKEN = re.compile(r"eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+")
+JSON_SECRET_VALUE = re.compile(r"(\"[\w.-]{0,40}(?:password|passwd|secret|token(?!s\b|ize)|api[_-]?key|private[_-]?key)"
+                               r"[\w.-]{0,40}\"[ \t\r\n]{0,200}:[ \t\r\n]{0,200})\"(?:[^\"\\]|\\.)*\"", re.I)
+JSON_SECRET_NUMBER = re.compile(r"(\"[\w.-]{0,40}"
+                                r"(?P<secret>password|passwd|secret|token(?!(?-i:s(?![a-z])|S(?![A-Za-z]))|ize)"
+                                r"|api[_-]?key|private[_-]?key)"
+                                r"(?P<after_secret>[\w.-]{0,40})\"[ \t\r\n]{0,200}:[ \t\r\n]{0,200})"
+                                r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\w.])", re.I)
+KEY_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+READABLE_NUMBER_WORDS = frozenset({"length", "lengths", "len", "count", "counts", "limit", "limits", "size", "sizes",
+                                   "age", "ttl", "usage"})
+EXPIRY_WORD_START = "expir"
+SECRET_SOUNDING_WORDS = frozenset({"salt", "seed", "pin", "hash", "code", "otp", "nonce", "key", "secret", "serial"})
+NETRC_PASSWORDS = (
+    re.compile(r"(\bmachine[ \t]+[^\s.]*\.\S*[ \t]+(?:login[ \t]+\S+[ \t]+)?password[ \t]+)\S+"),
+    re.compile(r"(\bmachine[ \t]+\S+[ \t]+password[ \t]+)(?=\S*[^a-z\s]|\S{8})\S+"),
+    re.compile(r"(\b(?:machine[ \t]+\S+|default)[ \t]+login[ \t]+\S+[ \t]+password[ \t]+)\S+"),
+    re.compile(r"(\blogin[ \t]+\S+[ \t]*\r?\n[ \t]*password[ \t]+)\S+"),
+    re.compile(r"(\bmachine[ \t]+\S+[ \t]*\r?\n[ \t]*password[ \t]+)\S+"),
+)
+PGPASS_FIELD = r"(?:[^\s:\\]|\\\S)+"
+PGPASS_PORT = r"(?:[1-9]\d{0,3}|[1-5]\d{4}|6[0-4]\d{3}|65[0-4]\d{2}|655[0-2]\d|6553[0-5]|\*)"
+PGPASS_PASSWORD = re.compile(rf"(?m)^([ \t]*(?!\d+:)(?:[^\s:#\\]|\\\S)(?:[^\s:\\]|\\\S)*:{PGPASS_PORT}:"
+                             rf"{PGPASS_FIELD}:{PGPASS_FIELD}:)(?:[^\s:\\]|\\\S){{6,}}[ \t]*$")
+BARE_AWS_SECRET = re.compile(r"(?m)^([ \t]*(?:[\w ]{0,30}[:=][ \t]*)?)(?=[A-Za-z0-9/+]*\d)(?=[A-Za-z0-9/+]*[a-z])"
+                             r"(?=[A-Za-z0-9/+]*[A-Z])[A-Za-z0-9/+]{40}[ \t]*$")
 
 
 @dataclass(frozen=True)
@@ -27,6 +70,77 @@ class Step:
 
 def readable(text: str) -> str:
     return CONTROL_SEQUENCE.sub("", text)
+
+
+def concealed(text: str) -> str:
+    text = readable(text).translate(SENTINEL_STRIPPER)
+    stashed: list[str] = []
+    text = hidden_private_keys(text, stashed)
+    for pattern in (JSON_WEB_TOKEN, JSON_SECRET_VALUE):
+        text = pattern.sub(masked_value, text)
+    text = JSON_SECRET_NUMBER.sub(masked_unless_a_readable_number, text)
+    for pattern in (*NETRC_PASSWORDS, PGPASS_PASSWORD, BARE_AWS_SECRET):
+        text = pattern.sub(masked_value, text)
+    text = STASHED_SHAPES.sub(lambda found: stash(stashed, found.group(0)), text)
+    text = receipts.scrubbed(text, keep_git_hashes=True, limit=max(len(text), 1), hide_netrc_passwords=False)
+    text = text.replace(receipts.HIDDEN, MASK).replace(MASK_SENTINEL, MASK)
+    return STASH_REFERENCE.sub(lambda found: stashed[int(found.group(1))], text)
+
+
+def stash(stashed: list[str], shape: str) -> str:
+    stashed.append(shape)
+    return f"{STASH_OPEN}{len(stashed) - 1}{STASH_CLOSE}"
+
+
+def masked_value(found) -> str:
+    kept = found.group(1) if found.re.groups else ""
+    return kept + MASK_SENTINEL
+
+
+def masked_unless_a_readable_number(found) -> str:
+    return found.group(0) if names_a_readable_number(found) else masked_value(found)
+
+
+def names_a_readable_number(found) -> bool:
+    words = words_after_the_secret(found)
+    if SECRET_SOUNDING_WORDS.intersection(words):
+        return False
+    return any(word in READABLE_NUMBER_WORDS or word.startswith(EXPIRY_WORD_START) for word in words)
+
+
+def words_after_the_secret(found) -> list[str]:
+    glued_to_the_secret = found.group("secret")[-1] + found.group("after_secret")
+    return [word.lower() for word in KEY_WORD.findall(glued_to_the_secret)[1:]]
+
+
+def hidden_private_keys(text: str, stashed: list[str]) -> str:
+    footers = list(PRIVATE_KEY_FOOTER.finditer(text))
+    starts = [footer.start() for footer in footers]
+    kept, cursor = [], 0
+    for header in PRIVATE_KEY_HEADER.finditer(text):
+        if header.start() < cursor:
+            continue
+        position = bisect.bisect_left(starts, header.end())
+        if position < len(footers):
+            kept += [text[cursor:header.start()], stash(stashed, header.group(0)), f"\n{MASK_SENTINEL}\n",
+                     stash(stashed, footers[position].group(0))]
+            cursor = footers[position].end()
+            continue
+        kept += [text[cursor:header.start()], stash(stashed, header.group(0))]
+        hidden_until = unterminated_key_end(text, header.end())
+        kept.append(f"\n{MASK_SENTINEL}" if hidden_until > header.end() else "")
+        cursor = max(hidden_until, header.end())
+    return "".join(kept) + text[cursor:]
+
+
+def unterminated_key_end(text: str, start: int) -> int:
+    if start >= len(text) or text[start] in QUOTED_HEADER_NEIGHBOURS:
+        return start
+    if ESCAPED_NEWLINE_START.match(text, start):
+        line_end = text.find("\n", start)
+        return len(text) if line_end < 0 else line_end
+    numbered = NUMBERED_LINES.match(text, start)
+    return numbered.end() if numbered else len(text)
 
 
 def output_of(name: str, result: str) -> tuple[str, bool]:
@@ -137,11 +251,11 @@ class View:
     def step(self, label: str) -> None:
         with self.lock:
             self.settle()
-            self.pending_step = readable(label)
+            self.pending_step = concealed(label)
             self.latest_label = label
 
     def outcome(self, line: str, is_problem: bool) -> None:
-        line = readable(line)
+        line = concealed(line)
         with self.lock:
             label, self.pending_step = self.pending_step, None
             self.settle()
@@ -172,7 +286,7 @@ class View:
         if name not in OUTPUT_TOOLS or agent.step_line(name, arguments) != self.latest_label:
             return
         output, failed = output_of(name, result)
-        lines = look.output_lines(readable(output), self.room())
+        lines = look.output_lines(concealed(output), self.room())
         if not lines or result.startswith(permissions.REFUSED_LEAD):
             return
         with self.lock:
@@ -196,9 +310,9 @@ class View:
         with self.lock:
             self.settle()
             self.gap()
-            self.write(look.step_line(step.label, look.WAITING, self.room(), self.theme))
+            self.write(look.step_line(concealed(step.label), look.WAITING, self.room(), self.theme))
             output, _failed = output_of(step.name, step.result)
-            body = look.output_lines(readable(output), self.room()) or [f"{look.RESULT_HANG}(no output)"]
+            body = look.output_lines(concealed(output), self.room()) or [f"{look.RESULT_HANG}(no output)"]
             self.write(body)
 
     def user_request(self, text: str) -> list[str]:

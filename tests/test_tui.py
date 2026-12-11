@@ -12,7 +12,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from prompt_toolkit.output import DummyOutput
 
-from arty_cli import context, permissions, prompt_line, tui
+from arty_cli import context, permissions, prompt_line, tui, view
 
 COMMANDS = {"/model": "switch model", "/mode": "how much is asked", "/help": "this list"}
 MODELS = {"arty/qwen3:14b": "14B, all tools", "arty/big-35b:latest": "35B, sees images"}
@@ -27,6 +27,7 @@ class Host:
         self.current = permissions.DEFAULT
         self.is_shared = False
         self.details = ("", "", None)
+        self.logged = []
 
     def footer_details(self):
         return self.details
@@ -45,6 +46,9 @@ class Host:
 
     def models(self):
         return MODELS
+
+    def steps(self):
+        return self.logged
 
     def paint(self, text, colour):
         return text
@@ -369,6 +373,7 @@ def test_a_list_that_arrives_while_a_question_is_open_leaves_it_alone(started):
     interface.host.models = lambda: MODELS if arrived else {}
     typed.send_text("/model")
     assert until(lambda: typed_text(interface) == "/model")
+    until(lambda: interface.buffer.complete_state is not None, 2)
     interface.open_question("Run it?", [("y", "yes"), ("n", "no")])
     arrived.append(True)
     interface.refresh_menu()
@@ -913,3 +918,312 @@ def test_text_between_the_zero_width_marks_never_reaches_the_terminal_raw():
     rows = tui.screen_rows("\x01\x1b]52;c;cHduZWQ=\x07\x02ok", 80)
     assert all("ZeroWidthEscape" not in style and "\x1b" not in text for row in rows for style, text in row)
     assert rows_text(rows) == ["ok"]
+
+
+HOME, END, BACKSPACE = "\x1b[H", "\x1b[F", "\x7f"
+MODEL_CHOICES = [("1", "arty/qwen3:14b  14B"), ("2", "arty/big-35b  35B"), ("3", "own/Paint  coder"),
+                 ("4", "own/Sketch  helper")]
+
+
+def open_model_picker(interface, start="2"):
+    dropped = watch_the_drop(interface)
+    interface.open_question("Model: arty/big-35b. Switch to which?", MODEL_CHOICES, searchable=True, start=start)
+    assert dropped.wait(PATIENCE_SECONDS)
+    interface.test_clock.advance(tui.ANSWER_PAUSE_SECONDS)
+
+
+def question_lines(interface):
+    return plain(interface.question_text()).split("\n")
+
+
+def shown_choice_rows(interface):
+    return [line for line in question_lines(interface) if re.search(r"(arty/|own/|model-)", line)
+            and not line.lstrip("│ ").startswith(("Model:", "Filter:"))]
+
+
+def highlighted(interface):
+    return [row for row in shown_choice_rows(interface) if tui.POINTER in row]
+
+
+def settle_keys(typed, text):
+    typed.send_text(text)
+    time.sleep(0.2)
+
+
+def test_the_model_picker_starts_on_the_current_model_marked_with_a_pointer(started):
+    interface, _typed = started
+    open_model_picker(interface)
+    marked = highlighted(interface)
+    assert len(marked) == 1 and "arty/big-35b" in marked[0]
+
+
+def test_down_and_up_move_the_highlight_and_enter_picks_it(started):
+    interface, typed = started
+    open_model_picker(interface)
+    settle_keys(typed, DOWN + DOWN + UP + "\r")
+    assert interface.wait_answer(3) == "3"
+
+
+def test_home_and_end_jump_to_the_first_and_last_model(started):
+    interface, typed = started
+    open_model_picker(interface)
+    settle_keys(typed, END + "\r")
+    assert interface.wait_answer(3) == "4"
+    interface.close_question()
+    open_model_picker(interface)
+    settle_keys(typed, HOME + "\r")
+    assert interface.wait_answer(3) == "1"
+
+
+def test_moving_past_either_end_wraps_round(started):
+    interface, typed = started
+    open_model_picker(interface, start="4")
+    settle_keys(typed, DOWN + "\r")
+    assert interface.wait_answer(3) == "1"
+    interface.close_question()
+    open_model_picker(interface, start="1")
+    settle_keys(typed, UP + "\r")
+    assert interface.wait_answer(3) == "4"
+
+
+def test_typing_filters_the_list_and_enter_picks_the_first_match(started):
+    interface, typed = started
+    open_model_picker(interface)
+    settle_keys(typed, "own/")
+    assert [row for row in highlighted(interface)] and len(shown_choice_rows(interface)) == 2
+    settle_keys(typed, "ske")
+    assert len(shown_choice_rows(interface)) == 1
+    settle_keys(typed, "\r")
+    assert interface.wait_answer(3) == "4"
+
+
+def test_typing_fast_is_not_dropped_as_typed_ahead_text(started):
+    interface, typed = started
+    open_model_picker(interface)
+    typed.send_text("paint")
+    assert until(lambda: interface.question.typed_filter == "paint")
+
+
+def test_backspace_widens_the_filter_again(started):
+    interface, typed = started
+    open_model_picker(interface)
+    settle_keys(typed, "paintx")
+    assert shown_choice_rows(interface) == []
+    settle_keys(typed, BACKSPACE)
+    assert len(shown_choice_rows(interface)) == 1
+
+
+def test_enter_with_nothing_matching_picks_nothing(started):
+    interface, typed = started
+    open_model_picker(interface)
+    settle_keys(typed, "zzz\r")
+    assert interface.wait_answer(0.3) is None
+
+
+def test_escape_cancels_without_choosing(started):
+    interface, typed = started
+    open_model_picker(interface)
+    settle_keys(typed, ESCAPE)
+    assert interface.wait_answer(3) == ""
+
+
+def test_control_c_cancels_the_picker(started):
+    interface, typed = started
+    open_model_picker(interface)
+    settle_keys(typed, CTRL_C)
+    assert interface.wait_answer(3) == ""
+    assert interface.interrupted == []
+
+
+def test_a_small_window_shows_fewer_rows_and_scrolls_to_keep_the_highlight_in_view(started, monkeypatch):
+    interface, typed = started
+    many = [(str(number), f"model-{number}") for number in range(1, 31)]
+    monkeypatch.setattr(interface, "choice_rows", lambda: 3)
+    dropped = watch_the_drop(interface)
+    interface.open_question("Pick", many, searchable=True, start="1")
+    assert dropped.wait(PATIENCE_SECONDS)
+    interface.test_clock.advance(tui.ANSWER_PAUSE_SECONDS)
+    assert len(shown_choice_rows(interface)) == 3
+    settle_keys(typed, END)
+    rows = shown_choice_rows(interface)
+    assert len(rows) == 3 and "model-30" in rows[-1] and tui.POINTER in rows[-1]
+
+
+def test_the_other_questions_still_take_letters_and_do_not_filter(started):
+    interface, typed = started
+    settled_question(interface, "Run: pytest -q", CHOICES)
+    interface.test_clock.advance(tui.ANSWER_PAUSE_SECONDS)
+    typed.send_text("a\r")
+    assert interface.wait_answer(3) == "a"
+
+
+def test_the_picker_hint_tells_about_typing_to_filter(started):
+    interface, _typed = started
+    open_model_picker(interface)
+    assert "type to filter" in plain(interface.bar_text())
+
+
+CTRL_O, PAGE_UP, PAGE_DOWN = "\x0f", "\x1b[5~", "\x1b[6~"
+
+
+def logged_steps(count=3):
+    steps = [view.Step("Read a.py", "read_file", {"path": "a.py"}, "1\tx = 1\n2\ty = 2")]
+    steps += [view.Step(f"Run job-{number}", "run_command", {"command": f"job-{number}"},
+                        "\n".join(f"job-{number} line {row}" for row in range(1, 41)) + "\n[exit code 0]")
+              for number in range(1, count)]
+    return steps
+
+
+def browsed(interface):
+    return plain(interface.browser_text()).split("\n")
+
+
+def open_steps(interface, typed, steps):
+    interface.host.logged = steps
+    typed.send_text(CTRL_O)
+    assert until(lambda: interface.browser is not None)
+
+
+def test_ctrl_o_opens_every_step_collapsed_with_the_latest_picked_and_marked(started):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps())
+    rows = browsed(interface)
+    marked = [row for row in rows if tui.POINTER in row]
+    assert len(marked) == 1 and "Run job-2" in marked[0]
+    assert any("Read a.py" in row and tui.COLLAPSED_MARK in row for row in rows)
+    assert not any(tui.OUTPUT_INDENT + "job-2 line" in row for row in rows)
+    assert "enter" in plain(interface.bar_text()) and "esc" in plain(interface.bar_text())
+
+
+def test_arrows_and_j_k_move_between_steps_and_stop_at_the_ends(started):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps())
+    typed.send_text(UP + UP + UP + UP)
+    assert until(lambda: interface.browser.selected == 0)
+    typed.send_text("j")
+    assert until(lambda: interface.browser.selected == 1)
+    typed.send_text(DOWN + DOWN + DOWN + "k")
+    assert until(lambda: interface.browser.selected == 1)
+
+
+def test_enter_expands_the_picked_step_in_full_and_again_collapses_it(started):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps())
+    typed.send_text("\r")
+    assert until(lambda: any("job-2 line 1" in row for row in browsed(interface)))
+    assert any(tui.EXPANDED_MARK in row and "Run job-2" in row for row in browsed(interface))
+    typed.send_text(PAGE_DOWN * 4)
+    assert until(lambda: any("job-2 line 40" in row for row in browsed(interface)))
+    typed.send_text("\r")
+    assert until(lambda: not any(tui.OUTPUT_INDENT + "job-2 line" in row for row in browsed(interface)))
+
+
+def test_any_earlier_step_can_be_opened_not_just_the_last(started):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps())
+    typed.send_text(UP + UP + "\r")
+    assert until(lambda: any("y = 2" in row for row in browsed(interface)))
+
+
+def test_home_and_end_jump_to_the_first_and_last_step(started):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps(6))
+    typed.send_text(HOME)
+    assert until(lambda: interface.browser.selected == 0)
+    typed.send_text(END)
+    assert until(lambda: interface.browser.selected == 5)
+
+
+@pytest.mark.parametrize("leaving", [ESCAPE, "q", CTRL_C, CTRL_O])
+def test_escape_q_ctrl_c_and_ctrl_o_go_back_without_stopping_the_work(started, leaving):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps())
+    typed.send_text(leaving)
+    assert until(lambda: interface.browser is None)
+    assert interface.interrupted == [] and typed_text(interface) == ""
+
+
+def test_keys_in_the_steps_view_do_not_reach_the_prompt(started):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps())
+    typed.send_text("hello" + DOWN + "\r")
+    time.sleep(0.2)
+    assert typed_text(interface) == "" and interface.messages.empty()
+
+
+def test_with_no_steps_yet_ctrl_o_keeps_asking_the_host_as_before(started):
+    interface, typed = started
+    asked = []
+    interface.host.expand = lambda: asked.append(True)
+    typed.send_text(CTRL_O)
+    assert until(lambda: asked) and interface.browser is None
+
+
+def test_a_short_window_scrolls_the_steps_view_to_keep_the_pick_in_view(started):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps(40))
+    interface.choice_rows = lambda limit=0: 4
+    assert len(browsed(interface)) <= 4 + 2
+    typed.send_text(HOME)
+    assert until(lambda: any("Read a.py" in row for row in browsed(interface)))
+    typed.send_text(END)
+    assert until(lambda: any("Run job-39" in row and tui.POINTER in row for row in browsed(interface)))
+
+
+def test_a_question_closes_the_steps_view(started):
+    interface, typed = started
+    open_steps(interface, typed, logged_steps())
+    interface.open_question("Run it?", [("y", "yes"), ("n", "no")])
+    assert interface.browser is None
+
+
+def test_the_steps_view_masks_secrets_in_summaries_and_expanded_output(started):
+    interface, typed = started
+    step = view.Step("Run curl -H 'Authorization: Bearer abc123def456ghi789' https://x.io", "run_command",
+                     {"command": "x"}, "TOKEN=zzz999yyy888\nsk-abcdefghijklmnopqrstuvwx\n[exit code 0]")
+    open_steps(interface, typed, [step])
+    typed.send_text("\r")
+    assert until(lambda: any(tui.OUTPUT_INDENT in row for row in browsed(interface)))
+    shown = "\n".join(browsed(interface))
+    assert "abc123def456ghi789" not in shown and "zzz999yyy888" not in shown and "sk-abcdef" not in shown
+    assert "•••" in shown
+    assert "zzz999yyy888" in step.result
+
+
+def status_details(interface):
+    return "".join(text for _style, text in interface.status_text())
+
+
+def test_the_step_timer_stops_while_a_question_is_open_and_carries_on_after(started):
+    interface, _typed = started
+    with interface.showing("Running npm test", interface.clock(), lambda: 0):
+        interface.test_clock.advance(2)
+        interface.open_question("Run: npm test", [("y", "Yes"), ("n", "No")])
+        interface.test_clock.advance(30)
+        assert "(2s" in status_details(interface)
+        interface.close_question()
+        assert "(2s" in status_details(interface)
+        interface.test_clock.advance(3)
+        assert "(5s" in status_details(interface)
+
+
+def test_two_questions_in_one_step_both_pause_the_timer(started):
+    interface, _typed = started
+    with interface.showing("Running npm test", interface.clock(), lambda: 0):
+        interface.test_clock.advance(1)
+        for _ in range(2):
+            interface.open_question("Run?", [("y", "Yes"), ("n", "No")])
+            interface.test_clock.advance(20)
+            interface.close_question()
+            interface.test_clock.advance(1)
+        assert "(3s" in status_details(interface)
+
+
+def test_a_question_before_the_step_began_does_not_shorten_it(started):
+    interface, _typed = started
+    interface.open_question("Earlier?", [("y", "Yes"), ("n", "No")])
+    interface.test_clock.advance(10)
+    interface.close_question()
+    with interface.showing("Running x", interface.clock(), lambda: 0):
+        interface.test_clock.advance(4)
+        assert "(4s" in status_details(interface)

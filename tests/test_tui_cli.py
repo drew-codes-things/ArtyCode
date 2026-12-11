@@ -1,3 +1,4 @@
+import time
 import contextlib
 import io
 import json
@@ -21,6 +22,7 @@ class FakeInterface:
     def __init__(self, *lines):
         self.lines = list(lines)
         self.shown, self.worked, self.opened, self.asked_lines, self.statuses = [], [], [], [], []
+        self.started = []
         self.answers = []
         self.stopped = False
         self.scroll, self.stray = Tty(), Tty()
@@ -46,6 +48,7 @@ class FakeInterface:
     @contextlib.contextmanager
     def showing(self, label, started_at, tokens):
         self.statuses.append(label)
+        self.started.append(started_at)
         yield self
 
     def open_question(self, text, choices):
@@ -58,7 +61,7 @@ class FakeInterface:
     def close_question(self):
         self.question = None
 
-    def choose(self, text, choices):
+    def choose(self, text, choices, searchable=False, start=None):
         self.open_question(text, choices)
         self.close_question()
         return self.answers.pop(0) if self.answers else None
@@ -453,3 +456,61 @@ def test_a_bad_notify_setting_still_puts_the_terminal_back_and_stops_the_interfa
     with pytest.raises(settings.SettingsError):
         cli.chat_in_interface(session, interface, share=False)
     assert interface.stopped and (terminal.out, terminal.err) == before and terminal.view is None
+
+
+def test_a_step_status_times_the_step_itself_and_thinking_times_the_turn(interactive):
+    terminal, console = console_terminal()
+    terminal.turn_started -= 100
+    with terminal.doing("Reading src/app.py"):
+        pass
+    with terminal.thinking():
+        pass
+    assert console.statuses == ["Reading src/app.py", screen.waiting.LABEL]
+    assert time.monotonic() - console.started[0] < 5 and console.started[1] == terminal.turn_started
+
+
+def test_a_step_status_drops_terminal_escapes_from_what_it_names(interactive):
+    terminal, console = console_terminal()
+    with terminal.doing("Running echo \x1b[31mred\x1b[0m"):
+        pass
+    assert console.statuses == ["Running echo red"]
+
+
+def test_a_step_status_shows_nothing_when_output_is_not_a_terminal():
+    import io
+    terminal = cli.Terminal(io.StringIO(), io.StringIO())
+    with terminal.doing("Reading src/app.py"):
+        pass
+    assert terminal.out.getvalue() == "" and terminal.err.getvalue() == ""
+
+
+def test_every_step_result_is_kept_in_order_up_to_a_cap():
+    terminal = cli.Terminal(io.StringIO(), io.StringIO())
+    for number in range(screen.MAX_KEPT_STEPS + 5):
+        call = {"function": {"name": "run_command", "arguments": json.dumps({"command": f"job-{number}"})}}
+        terminal.show_tool_result(call, f"out {number}")
+    assert len(terminal.step_log) == screen.MAX_KEPT_STEPS
+    assert terminal.step_log[-1].label == f"Run job-{screen.MAX_KEPT_STEPS + 4}"
+    assert terminal.step_log[0].label == "Run job-5" and terminal.last_step is terminal.step_log[-1]
+
+
+def test_a_step_status_masks_secrets_in_what_it_names(interactive):
+    terminal, console = console_terminal()
+    with terminal.doing("Running curl -H 'Authorization: Bearer abc123def456ghi789' https://x.io"):
+        pass
+    assert "abc123def456ghi789" not in console.statuses[0] and "•••" in console.statuses[0]
+
+
+def test_a_plain_step_line_and_outcome_mask_secrets(capsys):
+    terminal = cli.Terminal(io.StringIO(), io.StringIO())
+    terminal.show_step("Run echo TOKEN=abc123def456")
+    terminal.show_outcome("ghp_abcdefghijklmnopqrstuvwxyz0123456789", False)
+    written = terminal.err.getvalue()
+    assert "abc123def456" not in written and "ghp_abcdef" not in written and "•••" in written
+
+
+def test_slash_last_masks_secrets_in_the_plain_output():
+    terminal = cli.Terminal(io.StringIO(), io.StringIO())
+    terminal.last_step = cli.view.Step("Run env", "run_command", {"command": "env"}, "API_KEY=hunter2hunter2\n[exit code 0]")
+    terminal.show_last()
+    assert "hunter2hunter2" not in terminal.err.getvalue() and "•••" in terminal.err.getvalue()

@@ -88,6 +88,12 @@ STEP_LABELS = {"read_file": "Read", "write_file": "Write", "edit_file": "Edit", 
                "explore": "Explore", HELPER_TOOL: "Hand to the helper", "skill": "Load the skill",
                permissions.PLAN_TOOL: "Present the plan"}
 STEP_JOINS = {"explore": ": "}
+ACTIVE_LEADS = (("Read the output of job", "Reading the output of job"), ("Search the web for", "Searching the web for"),
+                ("Update the checklist", "Updating the checklist"), ("Present the plan", "Presenting the plan"),
+                ("Hand to the helper", "Handing to the helper"), ("Edit the notebook", "Editing the notebook"),
+                ("Load the skill", "Loading the skill"), ("Search for", "Searching for"), ("Stop job", "Stopping job"),
+                ("Explore", "Exploring"), ("Write", "Writing"), ("Read", "Reading"), ("Edit", "Editing"),
+                ("List", "Listing"), ("Run", "Running"), ("Fetch", "Fetching"))
 MCP_PREFIX, MCP_SEPARATOR = "mcp__", "__"
 NUMBERED_LINE = re.compile(r"\d+\t")
 MORE_LINES = re.compile(r"^\.\.\. (\d+) more lines", re.M)
@@ -162,6 +168,14 @@ def step_label(name: str) -> str:
 def step_line(name: str, arguments: dict) -> str:
     target = one_line(step_target(name, arguments))
     return f"{step_label(name)}{STEP_JOINS.get(name, ' ')}{target}".strip() if target else step_label(name)
+
+
+def active_line(line: str) -> str:
+    for lead, active in ACTIVE_LEADS:
+        rest = line.removeprefix(lead)
+        if rest != line and (not rest or rest[0] in " :"):
+            return active + rest
+    return line
 
 
 def checklist_outcome(result: str) -> str:
@@ -571,8 +585,8 @@ def call_parts(call: dict) -> tuple[str, dict | None, str]:
 
 
 def working(screen, line: str, on_main_thread: bool):
-    shown = getattr(screen, "working", None)
-    return shown(line) if shown is not None and on_main_thread else contextlib.nullcontext()
+    shown = getattr(screen, "doing", None) or getattr(screen, "working", None)
+    return shown(active_line(line)) if shown is not None and on_main_thread else contextlib.nullcontext()
 
 
 def result_of(call: dict, helpers: Helpers, can_explore: bool, done: list, extras) -> str:

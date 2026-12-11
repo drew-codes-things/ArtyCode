@@ -54,6 +54,9 @@ ERROR_MARK = "Error"
 REMOTE_ANSWER_HINT = "  Or answer Allow or Deny on another device."
 
 
+MAX_KEPT_STEPS = 300
+
+
 def is_interactive() -> bool:
     return sys.stdin.isatty()
 
@@ -101,6 +104,7 @@ class Terminal:
         self.view = None
         self.measure = None
         self.last_step = self.last_output_step = None
+        self.step_log = []
         self.told_mode = None
         self.start_turn()
 
@@ -133,16 +137,20 @@ class Terminal:
     def shows_status(self) -> bool:
         return self.out.isatty() and self.err.isatty()
 
-    def status_line(self, label: str):
+    def status_line(self, label: str, started_at: float):
         self.stop_thinking()
         self.waiting = waiting.ThinkingLine(self.shown_now, lambda text: self.paint(text, "dim"), label=label,
-                                            started_at=self.turn_started, tokens=self.tokens_so_far)
+                                            started_at=started_at, tokens=self.tokens_so_far)
         return self.waiting
 
-    def working(self, label: str):
+    def working(self, label: str, started_at: float | None = None):
+        started = self.turn_started if started_at is None else started_at
         if self.console:
-            return self.console.showing(label, self.turn_started, self.tokens_so_far)
-        return self.status_line(label) if self.shows_status() else contextlib.nullcontext()
+            return self.console.showing(label, started, self.tokens_so_far)
+        return self.status_line(label, started) if self.shows_status() else contextlib.nullcontext()
+
+    def doing(self, label: str):
+        return self.working(view.concealed(label), time.monotonic())
 
     def interruptible(self):
         if self.console or not (is_interactive() and self.shows_status()):
@@ -237,6 +245,7 @@ class Terminal:
     def show_tool_result(self, call: dict, result: str) -> None:
         name, arguments = view.call_details(call)
         self.last_step = view.Step(agent.step_line(name, arguments), name, arguments, result)
+        self.step_log = [*self.step_log, self.last_step][-MAX_KEPT_STEPS:]
         if name in view.OUTPUT_TOOLS:
             self.last_output_step = self.last_step
         if self.view:
@@ -255,7 +264,7 @@ class Terminal:
         if self.view:
             self.view.step(line)
             return
-        first, *rest = self.err_lines(f"{STEP_MARK} {view.readable(line)}", STEP_HANG)
+        first, *rest = self.err_lines(f"{STEP_MARK} {view.concealed(line)}", STEP_HANG)
         marked = self.paint(STEP_MARK, "accent") + first[len(STEP_MARK):]
         self.err.write("\n".join([marked, *rest]) + "\n")
         self.err.flush()
@@ -270,7 +279,7 @@ class Terminal:
         self.err.flush()
 
     def show_outcome(self, line: str, is_problem: bool) -> None:
-        line = view.readable(line)
+        line = view.concealed(line)
         if self.view:
             self.stop_thinking()
             self.view.outcome(line, is_problem)
@@ -282,7 +291,7 @@ class Terminal:
 
     def show_activity(self, line: str) -> None:
         self.end_line()
-        for shown in self.err_lines(f"  · {view.readable(line)}", OUTCOME_HANG):
+        for shown in self.err_lines(f"  · {view.concealed(line)}", OUTCOME_HANG):
             self.err.write(self.paint(shown, "dim") + "\n")
         self.err.flush()
 
@@ -411,9 +420,9 @@ class Terminal:
         if self.view:
             self.view.full_step(step)
             return
-        self.note(f"{STEP_MARK} {step.label}", "accent")
+        self.note(f"{STEP_MARK} {view.concealed(step.label)}", "accent")
         output, _failed = view.output_of(step.name, step.result)
-        for line in view.readable(output).splitlines() or ["(no output)"]:
+        for line in view.concealed(output).splitlines() or ["(no output)"]:
             self.note(f"{OUTCOME_HANG}{line}", "reset")
 
 

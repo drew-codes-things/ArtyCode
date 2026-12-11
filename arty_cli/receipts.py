@@ -259,13 +259,15 @@ def hide_html_secret(found) -> str:
     return HTML_VALUE.sub(lambda value: value.group(1) + HIDDEN, tag) if HTML_SECRET_NAME.search(tag) else tag
 
 
-def scrubbed(text: str, keep_git_hashes: bool = False) -> str:
+def scrubbed(text: str, keep_git_hashes: bool = False, limit: int = MAX_SCRUBBED_INPUT_CHARS,
+             hide_netrc_passwords: bool = True) -> str:
     text = PRIVATE_KEY_BLOCK.sub(HIDDEN, text)
     text = hide_lone_key_ends(text)
     text = PUTTY_KEY.sub(HIDDEN, text)
-    text = tools.clipped(text, MAX_SCRUBBED_INPUT_CHARS)
+    text = tools.clipped(text, limit)
     text = HTML_INPUT.sub(hide_html_secret, text)
-    text = NETRC_PASSWORD.sub(keep_group, text)
+    if hide_netrc_passwords:
+        text = NETRC_PASSWORD.sub(keep_group, text)
     text = URL_TOKEN_USERINFO.sub(hide_token_user, text)
     for pattern in (DIGEST_AUTH, DIGEST_AUTH_IN_DOUBLE_QUOTES):
         text = pattern.sub(keep_group, text)
