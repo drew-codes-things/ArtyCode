@@ -3,8 +3,8 @@ import time
 import pytest
 
 from arty_cli import models, tui, view
-from tests.test_tui import (BACKSPACE, CTRL_C, CTRL_O, DOWN, END, ESCAPE, HOME, PASTE_END, PASTE_START, UP, plain,
-                            settle_keys, started, typed_text, until, watch_the_drop)
+from tests.test_tui import (BACKSPACE, CTRL_C, CTRL_O, DOWN, END, ESCAPE, HOME, PAGE_DOWN, PAGE_UP, PASTE_END,
+                            PASTE_START, UP, plain, settle_keys, started, typed_text, until, watch_the_drop)
 from tests.test_models import picking_session
 
 QWEN_CHOICES = [("1", "arty/qwen3:14b  14B"), ("2", "arty/qwen3:32b  32B"), ("3", "own/Paint  coder"),
@@ -282,6 +282,52 @@ def test_ctrl_q_then_a_key_does_not_quote_it_into_the_picker(started):
     open_picker(interface, QWEN_CHOICES, start="1")
     settle_keys(typed, "\x11")
     assert interface.app.quoted_insert is False
+
+
+HISTORY_KEYS = {
+    "ctrl-p": "\x10", "ctrl-n": "\x0e", "alt-lt": "\x1b<", "alt-gt": "\x1b>", "ctrl-up": "\x1b[1;5A",
+    "ctrl-down": "\x1b[1;5B", "page-up": PAGE_UP, "page-down": PAGE_DOWN,
+}
+
+
+def draft_with_an_older_history_line(interface, typed):
+    typed.send_text("an older message\r")
+    assert until(lambda: typed_text(interface) == "")
+    type_draft(interface, typed, "draft")
+
+
+@pytest.mark.parametrize("keys", HISTORY_KEYS.values(), ids=HISTORY_KEYS.keys())
+def test_history_keys_in_the_picker_leave_the_draft_alone(started, keys):
+    interface, typed = started
+    draft_with_an_older_history_line(interface, typed)
+    open_picker(interface, QWEN_CHOICES, start="1")
+    settle_keys(typed, keys)
+    shown_while_open = typed_text(interface)
+    interface.question.settle("")
+    interface.close_question()
+    settle_keys(typed, "!")
+    assert (shown_while_open, typed_text(interface)) == ("draft", "draft!")
+
+
+@pytest.mark.parametrize("keys", HISTORY_KEYS.values(), ids=HISTORY_KEYS.keys())
+def test_history_keys_in_the_steps_view_leave_the_draft_alone(started, keys):
+    interface, typed = started
+    draft_with_an_older_history_line(interface, typed)
+    open_steps_view(interface, typed)
+    settle_keys(typed, keys)
+    shown_while_open = typed_text(interface)
+    interface.close_browser()
+    settle_keys(typed, "!")
+    assert (shown_while_open, typed_text(interface)) == ("draft", "draft!")
+
+
+def test_arrow_keys_still_move_the_picker_highlight_with_history_behind_the_draft(started):
+    interface, typed = started
+    draft_with_an_older_history_line(interface, typed)
+    open_picker(interface, QWEN_CHOICES, start="1")
+    settle_keys(typed, DOWN + DOWN + UP)
+    settle_keys(typed, "\r")
+    assert interface.wait_answer(3) == "2" and typed_text(interface) == "draft"
 
 
 def test_a_double_escape_cancels_the_picker(started):

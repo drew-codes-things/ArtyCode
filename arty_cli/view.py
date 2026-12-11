@@ -35,9 +35,13 @@ QUOTED_HEADER_NEIGHBOURS = frozenset("\"'`)]}>,;")
 JSON_WEB_TOKEN = re.compile(r"eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+")
 JSON_SECRET_VALUE = re.compile(r"(\"[\w.-]{0,40}(?:password|passwd|secret|token(?!s\b|ize)|api[_-]?key|private[_-]?key)"
                                r"[\w.-]{0,40}\"[ \t\r\n]{0,200}:[ \t\r\n]{0,200})\"(?:[^\"\\]|\\.)*\"", re.I)
-JSON_SECRET_NUMBER = re.compile(r"(\"[\w.-]{0,40}(?:password|passwd|secret|token(?!s|ize|_count|_limit)|api[_-]?key|private[_-]?key)"
-                                r"(?![\w.-]{0,40}(?:length|len|count|limit|size|age|ttl|expir)[\w.-]{0,20}\")"
-                                r"[\w.-]{0,40}\"[ \t\r\n]{0,200}:[ \t\r\n]{0,200})-?\d+(?:\.\d+)?(?![\w.])", re.I)
+JSON_SECRET_NUMBER = re.compile(r"(\"[\w.-]{0,40}"
+                                r"(?P<secret>password|passwd|secret|token(?!s|ize|_count|_limit)|api[_-]?key|private[_-]?key)"
+                                r"(?P<after_secret>[\w.-]{0,40})\"[ \t\r\n]{0,200}:[ \t\r\n]{0,200})"
+                                r"-?\d+(?:\.\d+)?(?![\w.])", re.I)
+KEY_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+READABLE_NUMBER_WORDS = frozenset({"length", "len", "count", "limit", "size", "age", "ttl"})
+EXPIRY_WORD_START = "expir"
 NETRC_PASSWORDS = (
     re.compile(r"(\bmachine[ \t]+[^\s.]*\.\S*[ \t]+(?:login[ \t]+\S+[ \t]+)?password[ \t]+)\S+"),
     re.compile(r"(\bmachine[ \t]+\S+[ \t]+password[ \t]+)(?=\S*[^a-z\s]|\S{8})\S+"),
@@ -68,7 +72,10 @@ def readable(text: str) -> str:
 def concealed(text: str) -> str:
     text = readable(text).translate(SENTINEL_STRIPPER)
     text = hidden_private_keys(text)
-    for pattern in (JSON_WEB_TOKEN, JSON_SECRET_VALUE, JSON_SECRET_NUMBER, *NETRC_PASSWORDS, PGPASS_PASSWORD, BARE_AWS_SECRET):
+    for pattern in (JSON_WEB_TOKEN, JSON_SECRET_VALUE):
+        text = pattern.sub(masked_value, text)
+    text = JSON_SECRET_NUMBER.sub(masked_unless_a_readable_number, text)
+    for pattern in (*NETRC_PASSWORDS, PGPASS_PASSWORD, BARE_AWS_SECRET):
         text = pattern.sub(masked_value, text)
     stashed: list[str] = []
     text = STASHED_SHAPES.sub(lambda found: stash(stashed, found.group(0)), text)
@@ -85,6 +92,20 @@ def stash(stashed: list[str], shape: str) -> str:
 def masked_value(found) -> str:
     kept = found.group(1) if found.re.groups else ""
     return kept + MASK_SENTINEL
+
+
+def masked_unless_a_readable_number(found) -> str:
+    return found.group(0) if names_a_readable_number(found) else masked_value(found)
+
+
+def names_a_readable_number(found) -> bool:
+    return any(word in READABLE_NUMBER_WORDS or word.startswith(EXPIRY_WORD_START)
+               for word in words_after_the_secret(found))
+
+
+def words_after_the_secret(found) -> list[str]:
+    glued_to_the_secret = found.group("secret")[-1] + found.group("after_secret")
+    return [word.lower() for word in KEY_WORD.findall(glued_to_the_secret)[1:]]
 
 
 def hidden_private_keys(text: str) -> str:

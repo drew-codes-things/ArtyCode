@@ -282,6 +282,28 @@ def test_token_counts_and_flags_stay_readable(text):
 
 
 @pytest.mark.parametrize("text, secret", [
+    ('{"secret_message": 123456}', "123456"),
+    ('{"password_manager_pin": 4821}', "4821"),
+    ('{"secret_lens": 99}', "99"),
+    ('{"secretMessage": 765432}', "765432"),
+    ('{"passwordStage": 31337}', "31337"),
+    ('{"api-key-limitless": 271828}', "271828"),
+    ('{"token.agenda": 161803}', "161803"),
+])
+def test_a_readable_word_hidden_inside_a_longer_key_word_does_not_unmask_a_secret_number(text, secret):
+    assert secret not in view.concealed(text)
+
+
+@pytest.mark.parametrize("text", [
+    '{"password_min_length": 12, "passwordMaxAge": 90, "token_ttl": 3600, "tokenTTL": 60}',
+    '{"secret-size": 32, "api_key.count": 2, "password_expires_in": 30, "tokenExpiry": 5}',
+    '{"PASSWORD_MAX_LEN": 64, "secret_limit": 3, "private_key_age": 7, "tokenTTLSeconds": 9}',
+])
+def test_counts_limits_ttl_and_lengths_named_as_whole_key_words_stay_readable(text):
+    assert view.concealed(text) == text
+
+
+@pytest.mark.parametrize("text, secret", [
     ("machine localhost password s3cretpass", "s3cretpass"),
     ("machine api.example.com\n  password s3cretpass", "s3cretpass"),
     ("machine api.example.com\n  login drew\n  password s3cretpass", "s3cretpass"),

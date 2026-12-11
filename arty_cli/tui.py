@@ -89,6 +89,7 @@ CANCEL_LETTER = "q"
 READ_ONLY_SEARCH_KEYS = ("n", "N", "/", "?")
 DRAFT_EDITING_KEYS = (("delete",), ("backspace",), ("c-h",), ("c-d",), ("c-w",), ("c-u",), ("c-k",), ("c-y",), ("c-t",),
                       ("c-_",), ("c-z",), ("c-q",), ("c-r",), ("c-s",))
+DRAFT_HISTORY_KEYS = (("c-p",), ("c-n",), ("escape", "<"), ("escape", ">"), ("c-up",), ("c-down",))
 SHORT_SHORTCUTS_HINT = "  enter for /help · esc to close"
 CHOICE_HANG = 4
 SHORTEST_LABEL = 16
@@ -775,7 +776,7 @@ class Interface:
         keys.add(SHORTCUTS_MARK, filter=typing & shortcuts_open)(lambda event: self.close_shortcuts())
         keys.add("escape", filter=typing & shortcuts_open)(lambda event: self.close_shortcuts())
         keys.add("enter", filter=typing & shortcuts_open)(lambda event: self.ask_for_help())
-        for editing_key in DRAFT_EDITING_KEYS:
+        for editing_key in (*DRAFT_EDITING_KEYS, *DRAFT_HISTORY_KEYS):
             keys.add(*editing_key, filter=asking | browsing)(lambda event: None)
         keys.add("c-]", filter=asking | browsing, eager=True)(lambda event: None)
         keys.add("escape", Keys.Any, filter=asking | browsing)(lambda event: None)
