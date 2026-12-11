@@ -1287,3 +1287,23 @@ def test_more_sudo_and_doas_value_flags_do_not_swallow_the_program(tmp_path):
                     "doas -a style apt install x", "sudo --command-timeout 10 apt install x", "sudo --chroot / apt install x"):
         actions = logged(tmp_path, ("run_command", {"command": command}, "done\n[exit code 0]"))
         assert verdicts("I installed it.", actions) == [("action", "install", True)], command
+
+
+def test_glued_cd_to_the_drive_root_or_further_up_is_unknown():
+    for command in ("cd web; cd\\; npm i lodash", "cd web; cd..\\..; npm i lodash", "cd web; CD..\\web; npm i lodash"):
+        assert folders_of(command) == [claims.UNKNOWN_FOLDER], command
+    assert folders_of("cd web; CD..; npm i lodash") == [""]
+
+
+def test_a_percent_variable_folder_is_unknown():
+    for command in ("cd %USERPROFILE%\\proj\\web & npm i lodash", "cd C:\\Users\\%USERNAME%\\proj; npm i lodash"):
+        assert folders_of(command) == [claims.UNKNOWN_FOLDER], command
+
+
+def test_cd_switches_before_the_folder_are_not_taken_as_the_folder():
+    for command in ("Set-Location -Path:web; npm i lodash", "Set-Location -LiteralPath:C:\\Users\\me\\proj\\web; npm i lodash",
+                    "Set-Location -PassThru web; npm i lodash", "cd -L web; npm i lodash", "cd -- web; npm i lodash"):
+        assert folders_of(command) == ["web"], command
+    assert folders_of("cd -- web && npm i lodash", "/home/me/proj") == ["web"]
+    for command in ("cd -P web && npm i lodash", "Push-Location -StackName s web; npm i lodash"):
+        assert folders_of(command, "/home/me/proj") == [claims.UNKNOWN_FOLDER], command

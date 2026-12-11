@@ -832,6 +832,10 @@ UNKNOWN_FOLDER = None
 WINDOWS_DRIVE = re.compile(r"^[a-z]:(?:[\\/]|$)", re.IGNORECASE)
 CD_PROGRAMS = {"cd", "chdir", "set-location", "sl", "pushd", "push-location"}
 CD_PATH_FLAGS = {"-path", "-literalpath"}
+CD_SWITCHES_BEFORE_THE_FOLDER = {"--", "-l", "-passthru"}
+CD_TO_THE_PARENT = "cd.."
+GLUED_CD = re.compile(r"^cd[./]", re.IGNORECASE)
+PERCENT_VARIABLE = re.compile(r"%[^%\s]+%")
 POP_PROGRAMS = {"popd", "pop-location"}
 DRIVE_RELATIVE = re.compile(r"^[a-z]:(?![\\/])", re.IGNORECASE)
 
@@ -873,12 +877,23 @@ def folder_after(cwd, value: str, root: str):
 
 
 def folder_named_by_cd(words: list[str]) -> str:
-    targets = [word for word in words[1:] if word.lower() not in CD_PATH_FLAGS]
-    return targets[0] if targets else ""
+    for word in words[1:]:
+        lowered = word.lower()
+        if lowered in CD_PATH_FLAGS or lowered in CD_SWITCHES_BEFORE_THE_FOLDER:
+            continue
+        flag, colon, _ = lowered.partition(":")
+        if colon and flag in CD_PATH_FLAGS:
+            return word[len(flag) + 1:]
+        return "" if word.startswith("-") else word
+    return ""
+
+
+def folder_after_glued_cd(cwd, word: str, root: str):
+    return folder_after(cwd, "..", root) if word.lower() == CD_TO_THE_PARENT else UNKNOWN_FOLDER
 
 
 def is_a_folder_the_checker_cannot_follow(value: str) -> bool:
-    return "$" in value or bool(DRIVE_RELATIVE.match(value))
+    return "$" in value or bool(DRIVE_RELATIVE.match(value)) or bool(PERCENT_VARIABLE.search(value))
 
 
 def folder_and_plain_words(words: list[str], cwd, root: str, program: str):
@@ -914,8 +929,8 @@ def install_steps(command: str, root: str = "") -> list[Step]:
             steps += install_steps(script, root)
             continue
         program = "pip" if PIP_PROGRAM.match(finish.bare_program(words[0])) else finish.bare_program(words[0])
-        if program == "cd..":
-            cwd = folder_after(cwd, "..", root)
+        if GLUED_CD.match(words[0]):
+            cwd = folder_after_glued_cd(cwd, words[0], root)
             continue
         if program in POP_PROGRAMS:
             cwd = UNKNOWN_FOLDER
