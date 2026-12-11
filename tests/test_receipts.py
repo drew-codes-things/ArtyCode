@@ -982,3 +982,16 @@ def test_a_command_the_model_sends_as_a_list_is_journaled_and_does_not_end_the_t
     record = receipts.planned_record(session.workspace, "run_command", {"command": ["touch", "a.txt"]})
     assert record["target"] == '["touch", "a.txt"]'
     assert receipts.planned_record(session.workspace, "run_command", {})["target"] == "run_command"
+
+
+def test_many_unclosed_html_inputs_are_scrubbed_in_linear_time():
+    def work(size):
+        text = "<input name=pass " * size
+        receipts.scrubbed(text, limit=len(text))
+
+    assert_grows_linearly(work, 1_000)
+
+
+def test_an_html_input_holding_a_stray_less_than_sign_still_hides_its_value():
+    shown = receipts.scrubbed('<input type="password" data-x="a<b" value="Zq9Xw2LmN4pR7">')
+    assert "Zq9Xw2LmN4pR7" not in shown

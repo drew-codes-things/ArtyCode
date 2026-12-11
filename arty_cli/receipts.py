@@ -86,7 +86,7 @@ PRIVATE_KEY_BLOCK = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?----
                                r"(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S)
 PUTTY_KEY = re.compile(r"PuTTY-User-Key-File-\d+:.*?(?:Private-MAC:[^\n]*|\Z)", re.S)
 NETRC_PASSWORD = re.compile(r"(\b(?:machine\s+\S+|default)\s+(?:(?:login|account)\s+\S+\s+)*password\s+)\S+")
-HTML_INPUT = re.compile(r"<input\b[^>]*>", re.I)
+HTML_INPUT = re.compile(r"<input\b(?:[^<>]|<(?!input\b))*>", re.I)
 HTML_SECRET_NAME = re.compile(r"\b(?:name\s*=\s*\\*[\"']?[\w-]*(?:pass|secret|token|pwd)|type\s*=\s*\\*[\"']?password)", re.I)
 HTML_VALUE = re.compile(r"(\bvalue\s*=\s*)(?:\\+\"[^\"\\]*\\+\"|\"[^\"]*\"|'[^']*'|[^\s>]+)", re.I)
 MIN_RANDOM_USER_CHARS = 12
