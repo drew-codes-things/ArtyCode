@@ -47,7 +47,7 @@ EXPIRY_WORD_START = "expir"
 SECRET_SOUNDING_WORDS = frozenset({"salt", "seed", "pin", "hash", "code", "otp", "nonce", "key", "secret", "serial"})
 NETRC_PASSWORDS = (
     re.compile(r"(\bmachine[ \t]+[^\s.]*\.\S*[ \t]+(?:login[ \t]+\S+[ \t]+)?password[ \t]+)\S+"),
-    re.compile(r"(\bmachine[ \t]+\S+[ \t]+password[ \t]+)(?=\S*[^a-z\s]|\S{8})\S+"),
+    re.compile(r"(\b(?:machine[ \t]+\S+|default)[ \t]+password[ \t]+)(?=\S*[^a-z\s]|\S{8})\S+"),
     re.compile(r"(\b(?:machine[ \t]+\S+|default)[ \t]+login[ \t]+\S+[ \t]+password[ \t]+)\S+"),
     re.compile(r"(\blogin[ \t]+\S+[ \t]*\r?\n[ \t]*password[ \t]+)\S+"),
     re.compile(r"(\bmachine[ \t]+\S+[ \t]*\r?\n[ \t]*password[ \t]+)\S+"),

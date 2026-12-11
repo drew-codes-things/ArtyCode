@@ -173,6 +173,8 @@ def test_prose_with_the_word_password_is_not_masked(text):
     ("machine api.example.com password hunter2hunter2", "hunter2hunter2"),
     ("default login me password hunter2hunter2", "hunter2hunter2"),
     ("machine a\n  login me\n  password hunter2hunter2", "hunter2hunter2"),
+    ("default password hunter2", "hunter2"),
+    ("default password hunterhunter", "hunterhunter"),
 ])
 def test_netrc_structure_still_masks_its_password(text, secret):
     assert secret not in view.concealed(text)
