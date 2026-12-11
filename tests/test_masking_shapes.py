@@ -442,3 +442,33 @@ def test_log_lines_that_look_like_pgpass_are_not_masked(text):
 def test_the_new_patterns_stay_linear_at_16k_and_100k(text, size):
     repeated = (text * (size // len(text) + 1))[:size]
     assert best_time(repeated) < SLOW_SECONDS * (size // 16_000)
+
+
+def key_rows(size=600):
+    return [line for line in pem_of("RSA PRIVATE KEY", 64, size).splitlines() if BASE64_BODY.match(line)]
+
+
+def quoted_header_without_a_footer_shapes() -> dict[str, tuple[str, list[str]]]:
+    header, rows = "-----BEGIN RSA PRIVATE KEY-----", key_rows()
+    grep_rows = "".join(f'\nkey.py-{number}-    "{row}",' for number, row in enumerate(rows[:3], start=4))
+    return {
+        "grep -A3": (f'key.py:3:    "{header}",{grep_rows}', rows[:3]),
+        "python list": ('KEY = [\n    "' + header + '",\n' + "".join(f'    "{row}",\n' for row in rows), rows),
+        "implicit concatenation": ('KEY = (\n    "' + header + '"\n' + "".join(f'    "{row}"\n' for row in rows), rows),
+        "escaped newlines": ('KEY = (\n    "' + header + '\\n"\n' + "".join(f'    "{row}\\n"\n' for row in rows), rows),
+        "single quotes": ("KEY = [\n    '" + header + "',\n" + "".join(f"    '{row}',\n" for row in rows), rows),
+    }
+
+
+@pytest.mark.parametrize("shape", list(quoted_header_without_a_footer_shapes()))
+def test_quoted_key_lines_after_a_quoted_header_with_no_footer_are_hidden(shape):
+    text, rows = quoted_header_without_a_footer_shapes()[shape]
+    shown = view.concealed(text)
+    assert rows and not any(part in shown for line in rows for part in re.split(r"[+/=]", line) if len(part) >= 6)
+    assert "-----BEGIN RSA PRIVATE KEY-----" in shown and view.MASK in shown
+
+
+def test_a_list_of_quoted_key_headers_followed_by_code_stays_readable():
+    text = ('HEADERS = [\n    "-----BEGIN RSA PRIVATE KEY-----",\n    "-----BEGIN EC PRIVATE KEY-----",\n]\n'
+            'names = ["short", "words"]\nprint(len(HEADERS))')
+    assert view.concealed(text) == text

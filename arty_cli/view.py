@@ -31,6 +31,7 @@ PRIVATE_KEY_HEADER = re.compile(rf"-----BEGIN {PRIVATE_KEY_LABEL}-----")
 PRIVATE_KEY_FOOTER = re.compile(rf"-----END {PRIVATE_KEY_LABEL}-----")
 ESCAPED_NEWLINE_START = re.compile(r"\\r?\\n")
 NUMBERED_LINES = re.compile(r"(?:\r?\n[ \t]{0,12}\d{1,9}\t[^\n]*)+")
+QUOTED_KEY_LINES = re.compile(r"(?:\r?\n[^\n\"'`]*[\"'`][A-Za-z0-9+/]{16,}={0,2}(?:\\r?\\n)?[\"'`][^\n]*)+")
 QUOTED_HEADER_NEIGHBOURS = frozenset("\"'`)]}>,;")
 JSON_WEB_TOKEN = re.compile(r"eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+")
 JSON_SECRET_VALUE = re.compile(r"(\"[\w.-]{0,40}(?:password|passwd|secret|token(?!s\b|ize)|api[_-]?key|private[_-]?key)"
@@ -134,11 +135,14 @@ def hidden_private_keys(text: str, stashed: list[str]) -> str:
 
 
 def unterminated_key_end(text: str, start: int) -> int:
-    if start >= len(text) or text[start] in QUOTED_HEADER_NEIGHBOURS:
+    if start >= len(text):
         return start
-    if ESCAPED_NEWLINE_START.match(text, start):
+    is_quoted = text[start] in QUOTED_HEADER_NEIGHBOURS
+    if is_quoted or ESCAPED_NEWLINE_START.match(text, start):
         line_end = text.find("\n", start)
-        return len(text) if line_end < 0 else line_end
+        line_end = len(text) if line_end < 0 else line_end
+        quoted_body = QUOTED_KEY_LINES.match(text, line_end)
+        return quoted_body.end() if quoted_body else (start if is_quoted else line_end)
     numbered = NUMBERED_LINES.match(text, start)
     return numbered.end() if numbered else len(text)
 
