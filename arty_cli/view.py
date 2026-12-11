@@ -47,7 +47,7 @@ EXPIRY_WORD_START = "expir"
 SECRET_SOUNDING_WORDS = frozenset({"salt", "seed", "pin", "hash", "code", "otp", "nonce", "key", "secret", "serial"})
 NETRC_PASSWORDS = (
     re.compile(r"(\bmachine[ \t]+[^\s.]*\.\S*[ \t]+(?:login[ \t]+\S+[ \t]+)?password[ \t]+)\S+"),
-    re.compile(r"(\b(?:machine[ \t]+\S+|default)[ \t]+password[ \t]+)(?=\S*[^a-z\s]|\S{8})\S+"),
+    re.compile(r"(\bmachine[ \t]+\S+[ \t]+password[ \t]+)(?=\S*[^a-z\s]|\S{8})\S+"),
     re.compile(r"(\b(?:machine[ \t]+\S+|default)[ \t]+login[ \t]+\S+[ \t]+password[ \t]+)\S+"),
     re.compile(r"(\blogin[ \t]+\S+[ \t]*\r?\n[ \t]*password[ \t]+)\S+"),
     re.compile(r"(\bmachine[ \t]+\S+[ \t]*\r?\n[ \t]*password[ \t]+)\S+"),
@@ -82,7 +82,7 @@ def concealed(text: str) -> str:
     for pattern in (*NETRC_PASSWORDS, PGPASS_PASSWORD, BARE_AWS_SECRET):
         text = pattern.sub(masked_value, text)
     text = STASHED_SHAPES.sub(lambda found: stash(stashed, found.group(0)), text)
-    text = receipts.scrubbed(text, keep_git_hashes=True, limit=max(len(text), 1), hide_netrc_passwords=False)
+    text = receipts.scrubbed(text, keep_git_hashes=True, limit=max(len(text), 1))
     text = text.replace(receipts.HIDDEN, MASK).replace(MASK_SENTINEL, MASK)
     return STASH_REFERENCE.sub(lambda found: stashed[int(found.group(1))], text)
 

@@ -159,13 +159,32 @@ def test_a_json_secret_string_is_still_masked():
 
 
 @pytest.mark.parametrize("text", [
-    "The default password is set by the installer.",
-    "machine learning password reset",
     "enter your password hunter2 now",
-    "default password policy",
+    "reset the password from the settings page",
 ])
 def test_prose_with_the_word_password_is_not_masked(text):
     assert view.concealed(text) == text
+
+
+@pytest.mark.parametrize("text, secret", [
+    ("machine h account a password Zq9Xw2LmN4pR7sT1", "Zq9Xw2LmN4pR7sT1"),
+    ("machine example.com\n  login drew\n  account acme\n  password s3cr3tpw\n", "s3cr3tpw"),
+    ("machine example.com\n    login drew password s3cr3tpw\n", "s3cr3tpw"),
+    ("default\n    login drew password s3cr3tpw\n", "s3cr3tpw"),
+    ("default\n  password s3cr3tpw", "s3cr3tpw"),
+    ("machine example.com login drew password\n    s3cr3tpw\n", "s3cr3tpw"),
+    ("default account acme password s3cr3tpw", "s3cr3tpw"),
+    ("machine gitbox password letmein", "letmein"),
+    ("machine example.com password abc", "abc"),
+    ("default password hunter", "hunter"),
+])
+def test_netrc_passwords_the_receipts_hide_are_hidden_in_the_steps_view_too(text, secret):
+    assert secret not in view.concealed(text)
+
+
+@pytest.mark.parametrize("text", ["The default password is set by the installer.", "default password policy"])
+def test_prose_shaped_like_a_netrc_default_line_is_masked_rather_than_risk_a_password(text):
+    assert view.MASK in view.concealed(text)
 
 
 @pytest.mark.parametrize("text, secret", [
