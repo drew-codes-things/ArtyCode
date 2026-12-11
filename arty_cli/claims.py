@@ -833,8 +833,8 @@ WINDOWS_DRIVE = re.compile(r"^[a-z]:(?:[\\/]|$)", re.IGNORECASE)
 CD_PROGRAMS = {"cd", "chdir", "set-location", "sl", "pushd", "push-location"}
 CD_PATH_FLAGS = {"-path", "-literalpath"}
 CD_SWITCHES_BEFORE_THE_FOLDER = {"--", "-l", "-passthru"}
-CD_TO_THE_PARENT = "cd.."
-GLUED_CD = re.compile(r"^cd[./]", re.IGNORECASE)
+CD_TO_THE_PARENT = {"cd..", "chdir.."}
+GLUED_CD = re.compile(r"^(?:cd|chdir)[./]", re.IGNORECASE)
 PERCENT_VARIABLE = re.compile(r"%[^%\s]+%")
 POP_PROGRAMS = {"popd", "pop-location"}
 DRIVE_RELATIVE = re.compile(r"^[a-z]:(?![\\/])", re.IGNORECASE)
@@ -889,7 +889,7 @@ def folder_named_by_cd(words: list[str]) -> str:
 
 
 def folder_after_glued_cd(cwd, word: str, root: str):
-    return folder_after(cwd, "..", root) if word.lower() == CD_TO_THE_PARENT else UNKNOWN_FOLDER
+    return folder_after(cwd, "..", root) if word.lower() in CD_TO_THE_PARENT else UNKNOWN_FOLDER
 
 
 def is_a_folder_the_checker_cannot_follow(value: str) -> bool:

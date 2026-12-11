@@ -1307,3 +1307,9 @@ def test_cd_switches_before_the_folder_are_not_taken_as_the_folder():
     assert folders_of("cd -- web && npm i lodash", "/home/me/proj") == ["web"]
     for command in ("cd -P web && npm i lodash", "Push-Location -StackName s web; npm i lodash"):
         assert folders_of(command, "/home/me/proj") == [claims.UNKNOWN_FOLDER], command
+
+
+def test_glued_chdir_forms_are_followed_like_glued_cd():
+    assert folders_of("cd web; chdir..; npm i lodash") == [""]
+    for command in ("cd web; chdir\\; npm i lodash", "cd web; CHDIR..\\..; npm i lodash"):
+        assert folders_of(command) == [claims.UNKNOWN_FOLDER], command
