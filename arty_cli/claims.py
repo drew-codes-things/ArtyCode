@@ -1,5 +1,6 @@
 import fnmatch
 import logging
+import ntpath
 import posixpath
 import re
 import threading
@@ -797,12 +798,22 @@ def might_write(command: str, path: str) -> bool:
 
 
 PRIVILEGE_PROGRAMS = {"sudo", "doas"}
-PRIVILEGE_VALUE_FLAGS = {"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D", "--user", "--group", "--chdir", "--host",
+PRIVILEGE_VALUE_FLAGS = {"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D", "-T", "-R", "-c", "-a", "--user", "--group", "--chdir", "--host", "--command-timeout", "--chroot",
                          "--prompt", "--other-user", "--role", "--type", "--close-from"}
-PRIVILEGE_VALUE_LETTERS = "ugChpUrtD"
+PRIVILEGE_VALUE_LETTERS = "ugChpUrtDTRca"
 FOLDER_FLAGS = {"--prefix", "-w", "--workspace", "--filter", "-F", "-C", "--cwd", "--dir"}
 PIP_PROGRAM = re.compile(r"^pip\d*(?:\.\d+)?$")
 Step = tuple[str, str, list[str], set[str], str]
+
+
+def next_word_is_the_value(word: str) -> bool:
+    if word in PRIVILEGE_VALUE_FLAGS:
+        return True
+    if word.startswith("--"):
+        return False
+    letters = word[1:]
+    first_value_letter = next((position for position, letter in enumerate(letters) if letter in PRIVILEGE_VALUE_LETTERS), None)
+    return first_value_letter is not None and first_value_letter == len(letters) - 1
 
 
 def without_privilege(words: list[str]) -> list[str]:
@@ -811,20 +822,48 @@ def without_privilege(words: list[str]) -> list[str]:
     index = 1
     while index < len(words) and words[index].startswith("-"):
         word = words[index]
-        takes_a_value = word in PRIVILEGE_VALUE_FLAGS or (not word.startswith("--") and len(word) > 2 and word[-1] in PRIVILEGE_VALUE_LETTERS)
-        index += 2 if takes_a_value else 1
+        index += 1 + next_word_is_the_value(word)
     return finish.without_launchers(words[index:])
 
 
 UNKNOWN_FOLDER = None
 
 
+WINDOWS_DRIVE = re.compile(r"^[a-z]:(?:[\\/]|$)", re.IGNORECASE)
+CD_PROGRAMS = {"cd", "chdir", "set-location", "sl", "pushd", "push-location"}
+CD_PATH_FLAGS = {"-path", "-literalpath"}
+CD_SWITCHES_BEFORE_THE_FOLDER = {"--", "-l", "-passthru"}
+CD_TO_THE_PARENT = "cd.."
+GLUED_CD = re.compile(r"^cd[./]", re.IGNORECASE)
+PERCENT_VARIABLE = re.compile(r"%[^%\s]+%")
+POP_PROGRAMS = {"popd", "pop-location"}
+DRIVE_RELATIVE = re.compile(r"^[a-z]:(?![\\/])", re.IGNORECASE)
+
+
+def looks_like_a_windows_path(path: str) -> bool:
+    return bool(WINDOWS_DRIVE.match(path)) or path.startswith(("\\\\", "//"))
+
+
+def windows_folder_after(cwd: str, value: str, root: str):
+    joined = ntpath.normpath(ntpath.join(cwd.replace("/", "\\"), value)).lower()
+    base = ntpath.normpath(root).lower().rstrip("\\")
+    if looks_like_a_windows_path(joined):
+        if not base or not (joined == base or joined.startswith(base + "\\")):
+            return UNKNOWN_FOLDER
+        joined = ntpath.normpath(joined[len(base):].lstrip("\\") or ".")
+    if joined.startswith("\\") or joined == ".." or joined.startswith("..\\"):
+        return UNKNOWN_FOLDER
+    return "" if joined == "." else joined.replace("\\", "/")
+
+
 def folder_after(cwd, value: str, root: str):
     if cwd is UNKNOWN_FOLDER or not value or value == "-":
         return UNKNOWN_FOLDER
     value = value.lower()
-    if value.startswith("~"):
+    if value.startswith("~") or is_a_folder_the_checker_cannot_follow(value):
         return UNKNOWN_FOLDER
+    if looks_like_a_windows_path(value) or looks_like_a_windows_path(root):
+        return windows_folder_after(cwd, value, root)
     joined = posixpath.normpath(posixpath.join(cwd, value))
     if joined.startswith("/"):
         base = root.lower().rstrip("/")
@@ -835,6 +874,26 @@ def folder_after(cwd, value: str, root: str):
     if joined == ".." or joined.startswith("../"):
         return UNKNOWN_FOLDER
     return "" if joined == "." else joined
+
+
+def folder_named_by_cd(words: list[str]) -> str:
+    for word in words[1:]:
+        lowered = word.lower()
+        if lowered in CD_PATH_FLAGS or lowered in CD_SWITCHES_BEFORE_THE_FOLDER:
+            continue
+        flag, colon, _ = lowered.partition(":")
+        if colon and flag in CD_PATH_FLAGS:
+            return word[len(flag) + 1:]
+        return "" if word.startswith("-") else word
+    return ""
+
+
+def folder_after_glued_cd(cwd, word: str, root: str):
+    return folder_after(cwd, "..", root) if word.lower() == CD_TO_THE_PARENT else UNKNOWN_FOLDER
+
+
+def is_a_folder_the_checker_cannot_follow(value: str) -> bool:
+    return "$" in value or bool(DRIVE_RELATIVE.match(value)) or bool(PERCENT_VARIABLE.search(value))
 
 
 def folder_and_plain_words(words: list[str], cwd, root: str, program: str):
@@ -870,8 +929,14 @@ def install_steps(command: str, root: str = "") -> list[Step]:
             steps += install_steps(script, root)
             continue
         program = "pip" if PIP_PROGRAM.match(finish.bare_program(words[0])) else finish.bare_program(words[0])
-        if program == "cd":
-            cwd = folder_after(cwd, words[1] if len(words) > 1 else "", root)
+        if GLUED_CD.match(words[0]):
+            cwd = folder_after_glued_cd(cwd, words[0], root)
+            continue
+        if program in POP_PROGRAMS:
+            cwd = UNKNOWN_FOLDER
+            continue
+        if program in CD_PROGRAMS:
+            cwd = folder_after(cwd, folder_named_by_cd(words), root)
             continue
         folder, plain, flags = folder_and_plain_words(words, cwd, root, program)
         simulating = program.startswith("apt") and "-s" in flags

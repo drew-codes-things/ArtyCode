@@ -1182,3 +1182,128 @@ def test_commit_summaries_with_a_detached_head_or_a_plus_in_the_branch_name_are_
     for summary in ("[detached HEAD a1b2c3d] add tests", "[feature/x+y a1b2c3d] add tests", "[main (root-commit) a1b2c3d] first"):
         known = claims.conversation_text([{"role": "tool", "content": summary + "\n 1 file changed"}])
         assert claims_found("Commit a1b2c3d: updated src/calc.py and added tests.", known) == [("file", "src/calc.py")], summary
+
+
+WINDOWS_ROOT = "C:\\Users\\me\\proj"
+
+
+def backed_manifest(command, name, root):
+    return claims.is_written_by(command, name, root)
+
+
+def test_a_windows_absolute_cd_to_the_root_backs_the_root_manifest():
+    for command in (f"cd {WINDOWS_ROOT} && npm i lodash", "cd C:\\Users\\me\\proj && npm i lodash"):
+        assert backed_manifest(command, "package.json", WINDOWS_ROOT), command
+        assert not backed_manifest(command, "web/package.json", WINDOWS_ROOT), command
+
+
+def test_a_windows_absolute_cd_to_a_subfolder_backs_that_folders_manifest_only():
+    command = "cd C:\\Users\\me\\proj\\web && npm i lodash"
+    assert backed_manifest(command, "web\\package.json", WINDOWS_ROOT)
+    assert backed_manifest(command, "web/package.json", WINDOWS_ROOT)
+    assert not backed_manifest(command, "package.json", WINDOWS_ROOT)
+
+
+def test_a_windows_cd_with_forward_slashes_is_mapped_to_the_root():
+    assert backed_manifest("cd C:/Users/me/proj && npm i lodash", "package.json", WINDOWS_ROOT)
+    assert backed_manifest("cd C:/Users/me/proj/web && npm i lodash", "web/package.json", WINDOWS_ROOT)
+
+
+def test_a_windows_cd_matches_the_drive_and_folders_case_insensitively():
+    assert backed_manifest("cd c:\\users\\ME\\Proj && npm i lodash", "package.json", WINDOWS_ROOT)
+    assert backed_manifest("cd C:\\USERS\\me\\proj\\Web && npm i lodash", "web/package.json", WINDOWS_ROOT)
+    assert not backed_manifest("cd c:\\users\\ME\\Proj\\Web && npm i lodash", "package.json", WINDOWS_ROOT)
+
+
+def test_cd_slash_d_is_an_unknown_folder_because_powershell_rejects_it():
+    for command in ("cd /d C:\\Users\\me\\proj\\web && npm i lodash", "cd /D web && npm i lodash"):
+        assert [step[4] for step in claims.install_steps(command, WINDOWS_ROOT)] == [claims.UNKNOWN_FOLDER], command
+
+
+def test_a_windows_unc_root_and_unc_cd_are_mapped():
+    root = "\\\\server\\share\\proj"
+    assert backed_manifest("cd \\\\server\\share\\proj && npm i lodash", "package.json", root)
+    assert backed_manifest("cd \\\\SERVER\\share\\proj\\web && npm i lodash", "web/package.json", root)
+    assert not backed_manifest("cd \\\\server\\share\\proj\\web && npm i lodash", "package.json", root)
+
+
+def test_a_windows_folder_outside_the_root_stays_unknown_and_backs_by_name_only():
+    for command in ("cd C:\\Users\\other && npm i lodash", "cd D:\\proj && npm i lodash", "cd C:\\Users\\me\\proj2 && npm i lodash",
+                    "cd C:\\Users\\me\\proj\\.. && npm i lodash", "cd \\\\server\\share && npm i lodash"):
+        steps = claims.install_steps(command, WINDOWS_ROOT)
+        assert [step[4] for step in steps] == [claims.UNKNOWN_FOLDER], command
+        assert backed_manifest(command, "web/package.json", WINDOWS_ROOT), command
+
+
+def test_a_windows_drive_path_against_a_posix_root_is_unknown():
+    steps = claims.install_steps("cd C:\\Users\\me\\proj && npm i lodash", "/home/me/proj")
+    assert [step[4] for step in steps] == [claims.UNKNOWN_FOLDER]
+
+
+def test_a_posix_root_keeps_its_case_folding_and_slash_handling():
+    assert backed_manifest("cd /Home/Me/Proj/Web && npm i lodash", "web/package.json", "/home/me/proj")
+    assert not backed_manifest("cd /home/me/proj/web && npm i lodash", "package.json", "/home/me/proj")
+
+
+def test_sudo_with_the_user_attached_to_the_flag_still_backs_the_install(tmp_path):
+    for command in ("sudo -uroot apt install x", "sudo -u root apt install x", "sudo -Hu root apt install x", "sudo -nuroot apt install x"):
+        actions = logged(tmp_path, ("run_command", {"command": command}, "done\n[exit code 0]"))
+        assert verdicts("I installed it.", actions) == [("action", "install", True)], command
+
+
+def folders_of(command, root=WINDOWS_ROOT):
+    return [step[4] for step in claims.install_steps(command, root)]
+
+
+def test_powershell_folder_commands_change_the_install_folder():
+    for program in ("Set-Location", "set-location", "sl", "chdir", "pushd", "Push-Location", "cd"):
+        assert folders_of(f"{program} C:\\Users\\me\\proj\\web; npm i lodash") == ["web"], program
+    for flag in ("-Path", "-LiteralPath", "-path"):
+        assert folders_of(f"cd {flag} C:\\Users\\me\\proj\\web; npm i lodash") == ["web"], flag
+        assert folders_of(f"Set-Location {flag} web; npm i lodash") == ["web"], flag
+
+
+def test_cd_without_a_space_is_cd_dot_dot():
+    assert folders_of("cd C:\\Users\\me\\proj\\web; cd..; npm i lodash") == [""]
+    assert folders_of("cd C:\\Users\\me\\proj; cd..; npm i lodash") == [claims.UNKNOWN_FOLDER]
+
+
+def test_popd_pop_location_variables_and_drive_relative_folders_are_unknown():
+    unknown = [claims.UNKNOWN_FOLDER]
+    for command in ("pushd web; popd; npm i lodash", "Push-Location web; Pop-Location; npm i lodash",
+                    "cd $env:USERPROFILE\\proj; npm i lodash", "cd $PROJECT; npm i lodash", "Set-Location $dir; npm i lodash",
+                    "cd C:web; npm i lodash", "cd C:; npm i lodash"):
+        assert folders_of(command) == unknown, command
+
+
+def test_posix_cd_with_a_dollar_variable_or_popd_is_unknown(tmp_path):
+    for command in ("cd $HOME/proj && npm i lodash", "pushd web && popd && npm i lodash"):
+        assert folders_of(command, "/home/me/proj") == [claims.UNKNOWN_FOLDER], command
+
+
+def test_more_sudo_and_doas_value_flags_do_not_swallow_the_program(tmp_path):
+    for command in ("sudo -T 10 apt install x", "sudo -R / apt install x", "sudo -c cls apt install x", "sudo -C 3 apt install x",
+                    "sudo -h host apt install x", "sudo -p prompt apt install x", "sudo -r role apt install x", "sudo -t type apt install x",
+                    "doas -a style apt install x", "sudo --command-timeout 10 apt install x", "sudo --chroot / apt install x"):
+        actions = logged(tmp_path, ("run_command", {"command": command}, "done\n[exit code 0]"))
+        assert verdicts("I installed it.", actions) == [("action", "install", True)], command
+
+
+def test_glued_cd_to_the_drive_root_or_further_up_is_unknown():
+    for command in ("cd web; cd\\; npm i lodash", "cd web; cd..\\..; npm i lodash", "cd web; CD..\\web; npm i lodash"):
+        assert folders_of(command) == [claims.UNKNOWN_FOLDER], command
+    assert folders_of("cd web; CD..; npm i lodash") == [""]
+
+
+def test_a_percent_variable_folder_is_unknown():
+    for command in ("cd %USERPROFILE%\\proj\\web & npm i lodash", "cd C:\\Users\\%USERNAME%\\proj; npm i lodash"):
+        assert folders_of(command) == [claims.UNKNOWN_FOLDER], command
+
+
+def test_cd_switches_before_the_folder_are_not_taken_as_the_folder():
+    for command in ("Set-Location -Path:web; npm i lodash", "Set-Location -LiteralPath:C:\\Users\\me\\proj\\web; npm i lodash",
+                    "Set-Location -PassThru web; npm i lodash", "cd -L web; npm i lodash", "cd -- web; npm i lodash"):
+        assert folders_of(command) == ["web"], command
+    assert folders_of("cd -- web && npm i lodash", "/home/me/proj") == ["web"]
+    for command in ("cd -P web && npm i lodash", "Push-Location -StackName s web; npm i lodash"):
+        assert folders_of(command, "/home/me/proj") == [claims.UNKNOWN_FOLDER], command
