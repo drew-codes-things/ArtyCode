@@ -321,6 +321,48 @@ def test_history_keys_in_the_steps_view_leave_the_draft_alone(started, keys):
     assert (shown_while_open, typed_text(interface)) == ("draft", "draft!")
 
 
+RECALL_PRESSES = 10
+FORWARD_HISTORY_KEYS = {
+    "ctrl-n": "\x0e", "alt-gt": "\x1b>", "ctrl-down": "\x1b[1;5B", "page-up": PAGE_UP, "page-down": PAGE_DOWN,
+}
+
+
+def recalled_oldest_of_two_history_lines(interface, typed):
+    for line in ("first old", "second old"):
+        typed.send_text(line + "\r")
+        assert until(lambda: typed_text(interface) == "")
+    for _ in range(RECALL_PRESSES):
+        if typed_text(interface) == "first old":
+            return
+        settle_keys(typed, "\x10")
+    assert typed_text(interface) == "first old"
+
+
+@pytest.mark.parametrize("keys", FORWARD_HISTORY_KEYS.values(), ids=FORWARD_HISTORY_KEYS.keys())
+def test_forward_history_keys_in_the_picker_leave_a_recalled_line_alone(started, keys):
+    interface, typed = started
+    recalled_oldest_of_two_history_lines(interface, typed)
+    open_picker(interface, QWEN_CHOICES, start="1")
+    settle_keys(typed, keys)
+    shown_while_open = typed_text(interface)
+    interface.question.settle("")
+    interface.close_question()
+    settle_keys(typed, "!")
+    assert (shown_while_open, typed_text(interface)) == ("first old", "first old!")
+
+
+@pytest.mark.parametrize("keys", FORWARD_HISTORY_KEYS.values(), ids=FORWARD_HISTORY_KEYS.keys())
+def test_forward_history_keys_in_the_steps_view_leave_a_recalled_line_alone(started, keys):
+    interface, typed = started
+    recalled_oldest_of_two_history_lines(interface, typed)
+    open_steps_view(interface, typed)
+    settle_keys(typed, keys)
+    shown_while_open = typed_text(interface)
+    interface.close_browser()
+    settle_keys(typed, "!")
+    assert (shown_while_open, typed_text(interface)) == ("first old", "first old!")
+
+
 def test_arrow_keys_still_move_the_picker_highlight_with_history_behind_the_draft(started):
     interface, typed = started
     draft_with_an_older_history_line(interface, typed)

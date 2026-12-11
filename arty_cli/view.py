@@ -36,11 +36,13 @@ JSON_WEB_TOKEN = re.compile(r"eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+")
 JSON_SECRET_VALUE = re.compile(r"(\"[\w.-]{0,40}(?:password|passwd|secret|token(?!s\b|ize)|api[_-]?key|private[_-]?key)"
                                r"[\w.-]{0,40}\"[ \t\r\n]{0,200}:[ \t\r\n]{0,200})\"(?:[^\"\\]|\\.)*\"", re.I)
 JSON_SECRET_NUMBER = re.compile(r"(\"[\w.-]{0,40}"
-                                r"(?P<secret>password|passwd|secret|token(?!s|ize|_count|_limit)|api[_-]?key|private[_-]?key)"
+                                r"(?P<secret>password|passwd|secret|token(?!(?-i:[sS](?![a-z]))|ize)"
+                                r"|api[_-]?key|private[_-]?key)"
                                 r"(?P<after_secret>[\w.-]{0,40})\"[ \t\r\n]{0,200}:[ \t\r\n]{0,200})"
-                                r"-?\d+(?:\.\d+)?(?![\w.])", re.I)
+                                r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\w.])", re.I)
 KEY_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
-READABLE_NUMBER_WORDS = frozenset({"length", "len", "count", "limit", "size", "age", "ttl"})
+READABLE_NUMBER_WORDS = frozenset({"length", "lengths", "len", "count", "counts", "limit", "limits", "size", "sizes",
+                                   "age", "ttl", "usage"})
 EXPIRY_WORD_START = "expir"
 NETRC_PASSWORDS = (
     re.compile(r"(\bmachine[ \t]+[^\s.]*\.\S*[ \t]+(?:login[ \t]+\S+[ \t]+)?password[ \t]+)\S+"),

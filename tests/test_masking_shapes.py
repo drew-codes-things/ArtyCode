@@ -303,6 +303,43 @@ def test_counts_limits_ttl_and_lengths_named_as_whole_key_words_stay_readable(te
     assert view.concealed(text) == text
 
 
+@pytest.mark.parametrize("text", [
+    '{"token_usage": 812, "tokenUsage": 640, "token_sizes": 4, "password_lengths": 12}',
+    '{"token_limits": 3, "secret_counts": 2, "api_key_sizes": 16, "PASSWORD_LENGTHS": 8}',
+])
+def test_usage_and_plural_counts_limits_sizes_and_lengths_stay_readable(text):
+    assert view.concealed(text) == text
+
+
+@pytest.mark.parametrize("text, secret", [
+    ('{"tokenSeed": 555123}', "555123"),
+    ('{"tokenSalt": 902107}', "902107"),
+    ('{"tokenSerial": 314159}', "314159"),
+    ('{"token_countersign": 271828}', "271828"),
+    ('{"token_limitless": 161803}', "161803"),
+])
+def test_a_token_key_that_only_starts_like_tokens_count_or_limit_has_its_number_masked(text, secret):
+    assert secret not in view.concealed(text)
+
+
+@pytest.mark.parametrize("text", [
+    '{"tokens": 120, "MAX_TOKENS": 4096, "prompt_tokens": 50, "max_new_tokens": 256, "tokensPerSecond": 31}',
+    '{"token_count": 7, "token_counts": 9, "token_limit": 9000, "tokenTTL": 60, "tokenizer_vocab": 32000}',
+])
+def test_token_counts_limits_and_ttl_stay_readable_with_the_case_aware_token_rule(text):
+    assert view.concealed(text) == text
+
+
+@pytest.mark.parametrize("text, secret", [
+    ('{"privatekey": 1E9}', "1E9"),
+    ('{"privatekey": 4.8e3}', "4.8e3"),
+    ('{"privatekey": -2.5E+7, "n": 1}', "2.5E+7"),
+    ('{"privatekey": 6e-4}', "6e-4"),
+])
+def test_a_secret_number_written_with_an_exponent_is_masked(text, secret):
+    assert secret not in view.concealed(text)
+
+
 @pytest.mark.parametrize("text, secret", [
     ("machine localhost password s3cretpass", "s3cretpass"),
     ("machine api.example.com\n  password s3cretpass", "s3cretpass"),
