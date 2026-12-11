@@ -180,7 +180,7 @@ def ready_session(tmp_path, monkeypatch):
         model = "arty/x"
 
     class Saved:
-        messages, id = [], "s1"
+        messages, id, boundaries = [], "s1", None
 
     workspace = cli.tools.Workspace(tmp_path)
     terminal = cli.Terminal(out=io.StringIO(), err=io.StringIO())

@@ -165,6 +165,7 @@ arty --remote                                # chat, shared with your phone and 
 | `/context` | The model, its context limit, what fills the context, and how long the last turn spent reading the prompt, writing and waiting for the first token (`not reported` where the brain doesn't say) |
 | `?` or `/help` | The commands and keys, in short groups (your own commands last) |
 | `/resume` | Pick an earlier conversation and carry on with it |
+| `/replay` | A timeline of the turns in this project's saved conversations and action journals, oldest first, each marked passed, failed or incomplete. `/replay 2` opens one: the command that went wrong, its exit code, the files it changed and the last passing check before it. `/replay export [number] [file] [overwrite]` writes the turns as JSON with secrets hidden, by default under ArtyCode's state folder, never over an existing file unless you add `overwrite` |
 | `/mcp add` | Pick an online service (Notion, Linear, Sentry, Stripe and more) and sign in to it in your browser (a server that needs no sign-in is added without one); its tools work straight away. Also `arty mcp add <service>` |
 | **Esc** | Stop the running request, keeping every step that finished |
 | **Shift+Tab** | Move on to the next mode: default, auto-edit, auto, plan, then default again |

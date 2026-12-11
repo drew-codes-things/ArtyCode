@@ -6,6 +6,7 @@ import time
 import pytest
 
 from arty_cli import receipts, sessions, tools
+from tests.scaling import assert_grows_linearly
 from tests.scripted import ScriptedBrain, project, session_for
 
 EDIT = ("edit_file", {"path": "calc.py", "old_text": "a - b", "new_text": "a + b"})
@@ -819,10 +820,12 @@ def test_a_quoted_cookie_header_leaves_the_rest_of_the_command():
 
 
 def test_long_runs_of_dashes_are_scrubbed_fast():
-    started = time.monotonic()
-    for text in ("-" * 4_000, "--" + "a-" * 2_000, "--" + "-a" * 2_000, "--" + "a" * 3_000 + "-" * 900):
-        receipts.scrubbed(text)
-    assert time.monotonic() - started < 0.2
+    def work(size):
+        for text in ("-" * size, "--" + "a-" * (size // 2), "--" + "-a" * (size // 2),
+                     "--" + "a" * (size * 3 // 4) + "-" * (size // 4)):
+            receipts.scrubbed(text)
+
+    assert_grows_linearly(work, 1_000)
 
 
 @pytest.mark.parametrize("command", [
@@ -970,3 +973,12 @@ def test_other_plain_key_names_hide_values_that_are_not_code(text):
 ])
 def test_code_like_values_of_plain_key_names_are_kept(command):
     assert receipts.scrubbed(command) == command
+
+
+def test_a_command_the_model_sends_as_a_list_is_journaled_and_does_not_end_the_turn(project):
+    brain = ScriptedBrain([[("run_command", {"command": ["touch", "a.txt"]})], "Done."])
+    session = session_for(project, brain)
+    assert session.ask("make a file")
+    record = receipts.planned_record(session.workspace, "run_command", {"command": ["touch", "a.txt"]})
+    assert record["target"] == '["touch", "a.txt"]'
+    assert receipts.planned_record(session.workspace, "run_command", {})["target"] == "run_command"

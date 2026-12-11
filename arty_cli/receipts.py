@@ -3,6 +3,7 @@ import json
 import os
 import re
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -11,6 +12,7 @@ from pathlib import Path
 from arty_cli import settings, tools
 
 STARTED, COMPLETED, FAILED, SETTLED, STOPPED = "started", "completed", "failed", "settled", "stopped"
+BOUNDARY, RESTORE = "boundary", "restore"
 ENDED_STEPS = (COMPLETED, FAILED, SETTLED)
 INTERRUPTED = "KeyboardInterrupt"
 QUIT = "SystemExit"
@@ -78,8 +80,21 @@ COOKIE_HEADER = r"(?:set-)?cookie\s{0,3}:\s{0,3}"
 COOKIE_LINES = (re.compile(rf"('\s{{0,3}}{COOKIE_HEADER})[^\r\n']{{1,500}}", re.I),
                 re.compile(rf"(\"\s{{0,3}}{COOKIE_HEADER})(?:\\.|[^\"\\\r\n]){{1,500}}", re.I),
                 re.compile(rf"((?<![\"'])\b{COOKIE_HEADER})[^\r\n]{{1,500}}", re.I))
-SECRET_QUERY = re.compile(r"([?&](?:key|token|secret|password|passwd|api[_-]?key|access[_-]?token|auth|sig|signature)=)"
+SECRET_QUERY = re.compile(r"([?&](?:key|token|secret|password|passwd|api[_-]?key|access[_-]?token|auth|sig|signature|code)=)"
                           r"[^&\s\"']+", re.I)
+PRIVATE_KEY_BLOCK = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?"
+                               r"(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S)
+PUTTY_KEY = re.compile(r"PuTTY-User-Key-File-\d+:.*?(?:Private-MAC:[^\n]*|\Z)", re.S)
+NETRC_PASSWORD = re.compile(r"(\b(?:machine\s+\S+|default)\s+(?:(?:login|account)\s+\S+\s+)*password\s+)\S+")
+HTML_INPUT = re.compile(r"<input\b[^>]*>", re.I)
+HTML_SECRET_NAME = re.compile(r"\b(?:name\s*=\s*\\*[\"']?[\w-]*(?:pass|secret|token|pwd)|type\s*=\s*\\*[\"']?password)", re.I)
+HTML_VALUE = re.compile(r"(\bvalue\s*=\s*)(?:\\+\"[^\"\\]*\\+\"|\"[^\"]*\"|'[^']*'|[^\s>]+)", re.I)
+MIN_RANDOM_USER_CHARS = 12
+MIN_PLAIN_USER_CHARS = 20
+URL_TOKEN_USERINFO = re.compile(rf"(\b[a-z][a-z0-9+.-]{{0,20}}://)([^\s/@:]{{{MIN_RANDOM_USER_CHARS},}})(?=@)", re.I)
+BASE64_FIRST_LINE = re.compile(r"[A-Za-z0-9+/=]+[ \t]*")
+BASE64_LINE = re.compile(r"[A-Za-z0-9+/=]{16,}[ \t]*")
+LONE_KEY_END_LINE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 BEARER_SECRET = re.compile(r"\b(bearer|basic)(\s{1,3})([A-Za-z0-9._~+/=-]{12,})", re.I)
 KNOWN_TOKEN = re.compile(r"\b(?:(?:sk|pk|rk)-[A-Za-z0-9]|(?:sk|pk|rk)_(?:live|test)_|(?:sk|pk|rk)_(?=[-_A-Za-z0-9]*\d)|"
                          r"ghp|gho|ghu|ghs|github_pat|glpat|glrt|xox[abprs]|AKIA)[-_A-Za-z0-9]{11,}")
@@ -210,8 +225,48 @@ def hide_discord_token(found) -> str:
     return found.group(0)
 
 
+def hide_token_user(found) -> str:
+    user = found.group(2)
+    has_letters_and_digits = bool(re.search(r"[A-Za-z]", user) and re.search(r"\d", user))
+    has_both_cases = bool(re.search(r"[a-z]", user) and re.search(r"[A-Z]", user))
+    is_long = len(user) >= MIN_PLAIN_USER_CHARS
+    return found.group(1) + (HIDDEN if has_letters_and_digits or has_both_cases or is_long else user)
+
+
+def base64_lines_above(text: str, end: int) -> int:
+    start = end
+    line_pattern = BASE64_FIRST_LINE
+    while start > 0 and text[start - 1] == "\n":
+        line_start = text.rfind("\n", 0, start - 1) + 1
+        if not line_pattern.fullmatch(text[line_start:start - 1]):
+            break
+        start = line_start
+        line_pattern = BASE64_LINE
+    return start
+
+
+def hide_lone_key_ends(text: str) -> str:
+    result, position = [], 0
+    for found in LONE_KEY_END_LINE.finditer(text):
+        start = max(base64_lines_above(text, found.start()), position)
+        result += [text[position:start], HIDDEN]
+        position = found.end()
+    return "".join(result) + text[position:] if result else text
+
+
+def hide_html_secret(found) -> str:
+    tag = found.group(0)
+    return HTML_VALUE.sub(lambda value: value.group(1) + HIDDEN, tag) if HTML_SECRET_NAME.search(tag) else tag
+
+
 def scrubbed(text: str, keep_git_hashes: bool = False) -> str:
+    text = PRIVATE_KEY_BLOCK.sub(HIDDEN, text)
+    text = hide_lone_key_ends(text)
+    text = PUTTY_KEY.sub(HIDDEN, text)
     text = tools.clipped(text, MAX_SCRUBBED_INPUT_CHARS)
+    text = HTML_INPUT.sub(hide_html_secret, text)
+    text = NETRC_PASSWORD.sub(keep_group, text)
+    text = URL_TOKEN_USERINFO.sub(hide_token_user, text)
     for pattern in (DIGEST_AUTH, DIGEST_AUTH_IN_DOUBLE_QUOTES):
         text = pattern.sub(keep_group, text)
     for pattern in (KEYED_SECRET, EXACT_SECRET_FLAG, KEYED_FLAG):
@@ -293,11 +348,13 @@ class Journal:
             finally:
                 os.close(descriptor)
 
-    def append_quietly(self, record: dict) -> None:
+    def append_quietly(self, record: dict) -> bool:
         try:
             self.append(record)
         except OSError as error:
             self.complain(WRITE_FAILED.format(error=error))
+            return False
+        return True
 
     def records(self) -> list[dict]:
         try:
@@ -330,6 +387,22 @@ class Journal:
     def stop(self, number: str, error: BaseException) -> None:
         self.append_quietly({"id": number, "step": STOPPED, "reason": type(error).__name__})
 
+    def mark_boundary(self, kept: int, calls: int) -> bool:
+        return self.append_quietly({"id": uuid.uuid4().hex[:RECEIPT_ID_CHARS], "step": BOUNDARY, "kept": kept,
+                                    "calls": calls, "time": time.time()})
+
+    def mark_restore(self, boundaries: int) -> None:
+        self.append_quietly({"id": uuid.uuid4().hex[:RECEIPT_ID_CHARS], "step": RESTORE, "to": boundaries})
+
+    def boundary_count(self) -> int:
+        count = 0
+        for record in self.records():
+            if record.get("step") == BOUNDARY:
+                count += 1
+            elif record.get("step") == RESTORE and isinstance(record.get("to"), int):
+                count = min(count, max(record["to"], 0))
+        return count
+
     def settle(self, number: str, verdict: str) -> None:
         self.append_quietly({"id": number, "step": SETTLED, "verdict": verdict})
 
@@ -356,10 +429,17 @@ def file_record(workspace, name: str, arguments: dict) -> dict | None:
             "before": digest_on_disk(target), "after": after_digest, "lines": len(after.splitlines())}
 
 
+def command_text(arguments: dict) -> str:
+    command = arguments.get("command")
+    if command is None or isinstance(command, str):
+        return command or ""
+    return json.dumps(command, default=str)
+
+
 def planned_record(workspace, name: str, arguments: dict) -> dict | None:
     if name in tools.CHANGING_TOOLS:
         return file_record(workspace, name, arguments)
-    detail = arguments.get("command") if name == COMMAND_TOOL else json.dumps(arguments, default=str)
+    detail = command_text(arguments) if name == COMMAND_TOOL else json.dumps(arguments, default=str)
     keep_hashes = name == COMMAND_TOOL and bool(GIT_COMMAND.match(detail or ""))
     return {"tool": name, "target": summarised(detail or name, COMMAND_CHARS, keep_hashes)}
 

@@ -57,6 +57,11 @@ TODO_MARKS = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}
 SUMMARY_LEADS = (COMPACTED_LEAD, SUMMARY_LEAD, SUMMARY_HEADING, NO_SUMMARY_LEAD)
 
 
+def saved_calls_in(messages: list) -> int:
+    return sum(len(message.get("tool_calls") or []) for message in messages
+               if isinstance(message, dict) and message.get("role") == "assistant")
+
+
 def is_lasting(error: Exception) -> bool:
     return isinstance(error, (brain.SetupProblem, brain.WindowOverflow))
 
@@ -152,6 +157,7 @@ class Conversation:
         self.scoped_seen: set[Path] = set()
         self.scoped_active: list[Path] = []
         self.scoped_loads: list[ScopedLoad] = []
+        self.boundaries = 0
         self.search_was_cut = search_was_cut
         self.known_notes = {Path(path): digest for path, digest in (approved_notes or {}).items()}
         self.notice_situational_tools("")
@@ -161,6 +167,7 @@ class Conversation:
     def settle_unfinished_actions(self) -> None:
         self.workspace.receipts = receipts.Journal.beside(self.saved, self.terminal.note)
         journal = self.workspace.receipts
+        self.adopt_saved_boundaries(journal)
         findings = receipts.unfinished_findings(journal) if journal else []
         groups = [([found for found in findings if found.stopped], receipts.stopped_lead),
                   ([found for found in findings if found.errored], receipts.errored_lead),
@@ -174,6 +181,14 @@ class Conversation:
             self.messages.append({"role": "user", "content": receipts.note_for_model(findings)})
             self.remember()
             receipts.settle(journal, findings)
+
+    def adopt_saved_boundaries(self, journal) -> None:
+        effective = journal.boundary_count() if journal is not None else 0
+        reflected = self.saved.boundaries
+        if reflected is not None and reflected < effective:
+            journal.mark_restore(reflected)
+            effective = reflected
+        self.boundaries = effective
 
     def report_findings(self, findings: list, lead) -> None:
         self.terminal.note(lead(findings), receipts.lead_colour(findings))
@@ -287,7 +302,7 @@ class Conversation:
     def remember(self) -> None:
         self.saved.save(self.messages, self.client.model, todos=self.workspace.todos,
                         checkpoints=self.workspace.checkpoints,
-                        scoped_loads=[load.stored() for load in self.scoped_loads])
+                        scoped_loads=[load.stored() for load in self.scoped_loads], boundaries=self.boundaries)
 
     def offered(self) -> list[dict]:
         return agent.offered_definitions(self.extras, self.situational)
@@ -421,10 +436,18 @@ class Conversation:
             index = kept = index + 1 + len(calls)
         return kept
 
+    def mark_history_boundary(self, kept_messages: list | None = None) -> None:
+        journal = getattr(self.workspace, "receipts", None)
+        if journal is not None:
+            kept = 0 if kept_messages is None else saved_calls_in(kept_messages)
+            if journal.mark_boundary(kept, saved_calls_in(self.messages)):
+                self.boundaries += 1
+
     def abandon_turn(self, done: list[str], reason: str) -> None:
         self.tell_remote({"type": "error", "text": reason})
         kept = self.finished_upto()
         if not done and not self.compacted_in_turn and kept == self.turn_start + 1:
+            self.mark_history_boundary(self.messages[:self.turn_start])
             del self.messages[self.turn_start:]
             self.terminal.note(f"{reason} That request was dropped from the conversation.", "error")
             return
@@ -451,6 +474,7 @@ class Conversation:
         turn = turns[number - 1]
         self.files_back_to(turn.checkpoints)
         claims.forget_after(self.workspace, turn.steps)
+        self.mark_history_boundary(self.messages[:turn.index])
         del self.messages[turn.index:]
         self.scoped_from(self.messages)
         self.touched = self.paths_in_steps()
@@ -488,6 +512,7 @@ class Conversation:
             self.messages.append({"role": "assistant", "content": NOTE_ACK})
 
     def clear(self) -> None:
+        self.mark_history_boundary()
         self.messages = self.fresh()
         self.turns = []
         self.touched = set()
@@ -613,6 +638,7 @@ class Conversation:
             summary = NO_SUMMARY_LEAD
         parts = (COMPACTED_LEAD, summary, self.work_so_far(), self.carried_state(messages))
         carry_on = "\n\n".join(part for part in parts if part)
+        self.mark_history_boundary()
         messages[:] = self.fresh() + [{"role": "user", "content": carry_on}]
         self.forget_scoped()
         self.turns = []
@@ -629,6 +655,7 @@ class Conversation:
         if instructions is None:
             return False
         summary = self.summary_of(self.messages, instructions)
+        self.mark_history_boundary()
         self.messages = self.fresh() + [{"role": "user", "content": f"{SUMMARY_LEAD}\n{summary}"},
                                         {"role": "assistant", "content": SUMMARY_ACK}]
         self.forget_scoped()
