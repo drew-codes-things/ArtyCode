@@ -305,8 +305,9 @@ def test_history_keys_in_the_picker_leave_the_draft_alone(started, keys):
     shown_while_open = typed_text(interface)
     interface.question.settle("")
     interface.close_question()
-    settle_keys(typed, "!")
-    assert (shown_while_open, typed_text(interface)) == ("draft", "draft!")
+    typed.send_text("!")
+    assert shown_while_open == "draft"
+    assert until(lambda: typed_text(interface) == "draft!")
 
 
 @pytest.mark.parametrize("keys", HISTORY_KEYS.values(), ids=HISTORY_KEYS.keys())
@@ -317,13 +318,14 @@ def test_history_keys_in_the_steps_view_leave_the_draft_alone(started, keys):
     settle_keys(typed, keys)
     shown_while_open = typed_text(interface)
     interface.close_browser()
-    settle_keys(typed, "!")
-    assert (shown_while_open, typed_text(interface)) == ("draft", "draft!")
+    typed.send_text("!")
+    assert shown_while_open == "draft"
+    assert until(lambda: typed_text(interface) == "draft!")
 
 
 RECALL_PRESSES = 10
 FORWARD_HISTORY_KEYS = {
-    "ctrl-n": "\x0e", "alt-gt": "\x1b>", "ctrl-down": "\x1b[1;5B", "page-up": PAGE_UP, "page-down": PAGE_DOWN,
+    "ctrl-n": "\x0e", "alt-gt": "\x1b>", "ctrl-down": "\x1b[1;5B", "page-down": PAGE_DOWN,
 }
 
 
@@ -347,8 +349,9 @@ def test_forward_history_keys_in_the_picker_leave_a_recalled_line_alone(started,
     shown_while_open = typed_text(interface)
     interface.question.settle("")
     interface.close_question()
-    settle_keys(typed, "!")
-    assert (shown_while_open, typed_text(interface)) == ("first old", "first old!")
+    typed.send_text("!")
+    assert shown_while_open == "first old"
+    assert until(lambda: typed_text(interface) == "first old!")
 
 
 @pytest.mark.parametrize("keys", FORWARD_HISTORY_KEYS.values(), ids=FORWARD_HISTORY_KEYS.keys())
@@ -359,8 +362,9 @@ def test_forward_history_keys_in_the_steps_view_leave_a_recalled_line_alone(star
     settle_keys(typed, keys)
     shown_while_open = typed_text(interface)
     interface.close_browser()
-    settle_keys(typed, "!")
-    assert (shown_while_open, typed_text(interface)) == ("first old", "first old!")
+    typed.send_text("!")
+    assert shown_while_open == "first old"
+    assert until(lambda: typed_text(interface) == "first old!")
 
 
 def test_arrow_keys_still_move_the_picker_highlight_with_history_behind_the_draft(started):

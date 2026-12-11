@@ -331,6 +331,37 @@ def test_token_counts_limits_and_ttl_stay_readable_with_the_case_aware_token_rul
 
 
 @pytest.mark.parametrize("text, secret", [
+    ('{"TOKENSALT": 902107}', "902107"),
+    ('{"TOKENSEED": 555123}', "555123"),
+])
+def test_an_upper_case_token_key_that_only_starts_like_tokens_has_its_number_masked(text, secret):
+    assert secret not in view.concealed(text)
+
+
+def test_upper_case_token_counts_limits_and_usage_stay_readable():
+    text = ('{"MAX_TOKENS": 4096, "TOKENS": 120, "PROMPT_TOKENS": 50, "TOKENS_PER_SECOND": 31, '
+            '"TOKEN_LIMITS": 3, "TOKEN_USAGE": 812}')
+    assert view.concealed(text) == text
+
+
+@pytest.mark.parametrize("text, secret", [
+    ('{"secret_usage_salt": 731904}', "731904"),
+    ('{"api_key_limits_pin": 4821}', "4821"),
+    ('{"token_counts_seed": 662817}', "662817"),
+    ('{"passwordUsageSalt": 519283}', "519283"),
+    ('{"password_count_salt": 384756}', "384756"),
+])
+def test_a_secret_sounding_word_after_a_readable_word_keeps_the_number_masked(text, secret):
+    assert secret not in view.concealed(text)
+
+
+def test_readable_number_keys_without_a_secret_sounding_word_stay_readable():
+    text = ('{"token_usage": 812, "token_count_total": 9, "token_ttl_seconds": 60, "password_length": 12, '
+            '"tokenExpiresAt": 1700000000}')
+    assert view.concealed(text) == text
+
+
+@pytest.mark.parametrize("text, secret", [
     ('{"privatekey": 1E9}', "1E9"),
     ('{"privatekey": 4.8e3}', "4.8e3"),
     ('{"privatekey": -2.5E+7, "n": 1}', "2.5E+7"),

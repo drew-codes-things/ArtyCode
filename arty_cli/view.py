@@ -36,7 +36,7 @@ JSON_WEB_TOKEN = re.compile(r"eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+")
 JSON_SECRET_VALUE = re.compile(r"(\"[\w.-]{0,40}(?:password|passwd|secret|token(?!s\b|ize)|api[_-]?key|private[_-]?key)"
                                r"[\w.-]{0,40}\"[ \t\r\n]{0,200}:[ \t\r\n]{0,200})\"(?:[^\"\\]|\\.)*\"", re.I)
 JSON_SECRET_NUMBER = re.compile(r"(\"[\w.-]{0,40}"
-                                r"(?P<secret>password|passwd|secret|token(?!(?-i:[sS](?![a-z]))|ize)"
+                                r"(?P<secret>password|passwd|secret|token(?!(?-i:s(?![a-z])|S(?![A-Za-z]))|ize)"
                                 r"|api[_-]?key|private[_-]?key)"
                                 r"(?P<after_secret>[\w.-]{0,40})\"[ \t\r\n]{0,200}:[ \t\r\n]{0,200})"
                                 r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\w.])", re.I)
@@ -44,6 +44,7 @@ KEY_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 READABLE_NUMBER_WORDS = frozenset({"length", "lengths", "len", "count", "counts", "limit", "limits", "size", "sizes",
                                    "age", "ttl", "usage"})
 EXPIRY_WORD_START = "expir"
+SECRET_SOUNDING_WORDS = frozenset({"salt", "seed", "pin", "hash", "code", "otp", "nonce", "key", "secret", "serial"})
 NETRC_PASSWORDS = (
     re.compile(r"(\bmachine[ \t]+[^\s.]*\.\S*[ \t]+(?:login[ \t]+\S+[ \t]+)?password[ \t]+)\S+"),
     re.compile(r"(\bmachine[ \t]+\S+[ \t]+password[ \t]+)(?=\S*[^a-z\s]|\S{8})\S+"),
@@ -101,8 +102,10 @@ def masked_unless_a_readable_number(found) -> str:
 
 
 def names_a_readable_number(found) -> bool:
-    return any(word in READABLE_NUMBER_WORDS or word.startswith(EXPIRY_WORD_START)
-               for word in words_after_the_secret(found))
+    words = words_after_the_secret(found)
+    if SECRET_SOUNDING_WORDS.intersection(words):
+        return False
+    return any(word in READABLE_NUMBER_WORDS or word.startswith(EXPIRY_WORD_START) for word in words)
 
 
 def words_after_the_secret(found) -> list[str]:
