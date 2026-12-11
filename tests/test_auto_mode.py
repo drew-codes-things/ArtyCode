@@ -716,6 +716,7 @@ def test_a_project_in_a_system_folder_is_not_made_writable_by_the_auto_profile(t
     ("touch: cannot touch 'x': Read-only file system\n\n[exit code 1]", True),
     ("sudo: The \"no new privileges\" flag is set\n\n[exit code 1]", True),
     ("Failed to connect to system scope bus via local transport\n\n[exit code 1]", True),
+    ("ln: failed to create symbolic link 'arty': File exists\n\n[exit code 1]", False),
     ("Read-only file system mentioned but fine\n\n[exit code 0]", False),
     ("ordinary failure\n\n[exit code 2]", False),
 ])
@@ -2733,6 +2734,35 @@ def test_private_caches_are_per_project_and_outside_the_owner_caches(tmp_path, m
     first, second = settings.auto_cache_dir(tmp_path / "a" / "app"), settings.auto_cache_dir(tmp_path / "b" / "app")
     assert first != second and first.parent == second.parent == tmp_path / "state" / "arty-cli" / "auto-caches"
     assert first.name.startswith("app-")
+
+
+@pytest.mark.parametrize("template, link, blocked", [
+    ("ln: failed to create symbolic link '{}': Already exists", "home/.local/bin/arty", True),
+    ("ln: failed to create symbolic link '{}': Already exists", "home/project/arty", False),
+    ("ln: failed to create symbolic link '{}': Already exists", "elsewhere/arty", False),
+    ("ln: failed to create symbolic link '{}': Already exists", "home/.local/sys", True),
+    ("ln: failed to create hard link '/etc/hostname' => '{}': Already exists", "home/.local/bin/arty", True),
+    ("ln: failed to create hard link '/etc/hostname' => '{}': Already exists", "home/project/arty", False),
+    ('ln: failed to create symbolic link "{}": Already exists', "home/.local/it's/arty", True),
+    ('ln: failed to create symbolic link "{}": Already exists', "home/project/it's", False),
+    ("ln: Already exists", "", False),
+    ("ln: failed to create symbolic link 'relative': Already exists", "", False),
+])
+def test_an_already_exists_link_error_counts_as_a_block_only_in_a_read_only_home_folder(tmp_path, template, link, blocked):
+    (tmp_path / "home" / "project").mkdir(parents=True)
+    (tmp_path / "home" / ".local" / "bin").mkdir(parents=True)
+    (tmp_path / "home" / ".local" / "it's").mkdir(parents=True)
+    (tmp_path / "home" / ".local" / "sys").symlink_to("/usr/bin")
+    (tmp_path / "home" / "project" / "it's").mkdir()
+    shown = str(tmp_path / link) if link else ""
+    output = template.format(shown) + "\n\n[exit code 1]"
+    binds = [(tmp_path / "home" / "project", sandbox.WRITABLE_BIND)]
+    assert bool(sandbox.blocked_line(output, tmp_path / "home", binds)) is blocked
+
+
+def test_an_already_exists_link_error_without_a_home_folder_is_not_a_block(tmp_path):
+    output = f"ln: failed to create symbolic link '{tmp_path / 'x'}': Already exists\n\n[exit code 1]"
+    assert sandbox.blocked_line(output) == ""
 
 
 @pytest.mark.parametrize("place, blocked", [("home/.local/lib", True), ("home/project/node_modules", False),

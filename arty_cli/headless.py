@@ -56,7 +56,7 @@ LOAD_SECONDS = 20
 SETTLE_SECONDS = 1.0
 REMOVE_TRIES = 5
 REMOVE_PAUSE_SECONDS = 0.2
-LOG_TAIL_CHARS = 600
+LOG_EXCERPT_CHARS = 400
 RECEIVE_BYTES = 65_536
 WEBSOCKET_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 CONTINUATION, TEXT, CLOSE, PING, PONG = 0x0, 0x1, 0x8, 0x9, 0xA
@@ -133,12 +133,14 @@ def detached() -> dict:
     return {} if sys.platform == "win32" else {"start_new_session": True}
 
 
-def log_tail(log: Path) -> str:
+def log_excerpt(log: Path) -> str:
     try:
         text = log.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return ""
-    return text[-LOG_TAIL_CHARS:]
+    if len(text) <= 2 * LOG_EXCERPT_CHARS:
+        return text
+    return f"{text[:LOG_EXCERPT_CHARS]} ... {text[-LOG_EXCERPT_CHARS:]}"
 
 
 def devtools_port(profile: Path, process: subprocess.Popen, log: Path) -> int:
@@ -147,7 +149,7 @@ def devtools_port(profile: Path, process: subprocess.Popen, log: Path) -> int:
     while time.monotonic() < deadline:
         code = process.poll()
         if code is not None:
-            raise HeadlessError(f"the browser stopped before it was ready (exit code {code}). {log_tail(log)}".strip())
+            raise HeadlessError(f"the browser stopped before it was ready (exit code {code}). {log_excerpt(log)}".strip())
         try:
             first_line = port_file.read_text(encoding="utf-8").splitlines()[0]
         except (OSError, IndexError):
@@ -155,7 +157,7 @@ def devtools_port(profile: Path, process: subprocess.Popen, log: Path) -> int:
         if first_line.strip().isdigit():
             return int(first_line)
         time.sleep(POLL_SECONDS)
-    raise HeadlessError(f"the browser wasn't ready after {LAUNCH_SECONDS} s. {log_tail(log)}".strip())
+    raise HeadlessError(f"the browser wasn't ready after {LAUNCH_SECONDS} s. {log_excerpt(log)}".strip())
 
 
 def without_proxies():
