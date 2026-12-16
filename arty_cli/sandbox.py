@@ -171,11 +171,41 @@ def protected_places(root: Path) -> list[Path]:
     return [path for path in candidates if path.exists() and not path.is_symlink()]
 
 
+def linked_worktree_git(root: Path) -> tuple[Path, Path] | None:
+    marker = Path(root) / GIT_FOLDER
+    if not marker.is_file() or marker.is_symlink():
+        return None
+    own = admin.linked_git_folder(marker)
+    common = admin.named_common_folder(own) if own is not None else None
+    if common is None or own.parent != common / GIT_WORKTREES or not admin.is_git_folder(common):
+        return None
+    return common, own
+
+
+def worktree_git_mounts(root: Path) -> list[tuple[Path, str]]:
+    linked = linked_worktree_git(root)
+    if linked is None:
+        return []
+    common, own = linked
+    shared = [*(common / part for part in PROTECTED_GIT_PARTS), common / GIT_WORKTREES]
+    owned = [own / part for part in PROTECTED_GIT_PARTS]
+    if any(place.is_symlink() for place in (*shared, *owned)):
+        return []
+    kept = [place for place in (*shared, *owned) if place.exists()]
+    return [(common, WRITABLE_BIND), (own, WRITABLE_BIND), *((place, READ_ONLY_BIND) for place in kept)]
+
+
+def worktree_git_places(root: Path, kind: str) -> list[Path]:
+    return [place for place, bind in worktree_git_mounts(root) if bind == kind]
+
+
 def linux_arguments(bwrap: str, root: Path, command: str, network: bool, hidden: list[Path]) -> list[str]:
     arguments = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
     arguments += ["--bind", str(root), str(root)]
     for place in protected_places(root):
         arguments += ["--ro-bind", str(place), str(place)]
+    for place, kind in sorted(worktree_git_mounts(root), key=lambda mount: len(mount[0].parts)):
+        arguments += [kind, str(place), str(place)]
     for path in hidden:
         arguments += ["--tmpfs", str(path)] if Path(path).is_dir() else ["--ro-bind", "/dev/null", str(path)]
     arguments += LINUX_ISOLATION + ([] if network else ["--unshare-net"])
@@ -367,8 +397,8 @@ def private_cache_variables(cache: Path, environ) -> dict:
 
 
 def auto_binds(root: Path, home: Path) -> list[tuple[Path, str]]:
-    return [(place, WRITABLE_BIND if writable else READ_ONLY_BIND) for place, writable in
-            tools.jobs_binds(root, home)]
+    found = [(place, WRITABLE_BIND if writable else READ_ONLY_BIND) for place, writable in tools.jobs_binds(root, home)]
+    return found + [(place, WRITABLE_BIND) for place in worktree_git_places(root, WRITABLE_BIND)]
 
 
 def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ, repositories=None) -> list[str]:
@@ -383,6 +413,7 @@ def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ, re
     runtime = runtime_folder(environ)
     mounts += [(runtime, ["--tmpfs", str(runtime)])] if runtime.is_dir() else []
     protected = auto_protected_places(root, home, environ, binds, repositories)
+    protected += [place for place in worktree_git_places(root, READ_ONLY_BIND) if place not in protected]
     mounts += [(place, [WRITABLE_BIND, str(place), str(place)]) for place in pinned_folders(protected, binds)]
     mounts += [(place, [READ_ONLY_BIND, str(place), str(place)]) for place in protected]
     hidden = auto_hidden(home, environ)

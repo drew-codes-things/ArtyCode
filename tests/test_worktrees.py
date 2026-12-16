@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from arty_cli import agent, cli, extras, helpers, permissions, screen, tools, worktrees
+from arty_cli import agent, cli, extras, helpers, permissions, sandbox, screen, tools, worktrees
 from tests.test_agent import CustomHelperBrain, Screen, call
 from tests.test_cli import FakeBrain, chat_with, ready
 
@@ -286,3 +286,47 @@ def test_git_runs_with_project_programs_switched_off(repo, monkeypatch):
     assert ["worktree", "add", "-b", "arty/safe", str(repo.parent / "shop.worktrees" / "safe"), "HEAD"] in calls
     assert all("--force" not in words and "-D" not in words and "-f" not in words for words in calls)
     assert os.environ.get("GIT_DIR") is None
+
+
+SANDBOX_RUNS = pytest.mark.skipif(not sandbox.linux_sandbox_works(), reason="bubblewrap can't run here")
+COMMIT_AND_TAMPER = ("echo z > z.txt && git add z.txt && git -c user.name=T -c user.email=t@e.invalid "
+                     "-c commit.gpgsign=false commit -qm boxed; echo 'touch planted' > {common}/hooks/pre-commit; "
+                     "echo '[core] fsmonitor = x' >> {common}/config; echo elsewhere > {own}/commondir; "
+                     "echo elsewhere > {own}/gitdir; echo done")
+
+
+def boxed_workspace(root: Path, kind: str) -> tools.Workspace:
+    found = tools.Workspace(root)
+    found.sandbox = sandbox.Sandbox(root, sandbox.Choice(sandbox.ON if kind == "sandbox" else sandbox.OFF, False))
+    if kind == "auto" and found.sandbox.auto_problem():
+        pytest.skip(found.sandbox.auto_problem())
+    return found
+
+
+@SANDBOX_RUNS
+@pytest.mark.parametrize("kind", ["sandbox", "auto"])
+def test_a_boxed_worktree_session_can_commit_but_never_change_git_settings_or_hooks(repo, kind):
+    made = worktrees.create(repo, "boxed")
+    common, own = repo / ".git", repo / ".git" / "worktrees" / "boxed"
+    config, commondir, gitdir = (place.read_text() for place in (common / "config", own / "commondir", own / "gitdir"))
+    workspace = boxed_workspace(made.path, kind)
+    with tools.confined(kind == "auto"):
+        result = tools.run_command(workspace, COMMIT_AND_TAMPER.format(common=common, own=own))
+    assert "done" in result
+    assert plain_git(made.path, "log", "-1", "--format=%s").strip() == "boxed", result
+    assert plain_git(repo, "log", "-1", "--format=%s", "main").strip() == "first"
+    assert not (common / "hooks" / "pre-commit").exists() and (common / "config").read_text() == config
+    assert (own / "commondir").read_text() == commondir and (own / "gitdir").read_text() == gitdir
+
+
+def test_a_worktree_whose_git_parts_are_links_gets_no_extra_write_access(repo, tmp_path):
+    made = worktrees.create(repo, "linked")
+    elsewhere = tmp_path / "elsewhere-hooks"
+    elsewhere.mkdir()
+    hooks = repo / ".git" / "hooks"
+    for item in hooks.iterdir():
+        item.unlink()
+    hooks.rmdir()
+    hooks.symlink_to(elsewhere)
+    assert sandbox.worktree_git_mounts(made.path) == []
+    assert sandbox.worktree_git_mounts(repo) == []

@@ -78,3 +78,9 @@ Every git command for worktrees runs the way ArtyCode runs git everywhere: the p
 settings name (fsmonitor, filters, diff and merge drivers, credential helpers and the like) are switched off, and a
 setting that names a program ArtyCode can't switch off stops the command. ArtyCode never pushes, never fetches, never
 uses `--force`, and never deletes a branch that holds work not merged into the main folder's branch.
+
+With the sandbox on, or in auto mode, a session in a worktree may write the repository's shared git data the way a
+session in the main folder may write its own `.git`: objects, branches, logs and its own worktree's index and `HEAD`,
+so `git add` and `git commit` work there. The repository's hooks, `config` and `info`, the other worktrees' entries,
+and the files that link this worktree to the repository stay read-only. If one of those is a link to somewhere else,
+the shared git data stays read-only as a whole, and commits in the worktree fail with a read-only error.
