@@ -7,7 +7,9 @@ import sys
 import time
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
+from urllib.parse import urlparse
 
+from arty_cli.origins import LOOPBACK_HOSTS
 from arty_cli.remote_model import THINKING_CHOICES, ModelOverride
 
 APP_FOLDER = "arty-cli"
@@ -53,6 +55,10 @@ class SettingsError(Exception):
     pass
 
 
+def is_on_this_computer(url: str) -> bool:
+    return (urlparse(url).hostname or "") in LOOPBACK_HOSTS
+
+
 @dataclass(frozen=True)
 class RemoteServer:
     name: str
@@ -61,7 +67,7 @@ class RemoteServer:
     protocol: str = ""
 
     def is_valid(self) -> bool:
-        return bool(SERVER_NAME.match(self.name) and self.url and self.key)
+        return bool(SERVER_NAME.match(self.name) and self.url and (self.key or is_on_this_computer(self.url)))
 
 
 @dataclass(frozen=True)

@@ -107,6 +107,12 @@ it). When neither is known, `arty login` (and the first run) shows the lines to 
    `/model` as `outside/<model>` next to Arty's; choosing one sends the chat to that server with its own key (Arty's
    key is never sent there). Without an Arty login, the first of its models becomes the model. `ARTY_OUTSIDE_URL` and
    `ARTY_OUTSIDE_KEY` set the same from the environment.
+4. **A model server on this computer.** `arty-cli login local` asks ports 1234, 1337, 5001, 8000, 8080 and 11434 on
+   this computer for their model list (one plain request each, no key sent), lists the servers that answer
+   (OpenAI-compatible or Messages API) and saves the one you pick, without a key. On a first run with no login
+   ArtyCode does this by itself before showing the menu above. With only a local server saved, ArtyCode runs against
+   it without an Arty brain; the context window comes from the server's model list when it gives one. ArtyCode never
+   downloads a model.
 
 Everything is saved to `~/.config/arty-cli/config.json` (`%APPDATA%\arty-cli\config.json` on Windows), readable only
 by you. For Arty the home address is tried first, then the other. Before the key is sent to a plain `http://` home

@@ -2,6 +2,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 DEFAULT_PORTS = {"http": 80, "https": 443}
 MOVED_ELSEWHERE = ("{old} sent the request on to {new}, a different address, so it was not followed and the key "
                    "was not sent there; if you trust that address, use it directly")
@@ -44,12 +45,17 @@ class SameOriginRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def same_origin_opener(*handlers) -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(SameOriginRedirects, *handlers)
+def is_on_this_computer(url: str) -> bool:
+    return (urlsplit(url).hostname or "") in LOOPBACK_HOSTS
+
+
+def same_origin_opener(*handlers, url: str = "") -> urllib.request.OpenerDirector:
+    direct = [urllib.request.ProxyHandler({})] if is_on_this_computer(url) else []
+    return urllib.request.build_opener(SameOriginRedirects, *direct, *handlers)
 
 
 def open_at_origin(request: urllib.request.Request, timeout: float):
-    return same_origin_opener().open(request, timeout=timeout)
+    return same_origin_opener(url=request.full_url).open(request, timeout=timeout)
 
 
 def origin_guard(base_url: str):

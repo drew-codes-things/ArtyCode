@@ -5,7 +5,7 @@ import webbrowser
 from dataclasses import replace
 from urllib.parse import urlparse
 
-from arty_cli import authorise, brain, settings, webfetch
+from arty_cli import authorise, brain, local_servers, settings, webfetch
 from arty_cli.screen import Terminal
 
 FAILED = 1
@@ -15,7 +15,8 @@ HOME_ADDRESS = "http://<brain address>:8081/v1"
 ANYWHERE_ADDRESS = "https://<your address>/v1"
 ACCESS_NOTE = "with ARTY_ACCESS_CLIENT_ID and ARTY_ACCESS_CLIENT_SECRET too if Cloudflare Access guards it"
 OUTSIDE_HINT = ("To use another OpenAI-compatible server instead (an address and a key, such as an app key), run "
-                "arty-cli login outside.")
+                "arty-cli login outside. To use a model server already running on this computer, run "
+                "arty-cli login local.")
 OUTSIDE_NAME_PROMPT = "A short name for this server (letters, digits, - and _): "
 OUTSIDE_ADDRESS_PROMPT = "Server address (such as https://models.example.com/v1): "
 OUTSIDE_KEY_PROMPT = "Key for that server: "
@@ -24,6 +25,7 @@ NO_SERVERS = "No outside servers are saved. Run `arty-cli login outside` to add 
 PROTOCOL_WORDS = {brain.MESSAGES_PROTOCOL: "Messages API", brain.OPENAI_PROTOCOL: "OpenAI-compatible",
                   "": "kind checked when first used"}
 WEB_SCHEMES = ("http", "https")
+MAX_MODELS_SHOWN = 20
 
 
 def address_help(windows: bool) -> str:
@@ -114,6 +116,53 @@ def outside_server(terminal: Terminal) -> int:
     names = ", ".join(f"{brain.OUTSIDE_PREFIX}{name}/{model}" for model in listed)
     terminal.note(f"Saved {name} ({PROTOCOL_WORDS[protocol]}) to {saved}. Its models: {names}. Pick one with /model.",
                   "green")
+    return 0
+
+
+def free_local_name(wanted: str, saved: tuple[settings.RemoteServer, ...]) -> str:
+    keyed = {each.name for each in saved if each.key}
+    name, number = wanted, 1
+    while name in keyed:
+        number += 1
+        name = f"{wanted}-{number}"
+    return name
+
+
+def local_choice(terminal: Terminal, found: list[local_servers.LocalServer]) -> local_servers.LocalServer | None:
+    terminal.note("Model servers answering on this computer:", "accent")
+    for number, server in enumerate(found, 1):
+        what = ("needs a key (add it with arty-cli login outside)" if server.needs_key
+                else f"{PROTOCOL_WORDS[server.protocol]}, {len(server.models)} model(s): {', '.join(server.models[:3])}")
+        terminal.note(f"  {number}. port {server.port}: {what}")
+    while True:
+        answer = input(f"Use which one? 1-{len(found)}, or Enter for none: ").strip()
+        if not answer:
+            return None
+        if answer.isdigit() and 1 <= int(answer) <= len(found):
+            return found[int(answer) - 1]
+
+
+def local_server(terminal: Terminal, found: list[local_servers.LocalServer] | None = None) -> int:
+    found = local_servers.scan() if found is None else found
+    if not found:
+        terminal.note(local_servers.NO_LOCAL_SERVER.format(ports=", ".join(map(str, local_servers.LOCAL_PORTS))),
+                      "error")
+        return FAILED
+    chosen = local_choice(terminal, found)
+    if chosen is None:
+        return FAILED
+    if chosen.needs_key:
+        terminal.note("That server wants a key, so nothing was saved. Run arty-cli login outside to give one.", "error")
+        return FAILED
+    saved_servers = settings.stored_servers()
+    server = replace(chosen.remote_server(), name=free_local_name(chosen.name, saved_servers))
+    kept = tuple(each for each in saved_servers if each.name != server.name)
+    changes = {} if settings.load().has_arty() else {"model": f"{brain.OUTSIDE_PREFIX}{server.name}/{chosen.models[0]}"}
+    saved = settings.remember_servers(kept + (server,), **changes)
+    names = ", ".join(f"{brain.OUTSIDE_PREFIX}{server.name}/{model}" for model in chosen.models[:MAX_MODELS_SHOWN])
+    more = f" and {len(chosen.models) - MAX_MODELS_SHOWN} more" if len(chosen.models) > MAX_MODELS_SHOWN else ""
+    terminal.note(f"Saved {server.name} ({PROTOCOL_WORDS[chosen.protocol]}, no key) to {saved}. Its models: "
+                  f"{names}{more}. Pick one with /model.", "green")
     return 0
 
 

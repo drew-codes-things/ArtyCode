@@ -193,8 +193,8 @@ class PatientHttps(urllib.request.HTTPSHandler):
         return self.do_open(PatientSecureConnection, request, context=self._context)
 
 
-def patient_opener():
-    return origins.same_origin_opener(PatientHttp, PatientHttps)
+def patient_opener(url: str = ""):
+    return origins.same_origin_opener(PatientHttp, PatientHttps, url=url)
 
 
 def missing_model_message(model: str) -> str:
@@ -392,9 +392,13 @@ def outside_model_entries(url: str, key: str, seconds: float = LIST_SECONDS,
             for entry in outside_listing(url, key, seconds, name)]
 
 
+def key_header(key: str) -> dict:
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
 def outside_listing(url: str, key: str, seconds: float = LIST_SECONDS, name: str = "") -> list[dict]:
     request = urllib.request.Request(f"{url.rstrip('/')}{OUTSIDE_MODELS}", headers={
-        "Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": f"arty-cli/{__version__}"})
+        **key_header(key), "Accept": "application/json", "User-Agent": f"arty-cli/{__version__}"})
     try:
         with origins.open_at_origin(request, timeout=seconds) as response:
             body = response.read()
@@ -839,7 +843,7 @@ class Brain:
             raise problem from None
 
     def outside_request(self, route: Route, body: dict) -> urllib.request.Request:
-        headers = {"Authorization": f"Bearer {route.key}", "Content-Type": "application/json",
+        headers = {**key_header(route.key), "Content-Type": "application/json",
                    "Accept": "text/event-stream", "User-Agent": f"arty-cli/{__version__}"}
         sent = {**body, "model": self.outside_target().model}
         return urllib.request.Request(f"{route.url}/chat/completions", data=json.dumps(sent).encode(), headers=headers,
@@ -1117,7 +1121,7 @@ class Brain:
             if timing.first_token_seconds is None:
                 timing.first_token_seconds = self.clock() - timing.started_at
 
-        with patient_opener().open(self.request(route, body), timeout=CHAT_CONNECT_SECONDS) as response:
+        with patient_opener(route.url).open(self.request(route, body), timeout=CHAT_CONNECT_SECONDS) as response:
             if "html" in (response.headers.get("Content-Type") or ""):
                 raise BrainError("The remote address answered with a web page: Cloudflare Access turned the "
                                  "request away. Check access_client_id and access_client_secret.")
