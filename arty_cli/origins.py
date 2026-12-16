@@ -7,10 +7,17 @@ MOVED_ELSEWHERE = ("{old} sent the request on to {new}, a different address, so 
                    "was not sent there; if you trust that address, use it directly")
 
 
+def ascii_host(host: str) -> str:
+    try:
+        return host.lower().encode("idna").decode("ascii")
+    except UnicodeError:
+        return host.lower()
+
+
 def origin_of(url: str) -> tuple[str, str, int | None]:
     parts = urlsplit(url)
     scheme = parts.scheme.lower()
-    return scheme, (parts.hostname or "").lower(), parts.port or DEFAULT_PORTS.get(scheme)
+    return scheme, ascii_host(parts.hostname or ""), parts.port or DEFAULT_PORTS.get(scheme)
 
 
 def shown_origin(url: str) -> str:

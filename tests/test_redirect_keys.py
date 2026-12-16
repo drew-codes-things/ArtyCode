@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from arty_cli import authorise, brain, doctor, eyes, mcp, messages_api, remote, settings
+from arty_cli import authorise, brain, doctor, eyes, mcp, messages_api, origins, remote, settings
 from tests.fake_messages import model_info
 
 KEY = "sk-redirect-0123456789"
@@ -157,3 +157,9 @@ def test_a_web_mcp_server_moved_to_another_host_never_gets_its_headers(status):
             mcp.WebServer(config, follows_redirects=True).start()
     assert keys_seen(reached) == [] and reached == []
 
+
+def test_a_unicode_host_and_its_punycode_spelling_are_the_same_place():
+    origins.checked_move("http://bücher.example/v1", "http://xn--bcher-kva.example/v1/models")
+    origins.checked_move("https://BÜCHER.example/v1", "https://xn--bcher-kva.example:443/v1/models")
+    with pytest.raises(origins.MovedElsewhere):
+        origins.checked_move("http://bücher.example/v1", "http://xn--bcher-kvb.example/v1/models")
