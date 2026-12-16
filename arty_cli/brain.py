@@ -48,6 +48,7 @@ OUTSIDE_NOT_SET = ("No server is set up for outside/ models. Run `arty-cli login
                    "address and key.")
 UNKNOWN_SERVER = ("{model} doesn't name one of your servers ({names}). /model lists the models of each; "
                   "`arty-cli login outside list` shows the servers.")
+UNMATCHED_SERVER = " Or {first} is not one of your servers (yours: {names})."
 UNREACHABLE_CHARS = 100
 EMPTY_MODEL = ("{model} names a server, not a model. /model lists the models of each server that could be reached.")
 DOWNLOADED_MODELS = "/models?all=1"
@@ -134,14 +135,14 @@ class BrainFault(BrainError):
 
 MESSAGES_WORDING = {
     messages_api.REFUSED_KEY: (SetupProblem, "{who} refused the key. Run `arty-cli login outside` to give it again."),
-    messages_api.MISSING_MODEL: (SetupProblem, "{who} doesn't have the model {model}. /model lists the ones it has."),
+    messages_api.MISSING_MODEL: (SetupProblem, "{who} doesn't have the model {model}. /model lists the ones it has.{hint}"),
     messages_api.DENIED: (BrainError, "{who} won't let this key use {model}: {detail}"),
     messages_api.BUSY: (BrainError, "{who} is busy or limiting requests right now ({detail}). "
                                     "Try again in a minute."),
     messages_api.TIMEOUT: (BrainError, "{who} stopped answering for {seconds:g} s."),
     messages_api.DECLINED: (BrainError, "{who} declined this request ({detail})."),
-    messages_api.CUT_OFF: (BrainError, "{who} cut its reply off in the middle of a tool call. Ask again with a "
-                                       "smaller step."),
+    messages_api.CUT_OFF: (BrainError, "{who} ended its reply with a tool call it did not finish properly, "
+                                       "so it was not run. Ask again with a smaller step."),
     messages_api.UNREADABLE: (BrainError, "{who} kept sending tool input that could not be read ({detail}). "
                                           "Ask again."),
     messages_api.OTHER: (BrainError, "{who} hit an error: {detail}"),
@@ -316,8 +317,11 @@ def messages_model_ids(url: str, key: str, seconds: float = LIST_SECONDS) -> lis
 
 def detected_outside(url: str, key: str, seconds: float = LIST_SECONDS) -> tuple[str, list[str]]:
     try:
-        return MESSAGES_PROTOCOL, messages_model_ids(url, key, QUICK_LIST_SECONDS)
+        return MESSAGES_PROTOCOL, messages_model_ids(url, key, seconds)
     except messages_api.MessagesProblem as problem:
+        if problem.kind == messages_api.TIMEOUT:
+            raise SetupProblem(f"{outside_label(url, MESSAGES_PROTOCOL)} did not list its models within "
+                               f"{seconds:g} s. Try again when it answers.") from None
         return OPENAI_PROTOCOL, openai_model_ids_after(problem, url, key, seconds)
 
 
@@ -853,6 +857,13 @@ class Brain:
         return remote_model.combined(self.detected_facts(target), self.lessons.get((target.server.name, target.model)),
                                      override_of(self.settings, self.model))
 
+    def unmatched_server_hint(self) -> str:
+        servers, rest = self.settings.servers(), self.model.removeprefix(OUTSIDE_PREFIX)
+        first, slash, _ = rest.partition("/")
+        if self.settings.uses_only_the_legacy_server() or not slash or any(server.name == first for server in servers):
+            return ""
+        return UNMATCHED_SERVER.format(first=first, names=", ".join(server.name for server in servers))
+
     def learn_from_refusal(self, detail: str) -> bool:
         target = self.known_target()
         if target is None:
@@ -973,7 +984,8 @@ class Brain:
         if error.code == REFUSED_KEY:
             return SetupProblem(f"{who} refused the key. Run `arty-cli login outside` to give it again.")
         if error.code in MISSING_MODEL_CODES and MISSING_MODEL.search(detail):
-            return SetupProblem(f"{who} doesn't have the model {self.model}. /model lists the ones it has.")
+            return SetupProblem(f"{who} doesn't have the model {self.model}. /model lists the ones it has."
+                                f"{self.unmatched_server_hint()}")
         if error.code in BUSY_CODES:
             return BrainError(f"{who} is busy or limiting requests right now ({detail or error.code}). "
                               "Try again in a minute.")
@@ -988,7 +1000,7 @@ class Brain:
             return WindowOverflow(problem.detail or OVERFLOW_FALLBACK, self.model)
         failure, wording = MESSAGES_WORDING.get(problem.kind, MESSAGES_WORDING[messages_api.OTHER])
         return failure(wording.format(who=who, model=self.model, detail=problem.detail or problem.kind,
-                                      seconds=STREAM_IDLE_SECONDS))
+                                      seconds=STREAM_IDLE_SECONDS, hint=self.unmatched_server_hint()))
 
     def messages_answer(self, target: Target, body: dict, definitions: list[dict], on_text) -> tuple:
         timing = speed.Request(started_at=self.clock())
@@ -1019,7 +1031,7 @@ class Brain:
         except messages_api.MessagesProblem as problem:
             learned = problem.kind in (messages_api.OTHER, messages_api.OVERFLOW) and \
                 self.learn_from_refusal(problem.detail)
-            if learned and may_learn:
+            if learned and may_learn and problem.kind != messages_api.OVERFLOW:
                 return self.messages_reply(messages, tools, on_text, may_learn=False)
             raise self.messages_failure(problem, target.server) from None
         reply = messages_api.reply_from(message, calls)

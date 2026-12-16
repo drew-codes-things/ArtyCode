@@ -21,6 +21,7 @@ REJECTED_FIELD_WORDS = {EFFORT_FIELD: ("reasoning_effort", "output_config", "eff
                         VISION_FIELD: ("image", "vision", "multimodal")}
 REFUSAL_WORDING = re.compile(r"unknown|unrecogni[sz]ed|unsupported|not supported|does not support|doesn't support|"
                              r"invalid|extra|unexpected|not allowed|not permitted|forbidden", re.I)
+MIN_OUTPUT_TOKENS = 256
 CONTEXT_WORDING = re.compile(r"context|prompt is too long|input is too long|too many tokens", re.I)
 OUTPUT_WORDING = re.compile(r"max_tokens|max_completion_tokens|output tokens", re.I)
 WINDOW_IN_ERROR = re.compile(r"(?:maximum|max)\D{0,40}?(\d[\d,]{3,})\s*tokens|>\s*(\d[\d,]{3,})", re.I)
@@ -90,7 +91,11 @@ class Lessons:
     output_tokens: int | None = None
 
     def needs_a_new_request(self, earlier: "Lessons") -> bool:
-        return self.rejected != earlier.rejected or self.output_tokens != earlier.output_tokens
+        return self.rejected != earlier.rejected or sent_output(self.output_tokens) != sent_output(earlier.output_tokens)
+
+
+def sent_output(learned: int | None) -> int | None:
+    return min(learned, MAX_OUTPUT_TOKENS) if learned else None
 
 
 def text_only(messages: list[dict]) -> list[dict]:
@@ -155,16 +160,19 @@ def from_openai_entry(entry: dict) -> RemoteModel:
                        stated_flag(entry, "tools") if "tools" not in flags else flags["tools"])
 
 
-def names_field(detail: str, word: str) -> bool:
-    return bool(re.search(rf"(?:^|[:'\"`]\s*){re.escape(word)}(?=\s*(?::|['\"`.,]|$))", detail, re.I))
+def field_position(detail: str, word: str) -> int:
+    found = list(re.finditer(rf"(?:^|[:'\"`.]\s*){re.escape(word)}(?=\s*(?::|['\"`.,]|$))", detail, re.I))
+    return found[-1].start() if found else -1
 
 
 def refused_field(detail: str) -> str:
     if not REFUSAL_WORDING.search(detail):
         return ""
     shown = MESSAGE_PATH.sub("", detail).strip()
-    return next((name for name, words in REJECTED_FIELD_WORDS.items()
-                 if any(names_field(shown, word) for word in words)), "")
+    positions = {name: max(field_position(shown, word) for word in words)
+                 for name, words in REJECTED_FIELD_WORDS.items()}
+    named = {name: position for name, position in positions.items() if position >= 0}
+    return max(named, key=named.get) if named else ""
 
 
 def count_in(found: re.Match | None) -> int | None:
@@ -178,15 +186,16 @@ def window_in_error(detail: str) -> int | None:
 
 
 def output_cap_in_error(detail: str) -> int | None:
-    return count_in(OUTPUT_IN_ERROR.search(detail)) if OUTPUT_WORDING.search(detail) else None
+    cap = count_in(OUTPUT_IN_ERROR.search(detail)) if OUTPUT_WORDING.search(detail) else None
+    return cap if cap and cap >= MIN_OUTPUT_TOKENS else None
 
 
 def learned_from(detail: str, lessons: Lessons) -> Lessons:
     cap, window, refused = output_cap_in_error(detail), window_in_error(detail), refused_field(detail)
-    if cap:
-        return replace(lessons, output_tokens=cap)
     if window:
         return replace(lessons, context_tokens=window)
+    if cap:
+        return replace(lessons, output_tokens=cap)
     return replace(lessons, rejected=lessons.rejected | {refused}) if refused else lessons
 
 

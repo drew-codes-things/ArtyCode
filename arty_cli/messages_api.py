@@ -30,7 +30,7 @@ JSON_TYPES = {"string": str, "boolean": bool, "array": list, "object": dict}
 NUMBER_TYPES = {"integer": int, "number": (int, float)}
 BUSY_STATUSES = (502, 503, 504, 529)
 FAULT_STATUS = 500
-OVERFLOW_WORDING = re.compile(r"prompt is too long|context window|context length", re.I)
+OVERFLOW_WORDING = re.compile(r"prompt is too long|context window|context length|context limit", re.I)
 TRACKED_HISTORIES = 8
 UNREADABLE_TRIES = 3
 

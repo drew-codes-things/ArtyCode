@@ -559,6 +559,8 @@ class Session(Conversation):
             return
         for line in listed.lines(self.client.model):
             self.terminal.note(line, "accent" if line.startswith("●") else "dim")
+        if not listed.listed:
+            return
         if not screen.is_interactive():
             self.terminal.note("Switch with /model <number or name>.")
             return

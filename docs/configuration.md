@@ -29,7 +29,7 @@ the server speaks the Messages API or is OpenAI-compatible, and saves it as one 
 settings file (name, url, key, protocol; an empty protocol means OpenAI-compatible). Run it again with an existing name to
 update that server. `arty-cli login outside list` shows the saved servers without their keys and
 `arty-cli login outside remove <name>` removes one. Several servers can be saved at once and `/model` lists the models of
-all of them as `outside/<name>/<model>`; a server that can't be reached is left out without hiding the others.
+all of them as `outside/<name>/<model>`; a server that can't be reached shows as a line `outside/<name>: unreachable (<reason>)` that cannot be picked, without hiding the others.
 
 A file written before servers had names, with `outside_url` and `outside_key` (and `ARTY_OUTSIDE_URL`,
 `ARTY_OUTSIDE_KEY`, `ARTY_OUTSIDE_PROTOCOL`), keeps working as one server named `outside` whose models are listed as
