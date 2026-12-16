@@ -755,6 +755,9 @@ class Brain:
         body = {"model": self.model, "messages": shared_messages(messages), "stream": True}
         if tools:
             body["tools"] = tools
+        chosen_window = settings_module.positive_number(self.settings, "context_tokens")
+        if chosen_window and not is_outside_model(self.model):
+            body["options"] = {"num_ctx": chosen_window}
         try:
             reply = retry.with_retries(lambda: self.answered_once(body, on_text), busy_of)
         except urllib.error.HTTPError as error:

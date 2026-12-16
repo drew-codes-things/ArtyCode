@@ -682,3 +682,15 @@ def test_reasoning_the_brain_streams_apart_from_the_answer_is_passed_on_but_not_
 
 def test_reasoning_is_ignored_when_nothing_listens_for_it():
     assert brain.read_reply(sse({"reasoning": "hm"}, {"content": "4"}), lambda text: None)["content"] == "4"
+
+
+def test_a_context_size_set_by_hand_is_asked_of_the_engine_in_the_request(remote):
+    config = settings.Settings(remote_url=remote, api_key="key", context_tokens="16384")
+    brain.Brain(config).reply([{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
+    assert FakeBrain.seen[0]["body"]["options"] == {"num_ctx": 16384}
+
+
+def test_without_a_context_size_set_by_hand_the_request_leaves_the_size_to_the_engine(remote):
+    brain.Brain(settings.Settings(remote_url=remote, api_key="key")).reply(
+        [{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
+    assert "options" not in FakeBrain.seen[0]["body"]
