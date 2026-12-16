@@ -33,6 +33,7 @@ FAULT_STATUS = 500
 OVERFLOW_WORDING = re.compile(r"prompt is too long|context window|context length|context limit", re.I)
 TRACKED_HISTORIES = 8
 UNREADABLE_TRIES = 3
+UNREADABLE_LIST = "its model list could not be read (it may be a web page, such as a sign-in page)"
 
 REFUSED_KEY, DENIED, MISSING_MODEL, BUSY, FAULT = "refused_key", "denied", "missing_model", "busy", "fault"
 CONNECTION, TIMEOUT, OVERFLOW, UNREADABLE, CUT_OFF, DECLINED, OTHER = (
@@ -105,6 +106,8 @@ def listed_models(client: MessagesClient) -> list:
         return list(client.models.list(limit=LISTED_AT_ONCE).data)
     except (ClientError, ValueError) as error:
         raise problem_of(error) from None
+    except (AttributeError, TypeError, KeyError):
+        raise MessagesProblem(UNREADABLE, UNREADABLE_LIST) from None
 
 
 def is_model_entry(entry) -> bool:
@@ -125,7 +128,7 @@ def model_ids(client: MessagesClient) -> list[str]:
 def retrieved_model(client: MessagesClient, model: str) -> RemoteModel:
     try:
         return from_messages_info(client.models.retrieve(model))
-    except (ClientError, ValueError):
+    except (ClientError, ValueError, AttributeError, TypeError, KeyError):
         return RemoteModel()
 
 

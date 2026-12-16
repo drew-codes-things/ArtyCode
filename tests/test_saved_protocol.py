@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from arty_cli import brain, cli, doctor, login_flow, settings
+from arty_cli import brain, cli, context, doctor, login_flow, messages_api, settings
 from tests.fake_messages import GOOD_KEY, MODEL, message_stream, messages_server, model_info
 from tests.fake_openai import GOOD_KEY as OPENAI_KEY
 from tests.fake_openai import outside_server
@@ -388,3 +388,35 @@ def test_a_linked_settings_file_stays_a_link_and_its_target_gets_the_change(home
     assert link.is_symlink()
     written_now = stored(real)
     assert written_now.get("outside_protocol") == "messages" or written_now.get("notify") == "off"
+
+
+PORTAL = (200, "<html>sign in to the network</html>", "text/html")
+
+
+def portal_listing(method, path, count):
+    if method == "POST" and path == "/v1/chat/completions":
+        return 200, lines_of("past the portal"), "text/event-stream"
+    return PORTAL
+
+
+def test_a_web_page_instead_of_a_messages_model_list_is_a_readable_problem(home):
+    with scripted(lambda method, path, count: PORTAL) as (url, _):
+        with pytest.raises(messages_api.MessagesProblem) as caught:
+            messages_api.model_entries(messages_api.make_client(url, "k", 5))
+    assert caught.value.kind == messages_api.UNREADABLE
+
+
+def test_a_server_answering_web_pages_to_both_model_lists_still_chats_unsaved_and_the_header_does_not_crash(home):
+    with scripted(portal_listing) as (url, _):
+        path = written({"outside_url": url, "outside_key": "k", "model": "outside/x"})
+        client = brain.Brain(settings.load())
+        assert context.window_tokens(client) == context.window_tokens(brain.Brain(settings.Settings()))
+        assert client.outside_route().url == url
+        assert talk(client)["content"] == "past the portal"
+    assert "outside_protocol" not in stored(path)
+
+
+def test_a_web_page_instead_of_an_openai_model_list_is_not_a_list(home):
+    with scripted(lambda method, path, count: PORTAL) as (url, _):
+        with pytest.raises(brain.NoListing, match="not a model list"):
+            brain.outside_listing(url, "k", 5)

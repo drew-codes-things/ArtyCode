@@ -392,7 +392,7 @@ def outside_listing(url: str, key: str, seconds: float = LIST_SECONDS, name: str
         "Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": f"arty-cli/{__version__}"})
     try:
         with origins.open_at_origin(request, timeout=seconds) as response:
-            listed = json.loads(response.read() or b"{}").get("data") or []
+            body = response.read()
     except urllib.error.HTTPError as error:
         if error.code == REFUSED_KEY:
             raise SetupProblem(f"{outside_label(url, name=name)} refused the key. Run `arty-cli login outside` to give it "
@@ -402,6 +402,11 @@ def outside_listing(url: str, key: str, seconds: float = LIST_SECONDS, name: str
     except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError, AttributeError) as error:
         raise BrainError(f"Couldn't get the models of {outside_label(url, name=name)}: "
                          f"{masked(plain_reason(error), key)}") from None
+    try:
+        listed = json.loads(body or b"{}").get("data") or []
+    except (ValueError, AttributeError):
+        raise NoListing(f"{outside_label(url, name=name)} couldn't list its models: its answer was not a model list "
+                        "(it may be a web page, such as a sign-in page)") from None
     if not isinstance(listed, list):
         return []
     return [entry for entry in listed if isinstance(entry, dict) and entry.get("id")]
