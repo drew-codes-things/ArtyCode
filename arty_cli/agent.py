@@ -57,6 +57,12 @@ STUCK_FAILING_NOTE = ("You have made the same tool calls several times and they 
                       "Don't make that call again: do it another way (for an edit that keeps missing, replace the "
                       "whole function or rewrite the file), or say what is blocking you.")
 EDITING_TOOLS = ("edit_file", "multi_edit")
+FAILED_EDITS_BEFORE_REWRITE = 3
+REWRITE_LEAD = "Carry on. Program notice from ArtyCode, not from the user:"
+REWRITE_NOTICE = (REWRITE_LEAD + " {count} edits to {path} have failed in this request. Stop making partial edits "
+                  "to it. Read the file with read_file, then rewrite the whole file with write_file and overwrite: "
+                  "true, with your change included.")
+REWRITE_ACTIVITY = "Edits to {path} keep failing; asked the model to rewrite the whole file"
 OUTSIDE_TOOLS = ("run_command", *tools.CHANGING_TOOLS)
 UNDO_DEFINITION = tools.function(
     finish.UNDO_TOOL,
@@ -809,6 +815,26 @@ def advised_results(calls: list[dict], results: list[str], misses: dict, workspa
     return advised
 
 
+def failed_edit_targets(calls: list[dict], results: list[str]) -> list[str]:
+    found = []
+    for call, result in zip(calls, results):
+        name, arguments, _problem = call_parts(call)
+        path = str(arguments.get("path") or "") if arguments else ""
+        if name in EDITING_TOOLS and path and result.startswith(ERROR_LEAD):
+            found.append(path)
+    return found
+
+
+def files_to_rewrite(failed: dict, told: set, targets: list[str]) -> list[str]:
+    due = []
+    for path in targets:
+        failed[path] = failed.get(path, 0) + 1
+        if path not in told and path not in due and failed[path] >= FAILED_EDITS_BEFORE_REWRITE:
+            due.append(path)
+    told.update(due)
+    return due
+
+
 def waits_on_running_jobs(calls: list[dict], results: list[str]) -> bool:
     names = {(call.get("function") or {}).get("name") for call in calls}
     return names == {"command_output"} and all(result.rstrip().endswith(f"{tools.STILL_RUNNING}]")
@@ -995,6 +1021,7 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
     approved_with, reminded = None, False
     failures, steered_failures, misses, warned_near_window = [], set(), {}, False
     failed_last = []
+    failed_edits, told_to_rewrite = {}, set()
     empty_replies = cut_replies = unreadable_blocks = 0
     helpers.offered = offered
     while True:
@@ -1105,6 +1132,9 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
             squeeze(messages)
         if on_round:
             on_round()
+        for path in files_to_rewrite(failed_edits, told_to_rewrite, failed_edit_targets(calls, raw_results)):
+            messages.append({"role": "user", "content": REWRITE_NOTICE.format(count=failed_edits[path], path=path)})
+            tell(screen, "show_activity", REWRITE_ACTIVITY.format(path=path))
         steered = steer() if steer else []
         if steered:
             messages.extend(steered)

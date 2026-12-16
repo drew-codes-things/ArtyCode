@@ -67,6 +67,21 @@ They are also checked, not only told:
   `__pycache__`, `venv`, `target`, `dist` and `build`, so a same-size write with the old time, or a change past 5,000
   files, is missed there. The known checks are
   forgotten by `/clear` and `/resume`, and `/rewind` takes them back to what was known before that request.
+- Putting a request's edits back: every file the model changes with its file tools keeps its content from before, so
+  one request's edits can be undone exactly. When a request ends not green (after the two send-backs above) and a
+  check that passed before the request now fails, ArtyCode puts back that request's edits to files, but only the
+  ones still exactly as Arty left them: a file you (or a command) changed since is left alone and named. Auto mode
+  does it on its own and says so in one line; the default, auto-edit and allow-all modes ask once (answer no and
+  everything stays); plan mode changes nothing. A check that was already failing, or had not run before the request,
+  is never a reason. What cannot be put back is named: files a command changed (listed from the same git or
+  size-and-time snapshot the contract uses, taken when the request starts), deletions or other changes made by a
+  command, files that are not text, and anything beyond the last 100 kept changes. `/redo` brings put-back files
+  back, one at a time. Set `auto_revert` to `off` (or `ARTY_CLI_AUTO_REVERT=off`) to turn this off; `/undo turn` still
+  works by hand.
+- Stuck edits: when edits to one file have failed three times in a request (or the same failing edit twice), ArtyCode
+  adds one program notice, marked as coming from ArtyCode and not from you, telling the model to read the file and
+  rewrite the whole of it with `write_file` and `overwrite: true` instead of trying more partial edits. It is said
+  once per file per request.
 
 If the model writes `.arty/scratchpad.md` or `.arty/history.md` anyway, that is allowed without asking, and
 `.arty/history.md` only at its end: a change that alters an earlier entry is refused. Everything else under `.arty` is

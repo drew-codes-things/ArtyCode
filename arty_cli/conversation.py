@@ -8,7 +8,7 @@ from arty_cli import extras as extras_module
 from arty_cli import rules
 
 from arty_cli import (agent, brain, checks, claims, context, handoff, memory, mentions, models, offering, permissions, prompts,
-                      providers, prune, receipts, remote, sandbox, settings, skills, speed, tools)
+                      providers, prune, receipts, remote, sandbox, settings, skills, speed, tools, turn_revert)
 from arty_cli.screen import ERROR_MARK
 
 NOTE_MARK = "#"
@@ -155,6 +155,7 @@ class Conversation:
         self.turns = []
         self.request, self.done = "", []
         self.last_checkpoint = None
+        self.snapshot = None
         client.on_thinking = terminal.count_thinking
         client.on_notice = lambda text: terminal.note(text, "error")
         self.remote = None
@@ -410,6 +411,7 @@ class Conversation:
         self.request, self.done = text, []
         self.goal = self.goal or text
         self.last_checkpoint = self.workspace.checkpoints[-1] if self.workspace.checkpoints else None
+        self.snapshot = turn_revert.take(self.workspace, self.last_checkpoint, self.workspace.auto_revert)
         self.terminal.start_turn()
         try:
             with self.running(remote.IN_TURN), self.terminal.interruptible():
@@ -430,9 +432,54 @@ class Conversation:
             self.tell_mode()
         self.terminal.end_line()
         self.terminal.finish_turn()
+        self.put_back_regression()
         self.keep_history(str(self.messages[-1].get("content") or "") if self.messages else "")
         self.remember()
         return True
+
+    def put_back_regression(self) -> None:
+        snapshot = self.snapshot
+        if snapshot is None or not self.workspace.auto_revert or self.gate.mode == permissions.PLAN:
+            return
+        found = turn_revert.regressions(self.workspace, snapshot)
+        if not found:
+            return
+        plan = turn_revert.plan_for(self.workspace, snapshot.last_checkpoint, snapshot)
+        why = turn_revert.describe_regressions(found)
+        if not plan.revert:
+            self.tell_put_back(turn_revert.report_lines(self.workspace, turn_revert.Outcome(), plan, why), "error")
+            return
+        files = turn_revert.named([self.workspace.shown(change.path) for change in plan.revert])
+        if not self.gate.runs_like_auto() and self.gate.ask(turn_revert.QUESTION.format(listed=why, files=files),
+                                                            "") not in permissions.AGREEING:
+            self.terminal.note("Kept this request's edits.")
+            return
+        self.settle_put_back(plan, why)
+
+    def settle_put_back(self, plan, why: str = "") -> None:
+        outcome = turn_revert.apply(self.workspace, plan)
+        self.tell_put_back(turn_revert.report_lines(self.workspace, outcome, plan, why),
+                           "green" if outcome.reverted else "error")
+        if outcome.reverted:
+            files = turn_revert.named([self.workspace.shown(change.path) for change in outcome.reverted])
+            reason = turn_revert.REASON.format(listed=why) if why else ""
+            self.messages.append({"role": "user", "content": turn_revert.TELL_MODEL.format(files=files, reason=reason)})
+            self.messages.append({"role": "assistant", "content": turn_revert.MODEL_ACK})
+            self.remember()
+
+    def tell_put_back(self, lines: list[str], style: str) -> None:
+        for number, line in enumerate(lines):
+            self.terminal.note(line, style if number == 0 else "error")
+
+    def put_back_last_request(self) -> None:
+        if not self.turns:
+            self.terminal.note(turn_revert.NOTHING_TO_PUT_BACK, "error")
+            return
+        plan = turn_revert.plan_for(self.workspace, self.last_checkpoint)
+        if not (plan.revert or plan.left_alone):
+            self.terminal.note(turn_revert.NOTHING_TO_PUT_BACK, "error")
+            return
+        self.settle_put_back(plan)
 
     def changes_this_request(self) -> list:
         checkpoints = self.workspace.checkpoints
