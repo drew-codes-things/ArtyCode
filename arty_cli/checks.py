@@ -44,10 +44,11 @@ EM_DASH = "\u2014"
 COMMENT, DOCSTRING, EM_DASH_KIND = "comment", "docstring", "em dash"
 MAX_SHOWN_CHARS = 120
 MAX_COMMENT_SEND_BACKS = 3
-GIT_STATUS_SECONDS = 5
-GIT_STATUS_ARGUMENTS = ("status", "--porcelain=v1", "-z", "--untracked-files=all")
-COPY_OR_RENAME = "RC"
+GIT_LISTING_SECONDS = 5
+GIT_LISTING_WORDS = ("--no-optional-locks", "ls-files", "-z", "--cached")
+GIT_UNTRACKED_WORDS = ("--others", "--exclude-standard")
 GIT_RECORDS = ".arty/"
+MAX_GIT_FILES = 50000
 MAX_TREE_FILES = 5000
 UNWATCHED_FOLDERS = {"node_modules", "__pycache__", "venv", "target", "dist", "build"}
 JOB_STARTED = re.compile(r"^Job (\S+) started in the background")
@@ -297,10 +298,6 @@ def tree_of(root: Path) -> dict:
     return found
 
 
-def git_top(root: Path) -> Path | None:
-    return next((folder for folder in [root, *root.parents] if (folder / ".git").exists()), None)
-
-
 def stat_of(path: Path) -> tuple | None:
     try:
         info = path.stat()
@@ -309,35 +306,27 @@ def stat_of(path: Path) -> tuple | None:
     return info.st_mtime_ns, info.st_size
 
 
-def parsed_status(raw: str, top: Path) -> dict:
-    found, entries, at = {}, raw.split("\0"), 0
-    while at < len(entries):
-        entry, at = entries[at], at + 1
-        if len(entry) < 4:
-            continue
-        if entry[0] in COPY_OR_RENAME:
-            at += 1
-        if not entry[3:].startswith(GIT_RECORDS):
-            found[entry[3:]] = (entry[:2], stat_of(top / entry[3:]))
-    return found
-
-
-def git_changes(root: Path) -> dict | None:
-    top = git_top(Path(root))
-    git = admin.system_program(admin.GIT_PROGRAM, Path(root)) if top is not None else ""
+def git_files(root: Path, tracked_only: bool) -> dict | None:
+    git = admin.system_program(admin.GIT_PROGRAM, Path(root))
     if not git:
         return None
+    words = GIT_LISTING_WORDS + (() if tracked_only else GIT_UNTRACKED_WORDS)
     try:
-        finished = safe_git.run([git], GIT_STATUS_ARGUMENTS, cwd=str(root), capture_output=True, text=True,
-                                errors="replace", timeout=GIT_STATUS_SECONDS)
+        finished = safe_git.run([git], words, cwd=str(root), capture_output=True, text=True, errors="replace",
+                                timeout=GIT_LISTING_SECONDS)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return parsed_status(finished.stdout, top) if finished.returncode == 0 else None
+    if finished.returncode != 0:
+        return None
+    names = [name for name in finished.stdout.split("\0") if name and not name.startswith(GIT_RECORDS)]
+    return {name: stat_of(Path(root) / name) for name in names[:MAX_GIT_FILES]}
 
 
-def workspace_snapshot(root: Path) -> tuple:
-    changes = git_changes(root)
-    return ("git", changes) if changes is not None else ("files", tree_of(root))
+def workspace_snapshot(root: Path, is_check: bool) -> tuple | None:
+    listed = git_files(root, is_check)
+    if listed is not None:
+        return "git", listed
+    return None if is_check else ("files", tree_of(root))
 
 
 def project_folder(workspace, cwd) -> str:
@@ -357,7 +346,7 @@ def watch(workspace, name: str, arguments: dict) -> Watched | None:
         background = bool(arguments.get("background"))
         command = str(arguments.get("command") or "")
         return Watched(name, command, None, None, project_folder(workspace, arguments.get("cwd")),
-                       None if background or contract.kind_of(command) else workspace_snapshot(workspace.root),
+                       None if background else snapshot_for(workspace, command),
                        background)
     if name == "command_output":
         job = workspace.jobs.get(str(arguments.get("job")))
@@ -420,8 +409,12 @@ def started_job(turn: Turn, result: str) -> None:
             turn.jobs[started.group(1)] = turn.next_step()
 
 
+def snapshot_for(workspace, command: str) -> tuple | None:
+    return workspace_snapshot(workspace.root, bool(contract.kind_of(command)))
+
+
 def changed_by_command(turn: Turn, watched: Watched, workspace) -> None:
-    if watched.tree is None or workspace_snapshot(workspace.root) == watched.tree:
+    if watched.tree is None or snapshot_for(workspace, watched.command) == watched.tree:
         return
     with turn.lock:
         turn.changed_at = turn.next_step()

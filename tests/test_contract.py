@@ -503,6 +503,7 @@ def git_project(tmp_path, **programs):
     workspace = project_with(tmp_path, **programs)
     (tmp_path / ".github" / "workflows").mkdir(parents=True)
     (tmp_path / ".github" / "workflows" / "ci.yml").write_text("name: one\n")
+    (tmp_path / "app.py").write_text("x = 1\n")
     identity = ["-c", "user.name=tester", "-c", "user.email=tester@example.invalid"]
     for words in (["init", "-q"], ["add", "."], [*identity, "commit", "-q", "-m", "start"]):
         subprocess.run(["git", *words], cwd=tmp_path, check=True, capture_output=True)
@@ -583,3 +584,68 @@ def test_a_job_from_an_earlier_request_read_after_an_edit_is_unrun(tmp_path):
     answer, _messages, _brain = turn_in(workspace, EDIT, read, ("Done.", []), ("Done.", []), ("Done.", []),
                                         ("Done.", []))
     assert list(entry_states(workspace).values()) == [contract.UNRUN] and answer.startswith("Not done:")
+
+
+FIXING_RUFF = "import sys\nif '--fix' in sys.argv:\n    open('app.py', 'w').write('broken = (')\nprint('ok')\n"
+NEW_FILE = ("", [call("write_file", "e3", path="new.py", content="z = 1\n")])
+IDENTITY = "git -c user.name=tester -c user.email=tester@example.invalid"
+
+
+def in_git(tmp_path, *words):
+    subprocess.run(["git", "-c", "user.name=tester", "-c", "user.email=tester@example.invalid", *words], cwd=tmp_path,
+                   check=True, capture_output=True)
+
+
+def other_branch(tmp_path):
+    in_git(tmp_path, "checkout", "-q", "-b", "other")
+    (tmp_path / "app.py").write_text("broken = (")
+    in_git(tmp_path, "commit", "-qam", "other")
+    in_git(tmp_path, "checkout", "-q", "-")
+
+
+def finished_green(workspace, answer, said):
+    return answer == said and checks.contract_is_green(workspace)
+
+
+@NEEDS_GIT
+def test_switching_branch_counts_as_a_change(tmp_path):
+    workspace = git_project(tmp_path, pytest=PASSING)
+    other_branch(tmp_path)
+    answer, _messages, _brain = turn_in(workspace, run(TEST_COMMAND), run("git checkout -q other", "g1"),
+                                        ("Done.", []), ("Done.", []), ("Done.", []), ("Done.", []))
+    assert contract.NOT_RUN in not_done_line(answer)
+
+
+@NEEDS_GIT
+def test_an_edit_and_commit_in_one_command_counts_as_a_change(tmp_path):
+    workspace = git_project(tmp_path, pytest=PASSING)
+    edit_and_commit = run(f"{python_call('-c', 'open(chr(97) + chr(112) + chr(112) + chr(46) + chr(112) + chr(121), chr(119)).write(chr(98))')} && {IDENTITY} commit -qam wip", "g1")
+    answer, _messages, _brain = turn_in(workspace, run(TEST_COMMAND), edit_and_commit, ("Done.", []), ("Done.", []),
+                                        ("Done.", []))
+    assert contract.NOT_RUN in not_done_line(answer)
+
+
+@NEEDS_GIT
+def test_committing_what_was_already_checked_is_not_a_change(tmp_path):
+    workspace = git_project(tmp_path, pytest=PASSING)
+    answer, _messages, _brain = turn_in(workspace, NEW_FILE, run(TEST_COMMAND), run(f"git add -A && {IDENTITY} commit -qm x", "g1"),
+                                        ("All good.", []))
+    assert finished_green(workspace, answer, "All good.")
+
+
+@NEEDS_GIT
+def test_a_check_that_rewrites_a_tracked_file_is_a_change_in_a_git_project(tmp_path):
+    workspace = git_project(tmp_path, pytest=PASSING, ruff=FIXING_RUFF)
+    fixing = run(python_call("-m", "ruff", "check", "--fix", "."), "l1")
+    answer, _messages, _brain = turn_in(workspace, run(TEST_COMMAND), fixing, ("Done.", []), ("Done.", []),
+                                        ("Done.", []))
+    assert TEST_COMMAND in not_done_line(answer) and contract.NOT_RUN in not_done_line(answer)
+
+
+@NEEDS_GIT
+def test_a_check_followed_by_an_edit_in_one_command_makes_an_earlier_build_unrun(tmp_path):
+    workspace = git_project(tmp_path, pytest=PASSING, build=PASSING)
+    check_then_edit = run(f"{TEST_COMMAND} && {python_call('-c', 'open(chr(97) + chr(112) + chr(112) + chr(46) + chr(112) + chr(121), chr(119)).write(chr(98))')}", "c1")
+    answer, _messages, _brain = turn_in(workspace, run(BUILD_COMMAND), check_then_edit, ("Done.", []), ("Done.", []),
+                                        ("Done.", []))
+    assert "-m build" in not_done_line(answer) and contract.NOT_RUN in not_done_line(answer)

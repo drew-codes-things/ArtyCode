@@ -52,11 +52,13 @@ They are also checked, not only told:
   reported once as `could not run` and does not use up send-backs; `--version`, `--help` and `make -n` runs are not
   checks; a check the finish check or the first send-back already followed up (same command, same folder) is not sent
   back a second time; a background job counts at the step it started, once. Files changed by a command rather than
-  by an edit tool count as a change, except when the command is itself a check (a test run writing `.coverage` is
-  not an edit). In a git project the change is read from `git status` (untracked files included, `.gitignore`
-  respected, `.arty` left out) with the size and time of each listed file, before and after the command; outside git
-  it compares sizes and times of the first 5,000 files outside folders that start with a dot, `node_modules`,
-  `__pycache__`, `venv`, `target`, `dist` and `build`, so a same-size write with the old time, or a change past 5,000
+  by an edit tool count as a change. In a git project the files listed by `git ls-files` (tracked, plus untracked
+  ones not ignored, `.arty` left out, the first 50,000) are compared by size and time before and after each command,
+  so a branch switch, a pull, a reset, `.github` edits and an edit with a commit in one command all count, while
+  committing what was already there does not. A command that is itself a check (a test, build or lint) counts only
+  when it changes tracked files, so `.coverage` or `lib/out.js` written by a check do not, and `ruff --fix` does.
+  Outside git, check commands never count, and other commands compare sizes and times of the first 5,000 files outside
+  folders that start with a dot, `node_modules`, `__pycache__`, `venv`, `target`, `dist` and `build`, so a same-size write with the old time, or a change past 5,000
   files, is missed there. The known checks are
   forgotten by `/clear` and `/resume`, and `/rewind` takes them back to what was known before that request.
 
