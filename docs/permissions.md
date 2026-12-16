@@ -106,9 +106,10 @@ same `bwrap`.
   whole session), and every repository found inside the project, nested repositories, submodules and bare ones
   included. A link in the project that leads into a temp folder or ArtyCode's private cache (places the sandbox can
   write outside the project) is followed, so a repository made there and linked in counts as one inside the project,
-  even when the link was made first and the repository later. A folder with more than 2,000 entries is not searched;
-  inside the project that is a warning, but for a big folder reached only through such a link (a link to `/tmp`, say)
-  the status line just says so calmly, as it matters only if you run git inside it. A linked worktree's `config.worktree` outside the project is read-only with the rest of your home folder.
+  even when the link was made first and the repository later. A folder with more than 2,000 entries is not searched,
+  and the status line warns about it. A link made during the session that leads to a temp folder itself (`/tmp`, say)
+  or to a folder the search could not fully cover counts as a change that can run code later: it is put back (moved
+  aside, with a note), since a repository made behind it could not be watched. A linked worktree's `config.worktree` outside the project is read-only with the rest of your home folder.
   Every folder between the project or a temp folder and one of these places is mounted onto itself, so it can't be
   renamed or replaced (`mv .git .old` fails with "Device or resource busy"). Because the project's git settings are
   read-only, `git config core.autocrlf false` and `git remote add` fail in the sandbox and are reported as blocked

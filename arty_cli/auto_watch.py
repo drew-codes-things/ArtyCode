@@ -27,6 +27,8 @@ FILE, LINK, FOLDER, OTHER = "file", "link", "folder", "other"
 CREATED, CHANGED, REMOVED, REPLACED = "created", "changed", "removed", "replaced by something else"
 TOO_BIG = "changed (too big to compare)"
 TOO_MANY = "more than the watch can compare"
+UNWATCHED_LINK = ("created (a link out of the project to a temp folder too big or too general to watch for new git "
+                  "repositories)")
 READING = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 FOLDER_OPENING = os.O_RDONLY | os.O_DIRECTORY
 WRITING_NEW = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -86,6 +88,7 @@ class Snapshot:
     overflow: frozenset[str] = frozenset()
     folder_identities: dict = field(default_factory=dict)
     repositories: admin.RepositorySearch | None = field(default=None, compare=False)
+    links: frozenset = frozenset()
 
 
 @dataclass(frozen=True)
@@ -242,8 +245,9 @@ def snapshot_of(root: Path, home: Path, files, folders, git_files: frozenset[str
     files, folders = tuple(dict.fromkeys(files)), tuple(dict.fromkeys(folders))
     presence = folder_identities((*files, *folders, *expected_places(home)))
     entries = entries_of(files, folders, git_files, budget)
+    links = frozenset(repositories.links) if repositories is not None else frozenset()
     return Snapshot(Path(root), Path(home), files, folders, git_files, entries, frozenset(budget.overflow),
-                    presence, repositories)
+                    presence, repositories, links)
 
 
 def config_files(places: list[Path]) -> frozenset[str]:
@@ -323,7 +327,14 @@ def changes_since(earlier: Snapshot) -> tuple[list[Change], Snapshot]:
         what = change_of(earlier.entries.get(key), now.entries.get(key), key in now.git_files, key in named)
         if what:
             found.append(Change(Path(key), what))
-    return found, now
+    return found + new_unwatched_links(earlier, now), now
+
+
+def new_unwatched_links(earlier: Snapshot, now: Snapshot) -> list[Change]:
+    if now.repositories is None:
+        return []
+    found = admin.unwatched_links(now.repositories) - earlier.links
+    return [Change(Path(link), UNWATCHED_LINK) for link in sorted(found)]
 
 
 def shown(path: Path, root: Path, home: Path) -> str:

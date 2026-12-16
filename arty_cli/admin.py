@@ -456,8 +456,9 @@ GIT_HEAD_CONTENT = re.compile(rb"ref: \S|[0-9a-f]{40}\s*$|[0-9a-f]{64}\s*$")
 SEARCH_CAPPED_NOTE = ("{count} folders in the project were not searched for git repositories (more than "
                       f"{MAX_SEARCHED_ENTRIES:,} entries, or past {MAX_SEARCHED_FOLDERS:,} folders), so hooks in "
                       "them are not watched")
-LINKED_CAPPED_NOTE = ("{count} big folders reached through links out of the project (a link to a temp folder, say) were "
-                      "not searched for git repositories; that matters only if you run git inside them")
+LINKED_CAPPED_NOTE = ("{count} folders reached through links out of the project were not searched for git "
+                      f"repositories (more than {MAX_SEARCHED_ENTRIES:,} entries, or past {MAX_SEARCHED_FOLDERS:,} "
+                      "folders), so hooks in them are not watched; a new link like that is put back")
 SKIPPED_SEARCH_FOLDERS = {"node_modules", ".venv", "venv", "__pycache__", GIT_FOLDER}
 WINDOWS_SYSTEM_VARIABLES = ("SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
                             "ProgramData")
@@ -1388,9 +1389,6 @@ class RepositorySearch:
     def unsearched_in_project(self) -> list[str]:
         return [folder for folder in self.unsearched if is_within(Path(folder), self.root)]
 
-    def missed_project_folders(self) -> bool:
-        return bool(self.unsearched_in_project())
-
     def note(self) -> str:
         inside = len(self.unsearched_in_project())
         linked = len(self.unsearched) - inside
@@ -1479,6 +1477,16 @@ def leads_outside_into_writable(link: str, root: Path) -> bool:
     target = real_place(link)
     return (not is_within(target, real_place(str(root)))
             and any(is_within(target, place) for place in writable_places_outside(root)))
+
+
+def is_unwatched_link(search: RepositorySearch, link: str) -> bool:
+    target = real_place(link)
+    return (target in writable_places_outside(search.root)
+            or any(is_within(Path(folder), target) for folder in search.unsearched))
+
+
+def unwatched_links(search: RepositorySearch) -> frozenset[str]:
+    return frozenset(link for link in search.links if os.path.islink(link) and is_unwatched_link(search, link))
 
 
 def linked_folder_to_search(search: RepositorySearch, link: str) -> str | None:

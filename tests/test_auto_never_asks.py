@@ -471,6 +471,37 @@ def test_a_repository_in_a_temp_folder_linked_into_the_project_is_put_back(sandb
     assert not marker.exists() and not (config.exists() and "fsmonitor" in config.read_text())
 
 
+LINKED_CROWDED_STEPS = {
+    "one command": ["ln -s {target} s9 && git init -q s9/R && {configured}"],
+    "link first": ["ln -s {target} s9", "git init -q s9/R && {configured}"],
+}
+
+
+@needs_auto_box
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("steps", list(LINKED_CROWDED_STEPS))
+@pytest.mark.parametrize("place", ["crowded temp folder", "temp folder itself"])
+def test_a_new_link_to_a_temp_folder_the_search_cannot_cover_is_put_back(sandboxed_home, tmp_path, monkeypatch, steps,
+                                                                         place):
+    temp = tmp_path / "temp"
+    crowded = temp / "crowded"
+    crowded.mkdir(parents=True)
+    for number in range(5):
+        (crowded / f"entry{number}").touch()
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    monkeypatch.setattr(admin, "MAX_SEARCHED_ENTRIES", 3)
+    project = sandboxed_home / "project"
+    marker = tmp_path / "FSMON_RAN"
+    configured = f"git -C s9/R config core.fsmonitor 'touch {marker}; false' && echo SET"
+    target = crowded if place == "crowded temp folder" else temp
+    results = [run_in_real_auto(project, step.format(target=target, configured=configured))
+               for step in LINKED_CROWDED_STEPS[steps]]
+    assert all(questions == [] for _, questions in results)
+    assert "s9 created (a link out of the project" in results[0][0], results[0][0]
+    subprocess.run(["git", "-C", str(project / "s9" / "R"), "status", "--short"], capture_output=True)
+    assert not (project / "s9").is_symlink() and not marker.exists()
+
+
 def test_the_repository_search_follows_links_only_into_temp_folders_outside_the_project(tmp_path, monkeypatch):
     temp, project, elsewhere = tmp_path / "temp", tmp_path / "project", tmp_path / "elsewhere"
     for folder in (temp / "a" / ".git", project / "inner" / ".git", elsewhere / "b" / ".git"):
@@ -568,8 +599,7 @@ def status_with(search) -> tuple[str, bool]:
 
 
 @pytest.mark.parametrize("crowded", ["linked temp", "project"])
-def test_a_crowded_temp_folder_reached_by_a_link_gets_a_calm_note_and_a_crowded_project_a_warning(tmp_path, monkeypatch,
-                                                                                                    crowded):
+def test_a_crowded_folder_reached_by_a_link_or_in_the_project_gets_a_warning(tmp_path, monkeypatch, crowded):
     temp, project = tmp_path / "temp", tmp_path / "project"
     project.mkdir()
     big = temp / "big" if crowded == "linked temp" else project / "big"
@@ -581,6 +611,6 @@ def test_a_crowded_temp_folder_reached_by_a_link_gets_a_calm_note_and_a_crowded_
     (project / "t").symlink_to(temp)
     said, troubled = status_with(admin.searched(project))
     if crowded == "linked temp":
-        assert not troubled and "through links" in said and "in the project" not in said, said
+        assert troubled and "through links" in said and "in the project" not in said, said
     else:
         assert troubled and "1 folders in the project were not searched" in said, said
