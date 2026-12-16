@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from arty_cli import __version__, brain, context, headless, sandbox, settings, websearch
+from arty_cli import __version__, brain, context, headless, origins, sandbox, settings, websearch
 
 TICK = "✓"
 CROSS = "✗"
@@ -40,7 +40,7 @@ class World:
     environ: Mapping = field(default_factory=lambda: os.environ)
     platform: str = sys.platform
     make_client: Callable = brain.Brain
-    open_url: Callable = urllib.request.urlopen
+    open_url: Callable = origins.open_at_origin
     which: Callable = shutil.which
     find_browser: Callable = headless.find_browser
     sandbox_problem: Callable = sandbox.platform_problem

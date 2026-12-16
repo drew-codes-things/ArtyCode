@@ -1,0 +1,52 @@
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+
+DEFAULT_PORTS = {"http": 80, "https": 443}
+MOVED_ELSEWHERE = ("{old} sent the request on to {new}, a different address, so it was not followed and the key "
+                   "was not sent there; if you trust that address, use it directly")
+
+
+def origin_of(url: str) -> tuple[str, str, int | None]:
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    return scheme, (parts.hostname or "").lower(), parts.port or DEFAULT_PORTS.get(scheme)
+
+
+def shown_origin(url: str) -> str:
+    scheme, host, port = origin_of(url)
+    return f"{scheme}://{host}:{port}"
+
+
+class MovedElsewhere(urllib.error.URLError):
+    def __init__(self, old: str, new: str):
+        super().__init__(MOVED_ELSEWHERE.format(old=shown_origin(old), new=shown_origin(new)))
+
+    def __str__(self) -> str:
+        return str(self.reason)
+
+
+def checked_move(old: str, new: str) -> None:
+    if origin_of(old) != origin_of(new):
+        raise MovedElsewhere(old, new)
+
+
+class SameOriginRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        checked_move(req.full_url, newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def same_origin_opener(*handlers) -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(SameOriginRedirects, *handlers)
+
+
+def open_at_origin(request: urllib.request.Request, timeout: float):
+    return same_origin_opener().open(request, timeout=timeout)
+
+
+def origin_guard(base_url: str):
+    def refuse_other_origin(request) -> None:
+        checked_move(base_url, str(request.url))
+
+    return refuse_other_origin

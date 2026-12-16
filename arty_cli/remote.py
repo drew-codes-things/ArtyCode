@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 
-from arty_cli import __version__, brain, permissions, prompt_line
+from arty_cli import __version__, brain, origins, permissions, prompt_line
 
 SESSIONS_PATH = "/remote/sessions"
 INBOX_WAIT_SECONDS = 25
@@ -62,7 +62,7 @@ def next_step(status: int, starting: bool = False) -> str:
 
 
 class Relay:
-    def __init__(self, url: str, headers: dict, opener=urllib.request.urlopen):
+    def __init__(self, url: str, headers: dict, opener=origins.open_at_origin):
         self.url = url.rstrip("/")
         self.headers = headers
         self.opener = opener

@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import quote_plus, urlparse
 
-from arty_cli import __version__, capabilities, messages_api, remote_model, retry, speed
+from arty_cli import __version__, capabilities, messages_api, origins, remote_model, retry, speed
 from arty_cli import settings as settings_module
 
 CONNECT_SECONDS = 3
@@ -189,7 +189,7 @@ class PatientHttps(urllib.request.HTTPSHandler):
 
 
 def patient_opener():
-    return urllib.request.build_opener(PatientHttp, PatientHttps)
+    return origins.same_origin_opener(PatientHttp, PatientHttps)
 
 
 def missing_model_message(model: str) -> str:
@@ -248,7 +248,7 @@ def proves_identity(url: str, key: str) -> bool:
     request = urllib.request.Request(f"{url}/identity?nonce={nonce}",
                                      headers={"Accept": "application/json", "User-Agent": f"arty-cli/{__version__}"})
     try:
-        with urllib.request.urlopen(request, timeout=CONNECT_SECONDS) as response:
+        with origins.open_at_origin(request, timeout=CONNECT_SECONDS) as response:
             proofs = json.loads(response.read(MAX_IDENTITY_BYTES)).get("proofs")
     except (urllib.error.URLError, OSError, ValueError, AttributeError):
         return False
@@ -391,7 +391,7 @@ def outside_listing(url: str, key: str, seconds: float = LIST_SECONDS, name: str
     request = urllib.request.Request(f"{url.rstrip('/')}{OUTSIDE_MODELS}", headers={
         "Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": f"arty-cli/{__version__}"})
     try:
-        with urllib.request.urlopen(request, timeout=seconds) as response:
+        with origins.open_at_origin(request, timeout=seconds) as response:
             listed = json.loads(response.read() or b"{}").get("data") or []
     except urllib.error.HTTPError as error:
         if error.code == REFUSED_KEY:
@@ -873,7 +873,7 @@ class Brain:
         request = urllib.request.Request(f"{route.url}{path}", headers={
             "Authorization": f"Bearer {self.settings.api_key}", "User-Agent": f"arty-cli/{__version__}", **route.headers})
         try:
-            with urllib.request.urlopen(request, timeout=seconds) as response:
+            with origins.open_at_origin(request, timeout=seconds) as response:
                 listed = json.loads(response.read() or b"{}").get("data") or []
         except urllib.error.HTTPError as error:
             raise BrainError(f"Arty's brain couldn't list its models: {error_message(error) or error.code}") from None
@@ -902,7 +902,7 @@ class Brain:
             "Authorization": f"Bearer {self.settings.api_key}", "Content-Type": "application/json",
             "Accept": "application/json", "User-Agent": f"arty-cli/{__version__}", **route.headers})
         try:
-            with urllib.request.urlopen(request, timeout=SEARCH_SECONDS) as response:
+            with origins.open_at_origin(request, timeout=SEARCH_SECONDS) as response:
                 found = json.loads(response.read() or b"{}")
         except urllib.error.HTTPError as error:
             if error.code == NOT_FOUND:

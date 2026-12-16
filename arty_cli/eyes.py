@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import __version__, brain, headless, mentions, retry, tools, webfetch
+from arty_cli import __version__, brain, headless, mentions, origins, retry, tools, webfetch
 
 VIEW_IMAGE, SCREENSHOT, HTTP_CHECK = "view_image", "screenshot", "http_check"
 NAMES = (VIEW_IMAGE, SCREENSHOT, HTTP_CHECK)
@@ -191,7 +191,7 @@ def vision_request(client, route, body: dict) -> urllib.request.Request:
 
 
 def vision_answer(request: urllib.request.Request) -> dict:
-    with urllib.request.urlopen(request, timeout=VISION_SECONDS) as response:
+    with origins.open_at_origin(request, timeout=VISION_SECONDS) as response:
         if "html" in (response.headers.get("Content-Type") or ""):
             raise brain.BrainError("The remote address answered with a web page: Cloudflare Access turned the "
                                    "request away. Check access_client_id and access_client_secret.")

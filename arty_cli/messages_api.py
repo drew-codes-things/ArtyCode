@@ -6,10 +6,10 @@ from dataclasses import dataclass
 
 from anthropic import Anthropic as MessagesClient
 from anthropic import AnthropicError as ClientError
-from anthropic import (APIConnectionError, APIStatusError, APITimeoutError, AuthenticationError, NotFoundError,
-                       PermissionDeniedError, RateLimitError)
+from anthropic import (APIConnectionError, APIStatusError, APITimeoutError, AuthenticationError, DefaultHttpxClient,
+                       NotFoundError, PermissionDeniedError, RateLimitError)
 
-from arty_cli import __version__, retry
+from arty_cli import __version__, origins, retry
 from arty_cli.remote_model import (CACHE_FIELD, EAGER_FIELD, NO_IMAGE_NOTE, RemoteModel, from_messages_info,
                                    refused_field)
 
@@ -53,7 +53,8 @@ def root_of(url: str) -> str:
 
 
 def make_client(url: str, key: str, seconds: float) -> MessagesClient:
-    return MessagesClient(api_key=key, base_url=root_of(url), max_retries=0, timeout=seconds,
+    guarded = DefaultHttpxClient(event_hooks={"request": [origins.origin_guard(root_of(url))]})
+    return MessagesClient(api_key=key, base_url=root_of(url), max_retries=0, timeout=seconds, http_client=guarded,
                           default_headers={"User-Agent": f"arty-cli/{__version__}", "x-api-key": key})
 
 
