@@ -1,14 +1,18 @@
+import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from arty_cli import commands, safe_git
+from arty_cli import commands, safe_git, update
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="the traps are POSIX shell scripts")
 IDENTITY = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
             "GIT_COMMITTER_EMAIL": "t@example.com"}
+LONG_AGO = 946684800
+AUTO_GC_FOLDER = "17"
 OLD_GIT_EXIT = 129
 NEWER_GIT_OPTION = "--no-lazy-fetch"
 
@@ -88,3 +92,46 @@ def test_a_partial_clone_never_fetches_missing_objects_even_on_an_older_git(plac
 def test_a_partial_clone_still_answers_from_objects_it_has(place):
     project = partial_clone(place)
     assert commands.git_output(project, "rev-parse", "origin/main")
+
+
+def age_unreachable_objects(repo: Path, wanted_prefix: str = "", count: int = 1) -> list[Path]:
+    contents, index = [], 0
+    while len(contents) < count:
+        body = f"loose {index}\n".encode()
+        name = hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest()
+        if name.startswith(wanted_prefix):
+            contents.append(body)
+        index += 1
+    written = []
+    for body in contents:
+        name = git(repo, "hash-object", "-w", "--stdin", given=body.decode())
+        written.append(repo / ".git" / "objects" / name[:2] / name[2:])
+        os.utime(written[-1], (LONG_AGO, LONG_AGO))
+    return written
+
+
+@posix_only
+def test_a_planted_recent_objects_hook_refuses_gc_because_every_value_runs(place):
+    repo = repository(place)
+    age_unreachable_objects(repo)
+    git(repo, "config", "gc.recentObjectsHook", trap(place, "recent-objects"))
+    assert commands.git_output(repo, "gc", "--quiet") is None
+    assert fired(place) == set()
+
+
+@posix_only
+def test_a_fetch_never_starts_automatic_gc(place):
+    other, repo = repository(place, "other"), repository(place)
+    loose = age_unreachable_objects(repo, AUTO_GC_FOLDER, 3)
+    settings = (("gc.auto", "1"), ("gc.autoDetach", "false"), ("maintenance.auto", "true"),
+                ("remote.origin.url", str(other)), ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"))
+    for key, value in settings:
+        git(repo, "config", key, value)
+    assert update.Clone(repo, update.World(run=subprocess.run)).git("fetch", "origin").returncode == 0
+    assert all(path.exists() for path in loose)
+
+
+def test_config_defined_hooks_of_a_future_git_are_switched_off():
+    assert safe_git.neutral_value("hook.linter.command") == ""
+    assert safe_git.neutral_value("hook.linter.event") == ""
+    assert safe_git.unswitchable_setting(["gc.recentobjectshook"]) == "gc.recentobjectshook"

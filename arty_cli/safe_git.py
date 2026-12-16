@@ -9,7 +9,7 @@ KEPT_IDENTITY = frozenset({"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DA
                            "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE"})
 QUIET_ENVIRONMENT = {"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GIT_EDITOR": ":", "GIT_SEQUENCE_EDITOR": ":",
                      "GIT_ASKPASS": "", "GIT_NO_LAZY_FETCH": "1"}
-ALWAYS_SET = {"core.hooksPath": os.devnull, "protocol.ext.allow": "never"}
+ALWAYS_SET = {"core.hooksPath": os.devnull, "protocol.ext.allow": "never", "gc.auto": "0", "maintenance.auto": "false"}
 NO_PROGRAM, OFF = "", "false"
 NEUTRAL_VALUES = tuple((re.compile(pattern, re.IGNORECASE | re.DOTALL), value) for pattern, value in (
     (r"core\.fsmonitor", OFF),
@@ -26,6 +26,7 @@ NEUTRAL_VALUES = tuple((re.compile(pattern, re.IGNORECASE | re.DOTALL), value) f
     (r"(diff|merge)tool\..+\.(cmd|path)", NO_PROGRAM),
     (r"credential(\..+)?\.helper", NO_PROGRAM),
     (r"uploadpack\.packobjectshook", NO_PROGRAM),
+    (r"hook\..+\.(command|cmd|event)", NO_PROGRAM),
     (r"gpg(\.openpgp)?\.program", "gpg"),
     (r"gpg\.x509\.program", "gpgsm"),
     (r"gpg\.ssh\.program", "ssh-keygen"),
@@ -37,7 +38,8 @@ NEUTRAL_VALUES = tuple((re.compile(pattern, re.IGNORECASE | re.DOTALL), value) f
     (r"tar\..+\.command", NO_PROGRAM),
     (r"(sendemail\.sendmailcmd|imap\.tunnel|browser\..+\.cmd)", NO_PROGRAM),
 ))
-FIRST_VALUE_WINS = re.compile(r"remote\..+\.(uploadpack|receivepack|vcs)|core\.gitproxy", re.IGNORECASE | re.DOTALL)
+UNSWITCHABLE = re.compile(r"remote\..+\.(uploadpack|receivepack|vcs)|core\.gitproxy|gc\.recentobjectshook",
+                          re.IGNORECASE | re.DOTALL)
 PARTIAL_CLONE = re.compile(r"extensions\.partialclone|remote\..+\.promisor", re.IGNORECASE | re.DOTALL)
 NO_LAZY_FETCH = "--no-lazy-fetch"
 REFUSED = ("ArtyCode did not run git {subcommand}: this project's git setting {name} names a program that git "
@@ -86,7 +88,7 @@ def setting_names(listed: str) -> list[str]:
 
 
 def unswitchable_setting(names) -> str:
-    return next((name for name in names if FIRST_VALUE_WINS.fullmatch(name)), "")
+    return next((name for name in names if UNSWITCHABLE.fullmatch(name)), "")
 
 
 def is_partial_clone(names) -> bool:
