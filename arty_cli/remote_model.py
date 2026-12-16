@@ -10,15 +10,18 @@ THINKING_CHOICES = (THINKING_ON, THINKING_OFF) + EFFORT_LEVELS
 TEXT_TOOL_FORMAT = "text"
 TOOL_FORMAT_CHOICES = (TEXT_TOOL_FORMAT,)
 WINDOW_FIELDS = ("context_length", "context_window", "max_context_length", "max_model_len", "max_context_tokens",
-                 "context_size", "n_ctx", "n_ctx_train")
+                 "context_size", "n_ctx")
 NESTED_FACTS = "meta"
+RUNTIME_WINDOW, TRAINING_LENGTH = "n_ctx", "n_ctx_train"
 OUTPUT_FIELDS = ("max_completion_tokens", "max_output_tokens", "max_tokens")
 FLAG_WORDS = {"vision": ("vision", "image", "images"), "tools": ("tools", "tool_use", "function_calling"),
               "thinking": ("thinking", "reasoning")}
 EFFORT_FIELD, THINKING_FIELD, CACHE_FIELD, EAGER_FIELD = "effort", "thinking", "cache_control", "eager_input_streaming"
+SWITCH_FIELD, TEMPERATURE_FIELD = "chat_template_kwargs", "temperature"
 TOOLS_FIELD, VISION_FIELD = "tools", "vision"
 REJECTED_FIELD_WORDS = {EFFORT_FIELD: ("reasoning_effort", "output_config", "effort"),
                         THINKING_FIELD: ("thinking", "reasoning"),
+                        SWITCH_FIELD: ("chat_template_kwargs",), TEMPERATURE_FIELD: ("temperature",),
                         CACHE_FIELD: ("cache_control",), EAGER_FIELD: ("eager_input_streaming",),
                         TOOLS_FIELD: ("tools", "tool_choice", "function"),
                         VISION_FIELD: ("image", "vision", "multimodal")}
@@ -40,6 +43,7 @@ MESSAGES_PART = "messages"
 TOOL_FIELDS = (EAGER_FIELD, CACHE_FIELD)
 NO_IMAGE_NOTE = "(an image was here; this model cannot see images)"
 ORIGIN_SERVER, ORIGIN_SETTINGS, ORIGIN_LEARNED = "server", "model-settings", "learned"
+ORIGIN_PROJECT = "project-settings"
 
 
 @dataclass(frozen=True)
@@ -54,7 +58,6 @@ class RemoteModel:
     effort_override: str = ""
     output_override: int | None = None
     temperature: float | None = None
-    thinking_cap: int | None = None
     context_origin: str = ORIGIN_SERVER
 
     def output_tokens(self) -> int | None:
@@ -73,6 +76,12 @@ class RemoteModel:
         is_listed = requested in self.effort_levels
         return requested if is_listed or (when_unreported and not self.effort_levels and requested in EFFORT_LEVELS) \
             else None
+
+    def takes_thinking_switch(self) -> bool:
+        return SWITCH_FIELD not in self.rejected
+
+    def sends_temperature(self) -> bool:
+        return self.temperature is not None and TEMPERATURE_FIELD not in self.rejected
 
     def takes_tools(self) -> bool:
         return self.tools is not False and TOOLS_FIELD not in self.rejected
@@ -98,6 +107,18 @@ class ModelOverride:
     tool_format: str = ""
     temperature: float | None = None
     thinking_tokens: int | None = None
+
+
+PROFILE_FIELDS = ("context_tokens", "output_tokens", "thinking", "tool_format", "temperature", "thinking_tokens")
+
+
+def merged_profile(model: str, entries: list[ModelOverride]) -> ModelOverride:
+    chosen = {}
+    for name in PROFILE_FIELDS:
+        stated = [getattr(entry, name) for entry in entries if getattr(entry, name) not in (None, "")]
+        if stated:
+            chosen[name] = stated[0]
+    return ModelOverride(model, **chosen)
 
 
 @dataclass(frozen=True)
@@ -171,10 +192,19 @@ def with_nested_facts(entry: dict) -> dict:
     return {**nested, **entry} if isinstance(nested, dict) else entry
 
 
+def reported_window(entry: dict) -> int | None:
+    nested = entry.get(NESTED_FACTS)
+    runtime = first_count(nested if isinstance(nested, dict) else {}, (RUNTIME_WINDOW,))
+    window = runtime or first_count(entry, WINDOW_FIELDS)
+    ceiling = first_count(with_nested_facts(entry), (TRAINING_LENGTH,))
+    return min(window, ceiling) if window and ceiling else window
+
+
 def from_openai_entry(entry: dict) -> RemoteModel:
+    window = reported_window(entry)
     entry = with_nested_facts(entry)
     flags = capabilities.flags_of(entry)
-    return RemoteModel(first_count(entry, WINDOW_FIELDS), first_count(entry, OUTPUT_FIELDS),
+    return RemoteModel(window, first_count(entry, OUTPUT_FIELDS),
                        stated_flag(entry, "thinking") if "thinking" not in flags else flags["thinking"],
                        tuple(level for level in entry.get("reasoning_efforts") or () if level in EFFORT_LEVELS)
                        if isinstance(entry.get("reasoning_efforts"), list) else (),
@@ -273,8 +303,6 @@ def override_applied(model: RemoteModel, override: ModelOverride | None) -> Remo
         changes["output_override"] = override.output_tokens
     if override.temperature is not None:
         changes["temperature"] = override.temperature
-    if override.thinking_tokens:
-        changes["thinking_cap"] = override.thinking_tokens
     if override.thinking == THINKING_OFF:
         changes.update(thinking=False, effort_override="")
     elif override.thinking == THINKING_ON:

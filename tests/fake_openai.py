@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -8,12 +9,13 @@ LISTED = ["Qwen3-14B-Q4_K_M", "remote/model"]
 
 
 class OutsideServer:
-    def __init__(self, models=None, status=200, offline=(), windows=None, replies=None):
+    def __init__(self, models=None, status=200, offline=(), windows=None, replies=None, event_delay=0.0):
         self.models = list(LISTED if models is None else models)
         self.status = status
         self.offline = set(offline)
         self.windows = dict(windows or {})
         self.replies = list(replies or [])
+        self.event_delay = event_delay
         self.requests: list[dict] = []
 
 
@@ -56,13 +58,27 @@ def handler_for(server: OutsideServer):
                 self.send(503, json.dumps({"error": {"message": f"{body.get('model')} is unavailable",
                                                      "code": "model_unavailable"}}).encode())
                 return
-            events = server.replies.pop(0) if server.replies else [
+            scripted = server.replies.pop(0) if server.replies else None
+            if isinstance(scripted, tuple):
+                self.send(scripted[0], json.dumps(scripted[1]).encode())
+                return
+            events = scripted if scripted is not None else [
                 {"choices": [{"delta": {"reasoning_content": "hmm"}}]},
                 {"choices": [{"delta": {"content": "from outside"}}]},
                 *split_tool_call(body),
                 {"choices": [{"delta": {}, "finish_reason": "stop"}]}]
-            text = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
-            self.send(200, text.encode(), "text/event-stream")
+            lines = [f"data: {json.dumps(event)}\n\n" for event in events] + ["data: [DONE]\n\n"]
+            if not server.event_delay:
+                self.send(200, "".join(lines).encode(), "text/event-stream")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.close_connection = True
+            for line in lines:
+                self.wfile.write(line.encode())
+                self.wfile.flush()
+                time.sleep(server.event_delay)
 
     return Handler
 

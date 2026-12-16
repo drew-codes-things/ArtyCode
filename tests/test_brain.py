@@ -254,7 +254,7 @@ def test_a_reply_that_only_writes_its_call_is_run_as_a_call(monkeypatch):
     arty = brain.Brain(settings.Settings(base_url="http://brain.lan:8081/v1", api_key="k"))
     monkeypatch.setattr(arty, "pick_route", lambda: brain.Route("http://brain.lan:8081/v1", {}))
     monkeypatch.setattr(arty, "streamed_reply",
-                        lambda route, body, on_text: {"role": "assistant", "content": written, "tool_calls": []})
+                        lambda route, body, on_text, on_thinking=None: {"role": "assistant", "content": written, "tool_calls": []})
     reply = arty.reply([{"role": "user", "content": "run the tests"}], OFFERED, lambda text: None)
     assert reply["content"] == ""
     assert [call["function"]["name"] for call in reply["tool_calls"]] == ["run_command"]
@@ -265,7 +265,7 @@ def test_a_reply_without_offered_tools_is_left_as_text(monkeypatch):
     arty = brain.Brain(settings.Settings(base_url="http://brain.lan:8081/v1", api_key="k"))
     monkeypatch.setattr(arty, "pick_route", lambda: brain.Route("http://brain.lan:8081/v1", {}))
     monkeypatch.setattr(arty, "streamed_reply",
-                        lambda route, body, on_text: {"role": "assistant", "content": written, "tool_calls": []})
+                        lambda route, body, on_text, on_thinking=None: {"role": "assistant", "content": written, "tool_calls": []})
     assert arty.reply([{"role": "user", "content": "hi"}], [], lambda text: None)["content"] == written
 
 
