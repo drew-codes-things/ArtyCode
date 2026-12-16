@@ -37,16 +37,20 @@ The footer, the prompt and `/status` show `auto` and `allow-all` in the warning 
 
 ### Auto mode
 
-In `auto` ArtyCode never asks. Every command, file change, background job and rerun just runs: sudo, administrator
-rights, a change to ArtyCode's own settings, a write outside the project, a container, a download that is run straight
-away, all of it, and so does a command the auto sandbox blocked (it is run again outside the sandbox, below). The
-only things that still stop a call are the ones that were never questions: deny rules, hooks, folder trust and the
-files ArtyCode keeps append-only. In `default`, `auto-edit`, `plan` and `allow-all` nothing changed. Use `auto` only in
-a project you would let the model work in unattended.
+In `auto` ArtyCode never asks. Nothing waits for an answer: sudo, administrator rights, a write outside the project, a
+container, a download that is run straight away, all of it is tried without a question. When there is an auto sandbox
+(below), every command runs inside it, and what the sandbox blocks is reported back to the model as blocked, never run
+again outside it (below). With a sandbox the file tools also leave alone files that need administrator rights, files
+that run code later (start files, git hooks and settings, autostart entries, the `PATH` folders in your home) and
+ArtyCode's own settings: the call is refused with a message saying so, not asked about. The other things that stop a
+call are the ones that were never questions: deny rules, hooks, folder trust and the files ArtyCode keeps
+append-only. To run a blocked command yourself, type it at the prompt after `!`; to let the model run commands outside
+the sandbox without questions, use `allow-all`, not `auto`. In `default`, `auto-edit`, `plan` and `allow-all` nothing
+changed. Use `auto` only in a project you would let the model work in unattended.
 
-ArtyCode still reads each command for elevation, because that decides where it runs: a command that needs elevated
-rights is run directly, outside the sandbox (a sandbox can't gain root, so there it would only fail), and every other
-command runs inside the auto sandbox when there is one. What counts as elevation:
+ArtyCode still reads each command for elevation, but no longer to decide where it runs: every command runs inside the
+auto sandbox when there is one, so one that needs elevated rights fails there (no program can gain root in it) and is
+reported as blocked, with the reason, when it ends with an error. What counts as elevation:
 
 - Running as another user or as administrator anywhere in the command (after `|`, `&&`, `;`, inside `bash -c`, behind
   `env`, `xargs`, `timeout`, in `$( )` or backticks, in inline code, behind an `alias` or a link): `sudo`, `su`,
@@ -62,8 +66,8 @@ command runs inside the auto sandbox when there is one. What counts as elevation
 - A script the command runs that has an elevation in it, and a program that can't be told from its name.
 - Changes to ArtyCode's own settings (the project's `.arty` folder and ArtyCode's config folder).
 
-On Linux with bubblewrap (`bwrap`), the commands that are not elevation run in the **auto sandbox**, so the
-operating system holds the line as well:
+On Linux with bubblewrap (`bwrap`), every command runs in the **auto sandbox**, so the operating system holds the line
+as well:
 
 - `/` is read-only, and so is your whole home folder, your own caches included (`~/.cache`, `~/.npm`, `~/.cargo`,
   `~/go`, `~/.gradle`, `~/.m2`). Only these are writable: the project, the temp folders (`/tmp`, `/var/tmp`,
@@ -71,7 +75,7 @@ operating system holds the line as well:
   Drives mounted inside the project or a temp folder are writable; drives mounted anywhere else are read-only. A
   write anywhere else in your home folder (`pip install --user`, `npm install -g` into your home, `~/.local/bin`,
   `~/.config` and the other dotfiles, `git config --global`, other repositories, your caches) fails with "Read-only
-  file system" and is run again outside the sandbox (below). When the project is your home folder or holds it, the auto sandbox
+  file system" and is reported as blocked (below). When the project is your home folder or holds it, the auto sandbox
   is switched off and `/status` says why.
 - Sandboxed commands get their own caches. ArtyCode keeps one cache folder per project in
   `$XDG_STATE_HOME/arty-cli/auto-caches/<project name>-<hash of its path>` (`~/.local/state/arty-cli/...` by
@@ -82,7 +86,7 @@ operating system holds the line as well:
   `NUGET_PACKAGES`, `CCACHE_DIR`, `SCCACHE_DIR`, `ZIG_GLOBAL_CACHE_DIR`, `PUB_CACHE`, `COURSIER_CACHE`,
   `CONDA_PKGS_DIRS`, and `-Dmaven.repo.local` added to `MAVEN_OPTS`. Caches hold code that runs later (a `uv` tool
   environment that `uvx` starts as an MCP server, a crate's build script, a Go module, a jar), so nothing ArtyCode
-  runs outside the sandbox ever uses the private ones: a rerun you approved, MCP servers, hooks, the linter outside
+  runs outside the sandbox ever uses the private ones: MCP servers, hooks, the linter outside
   the sandbox and your own shell all get your normal environment and your own caches, which the sandbox can't
   write. The cost: the first build in auto downloads its dependencies again, an offline build in auto needs the
   private cache filled once, and settings kept inside a tool's home (`~/.cargo/config.toml`, `~/.gradle/gradle.properties`)
@@ -98,7 +102,7 @@ operating system holds the line as well:
   included. A linked worktree's `config.worktree` outside the project is read-only with the rest of your home folder.
   Every folder between the project or a temp folder and one of these places is mounted onto itself, so it can't be
   renamed or replaced (`mv .git .old` fails with "Device or resource busy"). Because the project's git settings are
-  read-only, `git config core.autocrlf false` and `git remote add` fail in the sandbox and are run again outside
+  read-only, `git config core.autocrlf false` and `git remote add` fail in the sandbox and are reported as blocked
   (below); so does `git commit` in a linked worktree or a `--separate-git-dir` project whose git folder sits elsewhere
   in your home folder.
 - ArtyCode's own settings and code are read-only even when they sit in a temp folder: its config folder (from
@@ -116,13 +120,13 @@ operating system holds the line as well:
   elsewhere, the X11 sockets in `/tmp`, the display cookies (`~/.Xauthority`, `XAUTHORITY`, `~/.ICEauthority`), the
   ssh agent's socket wherever it is, and the gpg agent's sockets in `~/.gnupg` and `GNUPGHOME` are hidden too: an agent runs outside the sandbox and starts programs for you (the gpg
   agent its pinentry), so it would be a way out. Signing with gpg and git over ssh with a key that lives only in the
-  agent fail inside the sandbox and are run again outside.
+  agent fail inside the sandbox and are reported as blocked; run them yourself with `!`.
 - The network stays on. `/dev/dri`, `/dev/nvidia*`, `/dev/kvm`, `/dev/fuse` and `/dev/bus/usb` are passed in when
   they exist. The microphone, speakers and cameras (`/dev/snd`, `/dev/video*`) are left out, so a quiet command can't
   record; set `"autoSoundAndCamera": true` in your personal settings to pass them in.
 - Secret-looking variables (names with `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `AUTH` and the like), the agent and
   session bus variables, and `DISPLAY`, `XAUTHORITY`, `WAYLAND_DISPLAY` and `KONSOLE_DBUS_*` are left out of the
-  environment (a command that needs a display fails with "cannot open display" and is run again outside), apart from `GPG_TTY`, `GNUPGHOME`, `GH_TOKEN` and
+  environment (a command that needs a display fails with "cannot open display" and is reported as blocked), apart from `GPG_TTY`, `GNUPGHOME`, `GH_TOKEN` and
   `GITHUB_TOKEN`, so `git push` over https and `gh` keep working. `~/.ssh` is readable, since git over ssh needs the
   keys, but not writable.
 - Each command has its own process list, so it can't see or reach other processes. When the command returns, its
@@ -131,14 +135,12 @@ operating system holds the line as well:
   tracks it (`stop_command`, leaving auto and ending the session stop it), and runs beside later tool calls on
   purpose, so a dev server stays up. ArtyCode's own checks outside the sandbox therefore never read anything the
   sandbox can write: their programs, the ssh settings they read and the browser's profile all sit where a quiet
-  command can't change them. Before anything runs outside the sandbox while background jobs are running (a rerun, an
-  elevated command, an edit with `write_file`, `edit_file`, `multi_edit` or `notebook_edit`, and
-  `undo_edits`), every job is paused (SIGSTOP) until the work outside finishes, and then
+  command can't change them. Before anything runs outside the sandbox while background jobs are running (an edit with
+  `write_file`, `edit_file`, `multi_edit` or `notebook_edit`, and `undo_edits`), every job is paused (SIGSTOP) until the work outside finishes, and then
   carries on. The pause takes every process in the job's own process list (found by its pid namespace, so a process
   that left the job's tree is still found), checks the state of every thread of each, and counts the pause as done
   only when every thread is stopped or has exited (a job whose main thread exited while another thread runs is
-  stopped too). If the jobs can't be paused, nothing is run outside. A command run outside that talks to a background job (`curl` to its dev server) waits until it times out,
-  since the job is paused. MCP servers, and anything they start, run outside the sandbox and are not paused: they
+  stopped too). If the jobs can't be paused, nothing is run outside. MCP servers, and anything they start, run outside the sandbox and are not paused: they
   come from your configuration, not from a sandboxed command.
 - The file tools never follow a link that a sandboxed command could have made. They write the path as the model gave
   it, opening each folder on the way from the project folder (or from `/` for a path outside it) without following
@@ -149,8 +151,10 @@ operating system holds the line as well:
   actually held is checked against the folder expected (on Linux), so a folder swapped or moved while the write is under way
   makes it fail with nothing written.
 
-Every command that is not elevation runs inside the sandbox, and one the sandbox blocked is run again outside it. ArtyCode's own helpers also
-keep out of reach of what a quiet command writes: the linter it runs after an edit runs inside the auto sandbox, and
+Every command runs inside the sandbox, and one the sandbox blocked is reported, never run again outside it. Helpers
+the model starts for an auto session (the explorer and read-only helpers included) run their commands in the same
+sandbox, and refuse, without a question, to look outside the project or to run git where the repository's settings
+name a program for git to run. ArtyCode's own helpers also keep out of reach of what a quiet command writes: the linter it runs after an edit runs inside the auto sandbox, and
 otherwise (the linter without a sandbox, `notify-send`, the `git` behind `/review`, the git check of look-only commands,
 the watch's own git and `ssh -G`) programs are taken only from `PATH` folders outside your home folder, the temp
 folders, the project and the current folder, which your account can't change (so a project's `.venv/bin` or a
@@ -162,8 +166,8 @@ names it outright), and its profile and the pictures it shrinks are kept in `XDG
 (hidden in the sandbox) or ArtyCode's own config folder. MCP servers and hooks run the programs you named, found on your `PATH` as usual; your
 home `PATH` folders are read-only in the sandbox.
 
-With your home folder read-only, the watch below is a second layer: it mostly sees what a command run outside
-the sandbox changed, and the few watched places that sit in the project or a temp folder.
+With your home folder read-only, the watch below is a second layer: it mostly sees the few watched places that sit
+in the project or a temp folder, and what something outside the sandbox (an MCP server, a hook) changed.
 
 Before the first sandboxed command ArtyCode notes the files that run code later, the `PATH` folders in your home
 folder, the Python user site's `.pth` and `.py` files and its top-level packages, and the `hooks`, `info/attributes`
@@ -177,9 +181,11 @@ you can undo it by hand. If you leave auto while a job is still being watched, t
 `put-back` in ArtyCode's config folder, the last 20 are kept).
 
 When a sandboxed command fails with a message that looks like a sandbox block (a read-only file system, a busy mount
-point, a hidden bus or socket, `no new privileges`), ArtyCode runs it again outside the sandbox without asking. Outside
-the sandbox a command gets your full environment, secret-looking variables included. A command can print a block
-message on purpose, so in auto the rerun is a property of the output, not a decision. Background jobs aren't rerun.
+point, a hidden bus or socket, `no new privileges`), or fails and needs elevated rights, ArtyCode never runs it again
+outside the sandbox. Its result ends with `[blocked by the auto sandbox; not run outside. To run it outside the
+sandbox, type it at the prompt after ! (as !command) or switch to allow-all]` (with the elevation reason when there is
+one), so the model reports what was blocked instead of trying another way round it. A command that prints a block
+message on purpose gains nothing: it has already run once, in the sandbox, with secret-looking variables left out.
 When `"sandbox"` is switched on, its stricter sandbox is used instead.
 
 Without the auto sandbox (on Windows or macOS, without bubblewrap, in a container without user namespaces, or with
@@ -196,7 +202,7 @@ Known limits of auto mode:
   and Windows still raises its own UAC prompt.
 - Only `run`, `create` and `volume create` are read for containers. `docker exec -u 0`, `docker compose up` with
   `privileged: true` in the compose file, and `lxc` or `incus` settings are not. On Linux their sockets are hidden in
-  the auto sandbox, so these fail there and are run again outside; on Windows and macOS nothing stops them. A
+  the auto sandbox, so these fail there and are reported as blocked; on Windows and macOS nothing stops them. A
   named volume made earlier with a host `device` is not seen through, and nor is a bind source that is a link the
   same command makes.
 - A compiled AppleScript (`osascript evil.scpt`) is not read, and nor are AppleScript or Swift strings built from
@@ -217,7 +223,8 @@ Known limits of auto mode:
   that exists.
 - Some tools report a read-only home folder in their own words. npm's `ENOENT: no such file or directory, mkdir '...'`
   (or `open '...'`) for a place in your home folder outside the writable list counts as a sandbox block and is
-  run again outside; other wordings make the command just fail with no rerun, and you can run it yourself.
+  reported as blocked; other wordings make the command just fail without that note. Either way you can run it
+  yourself with `!`.
 - A git folder without a `commondir` file can be given one inside the sandbox (git refuses an empty one, so it
   can't be made first). The watch notes it right after the command, or at the next step while a background
   job runs; until you remove it, your own `git` in a terminal

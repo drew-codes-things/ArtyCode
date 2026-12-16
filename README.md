@@ -182,13 +182,14 @@ Every command is in [Use](docs/usage.md#in-the-chat), and every key in
 - In the default mode every edit and command asks first, showing the diff or the command. Look-only commands such as
   `ls`, `cat`, `grep` and `git status` that stay inside the project run without a question.
 - `--permission-mode` (or `/mode`) sets how much is asked: `default`, `auto-edit` (edits inside the project without
-  asking, apart from `.arty` and `.git` folders), `auto` (never asks: every command and edit runs, sudo and administrator rights
-  included; on Linux the commands that need no elevated rights run in a sandbox where only the project, the temp
-  folders and the project's own private caches (pip, uv, npm, cargo, Go, Gradle, Maven and others are pointed there)
-  are writable, while `/`, your whole home folder, ArtyCode's own settings and the project's git hooks and settings are
-  read-only, agents are out of reach, root can't be gained and nothing a command starts outlives it unless it is a
-  tracked background job, and a command the sandbox blocked is run again outside it without a question; without that
-  sandbox (Windows, macOS) every command simply runs; see [Auto mode](docs/permissions.md#auto-mode)), `plan` (look and plan
+  asking, apart from `.arty` and `.git` folders), `auto` (never asks; on Linux every command runs in a sandbox where only the project,
+  the temp folders and the project's own private caches (pip, uv, npm, cargo, Go, Gradle, Maven and others are pointed
+  there) are writable, while `/`, your whole home folder, ArtyCode's own settings and the project's git hooks and
+  settings are read-only, agents are out of reach, root can't be gained and nothing a command starts outlives it unless
+  it is a tracked background job; a command the sandbox blocks, sudo included, is reported to the model as blocked and
+  never run outside it, and the file tools leave alone what runs later and ArtyCode's own settings; run a blocked
+  command yourself with `!command`, or use `allow-all` to run commands outside the sandbox without questions; without
+  that sandbox (Windows, macOS) every command and edit simply runs; see [Auto mode](docs/permissions.md#auto-mode)), `plan` (look and plan
   only) and `allow-all` (only for a folder you can throw away).
 - Saved rules in `settings.json` or a trusted project's `.arty/settings.json` allow or forbid tools and commands. Deny
   wins over everything.

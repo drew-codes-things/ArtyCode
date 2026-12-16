@@ -42,6 +42,8 @@ AUTO_SANDBOXED = ("commands run in the auto sandbox: the project, temp folders a
                   "rights can't be gained")
 AUTO_UNSANDBOXED = "auto without the sandbox: commands run directly, nothing asks ({reason})"
 AUTO_PLATFORM_PROBLEM = "there is no auto sandbox for {platform}"
+BLOCKED_NOTE = ("blocked by the auto sandbox; not run outside{reason}. To run it outside the sandbox, type it at the "
+                "prompt after ! (as !command) or switch to allow-all")
 NOT_PAUSED = ("not run outside the sandbox: the background jobs could not be paused while it ran; stop them with "
               "stop_command first")
 MAX_BLOCKED_LINE = 160
@@ -428,9 +430,13 @@ def is_blocked(line: str, home: Path | None, binds: list[tuple[Path, str]]) -> b
     return bool(missing and home is not None and is_read_only_home_place(missing.group(1), home, binds))
 
 
-def blocked_line(result: str, home: Path | None = None, binds: list[tuple[Path, str]] = ()) -> str:
+def failed(result: str) -> bool:
     ended = EXIT_CODE_LINE.search(result)
-    if not ended or ended.group(1) == "0":
+    return bool(ended) and ended.group(1) != "0"
+
+
+def blocked_line(result: str, home: Path | None = None, binds: list[tuple[Path, str]] = ()) -> str:
+    if not failed(result):
         return ""
     found = next((line for line in result.splitlines() if is_blocked(line, home, list(binds))), "")
     return found.strip()[:MAX_BLOCKED_LINE]

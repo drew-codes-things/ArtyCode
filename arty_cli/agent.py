@@ -337,8 +337,9 @@ class Helpers:
             waiting.answered.set()
 
     def helper_gate(self, mode: str):
-        asking = agree_without_asking if self.gate.mode == permissions.AUTO else self.ask
-        found = permissions.Gate(self.workspace, asking, mode=mode)
+        auto_parented = self.gate.runs_like_auto()
+        found = permissions.Gate(self.workspace, agree_without_asking if auto_parented else self.ask, mode=mode)
+        found.auto_parented = auto_parented
         found.always = self.gate.always
         found.rules = self.gate.rules
         found.approved_servers = self.gate.approved_servers
@@ -482,15 +483,18 @@ def confined_run(name: str, arguments: dict, workspace, gate) -> str:
         return result + note
     command = str(arguments.get("command") or "")
     ending = f"\n[{sandbox.ENDED_WITH_COMMAND}]" if leaves_processes_behind(command) else ""
+    return result + note + ending + blocked_note(result, arguments, workspace, gate)
+
+
+def blocked_note(result: str, arguments: dict, workspace, gate) -> str:
     home = workspace.sandbox.home
-    line = sandbox.blocked_line(result, home, sandbox.auto_binds(workspace.root, home))
-    if not line:
-        return result + note + ending
-    with tools.paused_jobs(workspace) as paused:
-        refusal = outside_refusal(paused)
-        if refusal:
-            return f"{result}{note}{refusal}"
-        return (note.strip() + "\n" if note else "") + tools.run(name, arguments, workspace)
+    if sandbox.blocked_line(result, home, sandbox.auto_binds(workspace.root, home)):
+        return f"\n[{sandbox.BLOCKED_NOTE.format(reason='')}]"
+    if not sandbox.failed(result):
+        return ""
+    command = str(arguments.get("command") or "")
+    reason = gate.elevation_reason_unless_look_only(command, gate.command_folder(arguments))
+    return f"\n[{sandbox.BLOCKED_NOTE.format(reason=f' ({reason})')}]" if reason else ""
 
 
 def outside_refusal(paused: bool) -> str:
@@ -501,7 +505,7 @@ def runs_outside_beside_jobs(name: str, workspace) -> bool:
     return name in OUTSIDE_TOOLS and has_running_jobs(workspace) and is_auto_sandboxed(workspace)
 
 
-def outside_result(name: str, arguments: dict, workspace, gate) -> str:
+def outside_result(name: str, arguments: dict, workspace) -> str:
     if not runs_outside_beside_jobs(name, workspace):
         return tools.run(name, arguments, workspace)
     with tools.paused_jobs(workspace) as paused:
@@ -510,7 +514,7 @@ def outside_result(name: str, arguments: dict, workspace, gate) -> str:
 
 
 def plain_run(name: str, arguments: dict, workspace, gate) -> str:
-    result = outside_result(name, arguments, workspace, gate)
+    result = outside_result(name, arguments, workspace)
     if workspace.watched is None:
         return result
     return result + watch_note(workspace, gate.confirm_keep, auto_watch.WHILE_BACKGROUND, gate.notice)

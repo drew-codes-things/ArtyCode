@@ -65,9 +65,9 @@ def parse_arguments(argv):
     parser.add_argument("--model", help="model for this session, e.g. arty/qwen3:14b")
     parser.add_argument("--project", type=Path, default=None, help="project folder (default: here)")
     parser.add_argument("--permission-mode", choices=permissions.MODES, default=permissions.DEFAULT,
-                        help="how much to ask first (auto never asks and runs everything, in a sandbox where there is "
-                             "one; allow-all asks only before a command it can't read: only in a throwaway "
-                             "folder)")
+                        help="how much to ask first (auto never asks: commands run in a sandbox where there is one, "
+                             "and what it blocks is reported, not run outside; allow-all runs commands outside it and "
+                             "asks only before a command it can't read: only in a throwaway folder)")
     parser.add_argument("--auto-edit", action="store_true", help="same as --permission-mode auto-edit")
     parser.add_argument("--remote", action="store_true",
                         help="share the chat with Arty on your phone or starfire.ai from the start (same as /remote)")
@@ -500,8 +500,7 @@ def main_session(arguments) -> int:
 
 
 def kept_by(terminal: Terminal):
-    return lambda question, elevating=False: (terminal.ask(question, "", permissions.KEEP_OR_PUT_BACK)
-                                               in permissions.AGREEING)
+    return lambda question: terminal.ask(question, "", permissions.KEEP_OR_PUT_BACK) in permissions.AGREEING
 
 
 def brains_coding_model(client) -> str | None:

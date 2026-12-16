@@ -106,12 +106,19 @@ MODES = (DEFAULT, AUTO_EDIT, AUTO, PLAN, ALLOW_ALL)
 QUIET_MODES = (AUTO, ALLOW_ALL)
 MODE_MEANINGS = {DEFAULT: "asks before it changes anything",
                  AUTO_EDIT: "edits without asking, asks before commands",
-                 AUTO: "never asks, runs everything (in the sandbox when there is one)",
+                 AUTO: "never asks; commands stay in the sandbox when there is one",
                  PLAN: "looks and plans, changes nothing",
                  ALLOW_ALL: "asks only before a command it can't read"}
 PLAN_MODES = {ALWAYS: AUTO_EDIT, AUTO_ANSWER: AUTO}
 OWN_SETTINGS_FOLDER = ".arty"
 REFUSED_LEAD = "The user didn't allow that, so it wasn't done."
+AUTO_LEFT_ALONE_LEAD = ("Not changed: auto mode with the sandbox leaves alone files that need administrator rights, run "
+                        "code later or hold ArtyCode's own settings")
+AUTO_LEFT_ALONE = (AUTO_LEFT_ALONE_LEAD + " ({reason}). Don't try another way round it; say so. To change it, switch "
+                   "to allow-all or another mode, or change it by hand.")
+AUTO_HELPER_REFUSAL = ("Not done: a helper working for an auto session doesn't look outside the project or run git where "
+                       "the repository's settings name a program for git to run. Say in your answer what you could not "
+                       "look at.")
 REFUSED = REFUSED_LEAD + " Don't try another way round it; say so and ask what they'd like."
 REFUSED_INSTEAD = (REFUSED_LEAD + " They said what to do instead: {said}. Do that, and don't try another way round "
                    "what they refused.")
@@ -233,7 +240,6 @@ ARGUMENTS_FROM_INPUT = {"xargs", "parallel"}
 STANDARD_INPUT_FILES = {"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
 SCRIPT_FILE_OPTION = "-f"
 TEE_PROGRAM = "tee"
-ONE_TIME = "\0one-time"
 KEEP_OR_PUT_BACK = "\0keep-or-put-back"
 SSH_RESOLVE_SECONDS = 5
 SSH_USER_SETTING = "user"
@@ -1518,6 +1524,7 @@ class Gate:
         self.review = None
         self.instead = None
         self.notice = None
+        self.auto_parented = False
 
     def refused(self) -> str:
         said = self.instead().strip().rstrip(".") if self.instead else ""
@@ -1711,7 +1718,7 @@ class Gate:
         if self.mode == ALLOW_ALL and name == "run_command":
             return self.confirm_unreadable(str(arguments.get("command") or ""))
         if self.mode == AUTO:
-            return None
+            return self.check_auto_change(name, arguments) if name in tools.CHANGING_TOOLS else None
         if self.mode == ALLOW_ALL or name in FREE_TOOLS:
             return None
         if name in tools.CHANGING_TOOLS and self.mode != PLAN and self.protects(arguments):
@@ -1722,10 +1729,10 @@ class Gate:
             return None
         if name in READING_TOOLS:
             if name == "list_files" and self.lists_outside(arguments):
-                return self.confirm(f"List files outside the project: {arguments.get('pattern')}?")
+                return self.confirm_reaching_out(f"List files outside the project: {arguments.get('pattern')}?")
             if not self.reads_outside(arguments):
                 return None
-            return self.confirm(f"Read outside the project: {arguments.get('path')}?")
+            return self.confirm_reaching_out(f"Read outside the project: {arguments.get('path')}?")
         if name == "web_fetch":
             return self.check_fetch(str(arguments.get("url", "")))
         if name in LOOKING_TOOLS:
@@ -1793,7 +1800,7 @@ class Gate:
         if parts.scheme == eyes.FILE_SCHEME:
             place = eyes.file_of(address)
             inside = self.holds_only_here(str(place))
-            return None if inside else self.confirm(OUTSIDE_PAGE_QUESTION.format(path=place))
+            return None if inside else self.confirm_reaching_out(OUTSIDE_PAGE_QUESTION.format(path=place))
         if eyes.is_this_computer(parts.hostname or ""):
             return None
         remembered = f"{name}:{parts.netloc}"
@@ -1842,21 +1849,44 @@ class Gate:
         label = "Start in the background" if background else "Run"
         return self.confirm_command(f"{label}: {command}{f' ({note})' if note else ''}", command, folder)
 
-    def elevation_reason_to_ask(self, command: str, folder: Path) -> str:
+    def elevation_reason_unless_look_only(self, command: str, folder: Path) -> str:
         if is_read_only_command(command) and not names_an_option_by_wildcard(command, folder):
             return ""
         return self.elevation_reason(command, folder)
 
-    def confines(self, name: str, arguments: dict) -> bool:
-        if self.mode != AUTO or name != "run_command":
-            return False
-        command = str(arguments.get("command") or "")
-        return not self.elevation_reason_to_ask(command, self.command_folder(arguments))
+    def runs_like_auto(self) -> bool:
+        return self.mode == AUTO or self.auto_parented
 
-    def confirm_keep(self, question: str, elevating: bool = False) -> bool:
-        if self.mode == AUTO:
+    def confines(self, name: str, arguments: dict) -> bool:
+        return name == "run_command" and self.runs_like_auto()
+
+    def confirm_reaching_out(self, question: str, remember: str = "", rule: str = "") -> str | None:
+        return AUTO_HELPER_REFUSAL if self.auto_parented else self.confirm(question, remember=remember, rule=rule)
+
+    def confirm_keep(self, question: str) -> bool:
+        if self.runs_like_auto():
             return True
         return self.ask(question, "", KEEP_OR_PUT_BACK) in AGREEING
+
+    def auto_sandboxed(self) -> bool:
+        box = getattr(self.workspace, "sandbox", None)
+        return box is not None and (box.active or not box.auto_problem())
+
+    def later_place_reason(self, place: Path) -> str:
+        private = sandbox.named_private_folders(Path.home())
+        runs_later = admin.runs_later(place, Path.home(), self.workspace.root)
+        return admin.LATER_PLACE.format(path=place) if runs_later or admin.is_own_setting(place, private) else ""
+
+    def check_auto_change(self, name: str, arguments: dict) -> str | None:
+        if not self.auto_sandboxed():
+            return None
+        try:
+            place = self.workspace.resolve(str(arguments.get("path") or ""))
+        except (tools.ToolError, OSError, ValueError):
+            return None
+        reason = (elevation.place_reason(str(place)) or admin.place_reason_of_own_settings(place, self.own_settings())
+                  or self.later_place_reason(place))
+        return AUTO_LEFT_ALONE.format(reason=reason) if reason else None
 
     def own_settings(self) -> list[Path]:
         root = self.workspace.root
@@ -1954,14 +1984,15 @@ class Gate:
         pieces = [text for _joiner, text in command_pieces(command)]
         if any(has_bash_only_wildcard(text) or any(self.reaches_outside(path, folder) for path in named_paths(text))
                for text in pieces):
-            return self.confirm(f"Look outside the project: {command}?", remember=command,
-                                rule=self.command_rule(command))
+            return self.confirm_reaching_out(f"Look outside the project: {command}?", remember=command,
+                                             rule=self.command_rule(command))
         return self.check_git_settings(command, folder)
 
     def check_git_settings(self, command: str, folder: Path) -> str | None:
         pieces = [text for _joiner, text in command_pieces(command)]
         runs_git = any(words_of(text)[0].lower() in PROGRAMS_RUNNING_GIT for text in pieces)
         if runs_git and git_settings_run_programs(folder):
-            return self.confirm(f"This repository's git settings name a program that git would run. Run: {command}?",
-                                remember=command, rule=self.command_rule(command))
+            return self.confirm_reaching_out(
+                f"This repository's git settings name a program that git would run. Run: {command}?",
+                remember=command, rule=self.command_rule(command))
         return None
