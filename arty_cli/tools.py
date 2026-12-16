@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import queue
 import re
 import shlex
 import signal
@@ -1090,29 +1091,87 @@ def searched_files(workspace, target: Path) -> list[Path]:
     return [target] if target.is_file() else project_files(workspace, target, [ANY_FOLDERS, "*"])
 
 
-def search(workspace, pattern, path=".", glob="*"):
+SEARCH_SECONDS = 10
+SEARCH_POLL_SECONDS = 0.1
+LINE_MATCHER = Path(__file__).with_name("line_matcher.py")
+SEARCH_TOO_SLOW = ("the search stopped after {seconds} s because the pattern is too slow on some line "
+                   "(nested repeats such as (a+)+ can take very long). Use a simpler pattern, or narrow the "
+                   "search with path and glob.")
+SEARCH_FAILED = "the search could not run its matcher ({reason})"
+
+
+def matcher_lines(process: subprocess.Popen, lines: "queue.Queue") -> None:
+    for line in process.stdout:
+        lines.put(line)
+    lines.put(None)
+
+
+def start_matcher(pattern: str, files: list[Path]) -> subprocess.Popen:
+    process = subprocess.Popen([sys.executable, "-I", str(LINE_MATCHER)], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
     try:
-        expression = re.compile(pattern)
+        process.stdin.write(json.dumps({"pattern": pattern, "files": [str(candidate) for candidate in files]}))
+        process.stdin.close()
+    except OSError as error:
+        stop_matcher(process)
+        raise ToolError(SEARCH_FAILED.format(reason=error)) from None
+    return process
+
+
+def stop_matcher(process: subprocess.Popen) -> None:
+    with contextlib.suppress(OSError):
+        process.kill()
+    process.wait()
+    for stream in (process.stdin, process.stdout):
+        with contextlib.suppress(OSError, ValueError):
+            stream.close()
+
+
+def matcher_results(pattern: str, files: list[Path], seconds: float = None):
+    seconds = SEARCH_SECONDS if seconds is None else seconds
+    process = start_matcher(pattern, files)
+    lines: queue.Queue = queue.Queue()
+    threading.Thread(target=matcher_lines, args=(process, lines), daemon=True).start()
+    deadline = time.monotonic() + seconds
+    try:
+        while True:
+            try:
+                line = lines.get(timeout=SEARCH_POLL_SECONDS)
+            except queue.Empty:
+                if time.monotonic() >= deadline:
+                    raise ToolError(SEARCH_TOO_SLOW.format(seconds=f"{seconds:g}")) from None
+                continue
+            if line is None:
+                raise ToolError(SEARCH_FAILED.format(reason="it ended early"))
+            found = json.loads(line)
+            if isinstance(found, dict):
+                return
+            yield found
+    finally:
+        stop_matcher(process)
+
+
+def search(workspace, pattern, path=".", glob="*"):
+    if not isinstance(glob, str):
+        raise wrong_type("glob", "text", glob)
+    try:
+        re.compile(pattern)
     except re.error as error:
         raise ToolError(f"bad pattern: {error}") from None
+    files = [candidate for candidate in searched_files(workspace, workspace.resolve(path))
+             if matches_glob(candidate.name, workspace.shown(candidate), glob)
+             and candidate.stat().st_size <= MAX_SEARCHED_FILE_BYTES]
+    if not files:
+        return f"No matches for {pattern}"
     matches, used = [], 0
-    for candidate in searched_files(workspace, workspace.resolve(path)):
-        if not matches_glob(candidate.name, workspace.shown(candidate), glob) or candidate.stat().st_size > MAX_SEARCHED_FILE_BYTES:
-            continue
-        try:
-            lines = candidate.read_text(encoding="utf-8").splitlines()
-        except (UnicodeDecodeError, OSError):
-            continue
-        for number, line in enumerate(lines, start=1):
-            if not expression.search(line):
-                continue
-            found = f"{workspace.shown(candidate)}:{number}:{line[:MAX_LINE_CHARS]}"
-            if used + len(found) > workspace.result_chars:
-                return "\n".join(matches) + f"\n... stopped at about {workspace.result_chars} characters of matches"
-            matches.append(found)
-            used += len(found) + 1
-            if len(matches) >= MAX_SEARCH_MATCHES:
-                return "\n".join(matches) + f"\n... stopped at {MAX_SEARCH_MATCHES} matches"
+    for index, number, line in matcher_results(pattern, files):
+        found = f"{workspace.shown(files[index])}:{number}:{line}"
+        if used + len(found) > workspace.result_chars:
+            return "\n".join(matches) + f"\n... stopped at about {workspace.result_chars} characters of matches"
+        matches.append(found)
+        used += len(found) + 1
+        if len(matches) >= MAX_SEARCH_MATCHES:
+            return "\n".join(matches) + f"\n... stopped at {MAX_SEARCH_MATCHES} matches"
     return "\n".join(matches) if matches else f"No matches for {pattern}"
 
 
