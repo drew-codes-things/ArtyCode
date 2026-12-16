@@ -65,7 +65,7 @@ def test_a_tool_call_with_an_end_of_turn_stop_is_not_run(no_waiting):
     stream = message_stream([{"type": "tool_use", "id": "toolu_1", "name": "write_file",
                               "partial_json": '{"path": "a", "content": "b"}'}], "end_turn")
     with messages_server(posts=[(200, stream)]) as (url, _):
-        with pytest.raises(brain.BrainError, match="cut its reply off"):
+        with pytest.raises(brain.BrainError, match="did not finish properly, so it was not run"):
             talk(speaking(url), tools=[WRITE_FILE])
 
 
@@ -203,13 +203,14 @@ def test_replay_bookkeeping_survives_many_threads_and_is_locked():
     assert isinstance(replays.lock, type(threading.Lock()))
 
 
-def test_detection_probes_with_the_quick_timeout_and_lookups_never_use_the_long_one(monkeypatch):
+def test_detection_waits_the_long_time_and_only_lookups_use_the_quick_timeout(monkeypatch):
     seconds_used = []
     real = messages_api.make_client
     monkeypatch.setattr(messages_api, "make_client", lambda url, key, seconds: (seconds_used.append(seconds),
                                                                                   real(url, key, seconds))[1])
     with messages_server() as (url, _):
         brain.detected_outside(url, GOOD_KEY)
+        assert seconds_used == [brain.LIST_SECONDS]
         client = speaking(url)
         seconds_used.clear()
         client.context_tokens()

@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -27,7 +28,8 @@ def model_info(name: str, window=200_000, output=128_000, adaptive=True, effort=
 
 
 class MessagesServer:
-    def __init__(self, models=None, posts=None, key=GOOD_KEY, x_key_only=False):
+    def __init__(self, models=None, posts=None, key=GOOD_KEY, x_key_only=False, listing_delay=0.0):
+        self.listing_delay = listing_delay
         self.x_key_only = x_key_only
         self.models = {MODEL: model_info(MODEL)} if models is None else models
         self.posts = list(posts or [])
@@ -98,6 +100,7 @@ def handler_for(server: MessagesServer):
 
         def do_GET(self):
             self.record(None)
+            time.sleep(server.listing_delay)
             if self.refused():
                 return
             name = self.path.split("?")[0].removeprefix("/v1/models").strip("/")

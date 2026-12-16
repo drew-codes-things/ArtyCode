@@ -59,3 +59,15 @@ def test_a_real_server_that_refuses_its_key_is_listed_unreachable_without_the_ke
     assert {choice.model for choice in choices.unreachable} == {"outside/east", "outside/gone"}
     assert "unreachable (" in shown and SECRET not in shown
     assert len(max(choices.unreachable, key=lambda choice: len(choice.about)).about) <= brain.UNREACHABLE_CHARS
+
+
+def test_with_every_server_down_the_plain_list_prints_the_lines_and_asks_nothing(monkeypatch):
+    notes = []
+    asked = []
+    monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or "1")
+    monkeypatch.setattr(chat_session.screen, "is_interactive", lambda: True)
+    session = SimpleNamespace(terminal=SimpleNamespace(console=None, note=lambda text, style="": notes.append(text)),
+                              client=SimpleNamespace(model="outside/east/m"))
+    session.loaded_models = lambda: models.Choices([models.Choice("outside/west", "gone", unreachable=True)])
+    chat_session.Session.show_models(session)
+    assert asked == [] and notes == ["  outside/west: unreachable (gone)"]
