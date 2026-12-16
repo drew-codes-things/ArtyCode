@@ -61,7 +61,8 @@ They are also checked, not only told:
   change: for check commands the content of each file whose size or time changed is compared by `git hash-object`
   (line-ending settings applied) with what it was before. Files git is told not to watch (assume-unchanged,
   skip-worktree, `core.ignoreStat`), symlinks, and anything git can't hash in time count as changed when their size
-  or time changed. Outside git, check commands never count, and other commands
+  or time changed. A symlink to a folder is measured by the folder itself, so a file edited in place inside a linked
+  folder outside the project is not seen. Outside git, check commands never count, and other commands
   compare sizes and times of the first 5,000 files outside folders that start with a dot, `node_modules`,
   `__pycache__`, `venv`, `target`, `dist` and `build`, so a same-size write with the old time, or a change past 5,000
   files, is missed there. The known checks are
