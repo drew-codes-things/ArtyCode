@@ -48,7 +48,8 @@ are left out for a model that can't take them and images are replaced by a short
 Thinking shows through the same live thinking line as for any model. For now the effort level of a remote model comes
 from the `thinking` level in its `model_overrides` entry (below), sent only where the server accepts an effort. When a server reports nothing, ArtyCode uses a 12288 token window, a 16000 token reply and no thinking
 or effort fields. When a server answers that it doesn't know a field, ArtyCode remembers that for that model on that
-server, leaves the field out from then on and repeats the request once; when it answers that the conversation is longer
+server, leaves the field out from then on and repeats the request once (an answer listing several, such as a field
+of one tool beside a request field like `thinking`, teaches each of them); when it answers that the conversation is longer
 than a context window it states, ArtyCode remembers that window for the model and the usual summarising follows. `/model` shows a short line of features next to each model.
 
 To set any of this yourself, add `model_overrides` to the settings file; it wins over what the server reports and over

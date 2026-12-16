@@ -146,3 +146,20 @@ def test_any_per_tool_complaint_other_than_the_two_tool_fields_learns_nothing(de
 ])
 def test_the_two_tool_fields_and_a_bare_tools_refusal_are_still_learned(detail, field):
     assert learned(detail).rejected == {field}
+
+
+@pytest.mark.parametrize("detail,fields", [
+    ("[{'loc': ('body', 'tools', 0, 'function', 'strict'), 'msg': 'Extra inputs are not permitted'}, "
+     "{'loc': ('body', 'reasoning_effort'), 'msg': 'Extra inputs are not permitted'}]", {"effort"}),
+    ("[{'loc': ('body', 'tools', 0, 'eager_input_streaming'), 'msg': 'Extra inputs are not permitted'}, "
+     "{'loc': ('body', 'thinking'), 'msg': 'Extra inputs are not permitted'}]", {"eager_input_streaming", "thinking"}),
+    ("[{'loc': ('tools', 1, 'name'), 'msg': 'Extra inputs are not permitted'}, "
+     "{'loc': ('output_config', 'effort'), 'msg': 'Extra inputs are not permitted'}]", {"effort"}),
+    ("[{'loc': ('body', 'tools', 0, 'strict'), 'msg': 'Extra inputs are not permitted'}, "
+     "{'loc': ('body', 'tools', 1, 'cache_control'), 'msg': 'Extra inputs are not permitted'}]", {"cache_control"}),
+    ("[{'loc': ('body', 'tools', 0, 'strict'), 'msg': 'Extra inputs are not permitted', "
+     "'input': {'type': 'function', 'thinking': 'x'}}, "
+     "{'loc': ('body', 'messages', 2, 'content'), 'msg': 'Extra inputs are not permitted'}]", set()),
+])
+def test_a_request_level_field_beside_per_tool_entries_is_learned(detail, fields):
+    assert learned(detail).rejected == fields
