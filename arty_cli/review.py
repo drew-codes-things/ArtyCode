@@ -57,13 +57,26 @@ HELD_NAMES = frozenset(name.casefold() for name in (
     ".lefthook.yaml", "lefthook-local.yml", "lefthook-local.yaml", ".lefthook-local.yml", ".lefthook-local.yaml",
     ".lefthook", ".lefthook-local", ".overcommit.yml"))
 HELD_NAME_PATTERN = re.compile(r"\.lintstagedrc(\..+)?|lint-staged\.config\..+|\.?simple-git-hooks(\..+)?"
-                               r"|commitlint\.config\..+|\.commitlintrc(\..+)?", re.IGNORECASE)
+                               r"|commitlint\.config\..+|\.commitlintrc(\..+)?|\.huskyrc(\..+)?|husky\.config\..+"
+                               r"|\.?lefthook(-local)?(\..+)?|\.pre-commit-config\.ya?ml", re.IGNORECASE)
 PACKAGE_FILE = "package.json"
-PACKAGE_HOOK_KEYS = ("simple-git-hooks", "lint-staged", "husky", "pre-commit", "commitlint", "gitHooks")
+GIT_HOOK_NAMES = ("applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit",
+                  "prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase", "post-checkout", "post-merge",
+                  "pre-push", "pre-receive", "update", "proc-receive", "post-receive", "post-update",
+                  "reference-transaction", "push-to-checkout", "pre-auto-gc", "post-rewrite", "sendemail-validate",
+                  "fsmonitor-watchman", "post-index-change")
+PACKAGE_HOOK_KEYS = ("simple-git-hooks", "lint-staged", "husky", "commitlint", "gitHooks", "ghooks", "pre-git",
+                     *GIT_HOOK_NAMES, *(name.replace("-", "") for name in GIT_HOOK_NAMES))
+PACKAGE_HOOK_GROUPS = {"config": ("ghooks", "pre-git"),
+                       "scripts": (*GIT_HOOK_NAMES, *(name.replace("-", "") for name in GIT_HOOK_NAMES))}
+CONFIG_UNREADABLE = ("git couldn't read your git settings ({said}), so ArtyCode can't tell which files they name; "
+                     "nothing was applied. Fix the settings, then try again.")
 GIT_PARTS = frozenset({"HEAD", "config", "config.worktree", "commondir", "gitdir", "objects", "refs", "hooks", "info",
                        "worktrees", "modules", "packed-refs", "index", "logs", "reftable", "shallow", "FETCH_HEAD",
                        "ORIG_HEAD", "description", "branches"})
 GIT_HEAD = "HEAD"
+FOLDED_GIT_PARTS = frozenset(part.casefold() for part in GIT_PARTS)
+FOLDED_HEAD = GIT_HEAD.casefold()
 SETTING_PATHS = re.compile(r"core\.hookspath|include\.path|includeif\..*\.path", re.IGNORECASE | re.DOTALL)
 HOOKS_SETTING = "core.hookspath"
 COMMAND_SCOPE = "command"
@@ -572,12 +585,15 @@ def held_root(path: str, named: list[str], git_like: set[str]) -> str:
     for at, part in enumerate(parts):
         if part.casefold() in HELD_NAMES or HELD_NAME_PATTERN.fullmatch(part):
             return "/".join(parts[:at + 1])
-    for prefix in named:
-        if path == prefix or path.startswith(f"{prefix}/") or prefix.startswith(f"{path}/"):
-            return path if prefix.startswith(f"{path}/") else prefix
+    folded = path.casefold()
+    for prefix in (name.casefold() for name in named):
+        if folded == prefix or folded.startswith(f"{prefix}/"):
+            return "/".join(parts[:prefix.count("/") + 1])
+        if prefix.startswith(f"{folded}/"):
+            return path
     for at in range(len(parts) - 1, -1, -1):
-        folder = "/".join(parts[:at])
-        if folder in git_like and parts[at] in GIT_PARTS:
+        folder = "/".join(parts[:at]).casefold()
+        if folder in git_like and parts[at].casefold() in FOLDED_GIT_PARTS:
             return "/".join(parts[:at + 1])
     return ""
 
@@ -588,13 +604,23 @@ def folders_above(path: str) -> list[str]:
 
 
 def git_like_folders(job: Job, current: dict, changes: list) -> set[str]:
-    found = {"/".join(split(path)[0]) for path in current if split(path)[1] == GIT_HEAD}
-    asked = {folder for change in changes for folder in folders_above(change.path)} - found
+    found = {"/".join(split(path)[0]).casefold() for path in current if split(path)[1].casefold() == FOLDED_HEAD}
+    asked = {folder for change in changes for folder in folders_above(change.path)}
     for folder in asked:
-        state = state_at(job.real, f"{folder}/{GIT_HEAD}" if folder else GIT_HEAD)
-        if isinstance(state, Entry):
-            found.add(folder)
+        if folder.casefold() not in found and real_holds_head(job, folder):
+            found.add(folder.casefold())
     return found
+
+
+def real_holds_head(job: Job, folder: str) -> bool:
+    try:
+        descriptor = opened_folder(job.real, folder.split("/") if folder else [])
+    except OSError:
+        return False
+    try:
+        return any(name.casefold() == FOLDED_HEAD for name in os.listdir(descriptor))
+    finally:
+        os.close(descriptor)
 
 
 def change_problem(job: Job, change: Change) -> str:
@@ -607,9 +633,10 @@ def change_problem(job: Job, change: Change) -> str:
 
 
 def work_top(job: Job) -> Path:
-    if not job.worktree:
-        return job.real
-    top = checked_git(job.real, "rev-parse", "--path-format=absolute", "--show-toplevel").strip()
+    found = git(job.real, "rev-parse", "--path-format=absolute", "--show-toplevel")
+    top = (found.stdout or "").strip() if found.returncode == 0 else ""
+    if job.worktree and not top:
+        raise ReviewError(GIT_FAILED.format(word="rev-parse", folder=job.real, said=(found.stderr or "").strip()))
     return Path(top) if top else job.real
 
 
@@ -618,7 +645,8 @@ def config_records(job: Job) -> list[tuple[str, str, str, str]]:
         return []
     listed = git(job.real, "config", "--list", "--show-scope", "--show-origin", "--null")
     if listed.returncode != 0:
-        return []
+        said = (listed.stderr or "").strip() or f"exit code {listed.returncode}"
+        raise ReviewError(CONFIG_UNREADABLE.format(said=said))
     fields = (listed.stdout or "").split("\0")
     records = []
     for at in range(0, len(fields) - CONFIG_FIELDS + 1, CONFIG_FIELDS):
@@ -634,16 +662,17 @@ def named_place(top: Path, origin: str, name: str, value: str) -> Path | None:
     if name.lower() == HOOKS_SETTING:
         base = top
     elif origin.startswith(FILE_ORIGIN):
-        base = Path(origin[len(FILE_ORIGIN):]).parent
+        base = (top / os.path.expanduser(origin[len(FILE_ORIGIN):])).parent
     else:
         return None
     return Path(os.path.normpath(base / os.path.expanduser(value)))
 
 
 def setting_named_paths(job: Job) -> list[str]:
-    top = work_top(job)
+    records = config_records(job)
+    top = work_top(job) if records else job.real
     found = []
-    for scope, origin, name, value in config_records(job):
+    for scope, origin, name, value in records:
         place = None if scope == COMMAND_SCOPE else named_place(top, origin, name, value)
         if place is None:
             continue
@@ -653,20 +682,27 @@ def setting_named_paths(job: Job) -> list[str]:
     return list(dict.fromkeys(found))
 
 
-def package_hooks(root: Path, entry) -> object:
+def package_hooks(root: Path, path: str, entry) -> object:
     if not isinstance(entry, Entry) or entry.kind != FILE:
         return None
     try:
-        table = json.loads(read_limited(root, PACKAGE_FILE, SHOWN_BYTES))
+        table = json.loads(read_limited(root, path, SHOWN_BYTES))
     except (OSError, ReviewError, ValueError):
         return None
-    return {key: table.get(key) for key in PACKAGE_HOOK_KEYS} if isinstance(table, dict) else None
+    if not isinstance(table, dict):
+        return None
+    found = {key: table.get(key) for key in PACKAGE_HOOK_KEYS}
+    for group, keys in PACKAGE_HOOK_GROUPS.items():
+        inner = table.get(group)
+        found[group] = {key: inner.get(key) for key in keys} if isinstance(inner, dict) else None
+    return found
 
 
 def hooks_in_package_changed(job: Job, change: Change) -> bool:
-    if change.path != PACKAGE_FILE or change.after is None:
+    if split(change.path)[1].casefold() != PACKAGE_FILE or change.after is None:
         return False
-    return package_hooks(job.copy, change.after) != package_hooks(job.real, state_at(job.real, PACKAGE_FILE))
+    before = package_hooks(job.real, change.path, state_at(job.real, change.path))
+    return package_hooks(job.copy, change.path, change.after) != before
 
 
 def ignored_paths(job: Job, paths: list[str], notes: list[str]) -> set[str]:
@@ -701,7 +737,7 @@ def reviewed(job: Job) -> Review:
     for change in changes:
         root = held_root(change.path, named, git_like)
         if not root and hooks_in_package_changed(job, change):
-            root = PACKAGE_FILE
+            root = change.path
         problem = "" if root else change_problem(job, change)
         if root:
             held.append((root, change))

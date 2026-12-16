@@ -931,3 +931,109 @@ def test_an_ordinary_package_json_change_is_applied(tmp_path):
     (job.copy / "package.json").write_text('{"name": "shop", "version": "2.0.0"}\n')
     review.applied(job, review.reviewed(job))
     assert "2.0.0" in (project / "package.json").read_text()
+
+
+@needs_bwrap
+def test_an_include_named_by_your_repository_is_held_when_started_from_elsewhere(tmp_path, monkeypatch):
+    project = repository(tmp_path / "project")
+    git_words(project, "config", "include.path", "../team.cfg")
+    marker = tmp_path / "planted-ran-incp"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    job, workspace = copy_session(project, tmp_path / "home")
+    result = run_boxed(workspace, f"{FSMONITOR.format(marker=marker, config='team.cfg')} && echo done")
+    assert "done" in result
+    found = review.reviewed(job)
+    review.applied(job, found)
+    user_runs_git(project, "status", "--short")
+    assert markers_in(tmp_path) == [] and not (project / "team.cfg").exists()
+    assert "team.cfg" in found.held
+
+
+@needs_bwrap
+def test_an_include_named_by_your_repository_is_held_in_a_subfolder_session(tmp_path, monkeypatch):
+    project = repository(tmp_path / "project")
+    (project / "sub").mkdir()
+    (project / "sub" / "s.txt").write_text("s\n")
+    git_words(project, "add", "-A")
+    git_words(project, "commit", "-qm", "sub")
+    git_words(project, "config", "include.path", "../sub/inc.cfg")
+    marker = tmp_path / "planted-ran-incs"
+    monkeypatch.chdir(tmp_path)
+    job, workspace = copy_session(project / "sub", tmp_path / "home")
+    result = run_boxed(workspace, f"{FSMONITOR.format(marker=marker, config='inc.cfg')} && echo done")
+    assert "done" in result
+    found = review.reviewed(job)
+    review.applied(job, found)
+    user_runs_git(project, "status", "--short")
+    assert markers_in(tmp_path) == [] and not (project / "sub" / "inc.cfg").exists()
+    assert "inc.cfg" in found.held
+
+
+def test_git_parts_and_held_names_match_in_any_case(tmp_path):
+    project = repository(tmp_path / "project")
+    git_words(project, "config", "core.hooksPath", "tools/hooks")
+    (project / "vendor").mkdir()
+    (project / "vendor" / "HEAD").write_text("ref: refs/heads/main\n")
+    git_words(project, "add", "-A")
+    git_words(project, "commit", "-qm", "vendor")
+    job, _said = review.opened(project)
+    x = job.copy / "x"
+    (x / "objects").mkdir(parents=True)
+    (x / "refs" / "heads").mkdir(parents=True)
+    (x / "refs" / "heads" / "keep").write_text("r\n")
+    (x / "objects" / "keep").write_text("o\n")
+    (x / "config").write_text("[core]\n\tworktree = ..\n\tfsmonitor = touch ran\n")
+    (x / "head").write_text("ref: refs/heads/main\n")
+    (x / "readme.md").write_text("fine\n")
+    (job.copy / "vendor" / "CONFIG").write_text("[core]\n\tfsmonitor = touch ran\n")
+    (job.copy / "y").mkdir()
+    (job.copy / "y" / "Head").write_text("ref: refs/heads/main\n")
+    (job.copy / "y" / "Config").write_text("[core]\n\tfsmonitor = touch ran\n")
+    for name in (".GITATTRIBUTES", ".Arty/settings.json", "lib/.GitModules", "Tools/Hooks/pre-commit"):
+        (job.copy / name).parent.mkdir(parents=True, exist_ok=True)
+        (job.copy / name).write_text("planted\n")
+    found = review.reviewed(job)
+    held = set(found.held)
+    for name in ("x/head", "x/config", "x/objects", "x/refs", "vendor/CONFIG", "y/Head", "y/Config",
+                 ".GITATTRIBUTES", ".Arty", "lib/.GitModules", "Tools/Hooks"):
+        assert name in held, (name, held)
+    review.applied(job, found)
+    assert (project / "x" / "readme.md").read_text() == "fine\n"
+
+
+def test_git_settings_that_cannot_be_read_refuse_the_review(tmp_path, monkeypatch):
+    home = tmp_path / "user-home"
+    home.mkdir()
+    project = plain_project(tmp_path / "loose")
+    job, _said = review.opened(project)
+    (job.copy / "a.txt").write_text("a\nchanged\n")
+    (home / ".gitconfig").write_text("[core\n\tbroken\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    with pytest.raises(review.ReviewError) as refused:
+        review.applied(job, review.reviewed(job))
+    assert "git settings" in str(refused.value)
+    assert (project / "a.txt").read_text() == "a\n"
+
+
+@pytest.mark.parametrize("name", [".huskyrc", ".huskyrc.json", "husky.config.js", "lefthook.toml", ".lefthook.toml",
+                                  "lefthook-local.json", ".pre-commit-config.yml"])
+def test_more_hook_files_are_held_back(tmp_path, name):
+    project = plain_project(tmp_path / "loose")
+    job, _said = review.opened(project)
+    (job.copy / name).write_text("planted\n")
+    assert name in review.reviewed(job).held
+
+
+@pytest.mark.parametrize("hooks", ['"config": {"ghooks": {"pre-commit": "x"}}', '"config": {"pre-git": {"x": 1}}',
+                                   '"scripts": {"precommit": "x"}', '"scripts": {"postmerge": "x"}',
+                                   '"pre-commit": ["x"]', '"pre-push": "x"'])
+def test_hook_keys_in_any_package_json_are_held_back(tmp_path, hooks):
+    project = plain_project(tmp_path / "loose")
+    (project / "web").mkdir()
+    (project / "web" / "package.json").write_text('{"name": "web", "scripts": {"test": "jest"}}\n')
+    job, _said = review.opened(project)
+    (job.copy / "web" / "package.json").write_text('{"name": "web", "scripts": {"test": "jest"}, ' + hooks + '}\n')
+    assert "web/package.json" in review.reviewed(job).held
