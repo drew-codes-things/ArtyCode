@@ -57,3 +57,57 @@ def test_a_valid_tool_call_chunk_still_reads():
     delta = {"tool_calls": [{"index": 0, "function": {"name": "x", "arguments": "{}"}}]}
     reply = brain.read_reply(iter(stream_of(delta)), lambda text: None)
     assert reply["tool_calls"][0]["function"]["name"] == "x"
+
+
+def stream_of_chunks(*chunks):
+    return [f"data: {json.dumps(chunk)}" for chunk in chunks] + ["data: [DONE]"]
+
+
+def tool_chunk(*calls):
+    return {"choices": [{"delta": {"tool_calls": list(calls)}}]}
+
+
+ODD_STREAMS = {
+    "choices is text": [{"choices": "x"}],
+    "choices is an object": [{"choices": {"a": 1}}],
+    "choice is null": [{"choices": [None]}],
+    "choice is a number": [{"choices": [1]}],
+    "index is a list": [tool_chunk({"index": [0], "function": {"name": "a"}})],
+    "index is true": [tool_chunk({"index": True, "function": {"name": "a"}})],
+    "function is text then more": [tool_chunk({"index": 0, "function": "x"}),
+                                   tool_chunk({"index": 0, "function": {"arguments": "{}"}})],
+    "name is a number": [tool_chunk({"index": 0, "function": {"name": 5}})],
+    "arguments as an object then text": [tool_chunk({"index": 0, "function": {"name": "a", "arguments": {"x": 1}}}),
+                                         tool_chunk({"index": 0, "function": {"arguments": "{}"}})],
+    "mixed number and text indexes": [tool_chunk({"index": "0", "function": {"name": "a"}}),
+                                      tool_chunk({"index": 1, "function": {"name": "b"}})],
+}
+
+
+@pytest.mark.parametrize("label", ODD_STREAMS)
+def test_odd_streams_give_a_readable_error(label):
+    with pytest.raises(brain.BrainError, match="unreadable"):
+        brain.read_reply(iter(stream_of_chunks(*ODD_STREAMS[label])), lambda text: None)
+
+
+def test_a_tool_call_in_pieces_still_reads():
+    lines = stream_of_chunks(tool_chunk({"index": 0, "id": "c1", "function": {"name": "x", "arguments": '{"a"'}}),
+                             tool_chunk({"index": 0, "function": {"arguments": ": 1}"}}),
+                             tool_chunk({"index": 1, "function": {"name": "y", "arguments": None}}),
+                             {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+    reply = brain.read_reply(iter(lines), lambda text: None)
+    assert [call["function"]["name"] for call in reply["tool_calls"]] == ["x", "y"]
+    assert reply["tool_calls"][0]["function"]["arguments"] == '{"a": 1}'
+
+
+def test_a_whole_tool_call_with_object_arguments_still_reads():
+    lines = stream_of_chunks(tool_chunk({"index": 0, "function": {"name": "x", "arguments": {"a": 1}}}))
+    reply = brain.read_reply(iter(lines), lambda text: None)
+    assert reply["tool_calls"][0]["function"]["arguments"] == {"a": 1}
+
+
+def test_tool_calls_without_an_index_still_read():
+    lines = stream_of_chunks(tool_chunk({"function": {"name": "x", "arguments": "{}"}}),
+                             tool_chunk({"function": {"name": "y", "arguments": "{}"}}))
+    reply = brain.read_reply(iter(lines), lambda text: None)
+    assert [call["function"]["name"] for call in reply["tool_calls"]] == ["x", "y"]

@@ -97,6 +97,8 @@ WRITTEN_CALL_ID = "written_call_{}"
 
 
 UNREADABLE_REPLY = "Arty's brain sent something unreadable"
+SHAPE_PROBLEM = "a reply chunk had the wrong shape"
+PIECES_PROBLEM = "a tool call came in pieces that don't fit together"
 
 
 class BrainError(Exception):
@@ -459,18 +461,54 @@ def reasoning_in(delta: dict) -> str:
     return "".join(delta[field] for field in REASONING_FIELDS if isinstance(delta.get(field), str))
 
 
+def unreadable(detail: str) -> BrainError:
+    return BrainError(f"{UNREADABLE_REPLY}: {detail}")
+
+
+def is_call_index(index) -> bool:
+    return index is None or isinstance(index, int) and not isinstance(index, bool)
+
+
+def is_readable_function(function) -> bool:
+    if function is None:
+        return True
+    return (isinstance(function, dict) and isinstance(function.get("name"), (str, type(None)))
+            and isinstance(function.get("arguments"), (str, dict, type(None))))
+
+
+def is_readable_call(call) -> bool:
+    return isinstance(call, dict) and is_call_index(call.get("index")) and is_readable_function(call.get("function"))
+
+
 def has_readable_shape(delta) -> bool:
     if not isinstance(delta, dict) or not isinstance(delta.get("content"), (str, type(None))):
         return False
     calls = delta.get("tool_calls")
-    return calls is None or isinstance(calls, list) and all(isinstance(call, dict) for call in calls)
+    return calls is None or isinstance(calls, list) and all(is_readable_call(call) for call in calls)
 
 
-def checked_delta(choice) -> dict:
+def first_choice(chunk: dict) -> dict:
+    choices = chunk.get("choices") or [{}]
+    if not isinstance(choices, list) or not isinstance(choices[0], dict):
+        raise unreadable(SHAPE_PROBLEM)
+    return choices[0]
+
+
+def checked_delta(choice: dict) -> dict:
     delta = choice.get("delta") or {}
     if not has_readable_shape(delta):
-        raise BrainError(f"{UNREADABLE_REPLY}: a reply chunk had the wrong shape")
+        raise unreadable(SHAPE_PROBLEM)
     return delta
+
+
+def merged_calls(calls: dict, delta: dict) -> None:
+    try:
+        for call in delta.get("tool_calls") or []:
+            index = call.pop("index", None)
+            index = len(calls) if index is None else index
+            calls[index] = joined_call(calls[index], call) if index in calls else call
+    except (AttributeError, TypeError, ValueError) as error:
+        raise unreadable(str(error)) from None
 
 
 def read_reply(lines, on_text, on_thinking=None, on_token=None) -> dict:
@@ -483,9 +521,9 @@ def read_reply(lines, on_text, on_thinking=None, on_token=None) -> dict:
             break
         try:
             chunk = json.loads(line[len(DATA_PREFIX):])
-            choice = (chunk.get("choices") or [{}])[0]
+            choice = first_choice(chunk)
         except (ValueError, AttributeError) as error:
-            raise BrainError(f"{UNREADABLE_REPLY}: {error}") from None
+            raise unreadable(str(error)) from None
         overflow = window_overflow_in(chunk.get("error"))
         if overflow:
             raise overflow
@@ -506,9 +544,7 @@ def read_reply(lines, on_text, on_thinking=None, on_token=None) -> dict:
             held = delta["content"] if OVERFLOW_WORDING.search(delta["content"]) else ""
             if not held:
                 on_text(delta["content"])
-        for call in delta.get("tool_calls") or []:
-            index = call.pop("index", len(calls))
-            calls[index] = joined_call(calls[index], call) if index in calls else call
+        merged_calls(calls, delta)
     if held:
         on_text(held)
     if not finished:
@@ -550,9 +586,19 @@ def model_facts(entry: dict) -> capabilities.ModelFacts:
     return capabilities.facts_of(entry, label)
 
 
+def joined_arguments(earlier, more) -> str | dict:
+    if more is None or more == "":
+        return "" if earlier is None else earlier
+    if earlier is None or earlier == "":
+        return more
+    if not isinstance(earlier, str) or not isinstance(more, str):
+        raise unreadable(PIECES_PROBLEM)
+    return earlier + more
+
+
 def joined_call(earlier: dict, piece: dict) -> dict:
     function, more = dict(earlier.get("function") or {}), piece.get("function") or {}
-    function["arguments"] = (function.get("arguments") or "") + (more.get("arguments") or "")
+    function["arguments"] = joined_arguments(function.get("arguments"), more.get("arguments"))
     if more.get("name") and not function.get("name"):
         function["name"] = more["name"]
     return {**{key: value for key, value in piece.items() if value}, **earlier, "function": function}
