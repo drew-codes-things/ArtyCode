@@ -447,6 +447,8 @@ LINKED_TEMP_STEPS = {
     "one command": ["mkdir -p {outside} && ln -s {outside} s3 && git init -q s3 && {configured}"],
     "link first": ["ln -s {outside} s3", "mkdir -p {outside} && git init -q s3 && {configured}"],
     "repository first": ["mkdir -p {outside} && git init -q {outside} && ln -s {outside} s3", "{configured}"],
+    "decoy common folder": ["mkdir -p {outside} && git init -q {outside} && ln -s {outside} s3 && git init -q d && "
+                            "echo {outside}/.git > d/.git/commondir && {configured}"],
 }
 
 
