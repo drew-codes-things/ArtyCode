@@ -13,7 +13,7 @@ arty -p "fix the build" --output-format stream-json  # one JSON line per step as
 arty --continue                              # carry on with the last conversation here
 arty --resume <id>                           # an earlier one (/resume picks one in the chat)
 arty --remote                                # chat, shared with your phone and starfire.ai (see Remote control)
-arty --worktree fix-login                    # chat in a git worktree on its own branch (see Worktrees)
+arty --worktree=fix-login                    # chat in a git worktree on its own branch (see Worktrees)
 arty serve                                   # a local HTTP API for other programs (see Local API)
 ```
 

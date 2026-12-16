@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from arty_cli import agent, cli, extras, helpers, permissions, sandbox, screen, tools, worktrees
+from arty_cli import agent, cli, extras, helpers, lint, permissions, sandbox, screen, tools, worktrees
 from tests.test_agent import CustomHelperBrain, Screen, call
 from tests.test_cli import FakeBrain, chat_with, ready
 
@@ -82,7 +82,8 @@ def test_a_worktree_without_a_name_is_named_for_you(repo):
     assert made.name.startswith("task-") and worktrees.is_good_name(made.name)
 
 
-@pytest.mark.parametrize("name", ["-x", "a/b", "a..b", "x.lock", "x.", " ", "a b", "x" * 41])
+@pytest.mark.parametrize("name", ["-x", "a/b", "a..b", "x.lock", "x.", " ", "a b", "x" * 41, "con", "NUL", "Aux.txt",
+                                  "com1", "LPT9.log", "prn", "HEAD", "head"])
 def test_bad_worktree_names_are_refused(repo, name):
     with pytest.raises(worktrees.WorktreeError):
         worktrees.create(repo, name)
@@ -173,7 +174,7 @@ def test_without_a_terminal_nothing_is_merged_or_removed(repo, monkeypatch):
     made = worktrees.create(repo, "unasked")
     commands, _, terminal = commands_in(repo, "m", "y")
     commands.run("finish unasked")
-    assert made.path.is_dir() and terminal.questions == [] and "Not asked" in terminal.notes[0]
+    assert made.path.is_dir() and terminal.questions == [] and any("Not asked" in note for note in terminal.notes)
 
 
 def test_finishing_from_inside_a_worktree_goes_back_to_the_main_folder(repo, asking):
@@ -212,14 +213,14 @@ def roots_of_sessions(monkeypatch):
 
 def test_the_worktree_flag_runs_the_session_in_the_worktree(ready, repo, monkeypatch):
     seen = roots_of_sessions(monkeypatch)
-    assert cli.main(["--project", str(repo), "--worktree", "flagged", "-p", "hello"]) == 0
+    assert cli.main(["--project", str(repo), "--worktree=flagged", "-p", "hello"]) == 0
     assert seen == [(repo.parent / "shop.worktrees" / "flagged").resolve()]
-    assert cli.main(["--project", str(repo), "--worktree", "flagged", "-p", "again"]) == 0
+    assert cli.main(["--project", str(repo), "--worktree=flagged", "-p", "again"]) == 0
     assert seen[-1] == seen[0] and branches(repo).count("arty/flagged") == 1
 
 
 def test_the_worktree_flag_outside_a_repository_stops_with_a_reason(ready, capsys):
-    assert cli.main(["--worktree", "x", "-p", "hello"]) == cli.FAILED
+    assert cli.main(["--worktree=x", "-p", "hello"]) == cli.FAILED
     assert "git" in capsys.readouterr().err
 
 
@@ -330,3 +331,144 @@ def test_a_worktree_whose_git_parts_are_links_gets_no_extra_write_access(repo, t
     hooks.symlink_to(elsewhere)
     assert sandbox.worktree_git_mounts(made.path) == []
     assert sandbox.worktree_git_mounts(repo) == []
+
+
+def test_finishing_a_helpers_worktree_from_a_session_worktree_merges_into_the_session_branch(repo, asking):
+    session_tree = worktrees.create(repo, "session")
+    (session_tree.path / "s.txt").write_text("session work, not reviewed\n")
+    commit_all(session_tree.path, "session work")
+    helper_tree = worktrees.create(session_tree.path, "helper-x")
+    (helper_tree.path / "h.txt").write_text("helper\n")
+    commit_all(helper_tree.path, "helper work")
+    commands, session, terminal = commands_in(session_tree.path, "m", "y")
+    commands.run("finish helper-x")
+    assert plain_git(repo, "log", "--format=%s", "main").split("\n")[0] == "first"
+    assert plain_git(session_tree.path, "log", "--format=%s", "-1").strip() == "helper work"
+    assert any(note.startswith("Merging would fast-forward arty/session") for note in terminal.notes)
+    assert session.moving_to is None
+    assert "arty/helper-x" not in branches(repo) and not helper_tree.path.exists()
+
+
+def test_the_commits_a_merge_would_bring_are_listed_before_asking(repo, asking):
+    made = worktrees.create(repo, "shown")
+    for number in range(worktrees.MAX_LISTED_COMMITS + 2):
+        (made.path / "n.txt").write_text(f"{number}\n")
+        commit_all(made.path, f"step {number}")
+    commands, _, terminal = commands_in(repo, "n")
+    commands.run("finish shown")
+    lead = next(at for at, note in enumerate(terminal.notes) if note.startswith("Merging would fast-forward main"))
+    assert f"by {worktrees.MAX_LISTED_COMMITS + 2} commits" in terminal.notes[lead]
+    assert terminal.notes[lead + 1].endswith(f"step {worktrees.MAX_LISTED_COMMITS + 1}")
+    assert terminal.notes[lead + worktrees.MAX_LISTED_COMMITS + 1] == "  and 2 more"
+    assert plain_git(repo, "log", "--format=%s", "-1").strip() == "first"
+
+
+def test_a_worktree_made_without_a_branch_to_return_to_is_never_merged(repo, asking):
+    plain_git(repo, "checkout", "-q", "--detach")
+    made = worktrees.create(repo, "detached")
+    (made.path / "d.txt").write_text("d\n")
+    commit_all(made.path, "on a detached start")
+    commands, _, terminal = commands_in(repo, "n")
+    commands.run("finish detached")
+    assert any("isn't recorded which branch" in note for note in terminal.notes)
+    assert not (repo / "d.txt").exists() and made.path.is_dir()
+
+
+def test_a_kept_branch_can_be_opened_again_and_gets_a_fresh_folder(repo, asking):
+    made = worktrees.create(repo, "kept")
+    (made.path / "k.txt").write_text("k\n")
+    commit_all(made.path, "kept work")
+    commands_in(repo, "k", "y")[0].run("finish kept")
+    assert not made.path.exists() and "arty/kept" in branches(repo)
+    commands, session, _ = commands_in(repo)
+    assert commands.run("open kept") is False and session.moving_to == made.path
+    assert (made.path / "k.txt").read_text() == "k\n"
+
+
+def test_the_worktree_flag_opens_a_kept_branch_again(ready, repo, monkeypatch, asking):
+    made = worktrees.create(repo, "again")
+    commands_in(repo, "k", "y")[0].run("finish again")
+    seen = roots_of_sessions(monkeypatch)
+    assert cli.main(["--project", str(repo), "--worktree=again", "-p", "hello"]) == 0
+    assert seen == [made.path] and branches(repo).count("arty/again") == 1
+
+
+def test_a_branch_made_outside_arty_under_its_prefix_is_never_opened(repo):
+    plain_git(repo, "branch", "arty/mine")
+    commands, session, terminal = commands_in(repo)
+    assert commands.run("open mine") is True and session.moving_to is None
+    assert "No ArtyCode worktree or kept branch" in terminal.notes[-1]
+    with pytest.raises(worktrees.WorktreeError):
+        worktrees.create(repo, "mine")
+    assert not (repo.parent / "shop.worktrees" / "mine").exists()
+
+
+def test_a_bare_worktree_flag_never_takes_the_question_as_a_name():
+    asked = cli.parse_arguments(["--worktree", "fix the login test"])
+    assert asked.worktree == "" and asked.words == ["fix the login test"]
+    assert cli.parse_arguments(["--worktree=fix-login", "go"]).worktree == "fix-login"
+    assert cli.parse_arguments(["--", "--worktree=literal"]).words == ["--worktree=literal"]
+
+
+def test_a_session_in_a_subfolder_keeps_that_subfolder_in_a_new_worktree(repo, asking):
+    (repo / "web").mkdir()
+    (repo / "web" / "page.html").write_text("<p>\n")
+    commit_all(repo, "web")
+    commands, session, _ = commands_in(repo / "web")
+    assert commands.run("new sub") is False
+    assert session.moving_to == repo.parent / "shop.worktrees" / "sub" / "web"
+    finishing, back, terminal = commands_in(session.moving_to, "k", "n")
+    assert finishing.run("finish") is False, terminal.notes
+    assert back.moving_to == repo / "web"
+
+
+def test_a_helper_worktree_keeps_the_subfolder_and_the_sessions_checks(repo):
+    (repo / "web").mkdir()
+    (repo / "web" / "page.html").write_text("<p>\n")
+    commit_all(repo, "web")
+    parent = tools.Workspace(repo / "web")
+    parent.lint = lint.Checker(parent.root, timeout_seconds=7, diagnostics=True)
+    parent.rules, parent.receipts, parent.finish_check = object(), object(), object()
+    place = worktrees.helper_worktree(parent, "reviser")
+    helper = place.workspace
+    assert helper.root == place.worktree.path / "web" and helper in parent.helper_workspaces
+    assert helper.lint.root == helper.root and helper.lint.timeout_seconds == 7 and helper.lint.diagnostics
+    assert (helper.rules, helper.receipts, helper.finish_check) == (parent.rules, parent.receipts, parent.finish_check)
+
+
+def test_a_helper_that_changed_nothing_leaves_no_worktree_or_branch(repo):
+    workspace = tools.Workspace(repo)
+    scripted = CustomHelperBrain([("", [worktree_helper_call("look around")]), ("Done.", [])],
+                                 [("Nothing needed changing.", [])])
+    agent.run_turn([{"role": "user", "content": "go"}], scripted, workspace,
+                   permissions.Gate(workspace, lambda q, p="", s="": "y"), Screen(),
+                   extras=extras.Extras(helpers={"reviser": reviser()}))
+    result = [m["content"] for m in scripted.main[1]["messages"] if m["role"] == "tool"][0]
+    assert result.endswith(worktrees.HELPER_UNCHANGED) and worktrees.listed(repo) == []
+    assert not any(name.startswith("arty/helper-") for name in branches(repo))
+    assert workspace.helper_workspaces == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the background job is a POSIX sleep")
+def test_background_jobs_a_helper_starts_in_its_worktree_stop_when_it_finishes(repo, monkeypatch):
+    made = []
+    real = worktrees.helper_workspace
+    monkeypatch.setattr(worktrees, "helper_workspace", lambda parent, root: made.append(real(parent, root)) or made[-1])
+    workspace = tools.Workspace(repo)
+    scripted = CustomHelperBrain([("", [worktree_helper_call("serve it")]), ("Done.", [])],
+                                 [("", [call("run_command", "r1", command="sleep 120", background=True)]),
+                                  ("Started.", [])])
+    agent.run_turn([{"role": "user", "content": "go"}], scripted, workspace,
+                   permissions.Gate(workspace, lambda q, p="", s="": "y"), Screen(),
+                   extras=extras.Extras(helpers={"reviser": reviser()}))
+    jobs = list(made[0].jobs.values())
+    assert jobs and all(job.process.poll() is not None for job in jobs)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the background job is a POSIX sleep")
+def test_ending_the_session_stops_jobs_of_helpers_still_working(tmp_path):
+    parent, inner = tools.Workspace(tmp_path), tools.Workspace(tmp_path)
+    parent.helper_workspaces.append(inner)
+    tools.start_job(inner, "sleep 120")
+    parent.stop_jobs()
+    assert inner.jobs["1"].process.poll() is not None

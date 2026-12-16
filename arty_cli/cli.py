@@ -29,6 +29,7 @@ from arty_cli.welcome import say_how_to_resume, welcome, welcome_header
 NOT_SET_UP = 2
 SIGNAL_EXIT_BASE = 128
 ENDING_SIGNALS = ("SIGTERM", "SIGHUP")
+WORKTREE_WITH_NAME, NAMED_WORKTREE, END_OF_OPTIONS = "--worktree=", "--worktree-name", "--"
 PROMPT = "› "
 CONTINUATION_PROMPT = "… "
 LINE_CONTINUES = "\\"
@@ -65,9 +66,11 @@ def parse_arguments(argv):
     parser.add_argument("-r", "--resume", metavar="ID", help="carry on with an earlier conversation (see /resume)")
     parser.add_argument("--model", help="model for this session, e.g. arty/qwen3:14b")
     parser.add_argument("--project", type=Path, default=None, help="project folder (default: here)")
-    parser.add_argument("--worktree", nargs="?", const="", default=None, metavar="NAME",
-                        help="work in a git worktree of the project on its own branch arty/NAME, made if missing "
-                             "(named for you without NAME); /worktree lists, opens and finishes them")
+    parser.add_argument("--worktree", dest="worktree", action="store_const", const="", default=None,
+                        help="work in a new git worktree of the project on its own branch; --worktree=NAME works in "
+                             "the worktree NAME (branch arty/NAME), made if missing; /worktree lists, opens and "
+                             "finishes them")
+    parser.add_argument(NAMED_WORKTREE, dest="worktree", help=argparse.SUPPRESS)
     parser.add_argument("--permission-mode", choices=permissions.MODES, default=permissions.DEFAULT,
                         help="how much to ask first (auto never asks: commands run in a sandbox where there is one, "
                              "and what it blocks is reported, not run outside; allow-all runs commands outside it and "
@@ -82,7 +85,16 @@ def parse_arguments(argv):
     parser.add_argument("--plain", action="store_true",
                         help="keep the plain line-at-a-time prompt instead of the full terminal interface")
     parser.add_argument("--version", action="version", version=f"ArtyCode {__version__}")
-    return parser.parse_args(argv)
+    return parser.parse_args(with_named_worktree(argv))
+
+
+def with_named_worktree(argv: list[str]) -> list[str]:
+    found = []
+    for at, word in enumerate(argv):
+        if word == END_OF_OPTIONS:
+            return found + argv[at:]
+        found += [NAMED_WORKTREE, word[len(WORKTREE_WITH_NAME):]] if word.startswith(WORKTREE_WITH_NAME) else [word]
+    return found
 
 
 def has_project_setup(workspace) -> bool:
@@ -514,10 +526,11 @@ def main_session(arguments, terminal: Terminal | None = None) -> int:
 
 
 def worktree_folder(arguments, terminal: Terminal) -> Path:
-    worktree, made = worktrees.opened_for_flag(arguments.project or Path.cwd(), arguments.worktree)
+    root = arguments.project or Path.cwd()
+    worktree, made = worktrees.opened_for_flag(root, arguments.worktree)
     said = "Made" if made else "Opened"
     terminal.note(f"{said} the worktree {worktree.name} at {worktree.path} on branch {worktree.branch}.", "green")
-    return worktree.path
+    return worktrees.repository(root).inside(worktree.path)
 
 
 def session_in_folder(arguments, config, terminal: Terminal) -> int:

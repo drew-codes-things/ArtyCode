@@ -373,11 +373,15 @@ class Helpers:
             return worktrees.HELPER_IN_AUTO
         try:
             with self.making_worktree:
-                worktree, workspace = worktrees.helper_worktree(self.workspace, name)
+                place = worktrees.helper_worktree(self.workspace, name)
         except worktrees.WorktreeError as error:
             return f"Error: the helper's worktree couldn't be made: {error}"
-        answer = self.helped(name, prompt, task, offered, self.gate.mode, workspace)
-        return f"{answer}\n\n{worktrees.helper_note(worktree)}"
+        try:
+            answer = self.helped(name, prompt, task, offered, self.gate.mode, place.workspace)
+        finally:
+            with self.making_worktree:
+                finished = worktrees.helper_finished(self.workspace, place)
+        return f"{answer}\n\n{finished}"
 
     def kept_in_room(self, offered: list[dict]):
         limit = context.compact_limit(self.brain, offered)
