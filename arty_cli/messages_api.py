@@ -6,10 +6,10 @@ from dataclasses import dataclass
 
 from anthropic import Anthropic as MessagesClient
 from anthropic import AnthropicError as ClientError
-from anthropic import (APIConnectionError, APIStatusError, APITimeoutError, AuthenticationError, NotFoundError,
-                       PermissionDeniedError, RateLimitError)
+from anthropic import (APIConnectionError, APIStatusError, APITimeoutError, AuthenticationError, DefaultHttpxClient,
+                       NotFoundError, PermissionDeniedError, RateLimitError)
 
-from arty_cli import __version__, retry
+from arty_cli import __version__, origins, retry
 from arty_cli.remote_model import (CACHE_FIELD, EAGER_FIELD, NO_IMAGE_NOTE, RemoteModel, from_messages_info,
                                    refused_field)
 
@@ -33,6 +33,8 @@ FAULT_STATUS = 500
 OVERFLOW_WORDING = re.compile(r"prompt is too long|context window|context length|context limit", re.I)
 TRACKED_HISTORIES = 8
 UNREADABLE_TRIES = 3
+UNREADABLE_LIST = "its model list could not be read (it may be a web page, such as a sign-in page)"
+UNREADABLE_ANSWER = (AttributeError, TypeError, KeyError, RecursionError)
 
 REFUSED_KEY, DENIED, MISSING_MODEL, BUSY, FAULT = "refused_key", "denied", "missing_model", "busy", "fault"
 CONNECTION, TIMEOUT, OVERFLOW, UNREADABLE, CUT_OFF, DECLINED, OTHER = (
@@ -53,7 +55,8 @@ def root_of(url: str) -> str:
 
 
 def make_client(url: str, key: str, seconds: float) -> MessagesClient:
-    return MessagesClient(api_key=key, base_url=root_of(url), max_retries=0, timeout=seconds,
+    guarded = DefaultHttpxClient(event_hooks={"request": [origins.origin_guard(root_of(url))]})
+    return MessagesClient(api_key=key, base_url=root_of(url), max_retries=0, timeout=seconds, http_client=guarded,
                           default_headers={"User-Agent": f"arty-cli/{__version__}", "x-api-key": key})
 
 
@@ -104,6 +107,8 @@ def listed_models(client: MessagesClient) -> list:
         return list(client.models.list(limit=LISTED_AT_ONCE).data)
     except (ClientError, ValueError) as error:
         raise problem_of(error) from None
+    except UNREADABLE_ANSWER:
+        raise MessagesProblem(UNREADABLE, UNREADABLE_LIST) from None
 
 
 def is_model_entry(entry) -> bool:
@@ -124,7 +129,7 @@ def model_ids(client: MessagesClient) -> list[str]:
 def retrieved_model(client: MessagesClient, model: str) -> RemoteModel:
     try:
         return from_messages_info(client.models.retrieve(model))
-    except (ClientError, ValueError):
+    except (ClientError, ValueError, *UNREADABLE_ANSWER):
         return RemoteModel()
 
 

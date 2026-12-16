@@ -69,7 +69,8 @@ reported as blocked, with the reason, when it ends with an error. What counts as
 
 On Linux with bubblewrap (`bwrap`), every command runs in the **auto sandbox**, so the operating system holds the line
 as well. `bwrap` itself is found once, when ArtyCode starts, and only in a `PATH` folder your account can't change
-(such as `/usr/bin`), so a `bwrap` written into a project's `.venv/bin` is never used; if the one found disappears,
+(such as `/usr/bin`) and only when your account can't change the `bwrap` file itself either, so a `bwrap` written
+into a project's `.venv/bin` is never used; if the one found disappears,
 each command stops with a message saying so instead of running outside. The sandbox `"sandbox"` switches on uses the
 same `bwrap`.
 
@@ -103,7 +104,21 @@ same `bwrap`.
   running git: every `.git` folder or file from the project up to `/` (not just the nearest, so a `.git` file
   planted in the project can't hide the enclosing repository), the ones found when the session started (kept for the
   whole session), and every repository found inside the project, nested repositories, submodules and bare ones
-  included. A linked worktree's `config.worktree` outside the project is read-only with the rest of your home folder.
+  included. A link in the project that leads into a temp folder or ArtyCode's private cache (places the sandbox can
+  write outside the project) is followed, so a repository made there and linked in counts as one inside the project,
+  even when the link was made first and the repository later. A folder with more than 2,000 entries is not searched,
+  and the status line warns about it. For such a folder reached through a link (a crowded `/tmp`, say) the names in
+  it are remembered (up to 200,000) and every name that appears later is searched. A crowded folder that appears
+  inside a folder already being watched (one made by a command, say) is searched in full. The folders already in a
+  crowded link target when it is first seen are watched too: when one of them changes it is searched in full, so a
+  repository made in it, in a new folder inside it, under its name after it was removed, or by moving a `.git` into it
+  is found and put back like any other, whether the link is new or was there before ArtyCode started. Not covered: a
+  repository made deeper inside a folder that was already in such a target when it was first seen, while the folder
+  directly inside the target that holds it (`old` in `old/deep/D`) has not changed since; and, past 200,000 folders searched in all, the folders not reached (the
+  status line keeps warning). A link made, pointed somewhere else, whose missing target was made, or whose folder
+  grew past 200,000 names during the session, that leads to a temp folder itself or to a folder the search could not
+  fully cover, counts as a change that can run code later: it is put back (moved aside, with a note), since what was
+  in that folder before can't be told apart from what the command made. A linked worktree's `config.worktree` outside the project is read-only with the rest of your home folder.
   Every folder between the project or a temp folder and one of these places is mounted onto itself, so it can't be
   renamed or replaced (`mv .git .old` fails with "Device or resource busy"). Because the project's git settings are
   read-only, `git config core.autocrlf false` and `git remote add` fail in the sandbox and are reported as blocked
@@ -188,7 +203,9 @@ to make it yourself with `!command` or in `allow-all`. A hook or git setting wri
 made after the session started are looked for again before each sandboxed command, so their hooks and settings are
 read-only from the next command on. If you leave auto while a job is still being watched, the question
 `Keep this change? (y/N)` is asked as in the other modes. No or Enter puts the change back (moving the new version into
-`put-back` in ArtyCode's config folder, the last 20 are kept).
+`put-back` in ArtyCode's config folder, the last 20 are kept). When a change can't be put back (a folder on the way
+was swapped for a link, say), the note and the notice name it; in auto they say it will be put back again at the next
+request, where it is tried again, and in the other modes that it will be asked about again.
 
 When a sandboxed command fails with a message that looks like a sandbox block (a read-only file system, a busy mount
 point, a hidden bus or socket, `no new privileges`), or fails and needs elevated rights, ArtyCode never runs it again
@@ -248,7 +265,8 @@ Known limits of auto mode:
 - A program named through something other than a plain variable, substitution or wildcard (an `eval` of a string
   built from pieces, a program name read from a file) is not caught.
 - Without bubblewrap (Windows, macOS, or Linux without `bwrap`) commands are not confined, so auto runs every
-  command directly. The same holds when `bwrap` is only in a folder your account can change, and when ArtyCode runs
+  command directly. The same holds when `bwrap` is only in a folder your account can change or is a file your
+  account can change, and when ArtyCode runs
   as root, since root can change every folder.
 - Inside the auto sandbox your files stay readable, secret files included (only secret-looking variables are left
   out), and the network stays on, so a command could read a file and send it somewhere. ArtyCode no longer asks before

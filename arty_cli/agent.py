@@ -442,10 +442,10 @@ def has_running_jobs(workspace) -> bool:
 
 
 def watch_review(workspace, confirm, lead: str, warn=None,
-                 put_back_note: str = auto_watch.PUT_BACK_NOTE) -> auto_watch.Review | None:
+                 wording: auto_watch.Wording = auto_watch.ASKING) -> auto_watch.Review | None:
     if workspace.watched is None:
         return None
-    review = auto_watch.reviewed(workspace.watched, confirm, lead, workspace.unsettled, put_back_note)
+    review = auto_watch.reviewed(workspace.watched, confirm, lead, workspace.unsettled, wording)
     workspace.unsettled = review.unsettled
     keeps_watching = has_running_jobs(workspace) or bool(review.failed)
     workspace.watched = review.baseline if keeps_watching else None
@@ -456,19 +456,22 @@ def watch_review(workspace, confirm, lead: str, warn=None,
     return review
 
 
-def watch_note(workspace, confirm, lead: str, warn=None, put_back_note: str = auto_watch.PUT_BACK_NOTE) -> str:
-    review = watch_review(workspace, confirm, lead, warn, put_back_note)
+def watch_note(workspace, confirm, lead: str, warn=None, wording: auto_watch.Wording = auto_watch.ASKING) -> str:
+    review = watch_review(workspace, confirm, lead, warn, wording)
     return review.note if review is not None else ""
 
 
+def watch_wording(gate) -> auto_watch.Wording:
+    return auto_watch.AUTO if gate.runs_like_auto() else auto_watch.ASKING
+
+
 def gate_watch_note(workspace, gate, lead: str) -> str:
-    put_back_note = auto_watch.BLOCKED_PUT_BACK_NOTE if gate.runs_like_auto() else auto_watch.PUT_BACK_NOTE
-    return watch_note(workspace, gate.confirm_keep, lead, gate.notice, put_back_note)
+    return watch_note(workspace, gate.confirm_keep, lead, gate.notice, watch_wording(gate))
 
 
-def settle_watch(workspace, confirm, screen) -> None:
+def settle_watch(workspace, confirm, screen, wording: auto_watch.Wording = auto_watch.ASKING) -> None:
     review = watch_review(workspace, confirm, auto_watch.WHILE_BACKGROUND, lambda text: tell(screen, "note", text,
-                                                                                              "error"))
+                                                                                              "error"), wording)
     workspace.unsettled = frozenset()
     if review is None:
         return

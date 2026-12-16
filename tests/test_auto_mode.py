@@ -1214,7 +1214,7 @@ def test_settling_the_watch_puts_back_and_tells_the_user(workspace, home):
 
 def test_the_watch_is_settled_at_the_end_of_each_request_and_at_exit(ready, monkeypatch):
     settled = []
-    monkeypatch.setattr(agent, "settle_watch", lambda workspace, confirm, shown: settled.append(confirm))
+    monkeypatch.setattr(agent, "settle_watch", lambda workspace, confirm, shown, **more: settled.append(confirm))
     monkeypatch.setattr("sys.stdin", io.StringIO(""))
     assert cli.main(["--permission-mode", "auto", "-p", "hello"]) == 0
     assert len(settled) == 3
@@ -1876,11 +1876,21 @@ def test_an_auto_session_stops_its_jobs_before_the_last_quiet_settle(ready, monk
     events = []
     real_stop = tools.Workspace.stop_jobs
     monkeypatch.setattr(tools.Workspace, "stop_jobs", lambda self: events.append("stop") or real_stop(self))
-    monkeypatch.setattr(agent, "settle_watch", lambda workspace, confirm, shown: events.append(
+    monkeypatch.setattr(agent, "settle_watch", lambda workspace, confirm, shown, **more: events.append(
         "gate" if isinstance(getattr(confirm, "__self__", None), permissions.Gate) else "terminal"))
     monkeypatch.setattr("sys.stdin", io.StringIO(""))
     assert cli.main(["--permission-mode", "auto", "-p", "hello"]) == 0
     assert events == ["gate", "stop", "gate", "stop", "terminal"]
+
+
+@pytest.mark.parametrize("mode, wording", [("auto", auto_watch.AUTO), ("default", auto_watch.ASKING)])
+def test_the_last_settle_at_exit_words_its_notes_for_the_session_mode(ready, monkeypatch, mode, wording):
+    worded = []
+    monkeypatch.setattr(agent, "settle_watch", lambda workspace, confirm, shown, wording=auto_watch.ASKING:
+                        worded.append(wording))
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    assert cli.main(["--permission-mode", mode, "-p", "hello"]) == 0
+    assert worded[-1] is wording
 
 
 def test_the_exit_keep_question_is_asked_once_and_kept_on_yes(monkeypatch):

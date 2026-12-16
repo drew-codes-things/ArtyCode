@@ -76,13 +76,13 @@ def test_a_server_that_lists_models_the_messages_way_is_detected_with_the_root_a
 
 def test_a_server_that_does_not_speak_it_keeps_the_openai_compatible_check():
     with outside_server() as (url, _):
-        assert brain.detected_outside(url, OPENAI_KEY) == ("", ["Qwen3-14B-Q4_K_M", "remote/model"])
+        assert brain.detected_outside(url, OPENAI_KEY) == ("openai", ["Qwen3-14B-Q4_K_M", "remote/model"])
 
 
 def test_an_openai_style_list_answered_to_any_key_is_not_taken_for_messages():
     listing = json.dumps({"object": "list", "data": [{"id": "gpt-ish", "object": "model"}]})
     with serving([(200, listing)] * 2, "application/json") as (url, _):
-        assert brain.detected_outside(url, "any-key") == ("", ["gpt-ish"])
+        assert brain.detected_outside(url, "any-key") == ("openai", ["gpt-ish"])
 
 
 def test_a_refused_key_is_still_reported_by_the_openai_compatible_check():
@@ -103,7 +103,7 @@ def test_login_to_an_openai_compatible_server_clears_an_earlier_protocol(home, m
     settings.remember(remote_servers=(settings.RemoteServer("work", "https://old.example", "old", "messages"),))
     with outside_server() as (url, _):
         logged_in(monkeypatch, "work", url, OPENAI_KEY)
-    assert settings.load().remote_servers == (settings.RemoteServer("work", url, OPENAI_KEY, ""),)
+    assert settings.load().remote_servers == (settings.RemoteServer("work", url, OPENAI_KEY, "openai"),)
 
 
 def test_the_models_of_the_server_are_listed_with_the_outside_prefix():

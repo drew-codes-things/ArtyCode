@@ -30,6 +30,10 @@ MESSAGE_PATH = re.compile(r"messages\[\d+\][\w.\[\]]*", re.I)
 DOTTED_MESSAGE_PATH = re.compile(r"messages\.\d+\.", re.I)
 DOTTED_TOOL_PATH = re.compile(r"^\s*(?:body\.)?tools\.\d+[.:]", re.I)
 TUPLE_TOOL_PATH = re.compile(r"\(\s*(?:['\"]body['\"]\s*,\s*)?['\"]tools['\"]\s*,\s*\d+[^)]*\)", re.I)
+LOCATION_TUPLE = re.compile(r"\(\s*((?:['\"]\w+['\"]|\d+)(?:\s*,\s*(?:['\"]\w+['\"]|\d+))*)\s*,?\s*\)")
+ENTRY_MESSAGE = re.compile(r"['\"]msg['\"]\s*:\s*(['\"])(.*?)\1")
+REQUEST_BODY = "body"
+MESSAGES_PART = "messages"
 TOOL_FIELDS = (EAGER_FIELD, CACHE_FIELD)
 NO_IMAGE_NOTE = "(an image was here; this model cannot see images)"
 ORIGIN_SERVER, ORIGIN_SETTINGS, ORIGIN_LEARNED = "server", "model-settings", "learned"
@@ -169,11 +173,15 @@ def field_position(detail: str, word: str) -> int:
     return found[-1].start() if found else -1
 
 
+def names_a_tool(detail: str) -> bool:
+    return bool(DOTTED_TOOL_PATH.match(detail) or TUPLE_TOOL_PATH.search(detail))
+
+
 def refused_field(detail: str) -> str:
     if not REFUSAL_WORDING.search(detail) or DOTTED_MESSAGE_PATH.search(detail):
         return ""
-    if DOTTED_TOOL_PATH.match(detail) or TUPLE_TOOL_PATH.search(detail):
-        return per_tool_field(detail)
+    if names_a_tool(detail):
+        return min(per_tool_fields(detail), default="")
     shown = MESSAGE_PATH.sub("", detail).strip()
     positions = {name: max(field_position(shown, word) for word in words)
                  for name, words in REJECTED_FIELD_WORDS.items()}
@@ -181,11 +189,40 @@ def refused_field(detail: str) -> str:
     return max(named, key=named.get) if named else ""
 
 
-def per_tool_field(detail: str) -> str:
-    tupled = TUPLE_TOOL_PATH.search(detail)
-    last = re.findall(r"['\"](\w+)['\"]", tupled.group())[-1] if tupled else \
-        detail.split(":")[0].strip().rsplit(".", 1)[-1]
-    return next((name for name in TOOL_FIELDS if name == last.lower()), "")
+def per_tool_fields(detail: str) -> set[str]:
+    tupled = [re.findall(r"['\"](\w+)['\"]", found.group())[-1] for found in TUPLE_TOOL_PATH.finditer(detail)]
+    dotted = [detail.split(":")[0].strip().rsplit(".", 1)[-1]] if DOTTED_TOOL_PATH.match(detail) else []
+    return {name for name in TOOL_FIELDS for last in (*tupled, *dotted) if name == last.lower()}
+
+
+def field_named(word: str) -> str:
+    return next((name for name, words in REJECTED_FIELD_WORDS.items() if word.lower() in words), "")
+
+
+def entry_refuses(entry_text: str) -> bool:
+    stated = ENTRY_MESSAGE.search(entry_text)
+    return bool(REFUSAL_WORDING.search(stated.group(2) if stated else entry_text))
+
+
+def request_level_fields(detail: str) -> set[str]:
+    found = set()
+    locations = list(LOCATION_TUPLE.finditer(detail))
+    for index, location in enumerate(locations):
+        parts = [part.strip("'\" ") for part in location.group(1).split(",")]
+        parts = parts[1:] if parts[0].lower() == REQUEST_BODY else parts
+        entry_end = locations[index + 1].start() if index + 1 < len(locations) else len(detail)
+        if (parts and parts[0].lower() != MESSAGES_PART and not any(part.isdigit() for part in parts)
+                and entry_refuses(detail[location.end():entry_end])):
+            found.add(field_named(parts[-1]))
+    return found - {""}
+
+
+def refused_fields(detail: str) -> set[str]:
+    if not names_a_tool(detail):
+        return {refused_field(detail)} - {""}
+    if not REFUSAL_WORDING.search(detail) or DOTTED_MESSAGE_PATH.search(detail):
+        return set()
+    return per_tool_fields(detail) | request_level_fields(detail)
 
 
 def count_in(found: re.Match | None) -> int | None:
@@ -204,12 +241,12 @@ def output_cap_in_error(detail: str) -> int | None:
 
 
 def learned_from(detail: str, lessons: Lessons) -> Lessons:
-    cap, window, refused = output_cap_in_error(detail), window_in_error(detail), refused_field(detail)
+    cap, window, refused = output_cap_in_error(detail), window_in_error(detail), refused_fields(detail)
     if window:
         return replace(lessons, context_tokens=window)
     if cap:
         return replace(lessons, output_tokens=cap)
-    return replace(lessons, rejected=lessons.rejected | {refused}) if refused else lessons
+    return replace(lessons, rejected=lessons.rejected | refused) if refused else lessons
 
 
 def override_applied(model: RemoteModel, override: ModelOverride | None) -> RemoteModel:

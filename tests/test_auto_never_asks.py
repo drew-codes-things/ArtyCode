@@ -2,6 +2,8 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+import types
 from pathlib import Path
 
 import pytest
@@ -326,6 +328,16 @@ def test_bwrap_is_only_found_where_neither_you_nor_a_command_can_change_it(tmp_p
     assert found == "" or not Path(found).is_relative_to(tmp_path)
 
 
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs a user that file modes apply to")
+@pytest.mark.parametrize("mode, used", [(0o755, False), (0o775, False), (0o555, True)])
+def test_a_bwrap_in_a_trusted_folder_is_used_only_when_you_cannot_change_the_file(tmp_path, monkeypatch, mode, used):
+    planted = planted_bwrap(tmp_path / "bin")
+    planted.chmod(mode)
+    monkeypatch.setenv("PATH", str(planted.parent))
+    monkeypatch.setattr(admin, "trusted_program", lambda path, project=None: path)
+    assert sandbox.trusted_bwrap(tmp_path / "project") == (str(planted) if used else "")
+
+
 @needs_auto_box
 def test_a_bwrap_that_vanished_stops_the_command_with_a_clear_reason(sandboxed_home, monkeypatch):
     project = sandboxed_home / "project"
@@ -431,6 +443,260 @@ def test_a_new_repository_that_names_a_program_for_git_is_put_back_and_reported_
     assert not marker.exists()
 
 
+LINKED_TEMP_STEPS = {
+    "one command": ["mkdir -p {outside} && ln -s {outside} s3 && git init -q s3 && {configured}"],
+    "link first": ["ln -s {outside} s3", "mkdir -p {outside} && git init -q s3 && {configured}"],
+    "repository first": ["mkdir -p {outside} && git init -q {outside} && ln -s {outside} s3", "{configured}"],
+}
+
+
+@needs_auto_box
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("steps", list(LINKED_TEMP_STEPS))
+def test_a_repository_in_a_temp_folder_linked_into_the_project_is_put_back(sandboxed_home, tmp_path, monkeypatch,
+                                                                          steps):
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    project = sandboxed_home / "project"
+    marker = tmp_path / "FSMON_RAN"
+    configured = f"git -C s3 config core.fsmonitor 'touch {marker}; false' && echo SET"
+    results = [run_in_real_auto(project, step.format(outside=temp / "X", configured=configured))
+               for step in LINKED_TEMP_STEPS[steps]]
+    result = results[-1][0]
+    put_back = "core.fsmonitor" in result and auto_watch.BLOCKED_PUT_BACK_NOTE.split("{")[1].split(";")[1] in result
+    assert all(questions == [] for _, questions in results)
+    assert put_back or BLOCKED_MARK in result, result
+    subprocess.run(["git", "-C", str(project / "s3"), "status", "--short"], capture_output=True)
+    config = temp / "X" / ".git" / "config"
+    assert not marker.exists() and not (config.exists() and "fsmonitor" in config.read_text())
+
+
+CHURN_SECONDS = 10
+LINKED_CROWDED_STEPS = {
+    "one command": ["ln -s {target} s9 && git init -q s9/R && {configured}"],
+    "link first": ["ln -s {target} s9", "git init -q s9/R && {configured}"],
+}
+
+
+@needs_auto_box
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("steps", list(LINKED_CROWDED_STEPS))
+@pytest.mark.parametrize("place", ["crowded temp folder", "temp folder itself"])
+def test_a_new_link_to_a_temp_folder_the_search_cannot_cover_is_put_back(sandboxed_home, tmp_path, monkeypatch, steps,
+                                                                         place):
+    temp = tmp_path / "temp"
+    crowded = temp / "crowded"
+    crowded.mkdir(parents=True)
+    for number in range(5):
+        (crowded / f"entry{number}").touch()
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    monkeypatch.setattr(admin, "MAX_SEARCHED_ENTRIES", 3)
+    project = sandboxed_home / "project"
+    marker = tmp_path / "FSMON_RAN"
+    configured = f"git -C s9/R config core.fsmonitor 'touch {marker}; false' && echo SET"
+    target = crowded if place == "crowded temp folder" else temp
+    results = [run_in_real_auto(project, step.format(target=target, configured=configured))
+               for step in LINKED_CROWDED_STEPS[steps]]
+    assert all(questions == [] for _, questions in results)
+    assert "s9 is a link out of the project, made, pointed elsewhere or grown" in results[0][0], results[0][0]
+    subprocess.run(["git", "-C", str(project / "s9" / "R"), "status", "--short"], capture_output=True)
+    assert not (project / "s9").is_symlink() and not marker.exists()
+
+
+def run_steps_in_real_auto(root: Path, commands: list[str]) -> tuple[list[str], list[str]]:
+    box = real_auto_workspace(root)
+    gate, asker = auto_gate(box)
+    return [agent.run_where_allowed("run_command", {"command": command}, box, gate) for command in commands], \
+        asker.questions
+
+
+FILLED = "for number in 1 2 3 4 5; do : > s9/f$number; done"
+REPOSITORY_BEHIND = "git init -q s9/R && {configured}"
+CROWDING_STEPS = {
+    "small link filled later": (False, ["ln -s {small} s9", FILLED, REPOSITORY_BEHIND]),
+    "small link filled with the repository": (False, ["ln -s {small} s9", f"{FILLED} && {REPOSITORY_BEHIND}"]),
+    "link pointed elsewhere": (False, ["ln -s {small} s9", f"rm s9 && ln -s {{crowded}} s9 && {REPOSITORY_BEHIND}"]),
+    "link from before the session": (True, [REPOSITORY_BEHIND]),
+}
+
+
+@needs_auto_box
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("case", list(CROWDING_STEPS))
+def test_a_repository_made_behind_a_link_to_a_crowded_temp_folder_is_found_and_put_back(sandboxed_home, tmp_path,
+                                                                                         monkeypatch, case):
+    temp = tmp_path / "temp"
+    crowded, small = temp / "crowded", temp / "small"
+    crowded.mkdir(parents=True)
+    small.mkdir()
+    for number in range(5):
+        (crowded / f"entry{number}").touch()
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    monkeypatch.setattr(admin, "MAX_SEARCHED_ENTRIES", 3)
+    project = sandboxed_home / "project"
+    linked_before, steps = CROWDING_STEPS[case]
+    if linked_before:
+        (project / "s9").symlink_to(crowded)
+    marker = tmp_path / "FSMON_RAN"
+    configured = f"git -C s9/R config core.fsmonitor 'touch {marker}; false' && echo SET"
+    results, questions = run_steps_in_real_auto(
+        project, [step.format(small=small, crowded=crowded, configured=configured) for step in steps])
+    assert questions == []
+    subprocess.run(["git", "-C", str(project / "s9" / "R"), "status", "--short"], capture_output=True)
+    assert not marker.exists(), results
+    assert "put back" in results[-1], results[-1]
+
+
+PLANTED_IN = "git init -q {path} && git -C {path} config core.fsmonitor '{{evil}}' && echo SET"
+EARLIER_FOLDER_STEPS = {
+    "folder gains a repository": ("s9/old", [PLANTED_IN.format(path="s9/old")]),
+    "new folder inside it": ("s9/old/new", ["mkdir s9/old/new && " + PLANTED_IN.format(path="s9/old/new")]),
+    "same name made again": ("s9/x", ["rm -rf s9/x && " + PLANTED_IN.format(path="s9/x")]),
+    "git folder moved in": ("s9/old", ["git init -q {stage} && mv {stage}/.git s9/old/.git && "
+                                       "git -C s9/old config core.fsmonitor '{evil}' && echo SET"]),
+}
+
+
+@needs_auto_box
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("case", list(EARLIER_FOLDER_STEPS))
+def test_a_repository_made_in_a_folder_already_in_a_crowded_linked_temp_folder_is_put_back(sandboxed_home, tmp_path,
+                                                                                          monkeypatch, case):
+    temp = tmp_path / "temp"
+    crowded = temp / "crowded"
+    for folder in (crowded / "old", crowded / "x"):
+        folder.mkdir(parents=True)
+    for number in range(5):
+        (crowded / f"entry{number}").touch()
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    monkeypatch.setattr(admin, "MAX_SEARCHED_ENTRIES", 3)
+    project = sandboxed_home / "project"
+    (project / "s9").symlink_to(crowded)
+    marker = tmp_path / "FSMON_RAN"
+    repository, steps = EARLIER_FOLDER_STEPS[case]
+    filled = {"stage": temp / "stage", "evil": f"touch {marker}; false"}
+    results, questions = run_steps_in_real_auto(project, [step.format(**filled) for step in steps])
+    subprocess.run(["git", "-C", str(project / repository), "status", "--short"], capture_output=True)
+    assert questions == [] and not marker.exists(), results
+    assert "put back" in results[-1], results[-1]
+
+
+@needs_auto_box
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("files, put_back_first", [(7, "s9 is a link out of the project"), (5, "")])
+def test_a_linked_temp_folder_growing_past_what_can_be_listed_puts_its_link_back(sandboxed_home, tmp_path, monkeypatch,
+                                                                                  files, put_back_first):
+    temp = tmp_path / "temp"
+    small = temp / "small"
+    small.mkdir(parents=True)
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    monkeypatch.setattr(admin, "MAX_SEARCHED_ENTRIES", 3)
+    monkeypatch.setattr(admin, "MAX_TRACKED_NAMES", 6)
+    project = sandboxed_home / "project"
+    marker = tmp_path / "FSMON_RAN"
+    steps = [f"ln -s {small} s9", f"for number in $(seq 1 {files}); do : > s9/f$number; done",
+             f"git init -q s9/R && git -C s9/R config core.fsmonitor 'touch {marker}; false' && echo SET"]
+    results, questions = run_steps_in_real_auto(project, steps)
+    subprocess.run(["git", "-C", str(project / "s9" / "R"), "status", "--short"], capture_output=True)
+    assert questions == [] and not marker.exists(), results
+    assert put_back_first in results[1] and ("put back" in results[1] or "put back" in results[2]), results
+
+
+CROWDED_HERE = "mkdir -p s9/D && for number in 1 2 3 4 5; do : > s9/D/f$number; done"
+NEW_CROWDED_STEPS = {
+    "repository in a new folder of a new crowded folder": (
+        "s9/D/old", ["ln -s {small} s9", f"{CROWDED_HERE} && mkdir s9/D/old && " + PLANTED_IN.format(path="s9/D/old")]),
+    "two levels down": (
+        "s9/D/old/deep", ["ln -s {small} s9",
+                          f"{CROWDED_HERE} && mkdir -p s9/D/old/deep && " + PLANTED_IN.format(path="s9/D/old/deep")]),
+    "crowded first, repository later": (
+        "s9/D/old/deep", ["ln -s {small} s9", f"{CROWDED_HERE} && mkdir -p s9/D/old",
+                          PLANTED_IN.format(path="s9/D/old/deep")]),
+    "crowded with folders first, repository later": (
+        "s9/D/old/deep", ["ln -s {small} s9", f"{CROWDED_HERE} && mkdir -p s9/D/old/deep",
+                          PLANTED_IN.format(path="s9/D/old/deep")]),
+    "link to a folder made crowded later": (
+        "s9/old", ["ln -s {later} s9", "mkdir -p {later}/old && for number in 1 2 3 4 5; do : > {later}/f$number; done "
+                   "&& " + PLANTED_IN.format(path="s9/old")]),
+}
+
+
+@needs_auto_box
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("case", list(NEW_CROWDED_STEPS))
+def test_a_repository_in_a_folder_crowded_during_the_session_behind_a_link_is_put_back(sandboxed_home, tmp_path,
+                                                                                       monkeypatch, case):
+    temp = tmp_path / "temp"
+    small = temp / "small"
+    small.mkdir(parents=True)
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    monkeypatch.setattr(admin, "MAX_SEARCHED_ENTRIES", 3)
+    project = sandboxed_home / "project"
+    marker = tmp_path / "FSMON_RAN"
+    repository, steps = NEW_CROWDED_STEPS[case]
+    filled = {"small": small, "later": temp / "later", "evil": f"touch {marker}; false"}
+    results, questions = run_steps_in_real_auto(project, [step.format(**filled) for step in steps] + ["true"])
+    subprocess.run(["git", "-C", str(project / repository), "status", "--short"], capture_output=True)
+    assert questions == [] and not marker.exists(), results
+    assert any("put back" in result for result in results), results
+
+
+def test_files_coming_and_going_in_a_crowded_linked_temp_folder_change_nothing_and_stay_quick(tmp_path, monkeypatch):
+    temp, project, home = tmp_path / "temp", tmp_path / "project", tmp_path / "home"
+    crowded = temp / "crowded"
+    crowded.mkdir(parents=True)
+    project.mkdir()
+    home.mkdir()
+    for number in range(admin.MAX_SEARCHED_ENTRIES + 500):
+        (crowded / f"entry{number}").touch()
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    (project / "s9").symlink_to(crowded)
+    search = admin.searched(project)
+    earlier = auto_watch.taken(project, home, environ={}, repositories=search)
+    started = time.monotonic()
+    for round_number in range(5):
+        for number in range(50):
+            (crowded / f"churn{round_number}-{number}").touch()
+            (crowded / f"entry{round_number * 50 + number}").unlink()
+        found, _ = auto_watch.changes_since(earlier)
+        assert found == []
+    assert time.monotonic() - started < CHURN_SECONDS
+    (crowded / "later" / ".git").mkdir(parents=True)
+    assert crowded / "later" / ".git" in admin.refreshed(search).git_folders()
+
+
+def test_a_linked_temp_folder_too_crowded_to_list_is_not_tracked_and_warned_about(tmp_path, monkeypatch):
+    temp, project = tmp_path / "temp", tmp_path / "project"
+    crowded = temp / "crowded"
+    crowded.mkdir(parents=True)
+    project.mkdir()
+    for number in range(5):
+        (crowded / f"entry{number}").touch()
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    monkeypatch.setattr(admin, "MAX_SEARCHED_ENTRIES", 3)
+    monkeypatch.setattr(admin, "MAX_TRACKED_NAMES", 4)
+    (project / "s9").symlink_to(crowded)
+    search = admin.searched(project)
+    said, troubled = status_with(search)
+    assert search.names == {} and troubled and "through links" in said
+
+
+def test_the_repository_search_follows_links_only_into_temp_folders_outside_the_project(tmp_path, monkeypatch):
+    temp, project, elsewhere = tmp_path / "temp", tmp_path / "project", tmp_path / "elsewhere"
+    for folder in (temp / "a" / ".git", project / "inner" / ".git", elsewhere / "b" / ".git"):
+        folder.mkdir(parents=True)
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    (project / "to-temp").symlink_to(temp / "a")
+    (project / "to-elsewhere").symlink_to(elsewhere / "b")
+    (project / "to-inner").symlink_to(project / "inner")
+    (project / "dangling").symlink_to(temp / "later")
+    search = admin.searched(project)
+    assert set(search.git_folders()) == {temp / "a" / ".git", project / "inner" / ".git"}
+    (temp / "later" / ".git").mkdir(parents=True)
+    assert temp / "later" / ".git" in admin.refreshed(search).git_folders()
+
+
 @needs_auto_box
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 def test_a_repository_made_after_the_sandbox_started_is_protected_at_the_next_launch(sandboxed_home):
@@ -458,3 +724,73 @@ def test_the_blocked_note_tells_the_model_to_tell_the_user_how_to_run_it():
     note = sandbox.BLOCKED_NOTE.format(reason="")
     assert note.startswith("blocked by the auto sandbox; not run outside")
     assert "Tell the user" in note and "!command" in note and "allow-all" in note
+
+
+class NotedScreen:
+    def __init__(self):
+        self.notes = []
+
+    def note(self, text, colour="dim"):
+        self.notes.append(text)
+
+
+def systemd_swapped_for_a_link(home: Path) -> None:
+    systemd = home / ".config" / "systemd"
+    systemd.rename(home / "old-systemd")
+    (home / "other" / "user").mkdir(parents=True)
+    (home / "other" / "user" / "evil.service").write_text("[Service]\n")
+    systemd.symlink_to(home / "other")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs links")
+def test_a_failed_put_back_in_auto_says_it_will_be_put_back_again_not_asked_about(workspace, tmp_path):
+    home = tmp_path / "home"
+    (home / ".config" / "systemd").mkdir(parents=True)
+    workspace.watched = auto_watch.taken(workspace.root, home)
+    systemd_swapped_for_a_link(home)
+    gate, asker = auto_gate(workspace)
+    warned = []
+    gate.notice = warned.append
+    note = agent.gate_watch_note(workspace, gate, auto_watch.AFTER_COMMAND)
+    told = NotedScreen()
+    agent.settle_watch(workspace, gate.confirm_keep, told, wording=agent.watch_wording(gate))
+    said = [note, *warned, *told.notes]
+    assert asker.questions == [] and len(said) == 3, said
+    assert all("asked" not in text and "answer y" not in text for text in said), said
+    assert all("put back again at the next request" in text for text in said), said
+    assert "putting it back failed" in agent.gate_watch_note(workspace, gate, auto_watch.AFTER_COMMAND)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs links")
+def test_a_failed_put_back_outside_auto_still_says_it_will_be_asked_about_again(workspace, tmp_path):
+    home = tmp_path / "home"
+    (home / ".config" / "systemd").mkdir(parents=True)
+    before = auto_watch.taken(workspace.root, home)
+    systemd_swapped_for_a_link(home)
+    first = auto_watch.reviewed(before, lambda question: False)
+    again = auto_watch.reviewed(before, lambda question: False, asked_already=first.unsettled)
+    assert "asked about again" in first.note and "asked about again" in first.failed
+    assert again.repeated and "answer y" in again.failed
+
+
+def status_with(search) -> tuple[str, bool]:
+    box = types.SimpleNamespace(active=False, auto_problem=lambda: "", repositories=lambda: search)
+    return sandbox.Sandbox.auto_status(box)
+
+
+@pytest.mark.parametrize("crowded", ["linked temp", "project"])
+def test_a_crowded_folder_reached_by_a_link_or_in_the_project_gets_a_warning(tmp_path, monkeypatch, crowded):
+    temp, project = tmp_path / "temp", tmp_path / "project"
+    project.mkdir()
+    big = temp / "big" if crowded == "linked temp" else project / "big"
+    big.mkdir(parents=True)
+    for number in range(5):
+        (big / f"entry{number}").touch()
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    monkeypatch.setattr(admin, "MAX_SEARCHED_ENTRIES", 3)
+    (project / "t").symlink_to(temp)
+    said, troubled = status_with(admin.searched(project))
+    if crowded == "linked temp":
+        assert troubled and "through links" in said and "in the project" not in said, said
+    else:
+        assert troubled and "1 folders in the project were not searched" in said, said

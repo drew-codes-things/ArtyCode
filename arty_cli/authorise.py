@@ -6,7 +6,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
-from arty_cli import __version__
+from arty_cli import __version__, origins
 
 REQUEST_SECONDS = 15
 PENDING = 202
@@ -37,7 +37,7 @@ def post(url: str, body: dict, headers: dict) -> tuple[int, dict]:
     request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST", headers={
         "Content-Type": "application/json", "User-Agent": f"arty-cli/{__version__}", **headers})
     try:
-        with urllib.request.urlopen(request, timeout=REQUEST_SECONDS) as response:
+        with origins.open_at_origin(request, timeout=REQUEST_SECONDS) as response:
             return response.status, read_json(response.read())
     except urllib.error.HTTPError as error:
         return error.code, read_json(error.read())

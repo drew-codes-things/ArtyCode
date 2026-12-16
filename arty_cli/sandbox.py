@@ -397,7 +397,7 @@ def trusted_bwrap(root: Path, environ=os.environ) -> str:
     entries = [entry for entry in environ.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)]
     for entry in entries:
         found = admin.program_in(BWRAP_NAME, [entry], environ)
-        if found and admin.trusted_program(found, Path(root)):
+        if found and admin.trusted_program(found, Path(root)) and not os.access(found, os.W_OK):
             return found
     return ""
 

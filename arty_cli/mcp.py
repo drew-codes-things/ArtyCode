@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import __version__, oauth, sign_ins
+from arty_cli import __version__, oauth, origins, sign_ins
 
 PROTOCOL_VERSION = "2025-06-18"
 SETTINGS_FILE = "settings.json"
@@ -312,7 +312,7 @@ class WebServer:
 
     def opened(self, request, seconds: float):
         if self.credentials is None and self.follows_redirects:
-            return urllib.request.urlopen(request, timeout=seconds)
+            return origins.open_at_origin(request, timeout=seconds)
         return SIGNED_IN_OPENER.open(request, timeout=seconds)
 
     def seconds_left(self, seconds: float) -> float:

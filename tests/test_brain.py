@@ -698,7 +698,7 @@ def test_without_a_context_size_set_by_hand_the_request_leaves_the_size_to_the_e
 
 def test_a_request_to_an_outside_model_never_carries_a_context_size(remote):
     config = settings.Settings(remote_url=remote, api_key="key", context_tokens="16384", outside_url=remote,
-                               outside_key="outside-key")
+                               outside_key="outside-key", outside_protocol="openai")
     client = brain.Brain(config)
     client.model = "outside/some-model"
     client.reply([{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
@@ -710,3 +710,39 @@ def test_a_saved_context_size_above_the_reported_window_is_capped_when_sent(remo
     client.reported_size = lambda mark: 32768 if mark == brain.CONTEXT_MARK else None
     client.reply([{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
     assert FakeBrain.seen[-1]["body"]["options"] == {"num_ctx": 32768}
+
+
+def test_a_brain_without_a_model_list_is_asked_for_it_once_a_minute_not_on_every_reply(remote):
+    client = brain.Brain(settings.Settings(remote_url=remote, api_key="key", context_tokens="16384"))
+    now, asked = [0.0], []
+    client.clock = lambda: now[0]
+    real = client.model_entries
+    client.model_entries = lambda path, *more: (asked.append(path), real(path, *more))[1]
+    for _ in range(3):
+        client.reply([{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
+    assert asked == [brain.DOWNLOADED_MODELS]
+    now[0] = brain.SIZE_REFRESH_SECONDS + 1
+    client.reply([{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
+    assert asked == [brain.DOWNLOADED_MODELS] * 2
+    assert FakeBrain.seen[-1]["body"]["options"] == {"num_ctx": 16384}
+
+
+def test_the_compaction_budget_of_an_arty_model_is_the_window_the_engine_gets():
+    client = brain.Brain(settings.Settings(context_tokens="65536"))
+    client.sized_models, client.sized_at = [{"id": client.model, brain.CONTEXT_MARK: 8192}], 0.0
+    client.clock = lambda: 0.0
+    assert client.context_tokens() == client.sent_window() == 8192
+
+
+def test_the_compaction_budget_of_an_outside_model_keeps_the_saved_window():
+    client = brain.Brain(settings.Settings(context_tokens="65536", model="outside/m"))
+    client.outside_size = lambda mark: 8192
+    assert client.context_tokens() == 65536
+
+
+@pytest.mark.parametrize("saved, origin", [("65536", brain.BRAIN_ORIGIN), ("4096", brain.SETTINGS_ORIGIN)])
+def test_the_window_origin_is_the_brain_when_it_caps_the_saved_window(saved, origin):
+    client = brain.Brain(settings.Settings(context_tokens=saved))
+    client.sized_models, client.sized_at = [{"id": client.model, brain.CONTEXT_MARK: 8192}], 0.0
+    client.clock = lambda: 0.0
+    assert client.context_origin() == origin

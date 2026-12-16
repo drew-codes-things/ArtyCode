@@ -21,7 +21,8 @@ OUTSIDE_ADDRESS_PROMPT = "Server address (such as https://models.example.com/v1)
 OUTSIDE_KEY_PROMPT = "Key for that server: "
 BAD_SERVER_NAME = "A server name is 1 to 32 letters, digits, - or _."
 NO_SERVERS = "No outside servers are saved. Run `arty-cli login outside` to add one."
-PROTOCOL_WORDS = {brain.MESSAGES_PROTOCOL: "Messages API", brain.OPENAI_PROTOCOL: "OpenAI-compatible"}
+PROTOCOL_WORDS = {brain.MESSAGES_PROTOCOL: "Messages API", brain.OPENAI_PROTOCOL: "OpenAI-compatible",
+                  "": "kind checked when first used"}
 WEB_SCHEMES = ("http", "https")
 
 

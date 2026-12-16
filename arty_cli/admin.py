@@ -13,6 +13,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
+from arty_cli import settings
+
 ESCALATING_PROGRAMS = {"sudo", "su", "doas", "pkexec", "run0", "sudoedit", "gksudo", "gksu", "kdesu", "kdesudo",
                        "gsudo", "runas", "runuser", "sg", "newgrp", "calife"}
 NAMED_ESCALATIONS = ("sudo", "su", "doas", "pkexec", "run0", "sudoedit", "gksudo", "gksu", "kdesu", "kdesudo", "gsudo",
@@ -444,6 +446,7 @@ GIT_OWN_SETTINGS_ONLY = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM":
 MAX_GIT_SEARCH_FOLDERS = 20000
 MAX_SEARCHED_FOLDERS = 200000
 MAX_SEARCHED_ENTRIES = 2000
+MAX_TRACKED_NAMES = 200000
 UNSURE_CHANGE_NANOSECONDS = 2_000_000_000
 BARE_OBJECTS = "objects"
 BARE_REFS = "refs"
@@ -454,6 +457,9 @@ GIT_HEAD_CONTENT = re.compile(rb"ref: \S|[0-9a-f]{40}\s*$|[0-9a-f]{64}\s*$")
 SEARCH_CAPPED_NOTE = ("{count} folders in the project were not searched for git repositories (more than "
                       f"{MAX_SEARCHED_ENTRIES:,} entries, or past {MAX_SEARCHED_FOLDERS:,} folders), so hooks in "
                       "them are not watched")
+LINKED_CAPPED_NOTE = ("{count} folders reached through links out of the project were not searched for git "
+                      f"repositories (more than {MAX_SEARCHED_ENTRIES:,} entries, or past {MAX_SEARCHED_FOLDERS:,} "
+                      "folders), so hooks in them are not watched; a new link like that is put back")
 SKIPPED_SEARCH_FOLDERS = {"node_modules", ".venv", "venv", "__pycache__", GIT_FOLDER}
 WINDOWS_SYSTEM_VARIABLES = ("SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
                             "ProgramData")
@@ -1376,12 +1382,20 @@ class RepositorySearch:
     unsearched: set = field(default_factory=set)
     enclosing: list = field(default_factory=list)
     marker_files: set = field(default_factory=set)
+    links: set = field(default_factory=set)
+    names: dict = field(default_factory=dict)
 
     def git_folders(self) -> list[Path]:
         return list(dict.fromkeys(folder for found in self.markers.values() for folder in found))
 
+    def unsearched_in_project(self) -> list[str]:
+        return [folder for folder in self.unsearched if is_within(Path(folder), self.root)]
+
     def note(self) -> str:
-        return SEARCH_CAPPED_NOTE.format(count=len(self.unsearched)) if self.unsearched else ""
+        inside = len(self.unsearched_in_project())
+        linked = len(self.unsearched) - inside
+        notes = [SEARCH_CAPPED_NOTE.format(count=inside)] if inside else []
+        return "; ".join(notes + ([LINKED_CAPPED_NOTE.format(count=linked)] if linked else []))
 
 
 def folder_time(folder: str) -> int | None:
@@ -1450,18 +1464,119 @@ def is_searched_folder(entry: os.DirEntry) -> bool:
         return False
 
 
+def is_link(entry: os.DirEntry) -> bool:
+    try:
+        return entry.is_symlink()
+    except OSError:
+        return False
+
+
+def writable_places_outside(root: Path) -> list[Path]:
+    return [*temporary_folders(), real_place(str(settings.auto_cache_dir(root)))]
+
+
+def leads_outside_into_writable(link: str, root: Path) -> bool:
+    target = real_place(link)
+    return (not is_within(target, real_place(str(root)))
+            and any(is_within(target, place) for place in writable_places_outside(root)))
+
+
+def is_unwatched_link(search: RepositorySearch, link: str) -> bool:
+    target = real_place(link)
+    return (target in writable_places_outside(search.root)
+            or any(is_within(Path(folder), target) for folder in search.unsearched))
+
+
+def is_fully_tracked(search: RepositorySearch, target: Path) -> bool:
+    return all(folder in search.names for folder in search.unsearched if is_within(Path(folder), target))
+
+
+def linked_states(search: RepositorySearch) -> frozenset[tuple[str, str, bool, bool]]:
+    found = set()
+    for link in search.links:
+        if os.path.islink(link):
+            target = real_place(link)
+            found.add((link, str(target), target.is_dir(), is_fully_tracked(search, target)))
+    return frozenset(found)
+
+
+def unwatched_links(search: RepositorySearch) -> frozenset[tuple[str, str, bool, bool]]:
+    return frozenset(state for state in linked_states(search) if is_unwatched_link(search, state[0]))
+
+
+def linked_folder_to_search(search: RepositorySearch, link: str) -> str | None:
+    if not os.path.islink(link) or not leads_outside_into_writable(link, search.root):
+        return None
+    target = str(real_place(link))
+    return target if os.path.isdir(target) and target not in search.folders else None
+
+
+def followed_links(search: RepositorySearch, entries: list[os.DirEntry]) -> list[str]:
+    links = [entry.path for entry in entries if is_link(entry) and leads_outside_into_writable(entry.path, search.root)]
+    search.links.update(links)
+    return [found for found in (linked_folder_to_search(search, link) for link in links) if found]
+
+
+def all_entries(folder: str) -> list[os.DirEntry] | None:
+    try:
+        with os.scandir(folder) as found:
+            return list(itertools.islice(found, MAX_TRACKED_NAMES + 1))
+    except OSError:
+        return None
+
+
+def known_names(search: RepositorySearch, folder: str, had_marker: bool) -> frozenset[str]:
+    children = {os.path.basename(place) for place in search.folders if os.path.dirname(place) == folder}
+    return frozenset(children | ({GIT_FOLDER} if had_marker else set()))
+
+
+def registered_subfolders(search: RepositorySearch, entries: list[os.DirEntry]) -> None:
+    for entry in entries:
+        if len(search.folders) >= MAX_SEARCHED_FOLDERS:
+            return
+        changed = folder_time(entry.path) if is_searched_folder(entry) and entry.path not in search.folders else None
+        if changed is not None:
+            search.folders[entry.path] = (changed, time.time_ns())
+
+
+def newly_named(search: RepositorySearch, folder: str, seen_before: bool, had_marker: bool) -> list[str]:
+    entries = None if is_within(Path(folder), search.root) else all_entries(folder)
+    if entries is None or len(entries) > MAX_TRACKED_NAMES:
+        search.names.pop(folder, None)
+        return []
+    names = frozenset(entry.name for entry in entries)
+    known = search.names.get(folder)
+    if known is None and seen_before:
+        known = known_names(search, folder, had_marker)
+    elif known is None and os.path.dirname(folder) in search.folders:
+        known = frozenset()
+    elif known is None:
+        registered_subfolders(search, entries)
+        known = names
+    search.names[folder] = names
+    fresh = [entry for entry in entries if entry.name not in known or (had_marker and entry.name == GIT_FOLDER)]
+    marker = next((git_marker_folder(entry) for entry in fresh if entry.name == GIT_FOLDER), None)
+    if marker is not None:
+        search.markers[folder] = (marker,)
+    return [*(entry.path for entry in fresh if is_searched_folder(entry) and entry.path not in search.folders),
+            *followed_links(search, fresh)]
+
+
 def scanned_into(search: RepositorySearch, folder: str) -> list[str]:
-    search.markers.pop(folder, None)
+    seen_before = folder in search.folders
+    had_marker = search.markers.pop(folder, None) is not None
     search.unsearched.discard(folder)
     changed = folder_time(folder)
     entries = listed_entries(folder) if changed is not None else None
     if entries is None:
         search.folders.pop(folder, None)
+        search.names.pop(folder, None)
         return []
     search.folders[folder] = (changed, time.time_ns())
     if len(entries) > MAX_SEARCHED_ENTRIES:
         search.unsearched.add(folder)
-        return []
+        return newly_named(search, folder, seen_before, had_marker)
+    search.names.pop(folder, None)
     marker = next((git_marker_folder(entry) for entry in entries if entry.name == GIT_FOLDER), None)
     search.marker_files.update(entry.path for entry in entries if entry.name == GIT_FOLDER and is_plain_file(entry))
     bare = is_bare_repository(Path(folder))
@@ -1469,8 +1584,9 @@ def scanned_into(search: RepositorySearch, folder: str) -> list[str]:
     if found:
         search.markers[folder] = tuple(found)
     skipped = {BARE_OBJECTS} if bare else set()
-    return [entry.path for entry in entries
-            if is_searched_folder(entry) and entry.name not in skipped and entry.path not in search.folders]
+    return [*(entry.path for entry in entries
+              if is_searched_folder(entry) and entry.name not in skipped and entry.path not in search.folders),
+            *followed_links(search, entries)]
 
 
 def searched_from(search: RepositorySearch, starts: list[str]) -> RepositorySearch:
@@ -1497,7 +1613,9 @@ def refreshed(search: RepositorySearch) -> RepositorySearch:
     changed = [folder for folder, seen in list(search.folders.items()) if may_have_changed(folder, seen)]
     for folder in changed:
         searched_from(search, scanned_into(search, folder))
-    return search
+    search.links = {link for link in search.links if os.path.islink(link)}
+    newly_reached = [found for found in (linked_folder_to_search(search, link) for link in sorted(search.links)) if found]
+    return searched_from(search, newly_reached)
 
 
 def nested_git_folders(root: Path) -> list[Path]:

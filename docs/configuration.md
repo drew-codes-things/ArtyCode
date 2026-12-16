@@ -28,8 +28,23 @@ is offline right now instead of waiting and retrying.
 
 `arty-cli login outside` asks for a short name (letters, digits, `-` and `_`), an address and a key, works out whether
 the server speaks the Messages API or is OpenAI-compatible, and saves it as one entry of `remote_servers` in the
-settings file (name, url, key, protocol; an empty protocol means OpenAI-compatible). Run it again with an existing name to
-update that server. `arty-cli login outside list` shows the saved servers without their keys and
+settings file (name, url, key, protocol; the protocol is `messages` or `openai`). Run it again with an existing name to
+update that server. A server saved without a protocol (by an older ArtyCode, or in the `outside_url` fields below) is
+checked the same way the first time it is used, by a chat, `/model` or `arty doctor`, and the answer is written into
+that server's entry in the settings file, which stays private; nothing else in the file changes and the key is never
+shown. Only a clear answer is saved: a model list in the Messages API form saves `messages`, and a non-empty
+OpenAI-style list saves `openai`. A server that is busy, failing or can't be reached is not taken for either: the message
+says so and how to set the kind yourself (`"protocol"` in its `remote_servers` entry, or `"outside_protocol"` and
+`ARTY_OUTSIDE_PROTOCOL` for the `outside_url` server), nothing is saved and it is checked again next time (at most once a
+minute). A server that answers both checks but lists no models (a proxy that only serves `/chat/completions`, say) is
+used as OpenAI-compatible for the session, as before, without saving anything. The checks behind the welcome line and
+the context window wait at most 5 seconds; a chat waits the usual 30. If a saved kind is ever wrong, run
+`arty-cli login outside` again with the same name to check and save it afresh. A server given only by environment
+variables is checked the same way but nothing is written. When the kind was found but the settings file can't be
+written, it is used for the session and a notice says so once. A request that carries a key (to an outside server, to
+Arty's brain or its sign-in) follows a redirect only to the same address: one to another host, port or from `http` to `https` is
+reported and not followed, so the key is never sent there; give the new address yourself if you trust it.
+`arty-cli login outside list` shows the saved servers without their keys and
 `arty-cli login outside remove <name>` removes one. Several servers can be saved at once and `/model` lists the models of
 all of them as `outside/<name>/<model>`; a server that can't be reached shows as a line `outside/<name>: unreachable (<reason>)` that cannot be picked, without hiding the others.
 
@@ -46,7 +61,8 @@ are left out for a model that can't take them and images are replaced by a short
 Thinking shows through the same live thinking line as for any model. For now the effort level of a remote model comes
 from the `thinking` level in its `model_overrides` entry (below), sent only where the server accepts an effort. When a server reports nothing, ArtyCode uses a 12288 token window, a 16000 token reply and no thinking
 or effort fields. When a server answers that it doesn't know a field, ArtyCode remembers that for that model on that
-server, leaves the field out from then on and repeats the request once; when it answers that the conversation is longer
+server, leaves the field out from then on and repeats the request once (an answer listing several, such as a field
+of one tool beside a request field like `thinking`, teaches each of them); when it answers that the conversation is longer
 than a context window it states, ArtyCode remembers that window for the model and the usual summarising follows. `/model` shows a short line of features next to each model.
 
 To set any of this yourself, add `model_overrides` to the settings file; it wins over what the server reports and over

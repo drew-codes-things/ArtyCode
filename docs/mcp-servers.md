@@ -17,7 +17,8 @@ already running somewhere that it reaches over HTTP (the streamable HTTP transpo
 
 A server with a `url` (http or https) is reached over HTTP, with its `headers` sent on every request; `${NAME}` in a
 header is filled from that environment variable, so a token can stay out of the file (a missing one is reported and
-that server is skipped). ArtyCode keeps the session the server gives it, answers its pings, and ends the session when
+that server is skipped). A redirect is followed only to the same address (scheme, host and port), so those headers are
+never sent to another host. ArtyCode keeps the session the server gives it, answers its pings, and ends the session when
 it quits.
 
 They start with the session and stop when it ends; one that fails to start is reported and the rest carry on. A bare

@@ -306,11 +306,15 @@ def test_an_older_brain_or_one_that_cannot_be_reached_leaves_the_default():
     assert brain.Brain(settings.Settings(remote_url="http://127.0.0.1:9/v1", api_key="k")).context_tokens() is None
 
 
-def test_a_failed_look_up_is_tried_again_next_time():
+def test_a_failed_look_up_is_tried_again_after_a_minute():
     listing = {"data": [{"id": "arty/qwen3:14b", "context_tokens": 24576}]}
     with serving([(500, json.dumps({"error": "down"})), (200, json.dumps(listing))], "application/json") as (url, _recorder):
         client = brain.Brain(settings.Settings(remote_url=url, api_key="k"))
+        now = [0.0]
+        client.clock = lambda: now[0]
         assert client.context_tokens() is None
+        assert client.context_tokens() is None
+        now[0] = brain.SIZE_REFRESH_SECONDS + 1
         assert client.context_tokens() == 24576
 
 

@@ -23,6 +23,13 @@ def private_caches_stay_in_a_temp_folder(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def settings_stay_in_a_temp_folder(monkeypatch, tmp_path_factory):
+    folder = str(tmp_path_factory.mktemp("config"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", folder)
+    monkeypatch.setenv("APPDATA", folder)
+
+
+@pytest.fixture(autouse=True)
 def console_keys_come_from_typed_lines(monkeypatch):
     from arty_cli import prompt_line
     monkeypatch.setattr(prompt_line, "console_keys", keys_from_typed_lines)

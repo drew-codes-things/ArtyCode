@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from arty_cli import __version__, brain, context, headless, sandbox, settings, websearch
+from arty_cli import __version__, brain, context, headless, origins, sandbox, settings, websearch
 
 TICK = "✓"
 CROSS = "✗"
@@ -40,7 +40,7 @@ class World:
     environ: Mapping = field(default_factory=lambda: os.environ)
     platform: str = sys.platform
     make_client: Callable = brain.Brain
-    open_url: Callable = urllib.request.urlopen
+    open_url: Callable = origins.open_at_origin
     which: Callable = shutil.which
     find_browser: Callable = headless.find_browser
     sandbox_problem: Callable = sandbox.platform_problem
@@ -146,7 +146,7 @@ def skipped(why: str) -> list[Check]:
 def brain_checks(world: World, config: settings.Settings) -> list[Check]:
     if not config.is_ready():
         return [missing(f"Arty's brain: no address and key yet: {LOG_IN}"), *skipped("ArtyCode isn't logged in")]
-    client = world.make_client(config)
+    client = world.make_client(config, settings.config_path(world.environ))
     try:
         route = client.pick_route()
     except brain.BrainError as error:
@@ -155,8 +155,9 @@ def brain_checks(world: World, config: settings.Settings) -> list[Check]:
     problem = key_problem(world, config, route)
     if problem:
         return [reached, missing(f"API key: {problem}"), *skipped("the key wasn't accepted")[1:]]
-    return [reached, good("API key accepted by the brain"), models_check(client, config), coding_check(client),
-            context_check(client), search_check(client, config)]
+    checks = [reached, good("API key accepted by the brain"), models_check(client, config), coding_check(client),
+              context_check(client), search_check(client, config)]
+    return checks + [extra(False, notice) for notice in getattr(client, "notices", [])]
 
 
 def sandbox_check(world: World) -> Check:

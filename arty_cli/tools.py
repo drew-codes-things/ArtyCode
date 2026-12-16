@@ -197,6 +197,7 @@ class Workspace:
         self.result_chars = DEFAULT_RESULT_CHARS
         self.watched = None
         self.unsettled = frozenset()
+        self.watch_wording = None
 
     def lint_note(self, path: Path, text: str) -> str:
         if self.lint is None:

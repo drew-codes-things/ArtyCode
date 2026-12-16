@@ -110,6 +110,15 @@ class Settings:
     def uses_only_the_legacy_server(self) -> bool:
         return not self.remote_servers and self.has_legacy_server()
 
+    def is_legacy(self, server: RemoteServer) -> bool:
+        return server.name == LEGACY_SERVER_NAME and not any(each.name == server.name for each in self.remote_servers)
+
+    def with_server(self, server: RemoteServer) -> "Settings":
+        if any(each.name == server.name for each in self.remote_servers):
+            return replace(self, remote_servers=tuple(server if each.name == server.name else each
+                                                      for each in self.remote_servers))
+        return replace(self, outside_protocol=server.protocol)
+
 
 def positive_number(settings: Settings, name: str) -> int | None:
     given = str(getattr(settings, name) or "").strip()
@@ -162,7 +171,7 @@ def config_path(environ=os.environ) -> Path:
     return config_dir(environ) / CONFIG_NAME
 
 
-def read_file(path: Path) -> dict:
+def stored_object(path: Path) -> dict:
     if not path.exists():
         return {}
     try:
@@ -171,6 +180,11 @@ def read_file(path: Path) -> dict:
         raise SettingsError(f"Can't read the settings in {path}: {error}") from None
     if not isinstance(stored, dict):
         raise SettingsError(f"The settings in {path} should be a JSON object.")
+    return stored
+
+
+def read_file(path: Path) -> dict:
+    stored = stored_object(path)
     known = {field.name for field in fields(Settings)}
     return {name: stored_value(name, value, path) for name, value in stored.items()
             if name in known and value is not None}
@@ -268,12 +282,17 @@ def write_private_json(target: Path, data, indent: int | None = None) -> None:
         raise
 
 
+def linked_target(path: Path) -> Path:
+    return Path(os.path.realpath(path))
+
+
 def save(settings: Settings, path: Path | None = None) -> Path:
-    target = path or config_path()
+    asked = path or config_path()
+    target = linked_target(asked)
     target.parent.mkdir(parents=True, exist_ok=True)
     kept = {name: value for name, value in asdict(settings).items() if value or name not in OPTIONAL_SETTINGS}
     write_private_json(target, kept, indent=2)
-    return target
+    return asked
 
 
 def stored_servers(path: Path | None = None) -> tuple[RemoteServer, ...]:
@@ -294,6 +313,35 @@ def remember_only(path: Path, **changes) -> Path:
     unknown = set(changes) - {field.name for field in fields(Settings)}
     if unknown:
         raise TypeError(f"unknown settings: {', '.join(sorted(unknown))}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_private_json(path, {**read_file(path), **changes}, indent=2)
+    target = linked_target(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    write_private_json(target, {**read_file(target), **changes}, indent=2)
     return path
+
+
+def is_saved_unchecked(entry, server: RemoteServer) -> bool:
+    return (isinstance(entry, dict) and str(entry.get("name")) == server.name and str(entry.get("url")) == server.url
+            and str(entry.get("key")) == server.key and not entry.get("protocol"))
+
+
+def is_saved_legacy_unchecked(stored: dict, server: RemoteServer) -> bool:
+    named = [entry for entry in stored.get("remote_servers") or [] if isinstance(entry, dict)
+             and str(entry.get("name")) == LEGACY_SERVER_NAME]
+    return (server.name == LEGACY_SERVER_NAME and not named and str(stored.get("outside_url")) == server.url
+            and str(stored.get("outside_key")) == server.key and not stored.get("outside_protocol"))
+
+
+def remember_protocol(server: RemoteServer, path: Path | None = None) -> bool:
+    target = linked_target(path or config_path())
+    stored = stored_object(target)
+    entries = stored.get("remote_servers")
+    entries = entries if isinstance(entries, list) else []
+    matching = [entry for entry in entries if is_saved_unchecked(entry, server)]
+    if matching:
+        matching[0]["protocol"] = server.protocol
+    elif is_saved_legacy_unchecked(stored, server):
+        stored["outside_protocol"] = server.protocol
+    else:
+        return False
+    write_private_json(target, stored, indent=2)
+    return True

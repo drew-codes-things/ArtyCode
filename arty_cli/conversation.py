@@ -150,6 +150,7 @@ class Conversation:
         self.request, self.done = "", []
         self.last_checkpoint = None
         client.on_thinking = terminal.count_thinking
+        client.on_notice = lambda text: terminal.note(text, "error")
         self.remote = None
         self.remote_name = ""
         self.situational = set()
@@ -378,7 +379,8 @@ class Conversation:
             return False
         finally:
             self.terminal.stopped_listening()
-            agent.settle_watch(self.workspace, self.gate.confirm_keep, self.terminal)
+            agent.settle_watch(self.workspace, self.gate.confirm_keep, self.terminal,
+                               wording=agent.watch_wording(self.gate))
             self.tell_mode()
         self.terminal.end_line()
         self.terminal.finish_turn()
