@@ -129,6 +129,7 @@ def test_private_loopback_and_link_local_addresses_are_never_fetched(url):
 
 NAME = "pages.example"
 PUBLIC = "93.184.216.34"
+OTHER_PUBLIC = "8.8.4.4"
 LOOPBACK = "127.0.0.1"
 
 
@@ -169,9 +170,10 @@ def is_address(text: str) -> bool:
 
 
 class FakeNetwork:
-    def __init__(self, monkeypatch, port: int, answers: list[str]):
+    def __init__(self, monkeypatch, port: int, answers: list, refusing=()):
         self.port = port
         self.answers = list(answers)
+        self.refusing = set(refusing)
         self.given = []
         self.reached = []
         self.real_resolve = socket.getaddrinfo
@@ -182,15 +184,21 @@ class FakeNetwork:
     def resolve(self, host, port=None, *rest, **options):
         if host != NAME:
             return self.real_resolve(host, port, *rest, **options)
-        address = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
-        self.given.append(address)
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        self.given.append(answer)
+        return [self.entry(address, port) for address in (answer if isinstance(answer, list) else [answer])]
+
+    def entry(self, address: str, port):
         family = socket.AF_INET6 if ":" in address else socket.AF_INET
         place = (address, port or 0, 0, 0) if family == socket.AF_INET6 else (address, port or 0)
-        return [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", place)]
+        return family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", place
 
     def connect(self, address, timeout=None, *rest, **options):
         host = address[0]
-        self.reached.append(host if is_address(host) else self.resolve(host, address[1])[0][4][0])
+        reached = host if is_address(host) else self.resolve(host, address[1])[0][4][0]
+        self.reached.append(reached)
+        if reached in self.refusing:
+            raise ConnectionRefusedError(f"{reached} refused the connection")
         return self.real_connect((LOOPBACK, self.port), timeout)
 
 
@@ -218,6 +226,19 @@ def test_a_redirect_step_whose_name_now_answers_a_local_address_is_refused(monke
 
 def test_a_name_with_any_local_answer_is_refused_before_connecting(monkeypatch, stand_in):
     network = FakeNetwork(monkeypatch, stand_in, ["64:ff9b::7f00:1"])
+    with pytest.raises(webfetch.FetchError, match="local"):
+        webfetch.fetch(f"http://{NAME}:{stand_in}/docs")
+    assert network.reached == []
+
+
+def test_every_checked_address_is_tried_in_order_when_one_cannot_be_reached(monkeypatch, stand_in):
+    network = FakeNetwork(monkeypatch, stand_in, [[PUBLIC, OTHER_PUBLIC], LOOPBACK], refusing={PUBLIC})
+    assert webfetch.fetch(f"http://{NAME}:{stand_in}/docs").endswith("stand-in page")
+    assert network.reached == [PUBLIC, OTHER_PUBLIC] and len(network.given) == 1
+
+
+def test_a_name_whose_answers_mix_public_and_local_addresses_is_refused(monkeypatch, stand_in):
+    network = FakeNetwork(monkeypatch, stand_in, [[PUBLIC, "64:ff9b::a00:1"]])
     with pytest.raises(webfetch.FetchError, match="local"):
         webfetch.fetch(f"http://{NAME}:{stand_in}/docs")
     assert network.reached == []
@@ -254,8 +275,8 @@ def test_proxy_settings_are_not_used_so_the_checked_address_is_the_one_reached(m
     assert network.reached == [PUBLIC]
 
 
-@pytest.mark.parametrize("address", ["64:ff9b::c0a8:10a", "64:ff9b::808:808", "64:ff9b:1::1", "::ffff:127.0.0.1",
-                                     "::ffff:8.8.8.8", "::ffff:0:808:808", "::808:808", "100.64.0.1", "100.127.255.254",
+@pytest.mark.parametrize("address", ["64:ff9b::c0a8:10a", "64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b:1::1",
+                                     "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:100.64.0.1", "::ffff:0:808:808", "::808:808", "100.64.0.1", "100.127.255.254",
                                      "2002:c0a8:10a::1", "2002:808:808::1", "2001::1", "2001:db8::1", "fd00::1",
                                      "fe80::1%eth0", "fec0::1", "::", "::1", "0.0.0.0", "0.1.2.3", "192.0.0.8",
                                      "198.18.0.1", "240.0.0.1", "255.255.255.255", "224.0.0.1", "ff02::1",
@@ -264,6 +285,7 @@ def test_addresses_that_are_not_on_the_public_internet_are_not_public(address):
     assert not webfetch.is_public(address)
 
 
-@pytest.mark.parametrize("address", ["8.8.8.8", "93.184.216.34", "2606:4700:4700::1111", "2a00:1450:4009:81f::200e"])
+@pytest.mark.parametrize("address", ["8.8.8.8", "93.184.216.34", "2606:4700:4700::1111", "2a00:1450:4009:81f::200e",
+                                     "64:ff9b::808:808", "::ffff:8.8.8.8", "64:ff9b::5db8:d822"])
 def test_public_addresses_stay_public(address):
     assert webfetch.is_public(address)
