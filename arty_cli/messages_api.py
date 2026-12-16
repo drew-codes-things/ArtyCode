@@ -1,6 +1,8 @@
 import json
 import re
+import threading
 from collections import OrderedDict
+from dataclasses import dataclass
 
 from anthropic import Anthropic as MessagesClient
 from anthropic import AnthropicError as ClientError
@@ -17,10 +19,9 @@ LISTED_AT_ONCE = 100
 CACHE_CONTROL = {"type": "ephemeral"}
 ADAPTIVE_THINKING = {"type": "adaptive", "display": "summarized"}
 THINKING_BLOCKS = ("thinking", "redacted_thinking")
-NATIVE_KEY = "_messages_blocks"
-NATIVE_MODEL_KEY = "_messages_model"
 ERROR_LEAD = "Error"
 NO_REASON = "no reason given"
+CUT_STREAM = "the reply stopped before its end, so it was not used"
 DATA_URL = re.compile(r"^data:([^;,]+);base64,(.+)$", re.S)
 EMPTY_SCHEMA = {"type": "object", "properties": {}}
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -39,8 +40,9 @@ CONNECTION, TIMEOUT, OVERFLOW, UNREADABLE, CUT_OFF, DECLINED, OTHER = (
 
 
 class MessagesProblem(Exception):
-    def __init__(self, kind: str, detail: str = "", retry_after: float | None = None):
+    def __init__(self, kind: str, detail: str = "", retry_after: float | None = None, in_messages_form: bool = False):
         super().__init__(detail)
+        self.in_messages_form = in_messages_form
         self.kind = kind
         self.detail = detail
         self.retry_after = retry_after
@@ -52,7 +54,7 @@ def root_of(url: str) -> str:
 
 def make_client(url: str, key: str, seconds: float) -> MessagesClient:
     return MessagesClient(api_key=key, base_url=root_of(url), max_retries=0, timeout=seconds,
-                     default_headers={"User-Agent": f"arty-cli/{__version__}"})
+                          default_headers={"User-Agent": f"arty-cli/{__version__}", "x-api-key": key})
 
 
 def plain_reason(error: Exception) -> str:
@@ -63,6 +65,10 @@ def plain_reason(error: Exception) -> str:
 def body_message(error: APIStatusError) -> str:
     found = error.body.get("error") if isinstance(error.body, dict) else None
     return str(found.get("message") or "") if isinstance(found, dict) else ""
+
+
+def is_in_messages_form(error: APIStatusError) -> bool:
+    return isinstance(error.body, dict) and error.body.get("type") == "error"
 
 
 def problem_of(error: Exception) -> MessagesProblem:
@@ -79,7 +85,7 @@ def problem_of(error: Exception) -> MessagesProblem:
     detail = body_message(error) or str(error.message or error.status_code)
     after = retry.retry_after_of(getattr(error.response, "headers", None))
     if isinstance(error, AuthenticationError):
-        return MessagesProblem(REFUSED_KEY, detail)
+        return MessagesProblem(REFUSED_KEY, detail, in_messages_form=is_in_messages_form(error))
     if isinstance(error, PermissionDeniedError):
         return MessagesProblem(DENIED, detail)
     if isinstance(error, NotFoundError):
@@ -169,14 +175,28 @@ def is_thinking(block: dict) -> bool:
     return block.get("type") in THINKING_BLOCKS
 
 
-def kept_blocks(message: dict, model: str) -> list[dict]:
-    same_model = message.get(NATIVE_MODEL_KEY) == model
-    return [block for block in message[NATIVE_KEY] if same_model or not is_thinking(block)]
+@dataclass(frozen=True)
+class NativeTurn:
+    fingerprint: str
+    blocks: list
+    model: str
 
 
-def assistant_blocks(message: dict, ids: IdMap, model: str) -> list[dict]:
-    if message.get(NATIVE_KEY):
-        return kept_blocks(message, model)
+def fingerprint_of(message: dict) -> str:
+    return json.dumps([message.get("content") or "", message.get("tool_calls") or []], sort_keys=True, default=str)
+
+
+def native_blocks_for(turn: NativeTurn | None, message: dict, model: str, ids: IdMap) -> list[dict]:
+    if turn is None or turn.fingerprint != fingerprint_of(message):
+        return []
+    return [{**block, "id": ids.safe(block["id"])} if block.get("type") == "tool_use" else block
+            for block in turn.blocks if turn.model == model or not is_thinking(block)]
+
+
+def assistant_blocks(message: dict, ids: IdMap, model: str, turn: NativeTurn | None = None) -> list[dict]:
+    native = native_blocks_for(turn, message, model, ids)
+    if native:
+        return native
     blocks = []
     if message.get("content"):
         blocks.append({"type": "text", "text": str(message["content"])})
@@ -223,12 +243,13 @@ def user_blocks(content, sees_images: bool) -> list[dict]:
     return [block for block in (part_block(part, sees_images) for part in content) if block]
 
 
-def converted_messages(messages: list[dict], model: str, sees_images: bool = True) -> list[dict]:
+def converted_messages(messages: list[dict], model: str, sees_images: bool = True,
+                       turns: dict[int, NativeTurn] | None = None) -> list[dict]:
     converted, ids = [], IdMap()
-    for message in messages:
+    for position, message in enumerate(messages):
         role = message.get("role")
         if role == "assistant":
-            add_blocks(converted, "assistant", assistant_blocks(message, ids, model))
+            add_blocks(converted, "assistant", assistant_blocks(message, ids, model, (turns or {}).get(position)))
         elif role == "tool":
             add_blocks(converted, "user", [tool_result_block(message, ids)])
         elif role == "user" and message.get("content"):
@@ -297,11 +318,14 @@ def declined_detail(message) -> str:
 
 def checked_message(message, definitions: list[dict]) -> list[dict]:
     reason = message.stop_reason
+    if reason is None:
+        raise MessagesProblem(CONNECTION, CUT_STREAM)
     if reason == "refusal":
         raise MessagesProblem(DECLINED, declined_detail(message))
     if reason == "model_context_window_exceeded":
         raise MessagesProblem(OVERFLOW, "the conversation does not fit the model's context window")
-    if reason == "max_tokens" and any(getattr(block, "type", "") == "tool_use" for block in message.content):
+    asks_for_tools = any(getattr(block, "type", "") == "tool_use" for block in message.content)
+    if asks_for_tools and reason != "tool_use":
         raise MessagesProblem(CUT_OFF)
     return tool_calls_of(message, definitions)
 
@@ -349,37 +373,31 @@ class Replay:
         self.sent: list[dict] | None = None
         self.shape: tuple | None = None
         self.pending: tuple | None = None
+        self.turns: dict[int, NativeTurn] = {}
 
-    def stamp_last_reply(self, model: str) -> None:
+    def keep_last_reply(self, model: str) -> None:
         if self.pending is None:
             return
-        position, ids, text, blocks = self.pending
+        position, fingerprint, blocks = self.pending
         self.pending = None
         found = self.history[position] if position < len(self.history) else {}
-        if found.get("role") != "assistant" or (found.get("content") or "") != text:
-            return
-        if [call.get("id") for call in found.get("tool_calls") or []] == ids:
-            found[NATIVE_KEY], found[NATIVE_MODEL_KEY] = blocks, model
+        if found.get("role") == "assistant" and fingerprint_of(found) == fingerprint:
+            self.turns[position] = NativeTurn(fingerprint, blocks, model)
 
-    def stamped(self) -> list[dict]:
-        return [message for message in self.history if message.get(NATIVE_KEY)]
+    def holds_thinking(self) -> bool:
+        return any(is_thinking(block) for turn in self.turns.values() for block in turn.blocks)
 
     def continues(self, converted: list[dict], shape: tuple) -> bool:
-        if not any(is_thinking(block) for message in self.stamped() for block in message[NATIVE_KEY]):
+        if not self.holds_thinking():
             return True
         return self.sent is not None and self.shape == shape and converted[:len(self.sent)] == self.sent
 
-    def forget_thinking(self) -> None:
-        for message in self.stamped():
-            message.pop(NATIVE_KEY, None)
-            message.pop(NATIVE_MODEL_KEY, None)
-
     def prepared(self, model: str, system: str, definitions: list[dict], sees_images: bool = True) -> list[dict]:
-        self.stamp_last_reply(model)
+        self.keep_last_reply(model)
         shape = (model, system, json.dumps(sorted(definitions, key=lambda each: each["name"]), sort_keys=True))
-        converted = converted_messages(self.history, model, sees_images)
+        converted = converted_messages(self.history, model, sees_images, self.turns)
         if not self.continues(converted, shape):
-            self.forget_thinking()
+            self.turns.clear()
             converted = converted_messages(self.history, model, sees_images)
         self.sent, self.shape = converted, shape
         return converted
@@ -387,18 +405,20 @@ class Replay:
     def remember(self, message, reply: dict) -> None:
         blocks = native_blocks(message)
         self.sent = self.sent + [{"role": "assistant", "content": blocks}]
-        self.pending = (len(self.history), [call["id"] for call in reply["tool_calls"]], reply["content"], blocks)
+        self.pending = (len(self.history), fingerprint_of(reply), blocks)
 
 
 class Replays:
     def __init__(self):
         self.tracked: OrderedDict[int, Replay] = OrderedDict()
+        self.lock = threading.Lock()
 
     def of(self, history: list[dict]) -> Replay:
-        found = self.tracked.get(id(history))
-        if found is None:
-            found = self.tracked[id(history)] = Replay(history)
-        self.tracked.move_to_end(id(history))
-        while len(self.tracked) > TRACKED_HISTORIES:
-            self.tracked.popitem(last=False)
-        return found
+        with self.lock:
+            found = self.tracked.get(id(history))
+            if found is None:
+                found = self.tracked[id(history)] = Replay(history)
+            self.tracked.move_to_end(id(history))
+            while len(self.tracked) > TRACKED_HISTORIES:
+                self.tracked.popitem(last=False)
+            return found
