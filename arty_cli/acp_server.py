@@ -3,7 +3,7 @@ import contextlib
 import itertools
 import os
 import queue
-import signal
+import re
 import sys
 import threading
 import traceback
@@ -11,12 +11,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from arty_cli import __version__, permissions, remote, rules
+from arty_cli import __version__, cli, permissions, remote, rules
 from arty_cli.acp_sessions import Factory, SetupFailed, mode_state, modes_up_to
 from arty_cli.acp_terminal import AcpTerminal
 from arty_cli.acp_wire import (AUTH_REQUIRED, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, MAX_FRAME_BYTES,
                                METHOD_NOT_FOUND, SESSION_NOT_FOUND, ClientGone, FrameReader, FrameTooLarge,
-                               FrameWriter, RpcError, decoded, is_response, is_valid_id)
+                               FrameWriter, RpcError, decoded, interrupts_held, is_response, is_valid_id)
 
 PROTOCOL_VERSION = 1
 AGENT_NAME = "arty-cli"
@@ -26,6 +26,8 @@ STOP_END_TURN, STOP_CANCELLED = "end_turn", "cancelled"
 CLOSED = object()
 FILE_SCHEME = "file"
 NEEDS_INITIALIZE = "send initialize before anything else"
+MAX_OPEN_SESSIONS = 8
+SESSION_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 class Cancelled(Exception):
@@ -36,7 +38,32 @@ class Cancelled(Exception):
 class Flags:
     cancel: threading.Event = field(default_factory=threading.Event)
     running: bool = False
+    interruptible: bool = False
     queued: int = 0
+
+
+class TurnGate:
+    def __init__(self, server: "Server", flags: Flags):
+        self.server = server
+        self.flags = flags
+
+    def enter(self) -> None:
+        if not self.server.uninterrupted(self.set_interruptible):
+            raise KeyboardInterrupt
+
+    def set_interruptible(self) -> bool:
+        with self.server.flag_lock:
+            if self.flags.cancel.is_set():
+                return False
+            self.flags.interruptible = True
+            return True
+
+    def leave(self) -> None:
+        self.server.uninterrupted(self.clear_interruptible)
+
+    def clear_interruptible(self) -> None:
+        with self.server.flag_lock:
+            self.flags.interruptible = False
 
 
 @dataclass
@@ -81,8 +108,11 @@ class Connection:
                 self.waiting.pop(number, None)
 
     def resolve(self, message: dict) -> None:
+        found = message.get("id")
+        if type(found) is not int:
+            return
         with self.lock:
-            answers = self.waiting.get(message.get("id"))
+            answers = self.waiting.get(found)
         if answers is not None:
             answers.put(message)
 
@@ -113,15 +143,19 @@ def folder_from(params: dict) -> Path:
     if not isinstance(cwd, str) or not os.path.isabs(cwd):
         raise RpcError(INVALID_PARAMS, "cwd must be an absolute path")
     folder = Path(cwd)
-    if not folder.is_dir():
+    try:
+        is_folder = folder.is_dir()
+    except (OSError, ValueError):
+        is_folder = False
+    if not is_folder:
         raise RpcError(INVALID_PARAMS, f"cwd is not a folder: {cwd}")
     return folder
 
 
 def session_id_from(params: dict) -> str:
     found = params.get("sessionId")
-    if not isinstance(found, str) or not found:
-        raise RpcError(INVALID_PARAMS, "sessionId must be a non-empty string")
+    if not isinstance(found, str) or not SESSION_NAME.fullmatch(found):
+        raise RpcError(INVALID_PARAMS, "sessionId must be a plain name made of letters, digits, dots, dashes or underscores")
     return found
 
 
@@ -188,7 +222,7 @@ class Server:
         self.initialized = False
         self.methods = {"initialize": self.initialize, "session/new": self.new_session,
                         "session/load": self.load_session, "session/prompt": self.prompt,
-                        "session/set_mode": self.set_mode}
+                        "session/set_mode": self.set_mode, "session/close": self.close_session}
 
     def say(self, text: str) -> None:
         self.log.write(text + "\n")
@@ -242,15 +276,14 @@ class Server:
         with contextlib.suppress(ClientGone):
             self.writer.error(request_id, error)
 
-    def flags_for(self, session_id: str) -> Flags:
+    def flags_for(self, session_id) -> Flags | None:
         with self.flag_lock:
-            return self.flags.setdefault(session_id, Flags())
+            return self.flags.get(session_id) if isinstance(session_id, str) else None
 
     def queued_flags(self, message: dict) -> Flags | None:
         params = message.get("params")
-        if message.get("method") == "session/prompt" and isinstance(params, dict) and isinstance(
-                params.get("sessionId"), str):
-            return self.flags_for(params["sessionId"])
+        if message.get("method") == "session/prompt" and isinstance(params, dict):
+            return self.flags_for(params.get("sessionId"))
         return None
 
     def note_queued_prompt(self, message: dict) -> None:
@@ -266,21 +299,33 @@ class Server:
                 flags.queued = max(flags.queued - 1, 0)
 
     def cancel(self, params) -> None:
-        found = params.get("sessionId") if isinstance(params, dict) else None
-        if isinstance(found, str):
-            self.cancel_session(self.flags_for(found))
+        flags = self.flags_for(params.get("sessionId") if isinstance(params, dict) else None)
+        if flags is not None:
+            self.cancel_session(flags)
 
     def cancel_session(self, flags: Flags) -> None:
         with self.flag_lock:
             if not (flags.running or flags.queued):
                 return
             flags.cancel.set()
-            if flags.running:
+            if flags.interruptible:
                 self.interrupt()
 
+    def uninterrupted(self, action):
+        outcome = []
+        try:
+            with interrupts_held():
+                outcome.append(action())
+        except KeyboardInterrupt:
+            if not outcome:
+                raise
+        return outcome[0]
+
     def stop_everything(self) -> None:
-        for session_id in list(self.flags):
-            self.cancel_session(self.flags[session_id])
+        with self.flag_lock:
+            known = list(self.flags.values())
+        for flags in known:
+            self.cancel_session(flags)
 
     def serve(self) -> None:
         while True:
@@ -296,6 +341,8 @@ class Server:
                 continue
             except ClientGone:
                 return
+            except Exception:
+                self.say(traceback.format_exc())
 
     def handle(self, message: dict) -> None:
         method, request_id = message["method"], message.get("id")
@@ -342,7 +389,8 @@ class Server:
         return {"protocolVersion": min(asked, PROTOCOL_VERSION) or PROTOCOL_VERSION,
                 "agentCapabilities": {"loadSession": True,
                                       "promptCapabilities": {"image": False, "audio": False, "embeddedContext": True},
-                                      "mcpCapabilities": {"http": False, "sse": False}},
+                                      "mcpCapabilities": {"http": False, "sse": False},
+                                      "sessionCapabilities": {"close": {}}},
                 "agentInfo": {"name": AGENT_NAME, "title": AGENT_TITLE, "version": __version__},
                 "authMethods": []}
 
@@ -350,7 +398,8 @@ class Server:
         self.writer.notify("session/update", {"sessionId": session_id, "update": update})
 
     def ask_client(self, session_id: str, tool_call: dict, options: list[dict]) -> str | None:
-        cancelled = self.flags_for(session_id).cancel
+        flags = self.flags_for(session_id)
+        cancelled = flags.cancel if flags is not None else None
         try:
             result = self.connection.request("session/request_permission", {
                 "sessionId": session_id, "toolCall": tool_call, "options": options}, cancelled)
@@ -362,13 +411,35 @@ class Server:
         chosen = outcome.get("optionId")
         return chosen if chosen in {option["optionId"] for option in options} else None
 
+    def make_room(self) -> None:
+        while len(self.open) >= MAX_OPEN_SESSIONS:
+            self.release(next(iter(self.open)))
+
+    def release(self, session_id: str) -> None:
+        found = self.open.pop(session_id, None)
+        with self.flag_lock:
+            self.flags.pop(session_id, None)
+        if found is not None:
+            self.tear_down(found)
+
+    def tear_down(self, found: Open) -> None:
+        try:
+            found.closer.close()
+        except Exception as error:
+            self.say(f"couldn't close session {found.session.saved.id}: {error}")
+
     def opened(self, saved, folder: Path) -> Open:
+        self.make_room()
         terminal = AcpTerminal(saved.id, self.send_update, self.ask_client, err=self.log)
         try:
             session, closer = self.factory.assemble(folder, saved, terminal)
         except SetupFailed as error:
             raise RpcError(AUTH_REQUIRED, str(error)) from None
-        found = Open(session, terminal, closer, self.flags_for(saved.id))
+        flags = Flags()
+        terminal.turn_gate = TurnGate(self, flags)
+        found = Open(session, terminal, closer, flags)
+        with self.flag_lock:
+            self.flags[saved.id] = flags
         self.open[saved.id] = found
         return found
 
@@ -381,6 +452,8 @@ class Server:
         wanted = session_id_from(params)
         folder = folder_from(params)
         found = self.open.get(wanted)
+        if found is not None and found.session.workspace.root != folder.resolve():
+            raise RpcError(INVALID_PARAMS, f"session {wanted} belongs to {found.session.workspace.root}, not {folder}")
         if found is None:
             saved = self.factory.saved_for(folder, wanted)
             if saved is None:
@@ -388,6 +461,11 @@ class Server:
             found = self.opened(saved, folder)
         self.replay(found)
         return {"modes": self.modes_of(found)}
+
+    def close_session(self, params: dict) -> dict:
+        self.session_named(params)
+        self.release(session_id_from(params))
+        return {}
 
     def replay(self, found: Open) -> None:
         for message in found.session.messages:
@@ -429,41 +507,39 @@ class Server:
     def end_turn(self, flags: Flags) -> bool:
         with self.flag_lock:
             flags.running = False
+            flags.interruptible = False
             was_cancelled = flags.cancel.is_set()
             flags.cancel.clear()
             return was_cancelled
 
     def prompt(self, params: dict) -> dict:
         wanted = session_id_from(params)
-        flags = self.flags_for(wanted)
         found = self.open.get(wanted)
         if found is None:
-            with self.flag_lock:
-                flags.queued = max(flags.queued - 1, 0)
             raise RpcError(SESSION_NOT_FOUND, f"no open session {wanted}")
+        flags = found.flags
         try:
             text = prompt_text(params.get("prompt"), found.session.workspace.root)
         except RpcError:
-            with self.flag_lock:
-                flags.queued = max(flags.queued - 1, 0)
+            self.uninterrupted(lambda: self.drop_queued_prompt({"method": "session/prompt", "params": params}))
             raise
-        if not self.start_turn(flags):
+        if not self.uninterrupted(lambda: self.start_turn(flags)):
             return {"stopReason": STOP_CANCELLED}
         try:
             found.session.ask(text)
         except KeyboardInterrupt:
             pass
         finally:
-            was_cancelled = self.end_turn(flags)
+            was_cancelled = self.uninterrupted(lambda: self.end_turn(flags))
         return {"stopReason": STOP_CANCELLED if was_cancelled else STOP_END_TURN}
 
     def close_sessions(self) -> None:
-        for found in self.open.values():
-            try:
-                found.closer.close()
-            except Exception as error:
-                self.say(f"couldn't close session {found.session.saved.id}: {error}")
-        self.open.clear()
+        for session_id in list(self.open):
+            self.release(session_id)
+
+    def run_ending_on_signals(self) -> int:
+        with cli.signals_end_cleanly(takes_interrupt_back=True):
+            return self.run()
 
 
 def private_streams():
@@ -479,7 +555,5 @@ def private_streams():
 
 def run(argv: list[str]) -> int:
     options = parsed_options(argv[1:])
-    if hasattr(signal, "SIGINT"):
-        signal.signal(signal.SIGINT, signal.default_int_handler)
     source, sink = private_streams()
-    return Server(source, sink, Factory(options)).run()
+    return Server(source, sink, Factory(options)).run_ending_on_signals()

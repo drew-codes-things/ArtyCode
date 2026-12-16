@@ -64,7 +64,7 @@ class FrameReader:
 def decoded(line: bytes) -> dict:
     try:
         message = json.loads(line.decode(ENCODING))
-    except (UnicodeDecodeError, ValueError) as error:
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
         raise RpcError(PARSE_ERROR, f"the message was not valid JSON: {error}") from None
     if not isinstance(message, dict):
         raise RpcError(INVALID_REQUEST, "a message must be one JSON object")
@@ -74,7 +74,7 @@ def decoded(line: bytes) -> dict:
 
 
 def is_valid_id(value) -> bool:
-    return isinstance(value, (str, int)) and not isinstance(value, bool)
+    return type(value) in (str, int)
 
 
 def is_response(message: dict) -> bool:
@@ -84,13 +84,12 @@ def is_response(message: dict) -> bool:
 @contextlib.contextmanager
 def interrupts_held():
     holds = hasattr(signal, "pthread_sigmask") and threading.current_thread() is threading.main_thread()
-    if holds:
-        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT}) if holds else None
     try:
         yield
     finally:
         if holds:
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 class FrameWriter:
@@ -99,7 +98,7 @@ class FrameWriter:
         self.lock = threading.Lock()
 
     def write(self, message: dict) -> None:
-        data = (json.dumps({"jsonrpc": JSONRPC_VERSION, **message}, ensure_ascii=False) + "\n").encode(ENCODING)
+        data = (json.dumps({"jsonrpc": JSONRPC_VERSION, **message}, ensure_ascii=True) + "\n").encode(ENCODING)
         with self.lock, interrupts_held():
             try:
                 self.stream.write(data)

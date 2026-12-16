@@ -1,8 +1,8 @@
 from dataclasses import replace
 from pathlib import Path
 
-from arty_cli import (agent, brain, claims, cli, eyes, finish, lint, memory, permissions, providers, repomap, rules,
-                      sandbox, sessions, settings, tools)
+from arty_cli import (agent, auto_watch, brain, claims, cli, finish, memory, permissions, providers, sandbox, sessions,
+                      settings, tools)
 from arty_cli.chat_session import SESSIONS_FOLDER, Session
 from arty_cli.conversation import RESUME, STARTUP
 
@@ -79,46 +79,43 @@ class Factory:
         trusted = cli.project_notes_allowed(workspace, personal, terminal)
         nested_trusted = trusted and cli.nested_notes_trusted(workspace, personal)
         approved = cli.approved_nested_notes(workspace, personal) if nested_trusted else {}
-        gate.rules, problems = permissions.load_rules(personal, workspace, trusted)
-        for problem in problems:
-            terminal.note(problem, "error")
-        choice = sandbox.chosen(personal, workspace.root, trusted, self.options.sandbox)
-        workspace.sandbox = sandbox.Sandbox(workspace.root, choice, secret_paths=(personal,))
-        if lint.wanted(personal, workspace.root, trusted):
-            workspace.lint = lint.Checker(workspace.root, confine=workspace.sandbox.confined_program,
-                                          diagnostics=lint.diagnostics_wanted(personal, workspace.root, trusted),
-                                          go_vet=lint.go_vet_wanted(personal))
-        if repomap.wanted(personal, workspace.root, trusted):
-            workspace.repo_map = repomap.RepoMap(workspace.root, personal / cli.REPO_MAP_FOLDER)
-        workspace.rules = rules.Rules(rules.chosen(personal, workspace.root, trusted, self.options.rules))
-        loaded = cli.session_extras(workspace, trusted, terminal, cli.chosen_search(client, config, terminal),
-                                    eyes.Eyes(workspace, client))
-        gate.instead = terminal.instead
-        gate.notice = lambda text: terminal.note(text, "error")
-        gate.review = terminal.review_plan
-        terminal.can_leave_plan = MODE_RANK[self.ceiling] > MODE_RANK[permissions.PLAN]
-        terminal.sent_mode = gate.mode
-        session = Session(client, workspace, gate, terminal, saved, project_trusted=trusted, extras=loaded,
-                          approved_notes=approved,
-                          search_was_cut=not memory.scan_nested_notes(workspace.root).complete)
-        if workspace.repo_map and workspace.repo_map.problem:
-            terminal.note(workspace.repo_map.problem, "error")
-        cli.tell_sandbox_state(workspace, terminal)
-        warning = sandbox.auto_warning(workspace) if gate.mode == permissions.AUTO else ""
-        terminal.tell_mode_entered(gate.mode, warning)
-        session.start_hook(RESUME if saved.messages else STARTUP)
-        return session, Closer(session, loaded, terminal)
+        loaded = cli.equipped(workspace, gate, client, config, terminal, trusted, self.options)
+        closer = Closer(workspace, gate, loaded, terminal)
+        try:
+            terminal.can_leave_plan = MODE_RANK[self.ceiling] > MODE_RANK[permissions.PLAN]
+            terminal.sent_mode = gate.mode
+            session = Session(client, workspace, gate, terminal, saved, project_trusted=trusted, extras=loaded,
+                              approved_notes=approved,
+                              search_was_cut=not memory.scan_nested_notes(workspace.root).complete)
+            if workspace.repo_map and workspace.repo_map.problem:
+                terminal.note(workspace.repo_map.problem, "error")
+            cli.tell_sandbox_state(workspace, terminal)
+            warning = sandbox.auto_warning(workspace) if gate.mode == permissions.AUTO else ""
+            terminal.tell_mode_entered(gate.mode, warning)
+            session.start_hook(RESUME if saved.messages else STARTUP)
+        except BaseException:
+            closer.close()
+            raise
+        return session, closer
+
+
+def put_back(_question: str) -> bool:
+    return False
 
 
 class Closer:
-    def __init__(self, session, loaded, terminal):
-        self.session = session
+    def __init__(self, workspace, gate, loaded, terminal):
+        self.workspace = workspace
+        self.gate = gate
         self.loaded = loaded
         self.terminal = terminal
 
     def close(self) -> None:
-        workspace = self.session.workspace
-        workspace.watch_wording = agent.watch_wording(self.session.gate)
-        workspace.stop_jobs()
-        for problem in self.loaded.close():
-            self.terminal.note(problem, "error")
+        self.workspace.watch_wording = agent.watch_wording(self.gate)
+        try:
+            self.workspace.stop_jobs()
+            agent.settle_watch(self.workspace, put_back, self.terminal,
+                               wording=self.workspace.watch_wording or auto_watch.ASKING)
+        finally:
+            for problem in self.loaded.close():
+                self.terminal.note(problem, "error")

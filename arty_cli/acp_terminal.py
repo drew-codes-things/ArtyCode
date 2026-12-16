@@ -1,6 +1,5 @@
 import contextlib
 import io
-import os
 import threading
 
 from arty_cli import agent, permissions, tools, view
@@ -29,6 +28,25 @@ MAX_RESULT_CHARS = 20_000
 PLAN_PRIORITY = "medium"
 
 
+class Discard(io.TextIOBase):
+    def write(self, text: str) -> int:
+        return len(text)
+
+
+def shown(text: str) -> str:
+    return view.concealed(text)
+
+
+def concealed_value(value):
+    if isinstance(value, str):
+        return shown(value)
+    if isinstance(value, dict):
+        return {key: concealed_value(inner) for key, inner in value.items()}
+    if isinstance(value, list):
+        return [concealed_value(inner) for inner in value]
+    return value
+
+
 def text_block(text: str) -> dict:
     return {"type": "text", "text": text}
 
@@ -38,7 +56,7 @@ def text_content(text: str) -> dict:
 
 
 def clipped(text: str) -> str:
-    return text if len(text) <= MAX_RESULT_CHARS else text[:MAX_RESULT_CHARS] + "\n... (cut)"
+    return shown(text if len(text) <= MAX_RESULT_CHARS else text[:MAX_RESULT_CHARS] + "\n... (cut)")
 
 
 def diff_content(workspace, name: str, arguments: dict) -> list[dict]:
@@ -66,7 +84,7 @@ def locations_of(workspace, arguments: dict) -> list[dict]:
 
 class AcpTerminal(Terminal):
     def __init__(self, session_id: str, send_update, request_permission, err=None, workspace=None):
-        super().__init__(io.TextIOWrapper(open(os.devnull, "wb"), write_through=True), err)
+        super().__init__(Discard(), err)
         self.session_id = session_id
         self.send_update = send_update
         self.request_permission = request_permission
@@ -79,6 +97,7 @@ class AcpTerminal(Terminal):
         self.declined: set[str] = set()
         self.sent_mode: str | None = None
         self.asked_count = 0
+        self.turn_gate = None
 
     def tell(self, update: dict) -> None:
         try:
@@ -88,7 +107,7 @@ class AcpTerminal(Terminal):
 
     def message(self, text: str, kind: str = "agent_message_chunk") -> None:
         if text:
-            self.tell({"sessionUpdate": kind, "content": text_block(text)})
+            self.tell({"sessionUpdate": kind, "content": text_block(view.readable(text))})
 
     def show_text(self, text: str) -> None:
         self.streamed_chars += len(text)
@@ -99,11 +118,11 @@ class AcpTerminal(Terminal):
         self.message(text, "agent_thought_chunk")
 
     def note(self, line: str, colour: str = "dim") -> None:
-        shown = view.readable(line)
-        self.err.write(shown + "\n")
+        text = view.readable(line)
+        self.err.write(text + "\n")
         self.err.flush()
         if colour == "error":
-            self.message(f"{shown}\n\n")
+            self.message(f"{text}\n\n")
 
     def end_line(self) -> None:
         return
@@ -124,19 +143,27 @@ class AcpTerminal(Terminal):
     def instead(self) -> str:
         return ""
 
+    @contextlib.contextmanager
     def interruptible(self):
-        return contextlib.nullcontext()
+        if self.turn_gate is None:
+            yield
+            return
+        self.turn_gate.enter()
+        try:
+            yield
+        finally:
+            self.turn_gate.leave()
 
     def show_todos(self, items: list[dict]) -> None:
-        entries = [{"content": str(item.get("text", "")), "priority": PLAN_PRIORITY,
+        entries = [{"content": view.readable(str(item.get("text", ""))), "priority": PLAN_PRIORITY,
                     "status": PLAN_STATUSES.get(item.get("status"), "pending")} for item in items]
         self.tell({"sessionUpdate": "plan", "entries": entries})
 
     def tool_call_record(self, call: dict) -> dict:
         name, arguments, _problem = agent.call_parts(call)
         arguments = arguments or {}
-        found = {"toolCallId": call.get("id") or f"call-{len(self.calls) + 1}", "title": agent.step_line(name, arguments),
-                 "kind": KINDS.get(name, "other"), "status": "pending", "rawInput": arguments,
+        found = {"toolCallId": call.get("id") or f"call-{len(self.calls) + 1}", "title": shown(agent.step_line(name, arguments)),
+                 "kind": KINDS.get(name, "other"), "status": "pending", "rawInput": concealed_value(arguments),
                  "locations": locations_of(self.workspace, arguments)}
         content = diff_content(self.workspace, name, arguments)
         if content:
@@ -170,7 +197,7 @@ class AcpTerminal(Terminal):
             if self.current == identifier:
                 self.current = None
         self.tell({"sessionUpdate": "tool_call_update", "toolCallId": identifier,
-                   "status": "failed" if failed else "completed", "rawOutput": result,
+                   "status": "failed" if failed else "completed", "rawOutput": shown(result),
                    "content": [text_content(clipped(result))]})
 
     def tool_call_for(self, question: str, preview: str) -> dict:
@@ -178,7 +205,8 @@ class AcpTerminal(Terminal):
             record = self.calls.get(self.current or "")
             self.asked_count += 1
             fallback = f"ask-{self.asked_count}"
-        found = {"toolCallId": record["toolCallId"] if record else fallback, "title": question, "status": "pending"}
+        found = {"toolCallId": record["toolCallId"] if record else fallback, "title": shown(question),
+                 "status": "pending"}
         if record:
             found.update({key: record[key] for key in ("kind", "locations", "rawInput") if key in record})
         content = list(record.get("content") or []) if record else []

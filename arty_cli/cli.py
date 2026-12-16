@@ -521,19 +521,7 @@ def brains_coding_model(client) -> str | None:
     return named() if named is not None else None
 
 
-def run_session(arguments, config, workspace, terminal: Terminal) -> int:
-    mode = permissions.AUTO_EDIT if arguments.auto_edit else arguments.permission_mode
-    gate = permissions.Gate(workspace, terminal.ask, mode=mode)
-    store = sessions.Store(settings.config_dir() / SESSIONS_FOLDER)
-    saved = saved_conversation(arguments, store, workspace.root, terminal)
-    client = providers.make(config)
-    if saved.model and not arguments.model and brain.is_known_model(saved.model):
-        client.model = saved.model
-    elif not arguments.model and not settings.model_was_chosen():
-        client.model = brains_coding_model(client) or client.model
-    trusted = project_notes_allowed(workspace, settings.config_dir(), terminal)
-    nested_trusted = trusted and nested_notes_trusted(workspace, settings.config_dir())
-    approved = approved_nested_notes(workspace, settings.config_dir()) if nested_trusted else {}
+def equipped(workspace, gate, client, config, terminal: Terminal, trusted: bool, arguments):
     gate.rules, problems = permissions.load_rules(settings.config_dir(), workspace, trusted)
     if trusted:
         gate.rule_file = project_rule_file(workspace, terminal)
@@ -554,6 +542,23 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
     gate.instead = terminal.instead
     gate.notice = lambda text: terminal.note(text, "error")
     gate.review = notifying(terminal.review_plan, loaded, terminal, PLAN_APPROVAL)
+    return loaded
+
+
+def run_session(arguments, config, workspace, terminal: Terminal) -> int:
+    mode = permissions.AUTO_EDIT if arguments.auto_edit else arguments.permission_mode
+    gate = permissions.Gate(workspace, terminal.ask, mode=mode)
+    store = sessions.Store(settings.config_dir() / SESSIONS_FOLDER)
+    saved = saved_conversation(arguments, store, workspace.root, terminal)
+    client = providers.make(config)
+    if saved.model and not arguments.model and brain.is_known_model(saved.model):
+        client.model = saved.model
+    elif not arguments.model and not settings.model_was_chosen():
+        client.model = brains_coding_model(client) or client.model
+    trusted = project_notes_allowed(workspace, settings.config_dir(), terminal)
+    nested_trusted = trusted and nested_notes_trusted(workspace, settings.config_dir())
+    approved = approved_nested_notes(workspace, settings.config_dir()) if nested_trusted else {}
+    loaded = equipped(workspace, gate, client, config, terminal, trusted, arguments)
     try:
         session = Session(client, workspace, gate, terminal, saved, project_trusted=trusted, extras=loaded,
                           approved_notes=approved,

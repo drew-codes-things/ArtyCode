@@ -77,7 +77,7 @@ custom agent there. Whatever the extension calls the fields, it needs the same c
 | A tool call with a title, kind (read, edit, execute, search, fetch) and the files it touches | Each tool the model uses, with its status: pending, in progress, completed or failed |
 | A diff on an edit | The change a write or edit is about to make, shown before you answer |
 | The plan | The checklist ArtyCode keeps with `todo_write` |
-| Stop | The same path as Esc: the running step stops, what finished is kept and the turn ends as cancelled |
+| Stop | The same path as Esc while the model works or a tool runs: the running step stops, what finished is kept and the turn ends as cancelled. Stopping while a question is open answers it as no. The checks that follow a turn are not cut short |
 | Loading an earlier thread | `--resume`: a saved conversation of the same project folder, replayed into the thread |
 
 ## Permissions
@@ -98,17 +98,25 @@ The editor can never widen what the session allows:
 - A thread started in `auto` or `allow-all` behaves as those modes do in a terminal; start them only where you would
   start them there.
 
+Titles, text and tool output sent to the editor have terminal control codes removed and secrets hidden, as in the
+terminal; diffs are sent as they are, since they are your own files.
+
 ## What it does not do
 
 - The editor's own file and terminal features (reading unsaved buffers, running commands in the editor's terminal)
-  are noted when the editor offers them, but ArtyCode does not use them. Its own tools do the reading, editing and
-  running, because those are the ones that follow your sandbox, rules and undo history. Unsaved changes in the
-  editor are therefore not seen: save before asking.
+  are not used, even when the editor offers them. ArtyCode's own tools do the reading, editing and running, because
+  those are the ones that follow your sandbox, rules and undo history. Unsaved changes in the editor are therefore not
+  seen: save before asking.
 - Slash commands, `!command` and `# note` are not read in an editor prompt; the whole prompt is a request. Use the
   terminal for `/undo`, `/rewind` and the like.
-- MCP servers the editor lists are not started; ArtyCode uses the ones in its own settings.
+- MCP servers the editor lists in a new session are not used. The protocol expects every agent to be able to start
+  stdio MCP servers the editor hands over; ArtyCode does not support that yet and uses only the servers in its own
+  settings.
 - Pictures and audio in a prompt are not sent on. Text, linked files inside the project (taken as `@file`) and
   attached text are.
+- At most 8 threads stay open at once; opening a ninth closes the oldest. Closing a thread (the editor's close, a
+  closed connection, or the process being ended) stops its background jobs and MCP servers and, for changes made
+  while it ran in the background, puts them back rather than asking.
 - One prompt runs at a time; a second one, in the same or another thread, waits for the first to finish.
 - Messages above 8 MiB, JSON that cannot be read and unknown methods get a proper error back and the connection carries
   on. When the editor closes the connection, a running step is stopped and ArtyCode exits.
