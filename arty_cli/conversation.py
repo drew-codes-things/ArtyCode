@@ -147,7 +147,7 @@ class Conversation:
         self.compacted_in_turn = False
         self.listing = models.Listing(lambda: models.listed_for(self.client, self.client.model))
         self.turns = []
-        self.unfinished_changes, self.told_once = [], set()
+        self.unfinished_changes, self.told_once = {}, set()
         self.request, self.done = "", []
         self.last_checkpoint = None
         client.on_thinking = terminal.count_thinking
@@ -364,21 +364,22 @@ class Conversation:
         self.turns.append(Turn(self.turn_start, len(self.workspace.checkpoints), text, content,
                                  claims.steps_so_far(self.workspace)))
         self.request, self.done = text, []
-        before_turn = commits.snapshot_before(self.workspace.root) if self.workspace.git_commits else None
+        before_turn = None
         self.last_checkpoint = self.workspace.checkpoints[-1] if self.workspace.checkpoints else None
         self.terminal.start_turn()
         try:
             with self.running(remote.IN_TURN), self.terminal.interruptible():
+                before_turn = self.snapshot_for_commit()
                 agent.run_turn(self.messages, self.client, self.workspace, self.gate, self.terminal, done=self.done,
                                squeeze=self.squeeze, extras=self.extras, steer=self.steering_messages,
                                on_round=self.after_round,
                                offered=self.sent_definitions())
         except KeyboardInterrupt:
-            self.carry_changes_over()
+            self.carry_changes_over(before_turn)
             self.abandon_turn(self.done, (self.remote.stop_reason() if self.remote else "") or "Stopped.")
             return False
         except providers.ERRORS as error:
-            self.carry_changes_over()
+            self.carry_changes_over(before_turn)
             self.abandon_turn(self.done, str(error) if is_lasting(error) else f"{error} {ASK_AGAIN}")
             return False
         finally:
@@ -393,19 +394,32 @@ class Conversation:
         self.remember()
         return True
 
-    def carry_changes_over(self) -> None:
-        if self.workspace.git_commits:
-            paths = [kept.path for kept in self.changes_this_request()]
-            self.unfinished_changes = list(dict.fromkeys(self.unfinished_changes + paths))
+    def snapshot_for_commit(self):
+        return commits.snapshot_before(self.workspace.root) if self.workspace.git_commits else None
+
+    def merged_changes(self, before_turn) -> dict:
+        return commits.merge_changes(self.workspace.root, self.changes_this_request(), before_turn,
+                                     self.unfinished_changes)
+
+    def carry_changes_over(self, before_turn) -> None:
+        if before_turn is not None:
+            self.unfinished_changes = self.merged_changes(before_turn)
+
+    def forget_unfinished_changes(self) -> None:
+        self.unfinished_changes = {}
 
     def commit_turn(self, before_turn) -> None:
         if before_turn is None:
             return
-        earlier = self.unfinished_changes
-        paths = list(dict.fromkeys(earlier + [kept.path for kept in self.changes_this_request()]))
-        outcome = commits.commit_changes(self.workspace.root, paths, before_turn, earlier)
+        merged = self.merged_changes(before_turn)
+        try:
+            outcome = commits.commit_changes(self.workspace.root, list(merged.values()), before_turn)
+        except KeyboardInterrupt:
+            self.unfinished_changes = merged
+            self.terminal.note("Stopped before committing; the changes stay for the next commit.", "error")
+            return
         refused = any(note.startswith(commits.NOT_COMMITTING) for note in outcome.notes)
-        self.unfinished_changes = paths if refused else []
+        self.unfinished_changes = merged if refused else {}
         for note in outcome.notes:
             if note.startswith(commits.NOT_COMMITTING) and note in self.told_once:
                 continue
@@ -520,6 +534,7 @@ class Conversation:
         self.terminal.note("Go back to before one with /rewind <number>.")
 
     def files_back_to(self, checkpoints: int) -> None:
+        self.forget_unfinished_changes()
         while len(self.workspace.checkpoints) > checkpoints:
             outcome = self.workspace.undo_last()
             undone = outcome.startswith("Undid")

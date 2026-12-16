@@ -5,12 +5,14 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+from anthropic import Anthropic as MessagesClient
 
 from arty_cli import brain, cli, local_servers, login_flow, settings
 from arty_cli.screen import Terminal
 from tests.test_cli import FakeBrain
 
 REAL_SCAN = local_servers.scan
+SDK_PREFIX = MessagesClient.__module__.split(".")[0].upper()
 
 OPENAI_LISTING = {"object": "list", "data": [{"id": "small-model", "object": "model", "context_length": 32768},
                                               {"id": "big-model", "object": "model"}]}
@@ -25,6 +27,10 @@ def serving(status=200, body=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *arguments):
             pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.do_GET()
 
         def do_GET(self):
             seen.append({"path": self.path, "headers": dict(self.headers)})
@@ -176,8 +182,8 @@ def test_login_local_is_a_command(monkeypatch):
 
 def test_a_keyless_messages_server_is_listed_without_any_key_even_with_keys_in_the_environment(monkeypatch):
     from arty_cli import messages_api
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "env-key-must-not-leave")
-    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "env-token-must-not-leave")
+    monkeypatch.setenv(f"{SDK_PREFIX}_API_KEY", "env-key-must-not-leave")
+    monkeypatch.setenv(f"{SDK_PREFIX}_AUTH_TOKEN", "env-token-must-not-leave")
     with serving(body=MESSAGES_LISTING) as (port, seen):
         entries = messages_api.model_entries(messages_api.make_client(f"http://127.0.0.1:{port}/v1", "", 5))
     assert [name for name, _ in entries] == ["messages-model"]
@@ -256,3 +262,42 @@ def test_only_the_first_models_are_printed_with_a_count_of_the_rest(monkeypatch)
     login_flow.local_server(terminal, [local_servers.LocalServer(1234, brain.OPENAI_PROTOCOL, names)])
     shown = terminal.err.getvalue()
     assert "model-19" in shown and "model-20" not in shown and "and 30 more" in shown
+
+
+def exercise_every_call(client):
+    attempts = [lambda: client.models.list(limit=5), lambda: client.models.retrieve("m"),
+                lambda: client.messages.create(model="m", max_tokens=8, messages=[{"role": "user", "content": "hi"}]),
+                lambda: client.messages.count_tokens(model="m", messages=[{"role": "user", "content": "hi"}])]
+    for attempt in attempts:
+        try:
+            attempt()
+        except Exception:
+            pass
+    try:
+        with client.messages.stream(model="m", max_tokens=8, messages=[{"role": "user", "content": "hi"}]) as stream:
+            for _ in stream:
+                pass
+    except Exception:
+        pass
+
+
+@pytest.mark.parametrize("key", ["", "keyed-secret"])
+def test_no_messages_api_call_to_this_computer_goes_through_a_proxy(monkeypatch, key):
+    from arty_cli import messages_api
+    with serving() as (proxy_port, proxied):
+        with serving() as (port, direct):
+            for name in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+                monkeypatch.setenv(name, f"http://127.0.0.1:{proxy_port}")
+            exercise_every_call(messages_api.make_client(f"http://127.0.0.1:{port}/v1", key, 2))
+    assert proxied == [] and len(direct) >= 4
+
+
+def test_headers_from_the_environment_are_never_added_to_messages_api_calls(monkeypatch):
+    from arty_cli import messages_api
+    monkeypatch.setenv(f"{SDK_PREFIX}_CUSTOM_HEADERS", "X-From-Environment: leaked")
+    with serving(body=MESSAGES_LISTING) as (port, seen):
+        messages_api.model_entries(messages_api.make_client(f"http://127.0.0.1:{port}/v1", "", 5))
+        messages_api.model_entries(messages_api.make_client(f"http://127.0.0.1:{port}/v1", "k", 5))
+    assert all("X-From-Environment" not in request["headers"] for request in seen)
+    import os
+    assert os.environ[f"{SDK_PREFIX}_CUSTOM_HEADERS"] == "X-From-Environment: leaked"

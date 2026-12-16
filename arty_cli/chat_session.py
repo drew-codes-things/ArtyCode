@@ -106,6 +106,7 @@ class Session(Conversation):
         self.terminal.note(f"Added to {path}", "green")
 
     def undo(self) -> None:
+        self.forget_unfinished_changes()
         outcome = self.workspace.undo_last()
         self.terminal.note(outcome, "green" if outcome.startswith("Undid") else "error")
         if outcome.startswith("Undid"):

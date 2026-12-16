@@ -1165,7 +1165,7 @@ def matcher_results(pattern: str, files: list[Path], seconds: float = None):
                     raise stopped_for(seconds, files_done, len(files), last_progress) from None
                 continue
             if line is None:
-                raise ToolError(SEARCH_FAILED.format(reason="it ended early"))
+                raise SearchStopped(SEARCH_FAILED.format(reason="it ended early"))
             found = json.loads(line)
             if isinstance(found, dict):
                 if "file" not in found:

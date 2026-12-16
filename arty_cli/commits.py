@@ -1,7 +1,7 @@
 import os
 import re
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from arty_cli import admin, safe_git
@@ -15,15 +15,19 @@ IDENTITY_VARIABLES = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL")
 CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 RENAME_OR_COPY = ("R", "C")
 GIT_FOLDER = ".git"
+LITERAL_PATHSPECS = "--literal-pathspecs"
+TEXT_ENCODING = "utf-8"
 HIDDEN_TAG = "S"
 NOT_COMMITTING = "Not committing: "
 UNFINISHED_NOTE = NOT_COMMITTING + "a merge, rebase, cherry-pick or revert is in progress here."
 NO_IDENTITY_NOTE = NOT_COMMITTING + "git has no user.name and user.email of yours set."
 NO_GIT_NOTE = NOT_COMMITTING + "git was not found."
+SNAPSHOT_FAILED_NOTE = NOT_COMMITTING + "git would not say which files you had already changed, so this request is not committed."
 DETACHED_NOTE = NOT_COMMITTING + "git is on a detached HEAD, where a commit would be easy to lose."
 HOME_REPOSITORY_NOTE = NOT_COMMITTING + "the repository is your home folder, not this project."
 FAILED_NOTE = "The commit did not go through: {reason}"
 LEFT_OUT_NOTE = "Left out of the commit because you had uncommitted changes in them: {names}"
+CHANGED_SINCE_NOTE = "Left out of the commit because they changed since ArtyCode wrote them: {names}"
 COMMITTED_NOTE = "Committed {names} ({short})."
 
 
@@ -31,6 +35,15 @@ COMMITTED_NOTE = "Committed {names} ({short})."
 class Snapshot:
     dirty: frozenset = frozenset()
     usable: bool = False
+    problem: str = ""
+
+
+@dataclass(frozen=True)
+class Change:
+    path: Path
+    created: bool
+    after: str
+    was_dirty: bool
 
 
 @dataclass
@@ -40,21 +53,21 @@ class Outcome:
 
 
 def shown_name(name: str) -> str:
-    return CONTROL_CHARACTERS.sub("?", name)
+    return CONTROL_CHARACTERS.sub("?", name.encode("utf-8", "replace").decode("utf-8"))
 
 
 def git_program(root: Path) -> str:
     return admin.system_program(admin.GIT_PROGRAM, Path(root))
 
 
-def run_git(root: Path, *words: str, text_input: str | None = None) -> subprocess.CompletedProcess | None:
+def run_git(root: Path, *words: str, text_input: str | None = None, literal: bool = True) -> subprocess.CompletedProcess | None:
     program = git_program(root)
     if not program:
         return None
     options = {"input": text_input} if text_input is not None else {}
     try:
-        return safe_git.run([program], words, cwd=root, capture_output=True, text=True, errors="replace",
-                            timeout=GIT_SECONDS, **options)
+        return safe_git.run([program, *([LITERAL_PATHSPECS] if literal else [])], words, cwd=root, capture_output=True, text=True,
+                            errors="surrogateescape", timeout=GIT_SECONDS, **options)
     except (OSError, subprocess.TimeoutExpired) as error:
         return subprocess.CompletedProcess([program, *words], 1, "", f"git did not finish ({type(error).__name__})")
 
@@ -113,14 +126,44 @@ def dirty_entries(top: Path) -> frozenset | None:
     return status_paths(found.stdout) if succeeded(found) else None
 
 
-def is_dirty(relative: str, dirty: frozenset) -> bool:
-    return relative in dirty or any(entry.endswith("/") and relative.startswith(entry) for entry in dirty)
+def ignores_case(top: Path) -> bool:
+    found = run_git(top, "config", "--type=bool", "--get", "core.ignorecase")
+    return succeeded(found) and found.stdout.strip() == "true"
+
+
+def is_dirty(relative: str, dirty: frozenset, fold=str) -> bool:
+    name = fold(relative)
+    return any(name == fold(entry) or (entry.endswith("/") and name.startswith(fold(entry))) for entry in dirty)
+
+
+def is_home_folder(top: Path) -> bool:
+    return top.resolve() == Path.home().resolve()
 
 
 def snapshot_before(root: Path) -> Snapshot:
     top = repository_top(root)
-    dirty = dirty_entries(top) if top else None
-    return Snapshot(dirty or frozenset(), dirty is not None)
+    if top is None:
+        return Snapshot()
+    if is_home_folder(top):
+        return Snapshot(problem=HOME_REPOSITORY_NOTE)
+    dirty = dirty_entries(top)
+    if dirty is None:
+        return Snapshot(problem=SNAPSHOT_FAILED_NOTE)
+    return Snapshot(dirty, True)
+
+
+def merge_changes(root: Path, checkpoints: list, before: Snapshot, carried: dict) -> dict:
+    merged = dict(carried)
+    top = repository_top(root) if before.usable else None
+    fold = str.casefold if top is not None and ignores_case(top) else str
+    for kept in checkpoints:
+        if kept.path in merged:
+            merged[kept.path] = replace(merged[kept.path], after=kept.after)
+            continue
+        relative = inside_workspace(top, root, [kept.path]) if top is not None else []
+        was_dirty = not relative or is_dirty(relative[0], before.dirty, fold)
+        merged[kept.path] = Change(kept.path, kept.before is None, kept.after, was_dirty)
+    return merged
 
 
 def inside_workspace(top: Path, root: Path, paths: list[Path]) -> list[str]:
@@ -146,21 +189,23 @@ def is_in_nested_repository(top: Path, relative: str) -> bool:
     return any((top / parent / GIT_FOLDER).exists() for parent in parents)
 
 
-def hidden_from_git(top: Path, relatives: list[str]) -> set[str]:
+def tracked_files(top: Path, relatives: list[str]) -> tuple[set[str], set[str]] | None:
     found = run_git(top, "ls-files", "-v", "-z", "--", *relatives)
     if not succeeded(found):
-        return set()
-    hidden = set()
+        return None
+    tracked, hidden = set(), set()
     for entry in found.stdout.split("\0"):
-        if len(entry) > 2 and (entry[0].islower() or entry[0] == HIDDEN_TAG):
-            hidden.add(entry[2:])
-    return hidden
+        if len(entry) > 2:
+            tracked.add(entry[2:])
+            if entry[0].islower() or entry[0] == HIDDEN_TAG:
+                hidden.add(entry[2:])
+    return tracked, hidden
 
 
 def ignored_among(top: Path, relatives: list[str]) -> set[str]:
-    found = run_git(top, "check-ignore", "-z", "--stdin", text_input="\0".join(relatives) + "\0")
+    found = run_git(top, "check-ignore", "-z", "--stdin", text_input="\0".join(relatives) + "\0", literal=False)
     if found is None or found.returncode not in (0, 1):
-        return set()
+        return set(relatives)
     return {entry for entry in found.stdout.split("\0") if entry}
 
 
@@ -188,27 +233,42 @@ def has_nothing_staged(top: Path, relatives: list[str]) -> bool:
     return succeeded(run_git(top, "diff", "--cached", "--quiet", "--", *relatives))
 
 
-def unstaged(top: Path, relatives: list[str]) -> None:
-    run_git(top, "reset", "-q", "--", *relatives)
+def index_entries(top: Path, relatives: list[str]) -> str:
+    found = run_git(top, "ls-files", "-s", "-z", "--", *relatives)
+    return found.stdout if succeeded(found) else ""
+
+
+def restore_index(top: Path, relatives: list[str], entries: str) -> None:
+    recorded = {entry.partition("\t")[2] for entry in entries.split("\0") if entry}
+    untracked = [relative for relative in relatives if relative not in recorded]
+    if entries:
+        run_git(top, "update-index", "-z", "--index-info", text_input=entries)
+    if untracked:
+        run_git(top, "update-index", "--force-remove", "--", *untracked)
 
 
 def commit_files(top: Path, relatives: list[str]) -> Outcome:
-    staged = run_git(top, "add", "--", *relatives)
-    if not succeeded(staged):
-        unstaged(top, relatives)
-        return Outcome([FAILED_NOTE.format(reason=failure_reason(staged))])
-    if has_nothing_staged(top, relatives):
-        return Outcome()
-    made = run_git(top, "commit", "--only", "-m", commit_message(relatives), "--", *relatives)
-    if not succeeded(made):
-        unstaged(top, relatives)
-        return Outcome([FAILED_NOTE.format(reason=failure_reason(made))])
+    entries = index_entries(top, relatives)
+    try:
+        staged = run_git(top, "add", "--", *relatives)
+        if not succeeded(staged):
+            restore_index(top, relatives, entries)
+            return Outcome([FAILED_NOTE.format(reason=failure_reason(staged))])
+        if has_nothing_staged(top, relatives):
+            return Outcome()
+        made = run_git(top, "commit", "--only", "-m", commit_message(relatives), "--", *relatives)
+        if not succeeded(made):
+            restore_index(top, relatives, entries)
+            return Outcome([FAILED_NOTE.format(reason=failure_reason(made))])
+    except KeyboardInterrupt:
+        restore_index(top, relatives, entries)
+        raise
     names = ", ".join(shown_name(relative) for relative in relatives)
     return Outcome([COMMITTED_NOTE.format(names=names, short=short_commit(top))], True)
 
 
 def refusal_for(top: Path) -> str:
-    if top.resolve() == Path.home().resolve():
+    if is_home_folder(top):
         return HOME_REPOSITORY_NOTE
     git_dir = git_directory(top)
     if git_dir is None:
@@ -220,29 +280,72 @@ def refusal_for(top: Path) -> str:
     return "" if has_own_identity(top) else NO_IDENTITY_NOTE
 
 
-def commitable(top: Path, root: Path, changed: list[Path]) -> list[str]:
-    relatives = [relative for relative in inside_workspace(top, root, changed)
-                 if not is_in_git_folder(relative) and not is_in_nested_repository(top, relative)]
-    if not relatives:
-        return []
-    skipped = ignored_among(top, relatives) | hidden_from_git(top, relatives)
-    return [relative for relative in relatives if relative not in skipped]
+def normalised(text: str) -> str:
+    return text.removeprefix("\ufeff").replace("\r\n", "\n")
 
 
-def commit_changes(root: Path, changed: list[Path], before: Snapshot, earlier: list[Path] = ()) -> Outcome:
-    if not changed:
+def differs_from_written(change: Change) -> bool:
+    try:
+        current = change.path.read_text(encoding=TEXT_ENCODING, errors="surrogateescape")
+    except OSError:
+        return False
+    return normalised(current) != normalised(change.after)
+
+
+def in_workspace_and_plain(top: Path, root: Path, changes: list[Change]) -> dict[str, Change]:
+    found = {}
+    for change in changes:
+        for relative in inside_workspace(top, root, [change.path]):
+            if not is_in_git_folder(relative) and not is_in_nested_repository(top, relative):
+                found[relative] = change
+    return found
+
+
+def wanted_among(top: Path, root: Path, changes: list[Change]) -> tuple[list[str], list[str], list[str]]:
+    candidates = in_workspace_and_plain(top, root, changes)
+    if not candidates:
+        return [], [], []
+    named = list(candidates)
+    state = tracked_files(top, named)
+    if state is None:
+        return [], [], []
+    tracked, hidden = state
+    fold = str.casefold if ignores_case(top) else str
+    tracked_names, hidden_names = {fold(name) for name in tracked}, {fold(name) for name in hidden}
+    ignored = {fold(name) for name in ignored_among(top, named)}
+    wanted, mixed, changed = [], [], []
+    for relative, change in candidates.items():
+        is_tracked = fold(relative) in tracked_names
+        if fold(relative) in ignored or fold(relative) in hidden_names:
+            continue
+        if not is_tracked and (not change.created or not change.path.exists()):
+            continue
+        if change.was_dirty:
+            mixed.append(relative)
+        elif change.path.exists() and differs_from_written(change):
+            changed.append(relative)
+        else:
+            wanted.append(relative)
+    return wanted, mixed, changed
+
+
+def commit_changes(root: Path, changes: list[Change], before: Snapshot) -> Outcome:
+    if not changes:
         return Outcome()
+    if before.problem:
+        return Outcome([before.problem])
     top = repository_top(root)
     if top is None or not before.usable:
         return Outcome()
     refusal = refusal_for(top)
     if refusal:
         return Outcome([refusal])
-    ours = set(inside_workspace(top, root, list(earlier)))
-    wanted = commitable(top, root, changed)
-    mixed = [relative for relative in wanted if relative not in ours and is_dirty(relative, before.dirty)]
-    wanted = [relative for relative in wanted if relative not in mixed]
-    notes = [LEFT_OUT_NOTE.format(names=", ".join(shown_name(name) for name in mixed))] if mixed else []
+    wanted, mixed, changed = wanted_among(top, Path(root), changes)
+    notes = []
+    if mixed:
+        notes.append(LEFT_OUT_NOTE.format(names=", ".join(shown_name(name) for name in mixed)))
+    if changed:
+        notes.append(CHANGED_SINCE_NOTE.format(names=", ".join(shown_name(name) for name in changed)))
     if not wanted:
         return Outcome(notes)
     outcome = commit_files(top, wanted)

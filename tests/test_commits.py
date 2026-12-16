@@ -1,8 +1,9 @@
+import os
 import subprocess
 
 import pytest
 
-from arty_cli import commits, settings
+from arty_cli import commits, settings, tools
 from tests.scripted import ScriptedBrain, project, session_for
 
 assert project
@@ -186,13 +187,15 @@ def test_the_command_without_words_says_the_state_and_a_bad_word_is_refused(proj
 def turn_in(folder, edits, root=None):
     root = root or folder
     before = commits.snapshot_before(root)
-    changed = []
+    checkpoints = []
     for relative, text in edits:
         target = folder / relative
         target.parent.mkdir(parents=True, exist_ok=True)
+        was = target.read_text() if target.exists() else None
         target.write_text(text)
-        changed.append(target)
-    return commits.commit_changes(root, changed, before), changed
+        checkpoints.append(tools.Checkpoint(target, was, text))
+    merged = commits.merge_changes(root, checkpoints, before, {})
+    return commits.commit_changes(root, list(merged.values()), before), checkpoints
 
 
 def test_an_untracked_file_of_the_users_is_left_out_even_when_git_is_set_to_hide_untracked_files(project):
@@ -275,7 +278,8 @@ def test_a_failed_commit_leaves_the_users_index_as_it_was(project, isolated_git)
 def test_changes_that_net_to_nothing_say_nothing(project):
     repository(project)
     before = commits.snapshot_before(project)
-    outcome = commits.commit_changes(project, [project / "app.py"], before)
+    change = commits.Change(project / "app.py", False, "x = 1\n", False)
+    outcome = commits.commit_changes(project, [change], before)
     assert outcome.notes == [] and not outcome.committed
 
 
@@ -306,3 +310,156 @@ def test_a_stopped_turns_changes_are_committed_at_the_next_completed_turn_withou
     session.ask("carry on")
     assert git(project, "log", "--format=%s", "-1").strip() == "Update app.py"
     assert "Left out" not in session.terminal.err.getvalue()
+
+
+def test_a_file_with_the_users_own_work_stays_out_after_a_stopped_turn_touched_it(project):
+    repository(project)
+    (project / "app.py").write_text("x = 1\n# my work in progress\n")
+    session = session_for(project, StoppedAfterEditing([[("read_file", {"path": "app.py"})], [("edit_file", {
+        "path": "app.py", "old_text": "x = 1", "new_text": "x = 2"})], "done"]))
+    session.workspace.git_commits = True
+    session.ask("change it")
+    session.client = ScriptedBrain([[("write_file", {"path": "bar.py", "content": "b = 1\n"})], "fine"])
+    session.ask("and bar")
+    assert git(project, "show", "--stat", "--format=", "HEAD").split()[0] == "bar.py"
+    assert "my work in progress" not in git(project, "show", "HEAD:app.py")
+    assert "Left out" in session.terminal.err.getvalue()
+
+
+def test_a_carried_file_the_user_changed_since_is_left_out(project):
+    repository(project)
+    session = session_for(project, StoppedAfterEditing(edit_app()))
+    session.workspace.git_commits = True
+    session.ask("change it")
+    (project / "app.py").write_text("x = 2\n# added by me\n")
+    session.client = ScriptedBrain(["fine"])
+    session.ask("carry on")
+    assert git(project, "log", "--oneline").count("\n") == 1
+    assert "changed since ArtyCode wrote them" in session.terminal.err.getvalue()
+
+
+def test_undo_and_rewind_forget_what_a_stopped_turn_left(project):
+    repository(project)
+    session = session_for(project, StoppedAfterEditing(edit_app()))
+    session.workspace.git_commits = True
+    session.ask("change it")
+    assert session.unfinished_changes
+    session.undo()
+    assert session.unfinished_changes == {}
+
+
+def staged_partly(project):
+    (project / "app.py").write_text("x = 1\nstaged = 1\n")
+    git(project, "add", "app.py")
+    (project / "app.py").write_text("x = 1\nstaged = 1\nunstaged = 1\n")
+
+
+def test_a_failed_commit_puts_back_partly_staged_content_exactly(project, isolated_git):
+    repository(project)
+    staged_partly(project)
+    isolated_git.write_text(isolated_git.read_text() + "[commit]\n\tgpgsign = true\n[user]\n\tsigningkey = nonexistent\n")
+    before = git(project, "ls-files", "-s")
+    outcome = commits.commit_files(project, ["app.py"])
+    assert not outcome.committed and "did not go through" in outcome.notes[0]
+    assert git(project, "ls-files", "-s") == before
+    assert git(project, "diff", "--cached", "--stat").strip() != ""
+
+
+def test_an_interrupt_while_committing_restores_the_index_and_goes_on_up(project, monkeypatch):
+    repository(project)
+    before = git(project, "ls-files", "-s")
+    real = commits.run_git
+
+    def stop_at_commit(root, *words, **options):
+        if words and words[0] == "commit":
+            raise KeyboardInterrupt
+        return real(root, *words, **options)
+
+    monkeypatch.setattr(commits, "run_git", stop_at_commit)
+    (project / "app.py").write_text("x = 4\n")
+    with pytest.raises(KeyboardInterrupt):
+        commits.commit_files(project, ["app.py"])
+    assert git(project, "ls-files", "-s") == before and git(project, "diff", "--cached", "--quiet") == ""
+
+
+def test_a_file_git_does_not_track_is_committed_only_when_the_model_created_it(project):
+    repository(project)
+    (project / ".gitignore").write_text("secret.env\n")
+    git(project, "add", ".gitignore")
+    git(project, "commit", "-q", "-m", "ignore")
+    (project / "secret.env").write_text("TOKEN=mine\n")
+    outcome, _ = turn_in(project, [(".gitignore", ""), ("secret.env", "TOKEN=mine\nmore\n")])
+    assert "secret.env" not in git(project, "ls-tree", "-r", "--name-only", "HEAD")
+    assert ".gitignore" in git(project, "ls-tree", "-r", "--name-only", "HEAD")
+
+
+def test_a_file_created_and_deleted_in_one_turn_does_not_fail_the_rest(project):
+    repository(project)
+    before = commits.snapshot_before(project)
+    (project / "app.py").write_text("x = 8\n")
+    gone = project / "gone.py"
+    changes = [commits.Change(project / "app.py", False, "x = 8\n", False), commits.Change(gone, True, "g\n", False)]
+    outcome = commits.commit_changes(project, changes, before)
+    assert outcome.committed and git(project, "show", "--stat", "--format=", "HEAD").split()[0] == "app.py"
+
+
+def test_a_name_that_is_not_utf8_matches_so_the_users_work_in_it_is_left_out(project):
+    repository(project)
+    odd = project.joinpath(os.fsdecode(b"caf\xe9.txt"))
+    try:
+        odd.write_text("mine\n")
+    except OSError:
+        pytest.skip("this file system refuses non-UTF-8 names")
+    git(project, "add", "-A")
+    git(project, "commit", "-q", "-m", "odd")
+    odd.write_text("mine\nwip\n")
+    outcome, _ = turn_in(project, [(odd.name, "mine\nwip\nmodel\n")])
+    assert not outcome.committed and "Left out" in outcome.notes[0]
+
+
+def test_names_are_compared_ignoring_case_where_git_does():
+    assert commits.is_dirty("App.py", frozenset({"app.py"}), str.casefold)
+    assert not commits.is_dirty("App.py", frozenset({"app.py"}))
+
+
+def test_a_name_with_wildcard_characters_is_taken_literally(project):
+    repository(project)
+    (project / "a.txt").write_text("a\n")
+    (project / "[ab].txt").write_text("ab\n")
+    git(project, "add", "-A")
+    git(project, "commit", "-q", "-m", "files")
+    (project / "a.txt").write_text("a\nwip\n")
+    outcome, _ = turn_in(project, [("[ab].txt", "ab\nmodel\n")])
+    assert outcome.committed
+    assert git(project, "status", "--porcelain").strip() == "M a.txt"
+
+
+def test_a_home_folder_repository_is_not_scanned_and_says_so(project, monkeypatch):
+    repository(project)
+    monkeypatch.setenv("HOME", str(project))
+    monkeypatch.setattr(commits, "dirty_entries", lambda top: pytest.fail("scanned the home folder"))
+    assert "home folder" in commits.snapshot_before(project).problem
+
+
+def test_a_status_that_fails_means_no_commit_and_one_line_saying_so(project, monkeypatch):
+    repository(project)
+    monkeypatch.setattr(commits, "dirty_entries", lambda top: None)
+    session = ask_once(project, edit_app())
+    session.workspace.checkpoints = []
+    session.ask("again")
+    assert git(project, "log", "--oneline").count("\n") == 1
+    assert session.terminal.err.getvalue().count("would not say which files") == 1
+
+
+def test_git_errors_while_listing_leave_paths_out_instead_of_in(project, monkeypatch):
+    repository(project)
+    real = commits.run_git
+
+    def broken(root, *words, **options):
+        if words and words[0] in ("ls-files", "check-ignore"):
+            return commits.subprocess.CompletedProcess([], 128, "", "boom")
+        return real(root, *words, **options)
+
+    monkeypatch.setattr(commits, "run_git", broken)
+    outcome, _ = turn_in(project, [("app.py", "x = 3\n")])
+    assert not outcome.committed

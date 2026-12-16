@@ -1,4 +1,6 @@
+import contextlib
 import json
+import os
 import re
 import threading
 from collections import OrderedDict
@@ -13,6 +15,9 @@ from arty_cli import __version__, origins, retry
 from arty_cli.remote_model import (CACHE_FIELD, EAGER_FIELD, NO_IMAGE_NOTE, RemoteModel, from_messages_info,
                                    refused_field)
 
+PROXY_PATTERNS = ("http://", "https://", "all://")
+ENVIRONMENT_HEADERS = f"{MessagesClient.__module__.split('.')[0].upper()}_CUSTOM_HEADERS"
+ENVIRONMENT_LOCK = threading.Lock()
 CREDENTIAL_HEADERS = ("authorization", "x-api-key")
 NO_KEY_PLACEHOLDER = "none"
 MESSAGES_PROTOCOL = "messages"
@@ -61,12 +66,25 @@ def without_credentials(request) -> None:
         request.headers.pop(name, None)
 
 
+@contextlib.contextmanager
+def without_environment_headers():
+    with ENVIRONMENT_LOCK:
+        held = os.environ.pop(ENVIRONMENT_HEADERS, None)
+        try:
+            yield
+        finally:
+            if held is not None:
+                os.environ[ENVIRONMENT_HEADERS] = held
+
+
 def make_client(url: str, key: str, seconds: float) -> MessagesClient:
     hooks = [origins.origin_guard(root_of(url))] + ([] if key else [without_credentials])
-    guarded = DefaultHttpxClient(event_hooks={"request": hooks}, trust_env=not origins.is_on_this_computer(url))
+    direct = {pattern: None for pattern in PROXY_PATTERNS} if origins.is_on_this_computer(url) else {}
+    guarded = DefaultHttpxClient(event_hooks={"request": hooks}, trust_env=not direct, mounts=direct)
     headers = {"User-Agent": f"arty-cli/{__version__}", **({"x-api-key": key} if key else {})}
-    return MessagesClient(api_key=key or NO_KEY_PLACEHOLDER, base_url=root_of(url), max_retries=0, timeout=seconds,
-                          http_client=guarded, default_headers=headers)
+    with without_environment_headers():
+        return MessagesClient(api_key=key or NO_KEY_PLACEHOLDER, base_url=root_of(url), max_retries=0,
+                              timeout=seconds, http_client=guarded, default_headers=headers)
 
 
 def plain_reason(error: Exception) -> str:

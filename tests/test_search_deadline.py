@@ -106,3 +106,12 @@ def test_stopping_a_search_early_never_prints_a_reader_traceback(tmp_path, works
         threading.excepthook = previous
     assert raised == []
     assert capsys.readouterr().err == ""
+
+
+def test_a_matcher_that_ends_early_still_gives_the_matches_it_sent(tmp_path, workspace, monkeypatch):
+    (tmp_path / "a.txt").write_text("hit\n")
+    dying = tmp_path.parent / "dying_matcher.py"
+    dying.write_text("import sys, json\nsys.stdin.read()\nprint(json.dumps([0, 1, 'hit']))\n")
+    monkeypatch.setattr(tools, "LINE_MATCHER", dying)
+    result = tools.run("search", {"pattern": "hit"}, workspace)
+    assert result.startswith("a.txt:1:hit") and "ended early" in result
