@@ -12,7 +12,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from prompt_toolkit.output import DummyOutput
 
-from arty_cli import context, permissions, prompt_line, tui, view
+from arty_cli import context, context_slider, permissions, prompt_line, tui, view
 
 COMMANDS = {"/model": "switch model", "/mode": "how much is asked", "/help": "this list"}
 MODELS = {"arty/qwen3:14b": "14B, all tools", "arty/big-35b:latest": "35B, sees images"}
@@ -1246,3 +1246,81 @@ def test_a_question_before_the_step_began_does_not_shorten_it(started):
     with interface.showing("Running x", interface.clock(), lambda: 0):
         interface.test_clock.advance(4)
         assert "(4s" in status_details(interface)
+
+
+LEFT, RIGHT, ENTER, HOME, END = "\x1b[D", "\x1b[C", "\r", "\x1b[H", "\x1b[F"
+
+
+def a_slider():
+    return context_slider.Slider(sizes=[4096, 8192, 16384, 32768], index=0, automatic=32768,
+                                 automatic_origin="reported by Arty's brain", current=None)
+
+
+@contextmanager
+def sliding_in_the_background(interface, slider):
+    outcome = []
+    worker = threading.Thread(target=lambda: outcome.append(interface.slide(slider)), daemon=True)
+    worker.start()
+    assert until(lambda: interface.sliding is not None)
+    try:
+        yield outcome
+    finally:
+        worker.join(3)
+
+
+def test_the_slider_moves_with_arrows_and_letters_and_enter_saves_it(started):
+    interface, typed = started
+    slider = a_slider()
+    with sliding_in_the_background(interface, slider) as outcome:
+        typed.send_text(RIGHT + RIGHT + "l" + LEFT + "h" + "l")
+        assert until(lambda: slider.index == 2)
+        assert "Window: 8,192 tokens" in plain(interface.slider_text())
+        typed.send_text(ENTER)
+        assert until(lambda: outcome == [True])
+    assert interface.sliding is None and slider.value == 8192
+
+
+def test_home_and_end_go_to_auto_and_to_the_largest_window(started):
+    interface, typed = started
+    slider = a_slider()
+    with sliding_in_the_background(interface, slider) as outcome:
+        typed.send_text(END)
+        assert until(lambda: slider.value == 32768)
+        typed.send_text(HOME)
+        assert until(lambda: slider.value is None)
+        typed.send_text(ENTER)
+        assert until(lambda: outcome == [True])
+
+
+def test_escape_cancels_the_slider_and_the_prompt_and_draft_come_back(started):
+    interface, typed = started
+    typed.send_text("half a thought")
+    assert until(lambda: typed_text(interface) == "half a thought")
+    slider = a_slider()
+    with sliding_in_the_background(interface, slider) as outcome:
+        typed.send_text(RIGHT + ESCAPE)
+        assert until(lambda: outcome == [False])
+    assert interface.sliding is None and typed_text(interface) == "half a thought"
+    assert interface.interrupted == []
+
+
+def test_other_keys_do_not_type_into_the_prompt_while_the_slider_is_open(started):
+    interface, typed = started
+    slider = a_slider()
+    with sliding_in_the_background(interface, slider) as outcome:
+        typed.send_text("xyz")
+        time.sleep(0.4)
+        assert typed_text(interface) == ""
+        typed.send_text(ENTER)
+        assert until(lambda: outcome == [True])
+    assert interface.sent == []
+
+
+def test_the_slider_panel_shows_the_window_the_automatic_value_and_the_keys(started):
+    interface, typed = started
+    with sliding_in_the_background(interface, a_slider()) as outcome:
+        shown = plain(interface.slider_text())
+        assert "Context window" in shown and "Window: Auto" in shown and "Auto: 32,768 tokens" in shown
+        assert "Esc cancels" in shown
+        typed.send_text(ESCAPE)
+        assert until(lambda: outcome == [False])

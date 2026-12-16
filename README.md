@@ -162,12 +162,13 @@ arty --remote                                # chat, shared with your phone and 
 | `/undo` | Put back the last file change Arty made (again for the one before); a file Arty created is removed. Refused if the file changed again since |
 | `/model` | A numbered list of every model downloaded on your Arty brain, with small tags such as `[vision · tools · 32K]`, then the `outside/` models of an OpenAI-compatible server when one is logged in. The current one is marked with ●. Typing `/model` already shows them all in the menu. The list is fetched once and kept for a minute |
 | `/init` | Look through the project and write `ARTY.md` (notes read every session) |
-| `/context` | The model, its context limit, what fills the context, and how long the last turn spent reading the prompt, writing and waiting for the first token (`not reported` where the brain doesn't say) |
+| `/context` | The model, its context limit, what fills the context, and how long the last turn spent reading the prompt, writing and waiting for the first token (`not reported` where the brain doesn't say), then a slider to set the window by hand: left/right or h/l step it, PageUp/PageDown jump, Home is Auto, End is the most, Enter saves, Esc cancels |
+| `/context <tokens>` or `/context auto` | Set the window without the slider (`16384` or `16k`, from 4096 up) or go back to automatic. Without a terminal `/context` only shows the numbers |
 | `?` or `/help` | The commands and keys, in short groups (your own commands last) |
 | `/resume` | Pick an earlier conversation and carry on with it |
 | `/replay` | A timeline of the turns in this project's saved conversations and action journals, oldest first, each marked passed, failed or incomplete. `/replay 2` opens one: the command that went wrong, its exit code, the files it changed and the last passing check before it. `/replay export [number] [file] [overwrite]` writes the turns as JSON with secrets hidden, by default under ArtyCode's state folder, never over an existing file unless you add `overwrite` |
 | `/mcp add` | Pick an online service (Notion, Linear, Sentry, Stripe and more) and sign in to it in your browser (a server that needs no sign-in is added without one); its tools work straight away. Also `arty mcp add <service>` |
-| **Esc** | Stop the running request, keeping every step that finished |
+| **Esc** | Stop the running request, keeping every step that finished, and give the prompt back so `/remote` or anything else can be typed straight away |
 | **Shift+Tab** | Move on to the next mode: default, auto-edit, auto, plan, then default again |
 | **Ctrl-O** or `/last` | Everything the last step with output gave back |
 | **Ctrl-D** (on an empty line) or `/exit` | Leave |

@@ -1,9 +1,10 @@
 import socket
+import sys
 from pathlib import Path
 
-from arty_cli import (commands, context, context_view, helpers, hooks, mcp, mcp_sign_in, memory, models, oauth, permissions,
-                      providers, remote, replay, rules, sandbox, screen, sessions, settings, sign_ins, skills, suggest, tools,
-                      view)
+from arty_cli import (commands, context, context_slider, context_view, helpers, hooks, mcp, mcp_sign_in, memory, models, oauth, permissions,
+                      providers, remote, replay, rules, sandbox, screen, sessions, settings, sign_ins, skills, slider_prompt, suggest,
+                      tools, view)
 from arty_cli.conversation import NOTE_ACK, RESUME, SUMMARY_ACK, SUMMARY_LEADS, TODO_MARKS, Conversation
 
 SESSIONS_FOLDER = "sessions"
@@ -14,6 +15,7 @@ NOTE_LEAD = "(I added this note to the project's ARTY.md; follow it from now on:
 UNDO_LEAD = "(I undid your last file change with /undo:)"
 SHELL_LEAD = "(I ran `"
 ASIDE_LEADS = (NOTE_LEAD, UNDO_LEAD, SHELL_LEAD)
+AUTOMATIC_WORD = "auto"
 HELP_GROUPS = (
     ("Asking", {
         "@path": "attach a file (pictures too)",
@@ -43,7 +45,7 @@ HELP_GROUPS = (
         "/todos": "the current checklist",
         "/last": "everything the last step gave back (only a few lines are shown)",
         "/memory": "which ARTY.md and AGENTS.md notes are loaded",
-        "/context": "the model, its context limit, what fills it and how long the last turn took",
+        "/context [tokens|auto]": "the model, its context limit, what fills it, and a slider to set the window by hand (or give a number, or auto)",
         "/mcp, /skills": "MCP servers and skills",
         "/mcp add [service]": "pick an online service and sign in to it in the browser",
         "/mcp login|remove <name>": "sign in to a service again, or remove it",
@@ -128,6 +130,42 @@ class Session(Conversation):
     def show_context(self) -> None:
         for line in context_view.lines(self):
             self.terminal.note(line)
+
+    def context_command(self, rest: str) -> None:
+        if not rest:
+            self.show_context()
+        if not rest and not self.can_slide():
+            return
+        try:
+            self.change_window(rest)
+        except context_slider.SliderError as error:
+            self.terminal.note(str(error), "error")
+
+    def can_slide(self) -> bool:
+        return bool(self.terminal.console) or (screen.is_interactive() and sys.stdout.isatty())
+
+    def change_window(self, rest: str) -> None:
+        if rest.lower() == AUTOMATIC_WORD:
+            self.apply_window(None)
+        elif rest:
+            self.apply_window(context_slider.parse_size(rest))
+        else:
+            self.slide_window()
+
+    def slide_window(self) -> None:
+        if not context_slider.takes_a_chosen_window(self.client):
+            raise context_slider.SliderError("This connection takes no manual context window.")
+        slider = context_slider.slider_for(self.client)
+        console = self.terminal.console
+        saved = console.slide(slider) if console else slider_prompt.ask(slider)
+        if saved and slider.value != slider.current:
+            self.apply_window(slider.value)
+        elif not saved:
+            self.terminal.note("Context window left as it was.")
+
+    def apply_window(self, size: int | None) -> None:
+        self.terminal.note(context_slider.apply_window(self.client, size))
+        self.refresh_budget()
 
     def show_memory(self) -> None:
         files = context_view.active_rule_files(self)
@@ -484,7 +522,7 @@ class Session(Conversation):
             "/status": self.show_status,
             "/todos": self.show_todos,
             "/memory": self.show_memory,
-            "/context": self.show_context,
+            "/context": lambda: self.context_command(rest.strip()),
             "/compact": lambda: self.compact() and self.terminal.note("Summarised."),
             "/undo": self.undo,
             "/rewind": lambda: self.rewind(rest.strip()),

@@ -29,7 +29,7 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar
 
-from arty_cli import agent, context, look, permissions, prompt_line, remote, suggest, tools, view, waiting, wrap
+from arty_cli import agent, context, context_slider, look, permissions, prompt_line, remote, suggest, tools, view, waiting, wrap
 
 HISTORY_FOLDER = "history"
 PROJECT_KEY_CHARS = 16
@@ -48,6 +48,7 @@ MAX_ROW_CHARS = 2000
 TAB_COLUMNS = 4
 COLLAPSED_MARK, EXPANDED_MARK = "▸", "▾"
 STEPS_TITLE = " Steps "
+CONTEXT_TITLE = " Context window "
 NO_OUTPUT = "(no output)"
 OUTPUT_INDENT = "      "
 BROWSER_HINT = "  ↑↓ or j k to move · enter to expand or collapse · pgup pgdn to scroll · esc or q to go back"
@@ -251,6 +252,17 @@ class Question:
 
     def settle(self, answer: str) -> None:
         self.answer = answer
+        self.answered.set()
+
+
+@dataclass
+class SliderState:
+    slider: context_slider.Slider
+    saved: bool = False
+    answered: threading.Event = field(default_factory=threading.Event)
+
+    def settle(self, saved: bool) -> None:
+        self.saved = saved
         self.answered.set()
 
 
@@ -653,6 +665,7 @@ class Interface:
         self.status = None
         self.question = None
         self.browser = None
+        self.sliding = None
         self.pauses = []
         self.status_starts = []
         self.pause_began = None
@@ -700,7 +713,7 @@ class Interface:
         typed = BufferControl(buffer=self.buffer, search_buffer_control=search.control,
                               input_processors=[Placeholder(self.placeholder)])
         menu_open = Condition(self.menu_is_open)
-        choosing = Condition(self.is_choosing)
+        choosing = Condition(lambda: self.is_choosing() or self.sliding is not None)
         shortcuts_open = Condition(lambda: self.shortcuts_open)
         rows = [
             Window(TranscriptControl(self.transcript, self.live_lines)),
@@ -709,6 +722,7 @@ class Interface:
             self.shown_when(self.status_text, lambda: self.status is not None),
             self.shown_when(self.question_text, lambda: self.question is not None, wraps=True),
             self.shown_when(self.browser_text, lambda: self.browser is not None, wraps=True),
+            self.shown_when(self.slider_text, lambda: self.sliding is not None, wraps=True),
             ConditionalContainer(self.input_box(typed), filter=~choosing),
             ConditionalContainer(Window(FormattedTextControl(self.menu_text), dont_extend_height=True),
                                  filter=menu_open),
@@ -754,7 +768,8 @@ class Interface:
         keys = KeyBindings()
         asking = Condition(self.is_choosing)
         browsing = Condition(lambda: self.browser is not None)
-        typing = ~is_searching & ~asking & ~browsing
+        sliding = Condition(lambda: self.sliding is not None)
+        typing = ~is_searching & ~asking & ~browsing & ~sliding
         menu_open = Condition(self.menu_is_open)
         nothing_typed = Condition(lambda: not self.buffer.text)
         keys.add("enter", filter=typing)(lambda event: self.enter())
@@ -779,7 +794,15 @@ class Interface:
         for editing_key in (*DRAFT_EDITING_KEYS, *DRAFT_HISTORY_KEYS):
             keys.add(*editing_key, filter=asking | browsing)(lambda event: None)
         keys.add("c-]", filter=asking | browsing, eager=True)(lambda event: None)
-        keys.add("escape", Keys.Any, filter=asking | browsing)(lambda event: None)
+        keys.add("escape", Keys.Any, filter=asking | browsing | sliding)(lambda event: None)
+        for names, step in ((("left", "h"), -1), (("right", "l"), 1), (("pageup",), -context_slider.PAGE_STEPS),
+                            (("pagedown",), context_slider.PAGE_STEPS)):
+            for name in names:
+                keys.add(name, filter=sliding)(lambda event, step=step: self.move_slider(step))
+        keys.add("home", filter=sliding)(lambda event: self.jump_slider(to_auto=True))
+        keys.add("end", filter=sliding)(lambda event: self.jump_slider(to_auto=False))
+        keys.add("enter", filter=sliding)(lambda event: self.settle_slider(True))
+        keys.add(Keys.Any, filter=sliding)(lambda event: None)
         keys.add("escape", "escape", filter=asking | browsing)(lambda event: self.escape())
         keys.add("up", filter=browsing)(lambda event: self.move_step(-1))
         keys.add("down", filter=browsing)(lambda event: self.move_step(1))
@@ -921,7 +944,39 @@ class Interface:
         self.submit(HELP_COMMAND)
 
     def holds_the_draft(self) -> bool:
-        return self.is_choosing() or self.browser is not None
+        return self.is_choosing() or self.browser is not None or self.sliding is not None
+
+    def slide(self, slider: context_slider.Slider) -> bool:
+        self.begin_pause()
+        state = SliderState(slider)
+        self.sliding = state
+        self.buffer.complete_state = None
+        self.in_loop(self.drop_typed_ahead)
+        self.transcript.follow()
+        self.redraw()
+        try:
+            while not state.answered.wait(POLL_SECONDS):
+                if self.leaving:
+                    return False
+            return state.saved
+        finally:
+            self.sliding = None
+            self.end_pause()
+            self.redraw()
+
+    def move_slider(self, step: int) -> None:
+        if self.sliding is not None:
+            self.sliding.slider.move(step)
+            self.redraw()
+
+    def jump_slider(self, to_auto: bool) -> None:
+        if self.sliding is not None:
+            self.sliding.slider.jump(to_auto)
+            self.redraw()
+
+    def settle_slider(self, saved: bool) -> None:
+        if self.sliding is not None:
+            self.sliding.settle(saved)
 
     def open_browser(self) -> bool:
         source = getattr(self.host, "steps", None)
@@ -985,7 +1040,9 @@ class Interface:
         self.messages.put(text)
 
     def escape(self) -> None:
-        if self.browser is not None:
+        if self.sliding is not None:
+            self.settle_slider(False)
+        elif self.browser is not None:
             self.close_browser()
         elif self.wants_line:
             self.answer_line("")
@@ -998,7 +1055,9 @@ class Interface:
             self.buffer.cancel_completion()
 
     def control_c(self) -> None:
-        if self.browser is not None:
+        if self.sliding is not None:
+            self.settle_slider(False)
+        elif self.browser is not None:
             self.close_browser()
         elif self.wants_line:
             self.answer_line("")
@@ -1263,6 +1322,15 @@ class Interface:
         for text, _number in browser.window(self.choice_rows(BROWSER_ROWS)):
             body.append([("class:selected" if text.startswith(POINTER) else "", clipped_cells(text, inner))])
         return lines_to_fragments(panel_lines(STEPS_TITLE, body, self.room()))
+
+    def slider_text(self):
+        state = self.sliding
+        if state is None:
+            return []
+        inner = max(self.room() - 2 - 2 * PANEL_PADDING, 1)
+        shown = state.slider.lines(max(min(inner - 16, 60), 10))
+        body = [[("", row)] for line in shown for row in wrap.wrapped_line(line, inner)]
+        return lines_to_fragments(panel_lines(CONTEXT_TITLE, body, self.room()))
 
     def prompt_text(self):
         return [("", " "), ("class:prompt", prompt_line.PROMPT_MARK)]
