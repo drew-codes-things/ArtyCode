@@ -382,6 +382,31 @@ def test_an_include_through_proc_is_planted(place, monkeypatch):
     assert fired(place) == set()
 
 
+def failing_places(command, **options):
+    if "rev-parse" in command and "--show-toplevel" in command:
+        return subprocess.CompletedProcess(command, 128, "", "fatal: simulated")
+    return subprocess.run(command, **options)
+
+
+def older_git_places(command, **options):
+    if "rev-parse" in command and "--show-toplevel" in command:
+        return subprocess.CompletedProcess(command, 0, "--path-format=absolute\n.git\n", "")
+    return subprocess.run(command, **options)
+
+
+@posix_only
+@pytest.mark.parametrize("run", [failing_places, older_git_places])
+def test_user_config_is_planted_when_the_project_places_are_unknown(place, monkeypatch, run):
+    repo = repository(place)
+    (place / "user.gitconfig").write_text(f"[core]\n\tfsmonitor = {trap(place, 'unknown-place-fsmonitor')}\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(place / "user.gitconfig"))
+    os.utime(repo / "a.txt", (LONG_AGO, LONG_AGO))
+    finished = safe_git.run(["git"], ["status", "--porcelain"], run=run, cwd=str(repo), capture_output=True,
+                            text=True)
+    assert finished.returncode == 0, finished.stderr
+    assert fired(place) == set()
+
+
 @posix_only
 def test_a_bare_repository_still_runs_with_the_users_own_config(place, monkeypatch):
     repo = repository(place)

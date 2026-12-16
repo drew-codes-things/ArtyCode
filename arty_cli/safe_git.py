@@ -126,10 +126,20 @@ def origin_is_planted(origin: str, places: list[str], environ) -> bool:
     return any(is_inside(path, place) for path in found for place in places)
 
 
-def project_places(start: list[str], run, environ, options: dict) -> list[str]:
+def project_places(start: list[str], run, environ, options: dict) -> list[str] | None:
     found = run([*start, *PLACE_LISTING], cwd=options.get("cwd"), env=environ, capture_output=True, text=True,
                 errors="surrogateescape", timeout=LIST_SECONDS, stdin=subprocess.DEVNULL)
-    return [working_folder(start, options), *(line for line in (found.stdout or "").splitlines() if line)]
+    printed = [line for line in (found.stdout or "").splitlines() if line]
+    found_nothing = found.returncode != 0 and not printed
+    if found_nothing or not all(os.path.isabs(line) for line in printed):
+        return None
+    return [working_folder(start, options), *printed]
+
+
+def planted_test(places: list[str] | None, environ):
+    if places is None:
+        return lambda origin: True
+    return lambda origin: origin_is_planted(origin, places, environ)
 
 
 def working_folder(start: list[str], options: dict) -> str:
@@ -186,7 +196,7 @@ def run(start: list[str], words, run=subprocess.run, environ=os.environ, **optio
     if listed.returncode != 0:
         return listed
     places = project_places(start, run, quiet, options)
-    entries = setting_entries(listed.stdout or "", lambda origin: origin_is_planted(origin, places, quiet))
+    entries = setting_entries(listed.stdout or "", planted_test(places, quiet))
     blocked = unswitchable_setting(entries)
     if blocked:
         subcommand = words[0] if words else ""
