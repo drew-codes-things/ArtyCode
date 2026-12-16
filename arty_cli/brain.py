@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import quote_plus, urlparse
 
-from arty_cli import __version__, capabilities, messages_api, origins, remote_model, repair, retry, speed
+from arty_cli import __version__, capabilities, context, messages_api, origins, remote_model, repair, retry, speed
 from arty_cli import settings as settings_module
 
 CONNECT_SECONDS = 3
@@ -97,6 +97,7 @@ LEARNING_CODES = (400, 404, 422)
 UNAVAILABLE = 503
 MODEL_UNAVAILABLE = "model_unavailable"
 OFFLINE_MARK = "(offline)"
+THINKING_OVERRAN = "The model thought past its limit of {cap} tokens, so this turn is asked again with thinking off."
 BRAIN_OFFLINE_LEAD = "offline · "
 MISSING_MODEL = re.compile(r"isn't downloaded|model\b.*\bnot found|no such model", re.I)
 ERRNO_LEAD = re.compile(r"^\[Errno -?\d+\]\s*")
@@ -737,6 +738,28 @@ def is_token_count(value) -> bool:
     return capabilities.is_token_count(value)
 
 
+class ThinkingOverrun(Exception):
+    pass
+
+
+class ThinkingMeter:
+    def __init__(self, cap: int, forward):
+        self.cap = cap
+        self.forward = forward
+        self.tokens = 0
+
+    def feed(self, text: str) -> None:
+        if self.forward is not None:
+            self.forward(text)
+        self.tokens += context.text_tokens(text)
+        if self.tokens > self.cap:
+            raise ThinkingOverrun
+
+    def cut_while_thinking(self, reply: dict) -> bool:
+        is_empty = not reply.get("content") and not reply.get("tool_calls")
+        return reply.get("finish_reason") == repair.LENGTH and is_empty and self.tokens > 0
+
+
 class Brain:
     name = "arty"
 
@@ -761,9 +784,13 @@ class Brain:
         self.lessons: dict[tuple[str, str], remote_model.Lessons] = {}
         self.unreachable: dict[str, str] = {}
         self.replays = messages_api.Replays()
+        self.thinking_suppressed = False
 
     def address(self) -> str:
         return self.route.url if self.route else ""
+
+    def adopt_project_profiles(self, root: Path, trusted: bool) -> None:
+        self.settings = settings_module.with_project_profiles(self.settings, root, trusted)
 
     def pick_route(self) -> Route:
         if self.route:
@@ -1214,6 +1241,7 @@ class Brain:
     def messages_reply(self, messages, tools, on_text, may_learn: bool = True) -> dict:
         target = self.outside_target()
         facts = self.facts_for(target)
+        facts = replace(facts, thinking=False) if self.thinking_suppressed else facts
         definitions, system = messages_api.sent_definitions(messages_api.tool_definitions(tools), facts), \
             messages_api.system_text(messages)
         replay = self.replays.of(messages)
@@ -1258,17 +1286,47 @@ class Brain:
         if not facts.sees_images():
             body["messages"] = remote_model.text_only(body["messages"])
         chosen = facts.effort_to_send(self.effort, when_unreported=True) if is_outside_model(self.model) else None
-        if chosen:
+        if chosen and not self.thinking_suppressed:
             body["reasoning_effort"] = chosen
+        if self.thinking_suppressed:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        if facts.temperature is not None:
+            body["temperature"] = facts.temperature
         chosen_window = self.sent_window()
         if chosen_window:
             body["options"] = {"num_ctx": chosen_window}
         return body
 
     def reply(self, messages, tools, on_text) -> dict:
+        cap = self.thinking_cap()
+        if not cap:
+            return self.single_reply(messages, tools, on_text)
+        meter = ThinkingMeter(cap, self.on_thinking)
+        self.on_thinking = meter.feed
+        try:
+            reply = self.single_reply(messages, tools, on_text)
+            overran = meter.cut_while_thinking(reply)
+        except ThinkingOverrun:
+            overran = True
+        finally:
+            self.on_thinking = meter.forward
+        if not overran:
+            return reply
+        self.tell(THINKING_OVERRAN.format(cap=cap))
+        self.thinking_suppressed = True
+        try:
+            return self.single_reply(messages, tools, on_text)
+        finally:
+            self.thinking_suppressed = False
+
+    def single_reply(self, messages, tools, on_text) -> dict:
         if is_outside_model(self.model) and self.speaks_messages():
             return self.messages_reply(messages, tools, on_text)
         return self.chat_reply(messages, tools, on_text, may_learn=is_outside_model(self.model))
+
+    def thinking_cap(self) -> int | None:
+        target = self.known_target()
+        return self.facts_for(target).thinking_cap if target else None
 
     def chat_reply(self, messages, tools, on_text, may_learn: bool) -> dict:
         body = self.chat_body(messages, tools)

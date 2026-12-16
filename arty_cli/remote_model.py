@@ -10,7 +10,8 @@ THINKING_CHOICES = (THINKING_ON, THINKING_OFF) + EFFORT_LEVELS
 TEXT_TOOL_FORMAT = "text"
 TOOL_FORMAT_CHOICES = (TEXT_TOOL_FORMAT,)
 WINDOW_FIELDS = ("context_length", "context_window", "max_context_length", "max_model_len", "max_context_tokens",
-                 "context_size", "n_ctx")
+                 "context_size", "n_ctx", "n_ctx_train")
+NESTED_FACTS = "meta"
 OUTPUT_FIELDS = ("max_completion_tokens", "max_output_tokens", "max_tokens")
 FLAG_WORDS = {"vision": ("vision", "image", "images"), "tools": ("tools", "tool_use", "function_calling"),
               "thinking": ("thinking", "reasoning")}
@@ -52,6 +53,8 @@ class RemoteModel:
     rejected: frozenset[str] = field(default_factory=frozenset)
     effort_override: str = ""
     output_override: int | None = None
+    temperature: float | None = None
+    thinking_cap: int | None = None
     context_origin: str = ORIGIN_SERVER
 
     def output_tokens(self) -> int | None:
@@ -93,6 +96,8 @@ class ModelOverride:
     output_tokens: int | None = None
     thinking: str = ""
     tool_format: str = ""
+    temperature: float | None = None
+    thinking_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -161,7 +166,13 @@ def first_count(entry: dict, names: tuple[str, ...]) -> int | None:
     return found[0] if found else None
 
 
+def with_nested_facts(entry: dict) -> dict:
+    nested = entry.get(NESTED_FACTS)
+    return {**nested, **entry} if isinstance(nested, dict) else entry
+
+
 def from_openai_entry(entry: dict) -> RemoteModel:
+    entry = with_nested_facts(entry)
     flags = capabilities.flags_of(entry)
     return RemoteModel(first_count(entry, WINDOW_FIELDS), first_count(entry, OUTPUT_FIELDS),
                        stated_flag(entry, "thinking") if "thinking" not in flags else flags["thinking"],
@@ -260,6 +271,10 @@ def override_applied(model: RemoteModel, override: ModelOverride | None) -> Remo
         changes.update(max_input_tokens=override.context_tokens, context_origin=ORIGIN_SETTINGS)
     if override.output_tokens:
         changes["output_override"] = override.output_tokens
+    if override.temperature is not None:
+        changes["temperature"] = override.temperature
+    if override.thinking_tokens:
+        changes["thinking_cap"] = override.thinking_tokens
     if override.thinking == THINKING_OFF:
         changes.update(thinking=False, effort_override="")
     elif override.thinking == THINKING_ON:

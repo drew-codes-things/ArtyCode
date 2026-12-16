@@ -571,12 +571,23 @@ def brains_coding_model(client) -> str | None:
     return named() if named is not None else None
 
 
+def adopt_project_profiles(client, workspace, trusted: bool, terminal: Terminal) -> None:
+    adopting = getattr(client, "adopt_project_profiles", None)
+    if adopting is None:
+        return
+    try:
+        adopting(workspace.root, trusted)
+    except settings.SettingsError as error:
+        terminal.note(str(error), "error")
+
+
 def equipped(workspace, gate, client, config, terminal: Terminal, trusted: bool, arguments, replaced_servers=()):
     gate.rules, problems = permissions.load_rules(settings.config_dir(), workspace, trusted)
     if trusted:
         gate.rule_file = project_rule_file(workspace, terminal)
     for problem in problems:
         terminal.note(problem, "error")
+    adopt_project_profiles(client, workspace, trusted, terminal)
     choice = sandbox.chosen(settings.config_dir(), workspace.root, trusted, arguments.sandbox)
     workspace.sandbox = sandbox.Sandbox(workspace.root, choice, secret_paths=(settings.config_dir(),))
     if lint.wanted(settings.config_dir(), workspace.root, trusted):

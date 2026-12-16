@@ -78,18 +78,37 @@ server, leaves the field out from then on and repeats the request once (an answe
 of one tool beside a request field like `thinking`, teaches each of them); when it answers that the conversation is longer
 than a context window it states, ArtyCode remembers that window for the model and the usual summarising follows. `/model` shows a short line of features next to each model.
 
-To set any of this yourself, add `model_overrides` to the settings file; it wins over what the server reports and over
-what was learned:
+To set any of this yourself, add `model_overrides` to the settings file. Each entry is a model profile; it wins over what
+the server reports and over what was learned:
 
 ```json
 "model_overrides": [
-  {"model": "outside/work/some-model", "context_tokens": 65536, "output_tokens": 8000, "thinking": "high"}
+  {"model": "outside/work/some-model", "context_tokens": 65536, "output_tokens": 8000, "thinking": "high"},
+  {"model": "outside/work/qwen*", "temperature": 0.2, "thinking_tokens": 4000}
 ]
 ```
 
-`thinking` is `on`, `off` or an effort level (`low`, `medium`, `high`, `xhigh`, `max`). Every part is optional.
-`tool_format` is `text` for a model that needs its tools written as text; ArtyCode sets it itself after a model keeps failing
-tool calls (see [Tools](tools.md#when-a-model-gets-a-tool-call-wrong)), and you can set it by hand or remove it.
+`model` is the model's name as `/model` shows it, or a pattern with `*`, `?` or `[...]`. An entry named exactly beats a
+pattern, and among patterns the first one listed that matches wins. A trusted project can hold its own `model_overrides` in
+`.arty/settings.json`; those are looked at before your personal ones, and an untrusted project's are ignored.
+Every part is optional:
+
+- `context_tokens` is the context window in tokens.
+- `output_tokens` is the most the model may write in one reply.
+- `thinking` is `on`, `off` or an effort level (`low`, `medium`, `high`, `xhigh`, `max`).
+- `thinking_tokens` caps how much the model may think in one turn. When it thinks past the cap, or a reply is cut off by
+  its length limit while it was still thinking, ArtyCode stops that turn, says so in one line and asks again once with
+  thinking off. It never loops: the second answer is taken as it comes. The next turn thinks as usual again.
+- `temperature` is a number from 0 to 2 sent with each request to a chat style server. The Messages API connection leaves
+  it out, because the SDK it uses takes no temperature.
+- `tool_format` is `text` for a model that needs its tools written as text; ArtyCode sets it itself after a model keeps failing
+  tool calls (see [Tools](tools.md#when-a-model-gets-a-tool-call-wrong)), and you can set it by hand or remove it.
+
+Where the context window comes from, strongest first: the profile, then what the model's server reports (for a chat style
+server one of `context_length`, `context_window`, `max_context_length`, `max_model_len`, `max_context_tokens`,
+`context_size`, `n_ctx` or `n_ctx_train`, at the top of the model's entry or inside its `meta`; for a Messages API server
+the model's `max_input_tokens`), then the 12288 token default. The server is asked once and the answer is kept for the
+session. `/context` and `arty doctor` both say which of these the number came from.
 
 ## Permission rules
 

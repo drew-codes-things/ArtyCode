@@ -8,11 +8,12 @@ LISTED = ["Qwen3-14B-Q4_K_M", "remote/model"]
 
 
 class OutsideServer:
-    def __init__(self, models=None, status=200, offline=(), windows=None):
+    def __init__(self, models=None, status=200, offline=(), windows=None, replies=None):
         self.models = list(LISTED if models is None else models)
         self.status = status
         self.offline = set(offline)
         self.windows = dict(windows or {})
+        self.replies = list(replies or [])
         self.requests: list[dict] = []
 
 
@@ -55,10 +56,11 @@ def handler_for(server: OutsideServer):
                 self.send(503, json.dumps({"error": {"message": f"{body.get('model')} is unavailable",
                                                      "code": "model_unavailable"}}).encode())
                 return
-            events = [{"choices": [{"delta": {"reasoning_content": "hmm"}}]},
-                      {"choices": [{"delta": {"content": "from outside"}}]},
-                      *split_tool_call(body),
-                      {"choices": [{"delta": {}, "finish_reason": "stop"}]}]
+            events = server.replies.pop(0) if server.replies else [
+                {"choices": [{"delta": {"reasoning_content": "hmm"}}]},
+                {"choices": [{"delta": {"content": "from outside"}}]},
+                *split_tool_call(body),
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]}]
             text = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
             self.send(200, text.encode(), "text/event-stream")
 

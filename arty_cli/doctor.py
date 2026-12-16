@@ -120,9 +120,9 @@ def context_check(client) -> Check:
         return extra(False, "Context window: the brain doesn't report it, so ArtyCode assumes "
                             f"{context.DEFAULT_WINDOW_TOKENS} tokens")
     if window < SMALL_WINDOW_TOKENS:
-        return extra(False, f"Context window: {window} tokens, below {SMALL_WINDOW_TOKENS}, so long files and long "
+        return extra(False, f"Context window: {window} tokens ({context.window_origin(client)}), below {SMALL_WINDOW_TOKENS}, so long files and long "
                             "jobs are cut down and summarised often; give the model a bigger num_ctx on the brain")
-    return extra(True, f"Context window: {window} tokens")
+    return extra(True, f"Context window: {window} tokens ({context.window_origin(client)})")
 
 
 def search_check(client, config: settings.Settings) -> Check:
