@@ -51,7 +51,7 @@ HELP_GROUPS = (
     }),
     ("Keys", {
         "Shift+Tab": "next mode: default, auto-edit, auto, plan",
-        "Esc": "stop the current request",
+        "Esc": "stop the current request, keeping what finished; then type /remote or anything else straight away",
         "Ctrl-C": "clear what you typed, twice to leave (at the plain prompt it stops the request)",
         "Ctrl-D, /exit": "leave",
         "Enter while Arty works": "queue a message: Arty reads it at its next step (commands wait)",

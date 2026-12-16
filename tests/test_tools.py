@@ -944,3 +944,42 @@ def test_a_folder_moved_away_while_held_stops_the_write(workspace, tmp_path_fact
     with pytest.raises(tools.ToolError, match="changed while ArtyCode was writing"):
         tools.write_text_beneath(workspace.root / "d" / "sub" / "f.txt", "x", workspace.root)
     assert not (elsewhere / "d" / "sub" / "f.txt").exists()
+
+
+class SlowToFinish:
+    def __init__(self, polls_until_done):
+        self.polls_until_done = polls_until_done
+        self.timeouts = []
+
+    def communicate(self, timeout=None):
+        self.timeouts.append(timeout)
+        if len(self.timeouts) < self.polls_until_done:
+            time.sleep(timeout if timeout and timeout < 1 else 0)
+            raise tools.subprocess.TimeoutExpired("slow", timeout)
+        return "done", None
+
+
+def test_waiting_in_short_polls_keeps_the_main_thread_free_to_be_interrupted():
+    process = SlowToFinish(polls_until_done=3)
+    assert tools.wait_for_output(process, 30, 0.25) == ("done", None)
+    assert process.timeouts == [0.25, 0.25, 0.25]
+
+
+def test_waiting_in_short_polls_still_gives_up_after_the_time_allowed():
+    process = SlowToFinish(polls_until_done=10_000)
+    with pytest.raises(tools.subprocess.TimeoutExpired):
+        tools.wait_for_output(process, 0.3, 0.1)
+    assert 2 <= len(process.timeouts) <= 6 and all(timeout <= 0.1 for timeout in process.timeouts)
+
+
+def test_without_a_poll_the_whole_wait_is_one_call():
+    process = SlowToFinish(polls_until_done=1)
+    assert tools.wait_for_output(process, 30, None) == ("done", None)
+    assert process.timeouts == [30]
+
+
+def test_only_windows_waits_in_short_polls(monkeypatch):
+    monkeypatch.setattr(tools.sys, "platform", "win32")
+    assert tools.interrupt_poll_seconds() == tools.WINDOWS_INTERRUPT_POLL_SECONDS
+    monkeypatch.setattr(tools.sys, "platform", "linux")
+    assert tools.interrupt_poll_seconds() is None

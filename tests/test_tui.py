@@ -186,6 +186,25 @@ def test_escape_interrupts_only_while_a_turn_runs(started):
         assert until(lambda: interface.interrupted == [True])
 
 
+def test_escape_stops_a_running_turn_even_with_a_slash_menu_open_and_keeps_the_draft(started):
+    interface, typed = started
+    with interface.working():
+        typed.send_text("/mo")
+        assert until(lambda: typed_text(interface) == "/mo" and interface.menu_is_open())
+        typed.send_text(ESCAPE)
+        assert until(lambda: interface.interrupted == [True])
+    assert typed_text(interface) == "/mo"
+
+
+def test_escape_closes_a_slash_menu_when_no_turn_is_running(started):
+    interface, typed = started
+    typed.send_text("/mo")
+    assert until(lambda: typed_text(interface) == "/mo" and interface.menu_is_open())
+    typed.send_text(ESCAPE)
+    assert until(lambda: not interface.menu_is_open())
+    assert interface.interrupted == [] and typed_text(interface) == "/mo"
+
+
 def test_ctrl_c_clears_the_line_then_asks_again_before_quitting(started):
     interface, typed = started
     typed.send_text("half a thought")

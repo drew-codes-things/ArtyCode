@@ -991,10 +991,11 @@ class Interface:
             self.answer_line("")
         elif self.question is not None:
             self.refuse()
+        elif self.busy:
+            self.buffer.cancel_completion()
+            self.interrupt()
         elif self.buffer.complete_state is not None:
             self.buffer.cancel_completion()
-        elif self.busy:
-            self.interrupt()
 
     def control_c(self) -> None:
         if self.browser is not None:

@@ -451,6 +451,8 @@ def signals_end_cleanly():
             number = getattr(signal, name, None)
             if number is not None:
                 previous[number] = signal.signal(number, leave_on_signal)
+        if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+            previous[signal.SIGINT] = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
         yield
     finally:
