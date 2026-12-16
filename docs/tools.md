@@ -54,7 +54,8 @@ tells the model plainly about the rest, so it can try again.
   `tool_format: "text"` in its `model_overrides` entry (see [Configuration](configuration.md)), so the next session
   starts in the text format.
 - **No false "done":** when a turn ends and the last step failed (a tool error, or a call that could not be read or
-  repaired), the final message ends with a line saying it did not finish and which step failed.
+  repaired), the final message ends with a line saying it did not finish and which step failed. A failed file change is left to
+the existing check of claims against what was really done, which already sends a false "done" back.
 
 ## Pictures, pages and live checks
 

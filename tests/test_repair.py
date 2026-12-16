@@ -335,3 +335,12 @@ def test_a_bad_tool_format_in_the_settings_file_is_refused(tmp_path):
     path.write_text(json.dumps({"model_overrides": [{"model": "x", "tool_format": "xml"}]}))
     with pytest.raises(settings.SettingsError, match="tool_format"):
         settings.load(path, {})
+
+
+def test_a_failed_file_change_is_left_to_the_claims_check_not_flagged_twice(tmp_path):
+    (tmp_path / "a.txt").write_text("one\n")
+    scripted = ScriptedBrain(("", [call("read_file", path="a.txt")]),
+                             ("", [call("edit_file", "c2", path="a.txt", old_text="zzz", new_text="y")]),
+                             ("I could not change it.", []))
+    answer, _, _, _ = run(tmp_path, scripted)
+    assert answer == "I could not change it."

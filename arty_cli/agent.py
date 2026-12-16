@@ -950,9 +950,11 @@ def is_unusable(call: dict, offered: list[dict], extras) -> bool:
     return bool(problem) or not is_known_tool(name, offered, extras)
 
 
-def failed_calls(calls: list[dict], results: list[str]) -> list[tuple[str, str]]:
-    return [((call.get("function") or {}).get("name", ""), result) for call, result in zip(calls, results)
-            if result.startswith(ERROR_LEAD)]
+def failed_calls(calls: list[dict], results: list[str], offered: list[dict], extras) -> list[tuple[str, str]]:
+    failed = [(call, result) for call, result in zip(calls, results) if result.startswith(ERROR_LEAD)]
+    unwatched = [(call, result) for call, result in failed if is_unusable(call, offered, extras)
+                 or (call.get("function") or {}).get("name") not in tools.CHANGING_TOOLS]
+    return [((call.get("function") or {}).get("name", ""), result) for call, result in unwatched]
 
 
 def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None, can_explore=True, done=None,
@@ -1053,7 +1055,7 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
             tell(screen, "show_tool_call", call)
         raw_results = results_of(calls, helpers, can_explore, done, extras)
         results = advised_results(calls, raw_results, misses, workspace, gate)
-        failed_last = failed_calls(calls, raw_results)
+        failed_last = failed_calls(calls, raw_results, offered, extras)
         state.failures += sum(is_unusable(call, offered, extras) for call in calls)
         for call, result in zip(calls, results):
             messages.append({"role": "tool", "tool_call_id": call.get("id") or "", "content": result})
