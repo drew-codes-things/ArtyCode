@@ -48,6 +48,7 @@ OUTSIDE_NOT_SET = ("No server is set up for outside/ models. Run `arty-cli login
                    "address and key.")
 UNKNOWN_SERVER = ("{model} doesn't name one of your servers ({names}). /model lists the models of each; "
                   "`arty-cli login outside list` shows the servers.")
+UNREACHABLE_CHARS = 100
 EMPTY_MODEL = ("{model} names a server, not a model. /model lists the models of each server that could be reached.")
 DOWNLOADED_MODELS = "/models?all=1"
 OFFERED_MODELS = "/models"
@@ -280,6 +281,11 @@ def outside_target(config, model: str) -> Target:
     if migrated or len(servers) == 1:
         return Target((migrated or servers)[0], rest)
     raise SetupProblem(UNKNOWN_SERVER.format(model=model, names=", ".join(server.name for server in servers)))
+
+
+def short_reason(error: Exception, key: str) -> str:
+    first = str(error).replace(key, "***").split(". ")[0].rstrip(".")
+    return first if len(first) <= UNREACHABLE_CHARS else first[:UNREACHABLE_CHARS - 1] + "…"
 
 
 def override_names(model: str) -> list[str]:
@@ -697,7 +703,7 @@ class Brain:
             except BrainError as error:
                 if len(servers) == 1:
                     raise
-                self.unreachable[server.name] = plain_reason(error)
+                self.unreachable[server.name] = short_reason(error, server.key)
         return listed
 
     def unreachable_servers(self) -> dict[str, str]:
