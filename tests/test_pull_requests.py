@@ -1047,3 +1047,89 @@ def test_the_push_target_is_checked_again_right_before_pushing(repo, gh, remote,
     gate, _ = gate_for(workspace, permissions.AUTO)
     result = call_tool(workspace, gate, action="open")
     assert "changed in between" in result and BRANCH not in remote_branches(remote)
+
+
+def subfolder_workspace(repo):
+    (repo / "sub").mkdir()
+    (repo / "sub" / "x.py").write_text("one\n")
+    plain_git(repo, "add", "-A")
+    plain_git(repo, "commit", "-q", "-m", "sub")
+    (repo / "sub" / "x.py").write_text("two\n")
+    return workspace_in(repo / "sub")
+
+
+def test_a_session_in_a_subfolder_commits_its_tracked_and_new_files(repo, gh):
+    own_repository(gh)
+    workspace = subfolder_workspace(repo)
+    made_by_the_session(workspace, "y.py")
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    result = call_tool(workspace, gate, action="open")
+    assert committed_names(repo) == ["sub/x.py", "sub/y.py"] and "Committed 2 file" in result
+
+
+def test_a_failed_unstaging_is_never_reported_as_done_and_the_index_is_cleaned_in_a_subfolder(repo, gh, monkeypatch):
+    own_repository(gh)
+    workspace = subfolder_workspace(repo)
+    (repo / "sub" / "server.pem").write_text("x\n")
+    real = pullrequests.stage
+
+    def over_staging(root, tracked, fresh):
+        real(root, tracked, fresh)
+        plain_git(root, "add", "sub/server.pem")
+
+    monkeypatch.setattr(pullrequests, "stage", over_staging)
+    before = commits_on(repo)
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    result = call_tool(workspace, gate, action="open")
+    assert result.startswith("Error") and commits_on(repo) == before
+    assert plain_git(repo, "diff", "--cached", "--name-only").strip() == ""
+
+
+def test_a_file_the_user_staged_and_the_session_then_edited_keeps_the_users_staged_version(repo, gh):
+    own_repository(gh)
+    (repo / "app.py").write_text("print('mid')\n")
+    plain_git(repo, "add", "app.py")
+    (repo / "app.py").write_text("print('three')\n")
+    workspace = workspace_in(repo)
+    made_by_the_session(workspace, "extra.py")
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    result = call_tool(workspace, gate, action="open")
+    assert plain_git(repo, "show", "HEAD:app.py") == "print('mid')\n"
+    assert (repo / "app.py").read_text() == "print('three')\n"
+    assert "app.py" in result and "staged" in result
+
+
+MORE_SECRET_NAMES = ["db-secret.yaml", "app_secret.yml", "my-secrets.json", "client_secret_123.json",
+                     "service_key.json", "aws_key", "aws_key.txt", "gcp-key.json", "api_key.txt", "apikey.js",
+                     "private_key.txt", "password.txt", "credentials.yml", "tokens.json", "auth.json", "cookie.txt",
+                     ".htpasswd", "kubeconfig", "work.ovpn", "service-account.json", "terraform.tfstate", ".pgpass",
+                     ".dockercfg"]
+
+
+def test_the_wider_secret_file_names_are_left_out_and_the_plain_ones_stay_in(repo, gh):
+    own_repository(gh)
+    workspace = workspace_in(repo)
+    for name in MORE_SECRET_NAMES + HARMLESS_NAMES:
+        made_by_the_session(workspace, name)
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    call_tool(workspace, gate, action="open")
+    assert committed_names(repo) == sorted(HARMLESS_NAMES)
+
+
+@pytest.mark.parametrize("text", [
+    "glpat-" + "abcdEFGH1234abcdEFGH", "AIza" + "SyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q", "sk_live_" + "abcdEFGH1234abcd",
+    "rk_live_" + "abcdEFGH1234abcd", "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0." + "abcdEFGH1234abcdEFGH",
+    "https://hooks.slack.com/services/T000/B000/abcdEFGH1234", "npm_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8",
+    "hf_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5", "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+    "PuTTY-User-Key-File-3: ssh-ed25519"])
+def test_more_known_token_shapes_are_caught(text):
+    assert pullrequests.looks_like_secret(text)
+
+
+@pytest.mark.parametrize("text", [
+    "tokenizer=Qwen2.5-Coder-7B-Instruct", "password_hash=argon2id_v19_params",
+    "token_budget=compute_budget_v2(limit)", "access_key_id: string_v2_field_name",
+    "Use sk-learn-compatible-estimators-for-v2", "public_key=Abcdef1234567890Abcdef",
+    "max_tokens=4096abcdefghijklmnop"])
+def test_identifiers_and_non_secret_names_are_not_taken_for_secrets(text):
+    assert not pullrequests.looks_like_secret(text)

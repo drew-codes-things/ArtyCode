@@ -100,7 +100,7 @@ to files git already tracks, and new files this session created or edited itself
 always left out, tracked or not. The match is on the whole file name, not on words inside it: `.env*` (so `.envrc` too),
 `*.env`, `id_rsa*`, `id_ed25519*` and the other key names, `credentials*.json`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
 `*.jks`, `*.keystore`, `token`, `token.*`, `*.token`, `*_token`, `*_token.*`, the same shapes for `secret` and `secrets`,
-`password`, and everything under `.arty/`. So `tokenizer.py`, `auth.py`, `monkey.py`, `keys.py` and `password_reset.py`
+`password`, `api_key`, `*_key`, `*.json` key and service-account files, `kubeconfig`, `.htpasswd`, `.pgpass`, `*.ovpn`, `*.tfstate`, and everything under `.arty/`. Changes anywhere in the repository count, not only in the folder the session works in. A file you staged and that changed again since is left alone: your staged version is what gets committed. So `tokenizer.py`, `auth.py`, `monkey.py`, `keys.py` and `password_reset.py`
 are committed. File names are handed to git as literal paths, so a name like `:!x` cannot widen the selection, and
 after staging ArtyCode compares what git staged with what it chose and unstages and refuses if anything else, or
 anything secret-looking, got in. A commit may start a repository that has no commits yet. New files the session did not make

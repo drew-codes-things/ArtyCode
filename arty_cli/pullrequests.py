@@ -44,21 +44,32 @@ PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 PUSH, COMMIT = "push", "commit"
 LITERAL_PATHSPECS = "--literal-pathspecs"
 SECRET_SHAPES = tuple(re.compile(pattern) for pattern in (
-    r"\bgh[pousr]_[A-Za-z0-9]{20,}", r"\bgithub_pat_[A-Za-z0-9_]{20,}", r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}",
-    r"\bAKIA[0-9A-Z]{16}\b", r"\bxox[bpaors]-[A-Za-z0-9-]{10,}", r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    r"\bgh[pousr]_[A-Za-z0-9]{20,}", r"\bgithub_pat_[A-Za-z0-9_]{20,}", r"\bglpat-[A-Za-z0-9_-]{20,}",
+    r"\bAKIA[0-9A-Z]{16}\b", r"\bAIza[0-9A-Za-z_-]{35}", r"\bxox[bpaors]-[A-Za-z0-9-]{10,}", r"\bnpm_[A-Za-z0-9]{30,}",
+    r"\bhf_[A-Za-z0-9]{30,}", r"\b[sr]k_live_[A-Za-z0-9]{10,}",
+    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
     r"://[^/\s:@]+:[^/\s@]+@", r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{20,}"))
-KEYED_VALUE = re.compile(r"(?i)[\w.-]*(?:secret|token|password|passwd|api[_-]?key|private[_-]?key|access[_-]?key)"
-                         r"[\w.-]*\s*[:=]\s*[\"']?([A-Za-z0-9+/_.=-]{16,})")
+RECEIPT_SHAPES = (receipts.PRIVATE_KEY_BLOCK, receipts.PUTTY_KEY, receipts.SLACK_WEBHOOK)
+KEYED_VALUE = re.compile(r"(?i)(?<![A-Za-z0-9])((?:[\w.-]*[_.-])?(?:secret|token|password|passwd|api[_-]?key|"
+                         r"private[_-]?key|access[_-]?key)s?(?:[_.-][\w.-]*)?)\s*[:=]\s*[\"']?([A-Za-z0-9+/_.=-]{16,})")
+SNAKE_IDENTIFIER = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)+")
+PREFIXED_KEY = re.compile(r"(?:sk|pk|rk)[-_](?!live_|test_)[A-Za-z0-9_-]{16,}")
 PLAIN_VALUES = frozenset({"none", "null", "undefined", "true", "false"})
 PRIVATE_FOLDER = ".arty"
 SECRET_FILE_PATTERNS = (".env*", "*.env", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "credentials",
                         "credentials*.json", "token", "token.*", "*.token", "*_token", "*_token.*", "*-token",
                         "*-token.*", "secret", "secret.*", "secrets", "secrets.*", "*.secret", "*_secret",
                         "*_secret.*", "*_secrets", "*_secrets.*", "password", "passwords", "passwd",
+                        "*-secret*", "*_secret*", "*-secrets*",
+                        "client_secret*", "*key.json", "*_key", "*_key.*", "*-key.json", "api_key", "api_key.*", "apikey*",
+                        "private_key*", "password.*", "credentials.*", "tokens.*", "auth.json", "cookie.txt",
+                        ".htpasswd", "kubeconfig", "*.ovpn", "service-account.json", "*.tfstate", ".pgpass",
+                        ".dockercfg",
                         *(pattern for pattern in admin.SECRET_HOME_PATTERNS if "/" not in pattern))
 SECRET_FILE_NAMES = frozenset(PurePosixPath(name).name for name in admin.SECRET_HOME_FILES)
 SHOWN_ESCAPES = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 LEFT_OUT_SECRET, LEFT_OUT_FOREIGN = "secret-looking", "not made in this session"
+LEFT_OUT_PARTLY_STAGED = "you staged it and it changed since: only your staged version is committed"
 MAX_LISTED_LEFT_OUT = 20
 PASS, FAIL, PENDING = "pass", "fail", "pending"
 ACTIONABLE_REVIEWS = frozenset({"CHANGES_REQUESTED", "COMMENTED"})
@@ -108,8 +119,7 @@ STAGED_SECRET = ("{files} {is_are} already staged and look like secrets, so noth
                  "{them} (git restore --staged) and try again.")
 NOTHING_ELIGIBLE = ("Nothing to commit on {branch} that ArtyCode will commit. This is your own repository, so no pull "
                     "request is opened.{left_out}")
-UNEXPECTED_STAGED = ("git staged files ArtyCode did not choose ({files}), so they were unstaged again and nothing was "
-                     "committed.")
+UNEXPECTED_STAGED = "git staged files ArtyCode did not choose ({files}); {outcome}. Nothing was committed."
 HOOKS_NOTE = "git hooks do not run for this commit (ArtyCode runs git without the project's hooks)."
 PROPOSALS_LEAD = ("Proposed follow-ups (none added yet; accept_follow_ups with the ids you choose adds them to the "
                   "checklist):")
@@ -291,15 +301,31 @@ def verify_push_target(root: Path, repo: Repo, branch: str) -> None:
 
 
 def looks_like_secret(text: str) -> bool:
-    if any(shape.search(text) for shape in SECRET_SHAPES):
+    if any(shape.search(text) for shape in (*SECRET_SHAPES, *RECEIPT_SHAPES)):
         return True
-    return any(is_mixed_secret_value(found.group(1)) for found in KEYED_VALUE.finditer(text))
+    if any(is_known_token(found.group()) for found in receipts.KNOWN_TOKEN.finditer(text)):
+        return True
+    return any(is_secret_assignment(found.group(1), found.group(2)) for found in KEYED_VALUE.finditer(text))
 
 
-def is_mixed_secret_value(value: str) -> bool:
+def has_both_cases_and_a_digit(value: str) -> bool:
+    return (any(character.isdigit() for character in value) and any(character.islower() for character in value)
+            and any(character.isupper() for character in value))
+
+
+def is_known_token(token: str) -> bool:
+    if PREFIXED_KEY.fullmatch(token):
+        return has_both_cases_and_a_digit(token)
+    return True
+
+
+def is_secret_assignment(name: str, value: str) -> bool:
+    if receipts.NON_SECRET_NAME.search(name) or receipts.KEY_NAMES_THAT_ARE_NOT_SECRETS.search(name):
+        return False
     has_digit = any(character.isdigit() for character in value)
     has_letter = any(character.isalpha() for character in value)
-    return has_digit and has_letter and value.lower() not in PLAIN_VALUES
+    is_plain = value.lower() in PLAIN_VALUES or SNAKE_IDENTIFIER.fullmatch(value)
+    return has_digit and has_letter and not is_plain
 
 
 def refuse_secret(text: str, what: str) -> None:
@@ -521,8 +547,12 @@ def stage(root: Path, tracked: list[str], fresh: list[str]) -> None:
         literal_git(root, fresh, "add")
 
 
-def session_paths(workspace) -> set[str]:
-    base = Path(workspace.root).resolve()
+def toplevel(root: Path) -> Path:
+    return Path(git_text(root, "rev-parse", "--show-toplevel"))
+
+
+def session_paths(workspace, top: Path) -> set[str]:
+    base = top.resolve()
     found = set()
     for checkpoint in getattr(workspace, "checkpoints", []):
         try:
@@ -544,18 +574,28 @@ class Staging:
         return [*self.tracked, *self.fresh]
 
 
-def staging_for(workspace) -> Staging:
-    root = Path(workspace.root)
-    changed = [*dict.fromkeys([*git_paths(root, "diff", "--name-only", "--relative", "-z"),
-                               *git_paths(root, "diff", "--cached", "--name-only", "--relative", "-z")])]
-    untracked = git_paths(root, "ls-files", "--others", "--exclude-standard", "-z")
-    made = session_paths(workspace)
-    unstaged = set(git_paths(root, "diff", "--name-only", "--relative", "-z"))
+def staged_paths(top: Path) -> list[str]:
+    return git_paths(top, "diff", "--cached", "--name-only", "--no-renames", "-z")
+
+
+def unstaged_paths(top: Path) -> list[str]:
+    return git_paths(top, "diff", "--name-only", "--no-renames", "-z")
+
+
+def staging_for(workspace, top: Path) -> Staging:
+    staged, unstaged = staged_paths(top), unstaged_paths(top)
+    changed = [*dict.fromkeys([*unstaged, *staged])]
+    untracked = git_paths(top, "ls-files", "--others", "--exclude-standard", "-z")
+    made = session_paths(workspace, top)
+    partly_staged = set(staged) & set(unstaged)
     left_out = [(path, LEFT_OUT_SECRET) for path in [*changed, *untracked] if is_secret_looking(path)]
+    left_out += [(path, LEFT_OUT_PARTLY_STAGED) for path in changed
+                 if path in partly_staged and not is_secret_looking(path)]
     tracked = [path for path in changed if not is_secret_looking(path)]
     fresh = [path for path in untracked if not is_secret_looking(path) and path in made]
     left_out += [(path, LEFT_OUT_FOREIGN) for path in untracked if not is_secret_looking(path) and path not in made]
-    return Staging(tracked, fresh, left_out, [path for path in tracked if path in unstaged])
+    to_add = [path for path in tracked if path in unstaged and path not in partly_staged]
+    return Staging(tracked, fresh, left_out, to_add)
 
 
 def left_out_text(left_out: list[tuple[str, str]]) -> str:
@@ -567,11 +607,24 @@ def left_out_text(left_out: list[tuple[str, str]]) -> str:
 
 
 def refuse_staged_secrets(root: Path) -> None:
-    staged = [path for path in git_paths(root, "diff", "--cached", "--name-only", "-z") if is_secret_looking(path)]
+    staged = [path for path in staged_paths(root) if is_secret_looking(path)]
     if staged:
         many = len(staged) > 1
         raise PullRequestError(STAGED_SECRET.format(files=", ".join(shown_name(path) for path in staged),
                                                     is_are="are" if many else "is", them="them" if many else "it"))
+
+
+def unstaged_again(top: Path, added: list[str]) -> str:
+    if added:
+        try:
+            literal_git(top, added, "reset", "-q")
+        except PullRequestError as error:
+            return f"unstaging them failed ({error}); check git status"
+    remaining = [path for path in added if path in set(staged_paths(top))]
+    if remaining:
+        names = ", ".join(shown_name(path) for path in remaining)
+        return f"they could not be unstaged ({names}); check git status"
+    return "they were unstaged again"
 
 
 def commit_preview(message: str, staging: Staging) -> str:
@@ -586,13 +639,13 @@ def commit_preview(message: str, staging: Staging) -> str:
 
 
 def committed_own_work(workspace, confirm, arguments: dict) -> str:
-    root = Path(workspace.root)
-    branch = current_branch(root)
+    top = toplevel(Path(workspace.root))
+    branch = current_branch(top)
     refuse_secret(text_argument(arguments, "title"), "title")
     refuse_secret(text_argument(arguments, "body"), "body")
     message = commit_message(arguments, branch)
-    refuse_staged_secrets(root)
-    staging = staging_for(workspace)
+    refuse_staged_secrets(top)
+    staging = staging_for(workspace, top)
     if not staging.chosen:
         return NOTHING_ELIGIBLE.format(branch=branch, left_out=left_out_text(staging.left_out)) if staging.left_out \
             else NOTHING_TO_COMMIT.format(branch=branch)
@@ -600,17 +653,16 @@ def committed_own_work(workspace, confirm, arguments: dict) -> str:
                       "and no pull request is opened)", commit_preview(message, staging), COMMIT, True)
     if refused:
         return refused
-    already = set(git_paths(root, "diff", "--cached", "--name-only", "-z"))
-    stage(root, staging.to_add, staging.fresh)
-    staged = git_paths(root, "diff", "--cached", "--name-only", "-z")
+    already = set(staged_paths(top))
+    stage(top, staging.to_add, staging.fresh)
+    staged = staged_paths(top)
     odd = [path for path in staged if path not in staging.chosen and path not in already or is_secret_looking(path)]
     if odd:
         added = [path for path in staged if path not in already]
-        if added:
-            literal_git(root, added, "reset", "-q")
-        raise PullRequestError(UNEXPECTED_STAGED.format(files=", ".join(shown_name(path) for path in odd)))
-    git_text(root, "commit", "-m", message)
-    return COMMITTED.format(count=len(staged), branch=branch, sha=git_text(root, "rev-parse", "--short", "HEAD")) \
+        raise PullRequestError(UNEXPECTED_STAGED.format(files=", ".join(shown_name(path) for path in odd),
+                                                        outcome=unstaged_again(top, added)))
+    git_text(top, "commit", "-m", message)
+    return COMMITTED.format(count=len(staged), branch=branch, sha=git_text(top, "rev-parse", "--short", "HEAD")) \
         + left_out_text(staging.left_out) + " " + HOOKS_NOTE
 
 
