@@ -309,7 +309,7 @@ class Terminal:
         if self.view:
             self.view.question_diff(preview)
             return
-        for line in preview.splitlines():
+        for line in view.readable(preview).splitlines():
             colour = "green" if line.startswith("+") else "removed" if line.startswith("-") else "dim"
             self.err.write(self.paint(line, colour) + "\n")
 

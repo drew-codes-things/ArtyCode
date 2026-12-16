@@ -41,6 +41,8 @@ JSON_SECRET_NUMBER = re.compile(r"(\"[\w.-]{0,40}"
                                 r"|api[_-]?key|private[_-]?key)"
                                 r"(?P<after_secret>[\w.-]{0,40})\"[ \t\r\n]{0,200}:[ \t\r\n]{0,200})"
                                 r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\w.])", re.I)
+PASSWORD_FILE_HASH = re.compile(r"(?m)^([ \t]*[^\s:]+:)(?:\$(?:apr1|1|5|6|y|2[abxy])\$\S+|\{SHA\}\S+)")
+WIFI_PRE_SHARED_KEY = re.compile(r"(?mi)^([ \t]*(?:wpa_)?psk[ \t]*=[ \t]*)\S.*$")
 KEY_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 READABLE_NUMBER_WORDS = frozenset({"length", "lengths", "len", "count", "counts", "limit", "limits", "size", "sizes",
                                    "age", "ttl", "usage"})
@@ -80,7 +82,7 @@ def concealed(text: str) -> str:
     for pattern in (JSON_WEB_TOKEN, JSON_SECRET_VALUE):
         text = pattern.sub(masked_value, text)
     text = JSON_SECRET_NUMBER.sub(masked_unless_a_readable_number, text)
-    for pattern in (*NETRC_PASSWORDS, PGPASS_PASSWORD, BARE_AWS_SECRET):
+    for pattern in (*NETRC_PASSWORDS, PGPASS_PASSWORD, BARE_AWS_SECRET, PASSWORD_FILE_HASH, WIFI_PRE_SHARED_KEY):
         text = pattern.sub(masked_value, text)
     text = STASHED_SHAPES.sub(lambda found: stash(stashed, found.group(0)), text)
     text = receipts.scrubbed(text, keep_git_hashes=True, limit=max(len(text), 1))
@@ -308,7 +310,7 @@ class View:
         with self.lock:
             self.settle()
             self.asked_previews.add(preview)
-            self.write(look.numbered_diff(preview, self.theme))
+            self.write(look.numbered_diff(readable(preview), self.theme))
 
     def full_step(self, step: Step) -> None:
         with self.lock:
