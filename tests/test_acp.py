@@ -5,13 +5,14 @@ import random
 import signal
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from arty_cli import acp_server, acp_sessions, acp_wire, agent, auto_watch, extras, permissions, remote
+from arty_cli import acp_server, acp_sessions, acp_wire, agent, auto_watch, extras, permissions, remote, view
 from tests.acp_client import FakeClient, StreamingBrain, hang_forever
 from tests.scripted import project
 
@@ -911,3 +912,140 @@ def test_a_session_that_is_ending_does_not_wait_on_the_editor(made, project):
     assert client.server.ask_client(session_id, {"toolCallId": "t", "title": "x"},
                                     [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]) is None
     assert client.requests_seen == []
+
+
+CHILD_HEAD = """
+import os, signal, sys, threading, time
+from pathlib import Path
+from arty_cli import acp_server, acp_sessions, cli, remote
+from tests.acp_client import FakeClient, StreamingBrain
+"""
+SOURCE_ROOT = str(Path(__file__).resolve().parents[1])
+
+
+def run_child(body: str, tmp_path: Path, seconds: float = 20.0):
+    script = tmp_path / "child.py"
+    script.write_text(textwrap.dedent(body))
+    environment = {**os.environ, "PYTHONPATH": SOURCE_ROOT, "HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path / "cfg")}
+    try:
+        done = subprocess.run([sys.executable, str(script)], cwd=SOURCE_ROOT, env=environment, capture_output=True,
+                              text=True, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return "TIMEOUT", "", ""
+    return done.returncode, done.stdout, done.stderr
+
+
+def test_a_terminate_signal_landing_while_the_flag_lock_is_held_does_not_deadlock(tmp_path):
+    body = CHILD_HEAD + """
+client = FakeClient(StreamingBrain([]), interrupt=remote.interrupt_main_thread)
+server = client.server
+threading.Thread(target=lambda: (time.sleep(0.3), os.kill(os.getpid(), signal.SIGTERM)), daemon=True).start()
+with cli.signals_end_cleanly(takes_interrupt_back=True):
+    for name in cli.ENDING_SIGNALS:
+        signal.signal(getattr(signal, name), server.end_on_signal)
+    try:
+        with server.flag_lock:
+            time.sleep(3)
+    except SystemExit as stop:
+        print("EXITED", stop.code, flush=True)
+"""
+    for _ in range(6):
+        code, out, _err = run_child(body, tmp_path, 10)
+        assert (code, out.strip()) == (0, f"EXITED {128 + signal.SIGTERM}")
+
+
+def test_a_second_ending_signal_does_not_cut_the_teardown_short(tmp_path):
+    body = CHILD_HEAD + """
+closed = []
+real = acp_sessions.Closer.close
+def slow_close(self):
+    closed.append("start")
+    time.sleep(0.4)
+    real(self)
+    closed.append("done")
+acp_sessions.Closer.close = slow_close
+project = Path(os.environ["HOME"]) / "proj"
+project.mkdir(exist_ok=True)
+client = FakeClient(StreamingBrain([]), interrupt=remote.interrupt_main_thread)
+def drive():
+    client.initialize()
+    for _ in range(3):
+        client.new_session(project)
+    os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(0.2)
+    os.kill(os.getpid(), signal.SIGHUP)
+threading.Thread(target=drive, daemon=True).start()
+try:
+    client.server.run_ending_on_signals()
+except SystemExit as stop:
+    print("EXIT", stop.code)
+print("closes", closed, "open", len(client.server.open), flush=True)
+"""
+    code, out, _err = run_child(body, tmp_path, 30)
+    assert code == 0
+    assert f"EXIT {128 + signal.SIGTERM}" in out
+    assert "closes ['start', 'done', 'start', 'done', 'start', 'done'] open 0" in out
+
+
+def test_an_interrupt_during_the_answer_to_an_interrupted_request_does_not_stop_the_server(made, project):
+    client = made(["Done."])
+    client.initialize()
+    session_id = client.new_session(project)
+    real_result = client.server.writer.result
+
+    def result(request_id, body):
+        if isinstance(body, dict) and "stopReason" in body:
+            raise KeyboardInterrupt
+        return real_result(request_id, body)
+
+    client.server.writer.result = result
+    client.start("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "x"}]})
+    client.wait_until(lambda: client.brain.prompts)
+    assert client.initialize()["result"]["protocolVersion"] == 1
+
+
+def test_a_prompt_interrupted_before_it_starts_leaves_no_queued_count_and_no_stale_cancel(made, project, monkeypatch):
+    client = made(["one", "two"])
+    client.initialize()
+    session_id = client.new_session(project)
+    real_text = acp_server.prompt_text
+    state = {"armed": True}
+
+    def text(blocks, root):
+        if state["armed"]:
+            state["armed"] = False
+            raise KeyboardInterrupt
+        return real_text(blocks, root)
+
+    monkeypatch.setattr(acp_server, "prompt_text", text)
+    first = client.prompt(session_id, "x")
+    flags = client.server.flags_for(session_id)
+    assert first["result"] == {"stopReason": "cancelled"}
+    assert (flags.queued, flags.running) == (0, False)
+    client.notify("session/cancel", {"sessionId": session_id})
+    time.sleep(0.2)
+    assert client.prompt(session_id, "y")["result"] == {"stopReason": "end_turn"}
+
+
+def test_marked_text_tells_apart_hidden_characters_that_differ():
+    assert view.marked_exactly("a\u202eb") != view.marked_exactly("a\u202db")
+    assert view.marked_exactly("a\x01b") != view.marked_exactly("a\x02b")
+    assert view.marked_exactly("one\r\ntwo") == "one\ntwo"
+    assert view.marked_exactly("plain text") == "plain text"
+
+
+def test_a_refused_new_session_runs_no_start_hook_and_opens_nothing(made, project, monkeypatch):
+    client = made([])
+    client.initialize()
+    ids = [client.new_session(project) for _ in range(acp_server.MAX_OPEN_SESSIONS)]
+    for session_id in ids:
+        client.server.open[session_id].terminal.asking = 1
+    hooks, closes = [], []
+    real_hook = acp_sessions.Session.start_hook
+    real_close = acp_sessions.Closer.close
+    monkeypatch.setattr(acp_sessions.Session, "start_hook", lambda self, kind: hooks.append(kind) or real_hook(self, kind))
+    monkeypatch.setattr(acp_sessions.Closer, "close", lambda self: closes.append(self) or real_close(self))
+    answer = client.call("session/new", {"cwd": str(project), "mcpServers": []})
+    assert answer["error"]["code"] == acp_wire.INTERNAL_ERROR
+    assert hooks == [] and closes == []
+    assert len(client.server.open) == acp_server.MAX_OPEN_SESSIONS == len(client.server.flags)

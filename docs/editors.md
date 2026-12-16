@@ -99,7 +99,9 @@ The editor can never widen what the session allows:
   start them there.
 
 Titles, text and tool output sent to the editor have terminal control codes removed and secrets hidden, as in the
-terminal; diffs are sent as they are, since they are your own files.
+terminal. Diffs are your own files, so they are sent in full, except that hidden, direction-changing and other
+control characters in them are shown as escapes such as `\u202e` or `\x01`, each one different, so a diff can't
+hide a change; a Windows line ending is not shown.
 
 ## What it does not do
 

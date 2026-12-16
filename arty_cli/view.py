@@ -88,6 +88,21 @@ def marked(text: str) -> str:
     return "\n".join(CONTROL_SEQUENCE.sub(control_mark, line.removesuffix(WINDOWS_LINE_END)) for line in lines)
 
 
+def escaped_char(char: str) -> str:
+    if ord(char) < 0x20 or 0x7f <= ord(char) <= 0x9f:
+        return f"\\x{ord(char):02x}"
+    return f"\\u{ord(char):04x}" if ord(char) > 0xff else char
+
+
+def escaped_match(found) -> str:
+    return "".join(escaped_char(char) for char in found.group(0))
+
+
+def marked_exactly(text: str) -> str:
+    lines = text.split("\n")
+    return "\n".join(CONTROL_SEQUENCE.sub(escaped_match, line.removesuffix(WINDOWS_LINE_END)) for line in lines)
+
+
 def concealed(text: str) -> str:
     text = readable(text).translate(SENTINEL_STRIPPER)
     stashed: list[str] = []

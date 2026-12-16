@@ -346,7 +346,8 @@ class Server:
             try:
                 self.handle(message)
             except KeyboardInterrupt:
-                self.answer_interrupted(message)
+                with contextlib.suppress(KeyboardInterrupt):
+                    self.answer_interrupted(message)
             except ClientGone:
                 return
             except Exception:
@@ -377,8 +378,7 @@ class Server:
                 self.drop_queued_prompt(message)
                 raise RpcError(INVALID_REQUEST, NEEDS_INITIALIZE)
             result = handler(params)
-            self.replied = True
-            self.writer.result(request_id, result)
+            self.reply_once(lambda: self.writer.result(request_id, result))
         except RpcError as error:
             self.send_error(request_id, error)
         except Cancelled:
@@ -389,21 +389,38 @@ class Server:
             self.say(traceback.format_exc())
             self.send_error(request_id, RpcError(INTERNAL_ERROR, f"ArtyCode hit an unexpected problem: {error}"))
 
+    def reply_once(self, send) -> None:
+        def action() -> None:
+            if not self.replied:
+                self.replied = True
+                send()
+
+        self.uninterrupted(action)
+
     def send_error(self, request_id, error: RpcError) -> None:
-        self.replied = True
-        self.writer.error(request_id, error)
+        self.reply_once(lambda: self.writer.error(request_id, error))
+
+    def waiting_prompts(self, session_id: str) -> int:
+        with self.inbox.mutex:
+            waiting = list(self.inbox.queue)
+        return sum(1 for message in waiting if isinstance(message, dict) and message.get("method") == "session/prompt"
+                   and isinstance(message.get("params"), dict) and message["params"].get("sessionId") == session_id)
 
     def answer_interrupted(self, message: dict) -> None:
         flags = self.queued_flags(message)
         if flags is not None:
-            self.uninterrupted(lambda: self.end_turn(flags))
-        if self.replied or not is_valid_id(message.get("id")):
+            self.uninterrupted(lambda: self.settle_after_interrupt(flags, message["params"]["sessionId"]))
+        if not is_valid_id(message.get("id")):
             return
-        self.replied = True
         if flags is not None:
-            self.writer.result(message["id"], {"stopReason": STOP_CANCELLED})
+            self.reply_once(lambda: self.writer.result(message["id"], {"stopReason": STOP_CANCELLED}))
         else:
-            self.writer.error(message["id"], RpcError(INTERNAL_ERROR, "the request was interrupted"))
+            self.reply_once(lambda: self.writer.error(message["id"], RpcError(INTERNAL_ERROR, "the request was interrupted")))
+
+    def settle_after_interrupt(self, flags: Flags, session_id: str) -> None:
+        self.end_turn(flags)
+        with self.flag_lock:
+            flags.queued = self.waiting_prompts(session_id)
 
     def initialize(self, params: dict) -> dict:
         asked = params.get("protocolVersion")
@@ -467,7 +484,12 @@ class Server:
         except Exception as error:
             self.say(f"couldn't close session {found.session.saved.id}: {error}")
 
+    def require_room(self) -> None:
+        if len(self.open) >= MAX_OPEN_SESSIONS and all(self.is_busy(found) for found in self.open.values()):
+            raise RpcError(INTERNAL_ERROR, f"{MAX_OPEN_SESSIONS} sessions are busy; close one first")
+
     def opened(self, saved, folder: Path) -> Open:
+        self.require_room()
         terminal = AcpTerminal(saved.id, self.send_update, self.ask_client, err=self.log)
         try:
             session, closer = self.factory.assemble(folder, saved, terminal)
@@ -583,10 +605,10 @@ class Server:
             self.release(session_id)
 
     def end_on_signal(self, number, _frame) -> None:
+        for name in cli.ENDING_SIGNALS:
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), signal.SIG_IGN)
         self.ending = True
-        with self.flag_lock:
-            for flags in self.flags.values():
-                flags.cancel.set()
         raise SystemExit(cli.SIGNAL_EXIT_BASE + number)
 
     def run_ending_on_signals(self) -> int:

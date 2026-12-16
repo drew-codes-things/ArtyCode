@@ -69,8 +69,8 @@ def diff_content(workspace, name: str, arguments: dict) -> list[dict]:
         return []
     if len(before) + len(after) > MAX_DIFF_CHARS:
         return []
-    return [{"type": "diff", "path": str(target), "oldText": view.marked(before) if existed else None,
-             "newText": view.marked(after)}]
+    return [{"type": "diff", "path": str(target), "oldText": view.marked_exactly(before) if existed else None,
+             "newText": view.marked_exactly(after)}]
 
 
 def locations_of(workspace, arguments: dict) -> list[dict]:
