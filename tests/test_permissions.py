@@ -646,6 +646,13 @@ def test_a_link_name_glued_to_a_short_option_is_read_as_a_path(workspace, comman
     assert asked_about(workspace, command) == [f"Look outside the project: {command}?"]
 
 
+@pytest.mark.parametrize("command", ["cat -- -link", "head -- -link", "grep x -- -link", "wc -- -link",
+                                     "stat -- -link", "cat -link"])
+def test_a_link_whose_name_starts_with_a_dash_is_read_as_a_path(workspace, command):
+    (workspace.root / "-link").symlink_to(Path(os.devnull))
+    assert asked_about(workspace, command) == [f"Look outside the project: {command}?"]
+
+
 @pytest.mark.parametrize("command", ["grep -rn x .", "ls -la", "du -sh .", "head -n1 a.py", "ls -d .git*"])
 def test_short_options_naming_nothing_outside_stay_quiet(workspace, command):
     (workspace.root / "linkfile").symlink_to(Path(os.devnull))

@@ -57,7 +57,7 @@ class Extras:
 
     def check(self, name: str, arguments: dict, gate) -> str | None:
         if name == SKILL_TOOL:
-            return None
+            return gate.confirm_rule_ask(name, arguments) if gate.rule_asks(name, arguments) else None
         if name == permissions.WEB_SEARCH or name in eyes.NAMES:
             return gate.check(name, arguments)
         tool = self.hub.tool(name)

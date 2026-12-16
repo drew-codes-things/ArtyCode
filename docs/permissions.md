@@ -271,7 +271,10 @@ Every path is read the way the shell would: `~`, `~+` and `~-`, wildcards (each 
 Windows backslash, drive and network paths. A wildcard that starts with a dot (`.*`, `.?`) asks, since some shells
 match it to `..`, the folder above the project. Anything that reaches outside the project, or can't be read, asks first,
 in plan mode and in helpers too; so does a file with more than one hard link, since another of its names may be outside.
-A value glued to a short option counts as a path as well, read from each letter after the first, so `grep -fFILE`, `file -bfFILE`, `rg -fFILE`, `du -XFILE` and `git blame -SFILE` ask when `FILE` (or a link of that name) reaches outside the project.
+A value glued to a short option counts as a path as well, read from each letter after the first, so `grep -fFILE`,
+`file -bfFILE`, `rg -fFILE`, `du -XFILE` and `git blame -SFILE` ask when `FILE` (or a link of that name) reaches
+outside the project. A word that starts with a dash is also checked as a path in its own right, so `cat -- -link` asks
+when `-link` is a link that leads outside.
 Program names are matched letter for letter (`CAT` is not `cat`), except on Windows and for PowerShell commands. A command also asks when it uses an option that writes, runs a program or follows
 links out of the project (`rg --pre`, `find -fprint`, `find -L`, `grep -R`, `ls -L`, `du -L`, `tree -l`, `tree -o`,
 `file -C`, `diff -r`, `git log --output`, `git branch -D`), and look-only git asks when the git settings of the
@@ -326,9 +329,12 @@ Each rule has `tool` (a tool name; `*`, `?` and `[...]` work as wildcards, so `*
 pattern: `match`, which is matched against the path (relative to the project), the command, the address, the list
 pattern or the search words, or `path`, the same thing for the file tools (`read_file`, `write_file`, `edit_file`,
 `multi_edit`, `notebook_edit`, `search`, `view_image`). `*` in a pattern also covers `/`, so `secrets/*` covers
-everything under `secrets`. A command pattern ending in `:*`, such as `npm test:*`, is a prefix: it matches any
-command whose first words are those words. The older lists still work and mean the same as rules written in that file
-before its `rules`:
+everything under `secrets`. A path pattern for the file tools is written the way paths are compared when it is read:
+`~` becomes your home folder, a leading `./` is dropped, a trailing `/` becomes `/*` (so `secrets/` covers what is in
+it), and an absolute path inside the project becomes relative to it; a path outside the project is compared as an
+absolute path, so `~/.ssh/*` covers your ssh keys. A command pattern ending in `:*`, such as `npm test:*`, is a
+prefix: it matches any command whose first words are those words. The older lists still work and mean the same as
+rules written in that file before its `rules`:
 
 ```json
 {"permissions": {"allow": ["run_command(npm test*)", "edit_file(src/*)"], "deny": ["run_command(rm *)", "read_file(*.env)"]}}
@@ -337,8 +343,9 @@ before its `rules`:
 **Which rule decides.** A deny rule wins over everything, in every mode, including `allow-all`, auto and hooks, wherever
 it sits in the list; the call is refused and the model is told a rule forbids it. Otherwise the last allow or ask rule
 that matches decides, so in the example `npm test` runs without a question and `npm publish` asks. A trusted project's
-rules are read first and your own `settings.json` after them, so your own rules have the last word. What a rule does
-in each mode:
+rules are read first and your own `settings.json` after them, so your own rules have the last word. A trusted
+project's allow rules do skip questions for you in that project (it is your choice to trust it); its rules can't lift
+your deny and ask rules, written after them, nor the auto sandbox. What a rule does in each mode:
 
 - `allow` skips the question in `default`, `auto-edit` and `plan` (plan mode still only looks). It never lifts
   anything that was not a question: the protected `.arty` and `.git` folders still ask, the files ArtyCode keeps
@@ -352,30 +359,39 @@ in each mode:
   The same holds for helpers working for an auto session.
 - `deny` refuses the call.
 
-**Commands.** Deny and ask rules are checked against each part of a chained command and against the program each
-part runs, also behind a path (`/bin/rm`), a setting (`X=1 rm`), a shell keyword or a program that starts another
-(`sudo`, `xargs`, `bash -c`). On Windows the program is matched in any letters, behind a module name, and through
+**Commands.** Deny and ask rules are checked against each part of a chained command and against the program each part
+runs, also behind a path (`/bin/rm`), a setting (`X=1 rm`), a shell keyword or a program that starts another (`sudo`,
+`xargs`, `bash -c`), the program `find -exec`, `-execdir`, `-ok` and `-okdir` run, and the program `xargs` and
+`parallel` start (matched as if it had an argument, so `curl *` covers `echo x | xargs curl`). A git alias set on the
+command line (`git -c alias.x='!curl x' x`, `--config-env`) hides the program it runs, so it is treated like the
+unreadable commands below. On Windows the program is matched in any letters, behind a module name, and through
 PowerShell's built-in aliases, so `run_command(Remove-Item:*)` also stops `remove-item`, `ri`, `del`, `rm`, `erase`,
 `rd` and `rmdir` (and `run_command(rm:*)` stops `Remove-Item`). It is still a match on the command's words, not on
 what a program does: `find -delete` or a script that removes files is not caught by `run_command(rm *)`, so a command
 rule covers the usual ways of running that program, not every way of doing what it does. While any `run_command` deny
 rule is set, a command ArtyCode can't read through (a `$` or backtick expansion, brackets or braces, `<`, `>` into a
-file, a `#` comment, or a wildcard where a program's name goes) is refused, because `rm$IFS-rf` or `r$@m` would hide
-the denied program; while any `run_command` ask rule is set, such a command asks (and in auto is refused). An allow
-rule is matched against the parsed words of each simple command, never the raw line: a chained command or pipeline
-(`|`, `&&`, `||`, `;`, a new line) is allowed only when every part is, so `npm test; rm -rf ~` is not allowed by
-`npm test*`. A part counts as allowed when the last rule that matches it is an allow rule, when it matches a prefix
-allowed with **a**, or, after a `|`, when it is only a look-only filter (`tail`, `head`, `grep`, `wc`, `sort`, `uniq`,
-or `cat` with nothing after it) that reads nothing outside the project. Nothing is allowed this way with `$`, backticks,
-`(`, `<`, or output sent to a file (`2>&1` and `>/dev/null` are fine). If any part's last matching rule is an ask
-rule, the whole line asks. **s** saves an allow rule in the project's `allow` list, which an ask rule in `rules` still
-overrides.
+file, a `#` comment, a wildcard where a program's name goes, or a git alias set on the command line) is refused,
+because `rm$IFS-rf` or `r$@m` would hide the denied program; while any `run_command` ask rule is set, such a command
+asks (and in auto is refused). An allow rule is matched against the parsed words of each simple command, never the raw
+line: a chained command or pipeline (`|`, `&&`, `||`, `;`, a new line) is allowed only when every part is, so `npm
+test; rm -rf ~` is not allowed by `npm test*`. A part counts as allowed when the last rule that matches it is an allow
+rule, when it matches a prefix allowed with **a**, or, after a `|`, when it is only a look-only filter (`tail`,
+`head`, `grep`, `wc`, `sort`, `uniq`, or `cat` with nothing after it) that reads nothing outside the project. Nothing
+is allowed this way with `$`, backticks, `(`, `<`, or output sent to a file (`2>&1` and `>/dev/null` are fine). If any
+part's last matching rule is an ask rule, the whole line asks. An allow rule with a wildcard on a program that starts
+another (`nice *`, `timeout *`, `env *`, `sudo *`, `xargs *`, `bash *` and the like) is not followed, like a `:*`
+prefix for such a program, since it would cover any program behind it and override an ask rule for that program; an
+exact allow such as `nice -n5 npm test` still is. Interpreters are a known limit: an allow on `python *` covers
+`python -c` code that runs any program, and a deny or ask rule for a program doesn't see a call made from inside a
+script. **s** saves an allow rule in the project's `allow` list, which an ask rule in `rules` still overrides.
 
 **Rules that can't be read.** A rule that can't be read never gives more access. A broken allow rule is skipped, with
 a message at the start naming the file and the entry. Anything that might hide a deny or an ask rule stops ArtyCode at
-the start with a message saying what is wrong and where, until it is fixed: a `settings.json` that isn't valid JSON, a
+the start with a message saying what is wrong and where, until it is fixed (this holds for your own `settings.json`
+too, and is new: files that used to start with a message now stop): a `settings.json` that isn't valid JSON, a
 `permissions` that isn't an object or holds a key other than `allow`, `deny` and `rules` (such as `ask`: write ask
-rules in `rules`), `deny` or `rules` that isn't a list, and a deny or ask rule (or one whose `do` can't be read) with
+rules in `rules`, and keys meant for other programs such as `defaultMode`), `deny` or `rules` that isn't a list
+(`"deny": null` included), and a deny or ask rule (or one whose `do` can't be read) with
 a missing or unknown key, an empty pattern, both `match` and `path`, or `path` on a tool that isn't a file tool. A
 project's file is read only once the project is trusted.
 

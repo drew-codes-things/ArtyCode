@@ -357,3 +357,124 @@ def test_a_deny_rule_that_cannot_be_read_stops_arty_code_with_a_message(chat_rea
     shown = capsys.readouterr().err
     assert "typo" in shown and "doesn't start" in shown
     assert FakeBrain.made == [] or FakeBrain.made[0].calls == []
+
+
+STARTED_BY_OTHERS = [r"find . -exec curl x \;", r"find . -execdir curl x \;", r"find . -ok curl x \;",
+                     r"find . -okdir curl x +", "echo x | xargs curl", "xargs -a f curl", "echo x | xargs -0 curl",
+                     "parallel curl ::: x"]
+GIT_ALIASES = ["git -c alias.x='!curl x' x", "git -c user.name=y -c alias.x='!curl x' x",
+               "git --config-env=alias.x=SOME_VARIABLE x", "sudo git -c alias.y='!curl' y"]
+
+
+@pytest.mark.parametrize("pattern", ["curl *", "curl:*"])
+@pytest.mark.parametrize("line", STARTED_BY_OTHERS)
+@pytest.mark.parametrize("mode", [permissions.ALLOW_ALL, permissions.DEFAULT, permissions.AUTO])
+def test_a_deny_rule_sees_programs_that_find_xargs_and_parallel_start(places, mode, line, pattern):
+    gate, asker = gate_with(places, [rule("run_command", "deny", pattern)], mode)
+    assert gate.check("run_command", command(line)) == permissions.RULE_DENIED
+    assert asker.questions == []
+
+
+def test_a_find_run_written_with_braces_is_refused_as_unreadable_while_a_command_deny_rule_is_set(places):
+    gate, asker = gate_with(places, [rule("run_command", "deny", "curl *")], permissions.ALLOW_ALL)
+    assert gate.check("run_command", command("find . -okdir curl {} +")) == permissions.UNCHECKABLE_COMMAND
+    assert asker.questions == []
+
+
+@pytest.mark.parametrize("line", STARTED_BY_OTHERS)
+@pytest.mark.parametrize("mode", [permissions.ALLOW_ALL, permissions.DEFAULT])
+def test_an_ask_rule_sees_programs_that_find_xargs_and_parallel_start(places, mode, line):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "curl *")], mode)
+    assert gate.check("run_command", command(line)) is not None
+    assert "permission rule" in asker.questions[0]
+
+
+@pytest.mark.parametrize("line", STARTED_BY_OTHERS)
+def test_an_ask_rule_in_auto_refuses_programs_that_find_xargs_and_parallel_start(places, line):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "curl *")], permissions.AUTO)
+    assert gate.check("run_command", command(line)) == permissions.RULE_ASKED_IN_AUTO
+    assert asker.questions == []
+
+
+@pytest.mark.parametrize("line", GIT_ALIASES)
+@pytest.mark.parametrize("mode", [permissions.ALLOW_ALL, permissions.DEFAULT, permissions.AUTO])
+def test_a_git_alias_set_on_the_command_line_hides_its_program_from_deny_rules(places, mode, line):
+    gate, asker = gate_with(places, [rule("run_command", "deny", "curl *")], mode)
+    assert gate.check("run_command", command(line)) == permissions.UNCHECKABLE_COMMAND
+    assert asker.questions == []
+
+
+@pytest.mark.parametrize("line", GIT_ALIASES)
+def test_a_git_alias_set_on_the_command_line_asks_or_is_refused_while_an_ask_rule_is_set(places, line):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "curl *")], permissions.ALLOW_ALL)
+    assert gate.check("run_command", command(line)) is not None
+    assert "permission rule" in asker.questions[0]
+    auto, auto_asker = gate_with(places, [rule("run_command", "ask", "curl *")], permissions.AUTO)
+    assert auto.check("run_command", command(line)) == permissions.UNCHECKABLE_ASKED
+    assert auto_asker.questions == []
+
+
+@pytest.mark.parametrize("line", ["git -c alias.x='!echo hi' x", "git -c user.name=y commit -m x"])
+def test_without_rules_a_git_setting_on_the_command_line_runs_in_allow_all_as_before(places, line):
+    gate = permissions.Gate(places[1], Asker(), mode=permissions.ALLOW_ALL)
+    assert gate.check("run_command", command(line)) is None
+
+
+@pytest.mark.parametrize("allowed, line", [("nice *", "nice curl x"), ("timeout *", "timeout 5 curl x"),
+                                           ("env *", "env curl x"), ("bash *", "bash -c 'curl x'"),
+                                           ("xargs *", "xargs curl"), ("sudo *", "sudo curl x")])
+def test_a_wildcard_allow_on_a_program_that_starts_others_never_overrides_an_ask(places, allowed, line):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "curl *"), rule("run_command", "allow", allowed)])
+    assert gate.check("run_command", command(line)) is not None
+    assert "permission rule" in asker.questions[0]
+
+
+def test_a_wildcard_allow_on_a_program_that_starts_others_is_not_followed(places):
+    gate, asker = gate_with(places, [rule("run_command", "allow", "nice *")])
+    assert gate.check("run_command", command("nice npm test")) is not None
+    assert len(asker.questions) == 1
+    exact, exact_asker = gate_with(places, [rule("run_command", "allow", "nice -n5 npm test")])
+    assert exact.check("run_command", command("nice -n5 npm test")) is None
+    assert exact_asker.questions == []
+
+
+@pytest.mark.parametrize("pattern", ["./secrets/*", "secrets/", "./secrets/", "{root}/secrets/*", "{root}/secrets/"])
+def test_path_patterns_are_written_the_way_paths_are_compared(places, pattern):
+    root = places[1].root
+    gate, _asker = gate_with(places, [rule("read_file", "deny", pattern.format(root=root), key="path")],
+                             permissions.ALLOW_ALL)
+    assert gate.check("read_file", {"path": "secrets/key.txt"}) == permissions.RULE_DENIED
+    assert gate.check("read_file", {"path": "a.py"}) is None
+
+
+def test_a_home_path_pattern_matches_files_in_the_home_folder(places):
+    home = places[1].root.parent / "home"
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "id").write_text("k\n")
+    gate, _asker = gate_with(places, [rule("read_file", "deny", "~/.ssh/*", key="path")], permissions.ALLOW_ALL)
+    assert gate.check("read_file", {"path": "~/.ssh/id"}) == permissions.RULE_DENIED
+    assert gate.check("read_file", {"path": str(home / ".ssh" / "id")}) == permissions.RULE_DENIED
+    assert permissions.rule_lines(gate.rules, gate.mode)[1].startswith(f"deny  read_file({home}/.ssh/*)")
+
+
+def test_an_older_list_path_rule_is_written_the_same_way(places):
+    personal, workspace = places
+    write_rules(personal, {"deny": ["read_file(./secrets/*)", "edit_file(secrets/)"]})
+    found, _problems = permissions.load_rules(personal, workspace, include_project=False)
+    assert found.deny == ["read_file(secrets/*)", "edit_file(secrets/*)"]
+
+
+def test_a_command_pattern_is_left_as_written(places):
+    personal, workspace = places
+    write_rules(personal, {"rules": [rule("run_command", "deny", "./run.sh *"), rule("*", "deny", "./x/")]})
+    found, _problems = permissions.load_rules(personal, workspace, include_project=False)
+    assert found.deny == ["run_command(./run.sh *)", "*(./x/)"]
+
+
+@pytest.mark.parametrize("mode", [permissions.DEFAULT, permissions.ALLOW_ALL])
+def test_an_ask_rule_for_the_skill_tool_asks_outside_auto(places, mode):
+    gate, asker = gate_with(places, [rule("skill", "ask")], mode)
+    assert extras.NONE.check(extras.SKILL_TOOL, {"name": "x"}, gate) is not None
+    assert "permission rule" in asker.questions[0]
+    plain = permissions.Gate(places[1], Asker(), mode=mode)
+    assert extras.NONE.check(extras.SKILL_TOOL, {"name": "x"}, plain) is None

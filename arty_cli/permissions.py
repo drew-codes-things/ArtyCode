@@ -139,6 +139,7 @@ RULES_KEY = "rules"
 PERMISSION_KEYS = (*RULE_LIST_KEYS, RULES_KEY)
 RULE_KEYS = ("tool", "match", "path", "do")
 PATTERN_KEYS = ("match", "path")
+CURRENT_FOLDER_LEAD = "./"
 RULE_ASK_MARK = "\0rule-ask:"
 RULE_ASK_QUESTION = "A permission rule in the settings asks before this: {call}. Allow it?"
 RULE_ASKED_IN_AUTO = ("A permission rule in the settings says to ask before this, and auto mode never asks, so it "
@@ -235,6 +236,7 @@ SUBCOMMAND_PROGRAMS = {"git", "npm", "yarn", "pnpm", "cargo", "go", "docker", "p
                        "dart", "swift"}
 ENVIRONMENT_SETTING = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd"}
+LAUNCHING_OTHERS = WRAPPER_PROGRAMS | SHELL_PROGRAMS
 UNREADABLE_COMMAND_STARTS = re.compile(r"\$\(|[;&|()`{}\n\r]")
 UNREADABLE_WORD_EDGES = "\"'\\$<>"
 MAX_INNER_RUN_WORDS = 64
@@ -295,6 +297,10 @@ FIND_RUNNING = {"-exec", "-execdir", "-ok", "-okdir"}
 FIND_RUN_ENDS = {";", "+"}
 ENV_SPLITTING = ("-S", "--split-string")
 GIT_SETTING_OPTION = ("-c",)
+GIT_ENVIRONMENT_SETTING = ("--config-env",)
+GIT_ALIAS_SETTING = "alias."
+INPUT_PLACEHOLDER = "{}"
+ESCAPED_WILDCARD = re.compile(r"\[[*?\[]\]")
 HASH_PATH_OPTION = ("-p",)
 MAX_EXPANSION_DEPTH = 4
 MAX_SCRIPT_BYTES = 256 * 1024
@@ -443,9 +449,20 @@ def launches_anything(prefix: str) -> bool:
     return bool(words) and program_name(words[0]) in NEVER_PREFIXED
 
 
+def has_unescaped_wildcard(pattern: str) -> bool:
+    return bool(GLOB_CHARACTERS & set(ESCAPED_WILDCARD.sub("", pattern)))
+
+
+def wildcard_on_a_launcher(name: str, pattern: str | None) -> bool:
+    if name != "run_command" or pattern is None or not has_unescaped_wildcard(pattern):
+        return False
+    words = pattern.split()
+    return bool(words) and program_name(words[0]) in LAUNCHING_OTHERS
+
+
 def is_honoured_allow(rule: str) -> bool:
     parts = rule_parts(rule)
-    return parts is None or not launches_anything(command_prefix_of(*parts))
+    return parts is None or not (launches_anything(command_prefix_of(*parts)) or wildcard_on_a_launcher(*parts))
 
 
 def starts_with_words(words: list[str], prefix: str) -> bool:
@@ -708,7 +725,7 @@ def list_items(path: str) -> list[str]:
 def paths_among(words: list[str]) -> list[str]:
     found = []
     for word in words[1:]:
-        found += flag_values(word) if word.startswith(parameter_dashes()) else [word]
+        found += [*flag_values(word), word] if word.startswith(parameter_dashes()) else [word]
     items = [item for path in found for item in list_items(path)]
     return [path for path in dict.fromkeys(items) if path]
 
@@ -885,8 +902,12 @@ def piece_runs(words: list[str]) -> list[str]:
     if not words:
         return []
     program = program_name(words[0].lstrip("\\"))
-    launches_others = program in WRAPPER_PROGRAMS or program in SHELL_PROGRAMS
-    return [run_from(words)] + (inner_runs(words[1:]) if launches_others else [])
+    runs = [run_from(words)] + (inner_runs(words[1:]) if program in LAUNCHING_OTHERS else [])
+    if program in ARGUMENTS_FROM_INPUT:
+        runs += [f"{run} {INPUT_PLACEHOLDER}" for run in inner_runs(words[1:])]
+    if program == FIND_PROGRAM:
+        runs += [run for text in find_runs(words[1:]) for run in program_runs(text)]
+    return runs
 
 
 def program_runs(command: str) -> list[str]:
@@ -898,6 +919,23 @@ def program_runs(command: str) -> list[str]:
 
 def rough_words(part: str) -> list[str]:
     return [word.strip(UNREADABLE_WORD_EDGES) for word in part.split() if word.strip(UNREADABLE_WORD_EDGES)]
+
+
+def git_alias_hides_programs(words: list[str]) -> bool:
+    words = without_settings_and_keywords(words)
+    if not words or program_name(words[0].lstrip("\\")) != admin.GIT_PROGRAM:
+        return False
+    arguments = words[1:]
+    if admin.option_values(arguments, GIT_ENVIRONMENT_SETTING) or GIT_ENVIRONMENT_SETTING[0] in arguments:
+        return True
+    return any(value.lower().startswith(GIT_ALIAS_SETTING) for value in admin.option_values(arguments,
+                                                                                           GIT_SETTING_OPTION))
+
+
+def hides_programs_from_rules(command: str) -> bool:
+    if hides_its_programs(command):
+        return True
+    return any(git_alias_hides_programs(words_of(run) or run.split()) for run in program_runs(command))
 
 
 def hides_its_programs(command: str) -> bool:
@@ -1472,7 +1510,7 @@ class Rules:
         return any(names_commands(rule) for rule in self.deny)
 
     def cannot_check(self, name: str, target: str) -> bool:
-        return name == "run_command" and self.denies_commands() and hides_its_programs(target)
+        return name == "run_command" and self.denies_commands() and hides_programs_from_rules(target)
 
     def last_said(self, name: str, target: str, asked_targets: list[str]) -> str:
         for said in reversed(self.said):
@@ -1503,7 +1541,7 @@ class Rules:
         return any(names_commands(rule) for rule in self.ask)
 
     def cannot_check_asks(self, name: str, target: str) -> bool:
-        return name == "run_command" and self.asks_commands() and hides_its_programs(target)
+        return name == "run_command" and self.asks_commands() and hides_programs_from_rules(target)
 
     def command_prefixes(self) -> list[str]:
         found = [command_prefix_of(*parts) for parts in map(rule_parts, self.allow) if parts]
@@ -1552,6 +1590,28 @@ def entry_problem(entry: object) -> str:
     if not isinstance(tool, str) or not TOOL_PATTERN.match(tool):
         return f"tool should be a tool name (letters, digits, _ and -, with * ? [ ] as wildcards), not {tool!r}"
     return pattern_problem(entry)
+
+
+def names_path_tools(tool: str) -> bool:
+    return any(fnmatch.fnmatchcase(name, tool) for name in PATH_TOOLS) and not fnmatch.fnmatchcase("run_command", tool)
+
+
+def written_as_compared(pattern: str, root: Path) -> str:
+    pattern = os.path.expanduser(pattern.strip())
+    while pattern.startswith(CURRENT_FOLDER_LEAD):
+        pattern = pattern[len(CURRENT_FOLDER_LEAD):]
+    if pattern.endswith("/"):
+        pattern += "*"
+    if os.path.isabs(pattern) and Path(pattern).is_relative_to(root):
+        pattern = Path(pattern).relative_to(root).as_posix()
+    return pattern
+
+
+def normalised_rule(rule: str, root: Path) -> str:
+    parts = rule_parts(rule)
+    if parts is None or parts[1] is None or not names_path_tools(parts[0]):
+        return rule
+    return f"{parts[0]}({written_as_compared(parts[1], root)})"
 
 
 def rule_of_entry(entry: dict) -> str:
@@ -1630,7 +1690,7 @@ def load_rules(personal_folder: Path, workspace, include_project: bool) -> tuple
     for path in places:
         found, problems = rules_in(path)
         for word, rule in found:
-            rules.add(word, rule, str(path))
+            rules.add(word, normalised_rule(rule, workspace.root), str(path))
         skipped += problems.skipped
         stopping += problems.stopping
     if stopping:
