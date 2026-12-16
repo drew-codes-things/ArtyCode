@@ -192,8 +192,8 @@ Every command is in [Use](docs/usage.md#in-the-chat), and every key in
   command yourself with `!command`, or use `allow-all` to run commands outside the sandbox without questions; without
   that sandbox (Windows, macOS) every command and edit simply runs; see [Auto mode](docs/permissions.md#auto-mode)), `plan` (look and plan
   only) and `allow-all` (only for a folder you can throw away).
-- Saved rules in `settings.json` or a trusted project's `.arty/settings.json` allow or forbid tools and commands. Deny
-  wins over everything.
+- Saved rules in `settings.json` or a trusted project's `.arty/settings.json` allow, ask about or forbid tools and
+  commands. Deny wins over everything; otherwise the last rule that matches decides. `/permissions` lists them.
 - A folder's own `ARTY.md`, `AGENTS.md` (also the ones in subfolders) and `.arty` files are left out until you say you trust that folder.
 - `--sandbox` also runs every command in a sandbox (bubblewrap on Linux, an AppContainer on Windows) where secrets in
   your home folder are hidden and there is no network unless you allow it. The welcome and `/status` say whether it is

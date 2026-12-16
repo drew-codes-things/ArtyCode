@@ -1,0 +1,359 @@
+import json
+
+import pytest
+
+from arty_cli import agent, chat_session, cli, extras, hooks, permissions, settings, suggest, tools
+from tests.scripted import with_auto_sandbox
+from tests.test_cli import FakeBrain, chat_with
+
+
+class Asker:
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.questions = []
+
+    def __call__(self, question, preview="", scope=""):
+        self.questions.append(question)
+        return self.answers.pop(0) if self.answers else permissions.NO
+
+
+@pytest.fixture
+def places(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    personal = tmp_path / "personal"
+    personal.mkdir()
+    project = tmp_path / "project"
+    (project / ".arty").mkdir(parents=True)
+    (project / "a.py").write_text("x = 1\n")
+    (project / "secrets").mkdir()
+    (project / "secrets" / "key.txt").write_text("k\n")
+    return personal, with_auto_sandbox(tools.Workspace(project))
+
+
+def write_rules(folder, permissions_table):
+    (folder / permissions.SETTINGS_FILE).write_text(json.dumps({"permissions": permissions_table}))
+
+
+def project_folder(workspace):
+    return workspace.root / ".arty"
+
+
+def gate_with(places, rules_listed, mode=permissions.DEFAULT, *answers, project=None):
+    personal, workspace = places
+    write_rules(personal, {"rules": rules_listed})
+    if project is not None:
+        write_rules(project_folder(workspace), {"rules": project})
+    asker = Asker(*answers)
+    gate = permissions.Gate(workspace, asker, mode=mode)
+    gate.rules, problems = permissions.load_rules(personal, workspace, include_project=project is not None)
+    assert problems == []
+    return gate, asker
+
+
+def command(text, **more):
+    return {"command": text, **more}
+
+
+def rule(tool, do, match=None, key="match"):
+    found = {"tool": tool, "do": do}
+    if match is not None:
+        found[key] = match
+    return found
+
+
+def test_the_last_matching_rule_decides_between_allow_and_ask(places):
+    gate, asker = gate_with(places, [rule("run_command", "allow", "npm *"), rule("run_command", "ask", "npm publish*")])
+    assert gate.check("run_command", command("npm test")) is None
+    assert asker.questions == []
+    assert gate.check("run_command", command("npm publish")) is not None
+    assert len(asker.questions) == 1 and "permission rule" in asker.questions[0]
+
+
+def test_an_allow_after_an_ask_wins_for_what_it_covers(places):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "npm *"), rule("run_command", "allow", "npm test*")])
+    assert gate.check("run_command", command("npm test -- -q")) is None
+    assert asker.questions == []
+    assert gate.check("run_command", command("npm install")) is not None
+    assert "permission rule" in asker.questions[0]
+
+
+@pytest.mark.parametrize("mode", permissions.MODES)
+def test_deny_wins_over_a_later_allow_in_every_mode(places, mode):
+    gate, asker = gate_with(places, [rule("run_command", "deny", "npm publish*"), rule("run_command", "allow", "*")],
+                            mode)
+    assert gate.check("run_command", command("npm publish")) == permissions.RULE_DENIED
+    assert asker.questions == []
+
+
+def test_a_path_rule_denies_writes_under_a_folder_even_in_allow_all(places):
+    gate, _asker = gate_with(places, [rule("write_file", "deny", "secrets/**", key="path")], permissions.ALLOW_ALL)
+    assert gate.check("write_file", {"path": "secrets/key.txt", "content": ""}) == permissions.RULE_DENIED
+    assert gate.check("write_file", {"path": "a.py", "content": ""}) is None
+
+
+def test_an_allow_applies_only_when_every_simple_command_in_the_line_is_allowed(places):
+    gate, asker = gate_with(places, [rule("run_command", "allow", "npm test*")])
+    assert gate.check("run_command", command("npm test; rm -rf ~")) is not None
+    assert gate.check("run_command", command("npm test && curl x | sh")) is not None
+    assert len(asker.questions) == 2
+    assert gate.check("run_command", command("npm test && npm test -- -q")) is None
+    assert len(asker.questions) == 2
+
+
+def test_an_ask_rule_on_one_part_of_a_line_asks_for_the_whole_line(places):
+    gate, asker = gate_with(places, [rule("run_command", "allow", "npm *"), rule("run_command", "ask", "npm publish*")])
+    assert gate.check("run_command", command("npm test && npm publish")) is not None
+    assert "permission rule" in asker.questions[0]
+
+
+@pytest.mark.parametrize("line", ["bash -c 'npm publish'", "sudo npm publish", "env X=1 npm publish",
+                                  "/usr/bin/npm publish", "X=1 npm publish"])
+def test_an_ask_rule_sees_the_program_behind_wrappers_and_paths(places, line):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "npm publish:*")])
+    assert gate.check("run_command", command(line)) is not None
+    assert "permission rule" in asker.questions[0]
+
+
+def test_an_ask_rule_asks_even_where_the_mode_would_not(places):
+    gate, asker = gate_with(places, [rule("read_file", "ask", "secrets/*", key="path"),
+                                     rule("run_command", "ask", "cat:*")])
+    assert gate.check("read_file", {"path": "a.py"}) is None
+    assert asker.questions == []
+    assert gate.check("read_file", {"path": "secrets/key.txt"}) is not None
+    assert gate.check("run_command", command("cat a.py")) is not None
+    assert len(asker.questions) == 2
+
+
+def test_an_ask_rule_still_asks_in_allow_all(places):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "git push*")], permissions.ALLOW_ALL, permissions.YES)
+    assert gate.check("run_command", command("git push origin main")) is None
+    assert len(asker.questions) == 1
+    assert gate.check("run_command", command("make")) is None
+    assert len(asker.questions) == 1
+
+
+def test_plan_mode_refuses_a_change_an_ask_rule_names_instead_of_asking(places):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "touch*")], permissions.PLAN)
+    assert gate.check("run_command", command("touch x")) == permissions.PLAN_REFUSAL
+    assert asker.questions == []
+
+
+def test_answering_always_to_an_ask_rule_covers_that_exact_call_until_quitting(places):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "npm publish*")], permissions.DEFAULT,
+                            permissions.ALWAYS)
+    assert gate.check("run_command", command("npm publish")) is None
+    assert gate.check("run_command", command("npm publish")) is None
+    assert len(asker.questions) == 1
+    assert gate.check("run_command", command("npm publish --tag next")) is not None
+    assert len(asker.questions) == 2
+
+
+@pytest.mark.parametrize("line", ["npm publish", "bash -c 'npm publish'", "ls; npm publish"])
+def test_an_ask_rule_in_auto_refuses_and_reports_without_asking(places, line):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "npm publish*")], permissions.AUTO)
+    assert gate.check("run_command", command(line)) == permissions.RULE_ASKED_IN_AUTO
+    assert gate.check("run_command", command("npm test")) is None
+    assert asker.questions == []
+
+
+def test_an_ask_rule_in_auto_refuses_file_and_mcp_tools_and_helpers_too(places):
+    gate, asker = gate_with(places, [rule("write_file", "ask", "a.py", key="path"), rule("mcp__notes__*", "ask")],
+                            permissions.AUTO)
+    assert gate.check("write_file", {"path": "a.py", "content": ""}) == permissions.RULE_ASKED_IN_AUTO
+    assert gate.check_server("notes", "mcp__notes__find", True, "", {}) == permissions.RULE_ASKED_IN_AUTO
+    helper = agent.Helpers(object(), places[1], gate, None, extras.NONE).helper_gate(permissions.PLAN)
+    assert helper.check("write_file", {"path": "a.py", "content": ""}) == permissions.RULE_ASKED_IN_AUTO
+    assert asker.questions == []
+
+
+def test_a_command_that_hides_its_programs_asks_while_a_command_ask_rule_is_set(places):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "npm publish*")])
+    assert gate.check("run_command", command("npm $X")) is not None
+    assert "permission rule" in asker.questions[0]
+    auto, auto_asker = gate_with(places, [rule("run_command", "ask", "npm publish*")], permissions.AUTO)
+    assert auto.check("run_command", command("npm $X")) == permissions.UNCHECKABLE_ASKED
+    assert auto.check("run_command", command("echo hi > out.txt")) == permissions.UNCHECKABLE_ASKED
+    assert auto_asker.questions == []
+
+
+def test_an_ask_rule_for_a_read_only_mcp_tool_asks_in_plan_mode_even_once_its_server_is_approved(places):
+    gate, asker = gate_with(places, [rule("mcp__notes__find", "ask")], permissions.PLAN, permissions.YES)
+    gate.approved_servers.add("notes")
+    assert gate.check_server("notes", "mcp__notes__find", True, "", {}) is None
+    assert len(asker.questions) == 1 and "permission rule" in asker.questions[0]
+
+
+def test_an_ask_rule_on_a_protected_place_keeps_the_warning_in_its_question(places):
+    gate, asker = gate_with(places, [rule("write_file", "ask", ".git/*", key="path")], permissions.AUTO_EDIT)
+    assert gate.check("write_file", {"path": ".git/hooks/pre-commit", "content": ""}) is not None
+    assert "permission rule" in asker.questions[0] and permissions.PROTECTED_NOTE in asker.questions[0]
+
+
+def test_an_ask_rule_for_an_mcp_tool_asks_in_allow_all(places):
+    gate, asker = gate_with(places, [rule("mcp__notes__delete", "ask")], permissions.ALLOW_ALL)
+    assert gate.check_server("notes", "mcp__notes__delete", False, "", {}) is not None
+    assert gate.check_server("notes", "mcp__notes__find", True, "", {}) is None
+    assert len(asker.questions) == 1
+
+
+def test_a_hook_that_allows_does_not_skip_an_ask_rule(places):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "npm publish*")])
+    refusal = agent.gate_refusal("run_command", command("npm publish"), gate, extras.NONE, hooks.ALLOW)
+    assert refusal is not None and "permission rule" in asker.questions[0]
+
+
+def test_an_allow_rule_never_lifts_what_auto_leaves_alone(places):
+    gate, asker = gate_with(places, [rule("write_file", "allow"), rule("run_command", "allow", "*")],
+                            permissions.AUTO)
+    refusal = gate.check("write_file", {"path": "~/.bashrc", "content": ""})
+    assert refusal and refusal.startswith(permissions.AUTO_LEFT_ALONE_LEAD)
+    refusal = gate.check("write_file", {"path": ".arty/settings.json", "content": "{}"})
+    assert refusal and refusal.startswith(permissions.AUTO_LEFT_ALONE_LEAD)
+    assert gate.confines("run_command", command("sudo id"))
+    assert asker.questions == []
+
+
+def test_project_rules_come_first_so_personal_rules_have_the_last_word(places):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "npm publish*")],
+                            project=[rule("run_command", "allow", "npm *")])
+    assert gate.check("run_command", command("npm publish")) is not None
+    assert len(asker.questions) == 1
+    gate, asker = gate_with(places, [rule("run_command", "allow", "npm *")],
+                            project=[rule("run_command", "ask", "npm *")])
+    assert gate.check("run_command", command("npm publish")) is None
+    assert asker.questions == []
+
+
+def test_saving_an_allow_rule_never_overrides_an_ask_rule(places):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "npm publish*")])
+    told = []
+    gate.rule_file = permissions.RuleFile(places[1].root / permissions.PROJECT_SETTINGS, told.append)
+    assert gate.saved_as_rule("run_command(npm:*)")
+    assert gate.check("run_command", command("npm publish")) is not None
+    assert "permission rule" in asker.questions[0]
+
+
+def load_problems(places, table, project=None):
+    personal, workspace = places
+    write_rules(personal, table)
+    if project is not None:
+        write_rules(project_folder(workspace), project)
+    return permissions.load_rules(personal, workspace, include_project=project is not None)
+
+
+@pytest.mark.parametrize("entry, words", [
+    ({"tool": "run_command", "match": "rm*", "do": "deny", "typo": 1}, "typo"),
+    ({"tool": "run_command", "match": "rm*", "do": "forbid"}, "allow, ask or deny"),
+    ({"tool": "run_command", "match": "rm*"}, "allow, ask or deny"),
+    ({"match": "rm*", "do": "deny"}, "tool"),
+    ({"tool": "run command", "match": "rm*", "do": "ask"}, "tool"),
+    ({"tool": "run_command", "match": "", "do": "deny"}, "match"),
+    ({"tool": "run_command", "match": 3, "do": "deny"}, "match"),
+    ({"tool": "run_command", "path": "x/*", "do": "deny"}, "path"),
+    ({"tool": "write_file", "path": "x/*", "match": "y", "do": "deny"}, "both"),
+    ("deny run_command(rm*)", "object"),
+])
+def test_a_deny_or_ask_rule_that_cannot_be_read_stops_the_start(places, entry, words):
+    with pytest.raises(settings.SettingsError) as raised:
+        load_problems(places, {"rules": [rule("run_command", "allow", "npm *"), entry]})
+    message = str(raised.value)
+    assert words in message and permissions.SETTINGS_FILE in message and "entry 2" in message
+
+
+@pytest.mark.parametrize("table, words", [
+    ({"rules": {"tool": "run_command"}}, "list"),
+    ({"ask": ["run_command(npm publish*)"]}, "ask"),
+    ({"deny": "run_command(rm*)"}, "list"),
+    ({"deny": [7]}, "7"),
+    ([], "object"),
+])
+def test_permission_settings_that_could_hide_a_deny_or_ask_rule_stop_the_start(places, table, words):
+    with pytest.raises(settings.SettingsError, match=words):
+        load_problems(places, table)
+
+
+def test_unreadable_settings_json_stops_the_start(places):
+    personal, workspace = places
+    (personal / permissions.SETTINGS_FILE).write_text("{\"permissions\": {\"deny\": [")
+    with pytest.raises(settings.SettingsError, match="permission rules"):
+        permissions.load_rules(personal, workspace, include_project=False)
+
+
+def test_a_broken_allow_rule_is_skipped_with_a_message_and_never_widens(places):
+    rules_found, problems = load_problems(places, {"rules": [rule("run_command", "allow", "npm *"),
+                                                             {"tool": "run_command", "do": "allow", "typo": 1},
+                                                             rule("run_command", "allow", "")]})
+    assert rules_found.allow == ["run_command(npm *)"]
+    assert len(problems) == 2 and all("entry" in problem for problem in problems)
+
+
+def test_a_broken_rule_in_an_untrusted_project_is_never_read(places):
+    personal, workspace = places
+    write_rules(project_folder(workspace), {"rules": [{"tool": "x", "do": "nope"}]})
+    rules_found, problems = permissions.load_rules(personal, workspace, include_project=False)
+    assert problems == [] and rules_found.ask == []
+
+
+def test_rule_objects_and_the_older_lists_load_together(places):
+    rules_found, problems = load_problems(places, {"allow": ["run_command(make test)"], "deny": ["run_command(rm:*)"],
+                                                   "rules": [rule("run_command", "ask", "git push*"),
+                                                             rule("edit_file", "deny", "secrets/*", key="path"),
+                                                             rule("web_fetch", "allow", "https://docs.python.org/*")]})
+    assert problems == []
+    assert rules_found.allow == ["run_command(make test)", "web_fetch(https://docs.python.org/*)"]
+    assert rules_found.ask == ["run_command(git push*)"]
+    assert rules_found.deny == ["run_command(rm:*)", "edit_file(secrets/*)"]
+
+
+def test_permissions_command_lists_the_active_rules_in_the_order_they_apply(places):
+    gate, _asker = gate_with(places, [rule("run_command", "allow", "npm *"), rule("run_command", "ask", "npm publish*"),
+                                      rule("write_file", "deny", "secrets/*", key="path")], permissions.AUTO)
+    lines = permissions.rule_lines(gate.rules, gate.mode)
+    text = "\n".join(lines)
+    assert text.index("deny  write_file(secrets/*)") < text.index("allow run_command(npm *)")
+    assert text.index("allow run_command(npm *)") < text.index("ask   run_command(npm publish*)")
+    assert str(places[0] / permissions.SETTINGS_FILE) in text
+    assert "auto" in text and "refuse" in text
+    assert "/permissions" in suggest.slash_choices(chat_session.HELP_GROUPS, {})
+
+
+def test_permissions_command_says_where_to_add_rules_when_there_are_none(places):
+    gate = permissions.Gate(places[1], Asker())
+    assert permissions.rule_lines(gate.rules, gate.mode) == []
+
+
+@pytest.fixture
+def chat_ready(monkeypatch, tmp_path):
+    FakeBrain.made = []
+    monkeypatch.setattr(cli.brain, "Brain", FakeBrain)
+    monkeypatch.setattr(cli.settings, "load", lambda *a, **k: settings.Settings(base_url="http://b/v1", api_key="k"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "config"))
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    settings.config_dir().mkdir(parents=True, exist_ok=True)
+    return settings.config_dir()
+
+
+def test_slash_permissions_shows_the_rules_in_the_chat(chat_ready, monkeypatch, capsys):
+    write_rules(chat_ready, {"rules": [rule("run_command", "ask", "git push*")]})
+    chat_with(monkeypatch, "/permissions", "/exit")
+    shown = capsys.readouterr().err
+    assert "ask   run_command(git push*)" in shown and str(chat_ready / permissions.SETTINGS_FILE) in shown
+
+
+def test_slash_permissions_says_where_rules_go_when_there_are_none(chat_ready, monkeypatch, capsys):
+    chat_with(monkeypatch, "/permissions", "/exit")
+    assert "No permission rules" in capsys.readouterr().err
+
+
+def test_a_deny_rule_that_cannot_be_read_stops_arty_code_with_a_message(chat_ready, monkeypatch, capsys):
+    write_rules(chat_ready, {"rules": [{"tool": "run_command", "match": "rm*", "do": "deny", "typo": 1}]})
+    assert cli.main(["-p", "hello"]) != 0
+    shown = capsys.readouterr().err
+    assert "typo" in shown and "doesn't start" in shown
+    assert FakeBrain.made == [] or FakeBrain.made[0].calls == []

@@ -45,8 +45,10 @@ project and the temp folders), and even there leave alone files that need admini
 later (start files, git hooks and settings, autostart entries, the `PATH` folders in your home) and ArtyCode's own
 settings: the call is refused with a message saying so, not asked about. The other things that stop a
 call are the ones that were never questions: deny rules, hooks, folder trust and the files ArtyCode keeps
-append-only. To run a blocked command yourself, type it at the prompt after `!`; to let the model run commands outside
-the sandbox without questions, use `allow-all`, not `auto`. In `default`, `auto-edit`, `plan` and `allow-all` nothing
+append-only. An [ask rule](#permission-rules) can't ask in auto, so a call it covers is refused and the model is told
+why; an allow rule never lets auto change what it leaves alone, and never lets a command out of the sandbox. To run a
+blocked command yourself, type it at the prompt after `!`; to let the model run commands outside the sandbox without
+questions, use `allow-all`, not `auto`. In `default`, `auto-edit`, `plan` and `allow-all` nothing
 changed. Use `auto` only in a project you would let the model work in unattended.
 
 ArtyCode still reads each command for elevation, but no longer to decide where it runs: every command runs inside the
@@ -302,32 +304,81 @@ settings name a program, and deny rules still stop them.
 
 ## Permission rules
 
-Saved rules skip or forbid questions. Put them in `settings.json` in the config folder (every project) or in
-`.arty/settings.json` in a trusted project:
+Saved rules allow, ask about or forbid tools and commands. Put them in `settings.json` in the config folder (every
+project) or in `.arty/settings.json` in a trusted project. `rules` is a list read from top to bottom:
 
 ```json
 {
   "permissions": {
-    "allow": ["run_command(npm test*)", "edit_file(src/*)", "web_fetch(https://docs.python.org/*)", "mcp__notes__find"],
-    "deny": ["run_command(rm *)", "read_file(*.env)", "mcp__billing__*"]
+    "rules": [
+      {"tool": "run_command", "match": "npm *", "do": "allow"},
+      {"tool": "run_command", "match": "npm publish:*", "do": "ask"},
+      {"tool": "write_file", "path": "secrets/*", "do": "deny"},
+      {"tool": "web_fetch", "match": "https://docs.python.org/*", "do": "allow"},
+      {"tool": "mcp__billing__*", "do": "deny"}
+    ]
   }
 }
 ```
 
-A rule is a tool name, or a tool name with a wildcard pattern in brackets that is matched against the path (relative
-to the project), the command, the address or the list pattern. A command pattern ending in `:*`, such as
-`run_command(npm test:*)`, is a prefix: it matches any command whose first words are those words. Deny wins over
-everything, including `allow-all` and hooks, and is checked against each part of a chained command and against the
-program each part runs, also behind a path (`/bin/rm`), a setting (`X=1 rm`), a shell keyword or a program that starts
-another (`sudo`, `xargs`, `bash -c`). On Windows the program is matched in any letters, behind a module name, and
-through PowerShell's built-in aliases, so `run_command(Remove-Item:*)` also stops `remove-item`, `ri`, `del`, `rm`,
-`erase`, `rd` and `rmdir` (and `run_command(rm:*)` stops `Remove-Item`). It is still a match on the command's words, not on what a program does:
-`find -delete` or a script that removes files is not caught by `run_command(rm *)`, so a command deny rule stops the usual
-ways of running that program, not every way of doing what it does. While any `run_command` deny rule is set, a command
-ArtyCode can't read through (a `$` or backtick expansion, brackets or braces, `<`, `>` into a file, a `#` comment, or a
-wildcard where a program's name goes) is refused, because `rm$IFS-rf` or `r$@m` would hide the denied program. A chained command
-or pipeline (`|`, `&&`, `||`, `;`, a new line) is allowed only when every part is: a part matches an allow rule or a
-prefix allowed with **a**, or, after a `|`, is only a look-only filter (`tail`, `head`, `grep`, `wc`, `sort`, `uniq`,
-or `cat` with nothing after it) that reads nothing outside the project. Nothing is allowed this way with `$`,
-backticks, `(`, `<`, or output sent to a file (`2>&1` and `>/dev/null` are fine). An allow rule never lets plan mode
-change anything.
+Each rule has `tool` (a tool name; `*`, `?` and `[...]` work as wildcards, so `*_file` covers `read_file`,
+`write_file` and `edit_file`), `do` (`allow`, `ask` or `deny`) and, if it should not cover every call of that tool, a
+pattern: `match`, which is matched against the path (relative to the project), the command, the address, the list
+pattern or the search words, or `path`, the same thing for the file tools (`read_file`, `write_file`, `edit_file`,
+`multi_edit`, `notebook_edit`, `search`, `view_image`). `*` in a pattern also covers `/`, so `secrets/*` covers
+everything under `secrets`. A command pattern ending in `:*`, such as `npm test:*`, is a prefix: it matches any
+command whose first words are those words. The older lists still work and mean the same as rules written in that file
+before its `rules`:
+
+```json
+{"permissions": {"allow": ["run_command(npm test*)", "edit_file(src/*)"], "deny": ["run_command(rm *)", "read_file(*.env)"]}}
+```
+
+**Which rule decides.** A deny rule wins over everything, in every mode, including `allow-all`, auto and hooks, wherever
+it sits in the list; the call is refused and the model is told a rule forbids it. Otherwise the last allow or ask rule
+that matches decides, so in the example `npm test` runs without a question and `npm publish` asks. A trusted project's
+rules are read first and your own `settings.json` after them, so your own rules have the last word. What a rule does
+in each mode:
+
+- `allow` skips the question in `default`, `auto-edit` and `plan` (plan mode still only looks). It never lifts
+  anything that was not a question: the protected `.arty` and `.git` folders still ask, the files ArtyCode keeps
+  append-only are still refused, and in auto every command stays in the sandbox and the file tools still leave alone
+  what auto leaves alone (above).
+- `ask` asks before the call even where the mode would not (a look-only command, a read inside the project, an edit
+  in `auto-edit`, anything in `allow-all`, and also after a hook has allowed it). The question names the rule's call,
+  `A permission rule in the settings asks before this: run_command(npm publish). Allow it?`; **a** covers that exact
+  call until you quit. In plan mode a change is refused as usual instead. **Auto mode never asks**, so there an ask rule
+  refuses the call and tells the model a rule asks first and auto doesn't ask; you can do it yourself or switch mode.
+  The same holds for helpers working for an auto session.
+- `deny` refuses the call.
+
+**Commands.** Deny and ask rules are checked against each part of a chained command and against the program each
+part runs, also behind a path (`/bin/rm`), a setting (`X=1 rm`), a shell keyword or a program that starts another
+(`sudo`, `xargs`, `bash -c`). On Windows the program is matched in any letters, behind a module name, and through
+PowerShell's built-in aliases, so `run_command(Remove-Item:*)` also stops `remove-item`, `ri`, `del`, `rm`, `erase`,
+`rd` and `rmdir` (and `run_command(rm:*)` stops `Remove-Item`). It is still a match on the command's words, not on
+what a program does: `find -delete` or a script that removes files is not caught by `run_command(rm *)`, so a command
+rule covers the usual ways of running that program, not every way of doing what it does. While any `run_command` deny
+rule is set, a command ArtyCode can't read through (a `$` or backtick expansion, brackets or braces, `<`, `>` into a
+file, a `#` comment, or a wildcard where a program's name goes) is refused, because `rm$IFS-rf` or `r$@m` would hide
+the denied program; while any `run_command` ask rule is set, such a command asks (and in auto is refused). An allow
+rule is matched against the parsed words of each simple command, never the raw line: a chained command or pipeline
+(`|`, `&&`, `||`, `;`, a new line) is allowed only when every part is, so `npm test; rm -rf ~` is not allowed by
+`npm test*`. A part counts as allowed when the last rule that matches it is an allow rule, when it matches a prefix
+allowed with **a**, or, after a `|`, when it is only a look-only filter (`tail`, `head`, `grep`, `wc`, `sort`, `uniq`,
+or `cat` with nothing after it) that reads nothing outside the project. Nothing is allowed this way with `$`, backticks,
+`(`, `<`, or output sent to a file (`2>&1` and `>/dev/null` are fine). If any part's last matching rule is an ask
+rule, the whole line asks. **s** saves an allow rule in the project's `allow` list, which an ask rule in `rules` still
+overrides.
+
+**Rules that can't be read.** A rule that can't be read never gives more access. A broken allow rule is skipped, with
+a message at the start naming the file and the entry. Anything that might hide a deny or an ask rule stops ArtyCode at
+the start with a message saying what is wrong and where, until it is fixed: a `settings.json` that isn't valid JSON, a
+`permissions` that isn't an object or holds a key other than `allow`, `deny` and `rules` (such as `ask`: write ask
+rules in `rules`), `deny` or `rules` that isn't a list, and a deny or ask rule (or one whose `do` can't be read) with
+a missing or unknown key, an empty pattern, both `match` and `path`, or `path` on a tool that isn't a file tool. A
+project's file is read only once the project is trusted.
+
+**Seeing the rules.** `/permissions` lists the rules in use: the deny rules first, then the allow and ask rules in the
+order they apply, each with the file it came from (or `saved this session`), and in auto, when there are ask rules, a
+reminder that they refuse there.

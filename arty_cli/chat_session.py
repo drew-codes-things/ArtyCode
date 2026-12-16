@@ -50,6 +50,7 @@ HELP_GROUPS = (
         "/mcp add [service]": "pick an online service and sign in to it in the browser",
         "/mcp login|remove <name>": "sign in to a service again, or remove it",
         "/helpers, /hooks": "your own helpers and hooks",
+        "/permissions": "the permission rules in use: deny, then allow and ask in the order they apply",
     }),
     ("Keys", {
         "Shift+Tab": "next mode: default, auto-edit, auto, plan",
@@ -414,6 +415,15 @@ class Session(Conversation):
             matcher = f" {hook.matcher}" if hook.matcher else ""
             self.terminal.note(f"{hook.event}{matcher}: {hook.command} ({hook.source})")
 
+    def show_permissions(self) -> None:
+        lines = permissions.rule_lines(self.gate.rules, self.gate.mode)
+        if not lines:
+            self.terminal.note(f"No permission rules. Add them under \"permissions\" in "
+                               f"{self.personal / permissions.SETTINGS_FILE} or {permissions.PROJECT_SETTINGS} in a "
+                               f"trusted project.")
+        for line in lines:
+            self.terminal.note(line)
+
     def set_mode(self, mode: str) -> None:
         if mode not in permissions.MODES:
             self.terminal.note(f"Modes: {', '.join(permissions.MODES)}", "error")
@@ -542,6 +552,7 @@ class Session(Conversation):
             "/skills": self.show_skills,
             "/helpers": self.show_helpers,
             "/hooks": self.show_hooks,
+            "/permissions": self.show_permissions,
             "/last": self.terminal.show_last,
             "/help": lambda: self.show_help({k: v for k, v in custom.items() if k not in commands.BUILT_IN}),
         }
