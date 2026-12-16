@@ -9,6 +9,19 @@ syntax and JSON in-process, `ruff` or `flake8` when the project configures one (
 project ships, and each gets 15 seconds. flake8 is skipped when its config has a `[flake8:local-plugins]` section,
 because that loads Python code from the project. Turn it off with `"lintAfterEdits": false` in `settings.json`.
 
+On top of that, ArtyCode asks a fast checker for the new errors in the file it just changed, when one is installed on
+your machine, and puts a short list (ten lines at most) in the tool result so the model fixes them in the same turn:
+
+- Python: `pyflakes`, or `ruff` limited to its pyflakes rules, unless the project configures `ruff` or `flake8`
+  (those run as above).
+- TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`): `tsc --noEmit` with the project's `tsconfig.json`, and only if that file
+  exists; only the lines about the changed file are kept.
+- Go: `gofmt -e` for syntax, then `go vet` on the file's package when the project has a `go.mod`.
+
+These checkers follow the same rules as the linter: only programs found outside the project, run in the sandbox when
+there is one, and never in a way that asks anything. Each gets 5 seconds and is stopped after that, so an edit never
+waits long. Turn them off with `"diagnosticsAfterEdits": false` in `settings.json` (the linter above stays on).
+
 At the start (and after `/clear` or a summary) the model gets a short map of the project: the files with their main
 classes and functions, the most used first, tests last, about 3,600 characters at most. It is built with the standard
 library and cached in the config folder's `repomap/`, so only changed files are read again. Turn it off with
