@@ -209,6 +209,7 @@ class Workspace:
         self.helper_workspaces = []
         self.tool_repair = None
         self.transcripts = None
+        self.review = None
 
     def lint_note(self, path: Path, text: str) -> str:
         if self.lint is None:

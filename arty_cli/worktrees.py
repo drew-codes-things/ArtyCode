@@ -40,6 +40,8 @@ HELPER_KEPT_IGNORED = ("The helper changed no tracked files and committed nothin
                        "them, remove it with git worktree remove {path} and git branch -d {branch}.")
 IGNORED_MARK = "!! "
 MAX_IGNORED_SHOWN = 5
+HELPER_IN_COPY = ("Error: a helper can't work in its own worktree while this session works in a copy of the project "
+                  "(its changes would skip /diff and /apply). Hand it the job without worktree.")
 HELPER_IN_AUTO = ("Error: a helper can't work in its own worktree in auto mode (auto's checks of what commands "
                   "changed cover this folder only). Hand it the job without worktree.")
 

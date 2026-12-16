@@ -14,6 +14,7 @@ from arty_cli.remote_model import TEXT_TOOL_FORMAT, THINKING_CHOICES, TOOL_FORMA
 
 APP_FOLDER = "arty-cli"
 AUTO_CACHES_FOLDER = "auto-caches"
+REVIEW_FOLDER = "review"
 PROJECT_KEY_CHARS = 16
 PROJECT_NAME_CHARS = 40
 UNSAFE_NAME_CHARACTERS = re.compile(r"[^A-Za-z0-9._-]")
@@ -162,11 +163,19 @@ def auto_caches_dir(environ=os.environ) -> Path:
     return state_dir(environ) / AUTO_CACHES_FOLDER
 
 
-def auto_cache_dir(root: Path, environ=os.environ) -> Path:
+def project_folder_name(root: Path) -> str:
     real = os.path.realpath(root)
     key = hashlib.sha256(real.encode("utf-8")).hexdigest()[:PROJECT_KEY_CHARS]
     name = UNSAFE_NAME_CHARACTERS.sub("_", Path(real).name)[:PROJECT_NAME_CHARS]
-    return auto_caches_dir(environ) / f"{name}-{key}"
+    return f"{name}-{key}"
+
+
+def auto_cache_dir(root: Path, environ=os.environ) -> Path:
+    return auto_caches_dir(environ) / project_folder_name(root)
+
+
+def review_dir(root: Path, environ=os.environ) -> Path:
+    return state_dir(environ) / REVIEW_FOLDER / project_folder_name(root)
 
 
 def runtime_dir(environ=os.environ) -> Path:
