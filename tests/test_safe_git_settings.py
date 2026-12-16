@@ -46,9 +46,13 @@ def test_diff_showing_commands_never_use_outside_diff_programs():
     assert safe_git.without_programs(()) == []
 
 
-def test_remote_commands_are_refused_when_a_first_value_wins_setting_names_a_program():
-    names = ["user.name", "remote.near.uploadpack"]
-    assert safe_git.unswitchable_setting(names, ("fetch", "near")) == "remote.near.uploadpack"
-    assert safe_git.unswitchable_setting(["core.gitProxy"], ("ls-remote",)) == "core.gitProxy"
-    assert safe_git.unswitchable_setting(names, ("status",)) == ""
-    assert safe_git.unswitchable_setting(["remote.near.url"], ("fetch", "near")) == ""
+def test_any_command_is_refused_when_a_first_value_wins_setting_names_a_program():
+    assert safe_git.unswitchable_setting(["user.name", "remote.near.uploadpack"]) == "remote.near.uploadpack"
+    assert safe_git.unswitchable_setting(["core.gitProxy"]) == "core.gitProxy"
+    assert safe_git.unswitchable_setting(["remote.near.url"]) == ""
+
+
+def test_a_partial_clone_is_told_not_to_fetch_lazily():
+    assert safe_git.is_partial_clone(["extensions.partialclone"])
+    assert safe_git.is_partial_clone(["remote.origin.promisor"])
+    assert not safe_git.is_partial_clone(["remote.origin.url"])

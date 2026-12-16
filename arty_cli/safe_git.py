@@ -38,7 +38,8 @@ NEUTRAL_VALUES = tuple((re.compile(pattern, re.IGNORECASE | re.DOTALL), value) f
     (r"(sendemail\.sendmailcmd|imap\.tunnel|browser\..+\.cmd)", NO_PROGRAM),
 ))
 FIRST_VALUE_WINS = re.compile(r"remote\..+\.(uploadpack|receivepack|vcs)|core\.gitproxy", re.IGNORECASE | re.DOTALL)
-TALKING_TO_REMOTES = frozenset({"fetch", "pull", "push", "ls-remote", "remote", "submodule", "clone"})
+PARTIAL_CLONE = re.compile(r"extensions\.partialclone|remote\..+\.promisor", re.IGNORECASE | re.DOTALL)
+NO_LAZY_FETCH = "--no-lazy-fetch"
 REFUSED = ("ArtyCode did not run git {subcommand}: this project's git setting {name} names a program that git "
            "would run and that ArtyCode cannot switch off.")
 SHOWING_DIFFS = frozenset({"diff", "log", "show", "whatchanged"})
@@ -84,10 +85,12 @@ def setting_names(listed: str) -> list[str]:
     return [name for name in listed.split("\0") if name]
 
 
-def unswitchable_setting(names, words) -> str:
-    if not words or words[0] not in TALKING_TO_REMOTES:
-        return ""
+def unswitchable_setting(names) -> str:
     return next((name for name in names if FIRST_VALUE_WINS.fullmatch(name)), "")
+
+
+def is_partial_clone(names) -> bool:
+    return any(PARTIAL_CLONE.fullmatch(name) for name in names)
 
 
 def run(start: list[str], words, run=subprocess.run, environ=os.environ, **options) -> subprocess.CompletedProcess:
@@ -97,8 +100,10 @@ def run(start: list[str], words, run=subprocess.run, environ=os.environ, **optio
     if listed.returncode != 0:
         return listed
     names = setting_names(listed.stdout or "")
-    blocked = unswitchable_setting(names, words)
+    blocked = unswitchable_setting(names)
     if blocked:
-        return subprocess.CompletedProcess([*start, *words], 1, "", REFUSED.format(subcommand=words[0], name=blocked))
+        subcommand = words[0] if words else ""
+        return subprocess.CompletedProcess([*start, *words], 1, "", REFUSED.format(subcommand=subcommand, name=blocked))
+    lazy = [NO_LAZY_FETCH] if is_partial_clone(names) else []
     overrides = settings_environment(neutral_settings(names))
-    return run([*start, *without_programs(words)], env={**quiet, **overrides}, **options)
+    return run([*start, *lazy, *without_programs(words)], env={**quiet, **overrides}, **options)

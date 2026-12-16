@@ -12,7 +12,7 @@ IDENTITY = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_CO
 HOOKS = ("pre-commit", "commit-msg", "post-commit", "post-checkout", "post-merge", "pre-auto-gc",
          "reference-transaction", "post-index-change", "pre-merge-commit", "prepare-commit-msg")
 RAW_TRAPS = {"fsmonitor", "textconv", "diff-command", "clean", "smudge", "merge-driver", "editor", "ext",
-             "upload-pack", "ssh", "tar", "hook-pre-commit", "hook-post-checkout", "hook-post-merge",
+             "ssh", "tar", "hook-pre-commit", "hook-post-checkout", "hook-post-merge",
              "hook-reference-transaction"}
 LONE_TRAPS = [
     ({"filter.proc.process": "{trap}", "filter.proc.required": "true"}, "*.dat filter=proc\n", ("add", "b.dat")),
@@ -77,7 +77,6 @@ def trapped(tmp_path, plain_git):
         "protocol.ext.allow": "always",
         "remote.extra.url": f"ext::{trap(traps, markers, 'ext')}",
         "remote.near.url": str(other),
-        "remote.near.uploadpack": trap(traps, markers, "upload-pack"),
         "remote.sshy.url": "ssh://127.0.0.1:1/nothing",
         "tar.tgz.command": trap(traps, markers, "tar"),
     }
@@ -124,7 +123,7 @@ def test_arty_git_runs_no_program_a_project_planted(trapped):
                   "-q", str(place / "tree"), "side")):
         assert results[words] is not None, words
     assert (place / "tree" / "a.txt").is_file()
-    assert results[("fetch", "-q", "near")] is None
+    assert results[("fetch", "-q", "near")] is not None
 
 
 @posix_only
