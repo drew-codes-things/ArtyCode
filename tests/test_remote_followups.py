@@ -120,3 +120,29 @@ def test_errors_about_one_message_or_one_tool_disable_nothing(detail):
 
 def test_a_request_level_tools_refusal_still_disables_tools():
     assert learned("tools: Extra inputs are not permitted").rejected == {"tools"}
+
+
+@pytest.mark.parametrize("detail", [
+    "tools.0: Extra inputs are not permitted",
+    "body.tools.3.input_schema: Extra inputs are not permitted",
+    "TOOLS.3.INPUT_SCHEMA: Extra inputs are not permitted",
+    "  tools.3.input_schema: Extra inputs are not permitted",
+    "tools.3.input_schema.properties.image: Extra inputs are not permitted",
+    "tools.3.input_schema.properties.thinking: Extra inputs are not permitted",
+    "[{'loc': ('body', 'tools', 0, 'function', 'strict'), 'msg': 'Extra inputs are not permitted'}]",
+    "[{'loc': ('tools', 2, 'name'), 'msg': 'Extra inputs are not permitted'}]",
+])
+def test_any_per_tool_complaint_other_than_the_two_tool_fields_learns_nothing(detail):
+    assert learned(detail) == EMPTY
+
+
+@pytest.mark.parametrize("detail,field", [
+    ("tools.0.cache_control: Extra inputs are not permitted", "cache_control"),
+    ("body.tools.1.eager_input_streaming: Extra inputs are not permitted", "eager_input_streaming"),
+    ("[{'loc': ('body', 'tools', 0, 'eager_input_streaming'), 'msg': 'Extra inputs are not permitted'}]",
+     "eager_input_streaming"),
+    ("[{'loc': ('tools', 0, 'cache_control'), 'msg': 'Extra inputs are not permitted'}]", "cache_control"),
+    ("tools: Extra inputs are not permitted", "tools"),
+])
+def test_the_two_tool_fields_and_a_bare_tools_refusal_are_still_learned(detail, field):
+    assert learned(detail).rejected == {field}

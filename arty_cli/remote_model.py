@@ -28,7 +28,9 @@ WINDOW_IN_ERROR = re.compile(r"(?:maximum|max)\D{0,40}?(\d[\d,]{3,})\s*tokens|>\
 OUTPUT_IN_ERROR = re.compile(r">\s*(\d[\d,]*)|(?:at most|up to|limited to|maximum(?: of)?(?: is)?)\s*(\d[\d,]*)", re.I)
 MESSAGE_PATH = re.compile(r"messages\[\d+\][\w.\[\]]*", re.I)
 DOTTED_MESSAGE_PATH = re.compile(r"messages\.\d+\.", re.I)
-PER_TOOL_PATH = re.compile(r"^\W*tools\.\d+\.", re.I)
+DOTTED_TOOL_PATH = re.compile(r"^\s*(?:body\.)?tools\.\d+[.:]", re.I)
+TUPLE_TOOL_PATH = re.compile(r"\(\s*(?:['\"]body['\"]\s*,\s*)?['\"]tools['\"]\s*,\s*\d+[^)]*\)", re.I)
+TOOL_FIELDS = (EAGER_FIELD, CACHE_FIELD)
 NO_IMAGE_NOTE = "(an image was here; this model cannot see images)"
 ORIGIN_SERVER, ORIGIN_SETTINGS, ORIGIN_LEARNED = "server", "model-settings", "learned"
 
@@ -170,12 +172,20 @@ def field_position(detail: str, word: str) -> int:
 def refused_field(detail: str) -> str:
     if not REFUSAL_WORDING.search(detail) or DOTTED_MESSAGE_PATH.search(detail):
         return ""
+    if DOTTED_TOOL_PATH.match(detail) or TUPLE_TOOL_PATH.search(detail):
+        return per_tool_field(detail)
     shown = MESSAGE_PATH.sub("", detail).strip()
     positions = {name: max(field_position(shown, word) for word in words)
                  for name, words in REJECTED_FIELD_WORDS.items()}
     named = {name: position for name, position in positions.items() if position >= 0}
-    found = max(named, key=named.get) if named else ""
-    return "" if found == TOOLS_FIELD and PER_TOOL_PATH.match(shown) else found
+    return max(named, key=named.get) if named else ""
+
+
+def per_tool_field(detail: str) -> str:
+    tupled = TUPLE_TOOL_PATH.search(detail)
+    last = re.findall(r"['\"](\w+)['\"]", tupled.group())[-1] if tupled else \
+        detail.split(":")[0].strip().rsplit(".", 1)[-1]
+    return next((name for name in TOOL_FIELDS if name == last.lower()), "")
 
 
 def count_in(found: re.Match | None) -> int | None:
