@@ -587,9 +587,9 @@ def model_facts(entry: dict) -> capabilities.ModelFacts:
 
 
 def joined_arguments(earlier, more) -> str | dict:
-    if more is None or more == "":
-        return "" if earlier is None else earlier
-    if earlier is None or earlier == "":
+    if not more:
+        return earlier or ""
+    if not earlier:
         return more
     if not isinstance(earlier, str) or not isinstance(more, str):
         raise unreadable(PIECES_PROBLEM)
