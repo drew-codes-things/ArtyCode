@@ -65,6 +65,7 @@ EXISTING_FILE_REFUSAL = ("{path} already exists, so write_file left it alone. Ch
                          "copy the exact lines to change with 2 or 3 lines around them as old_text. Set "
                          "overwrite to true only to replace the whole file.")
 NOTHING_TO_UNDO = "There is nothing to undo."
+NOTHING_TO_REDO = "There is nothing to redo."
 MAX_CHECKPOINTS = 100
 NEW_FILE_MODE = 0o666
 POWERSHELL_EXIT_CODE = "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }"
@@ -185,6 +186,7 @@ class Workspace:
         self.jobs = {}
         self.seen = {}
         self.checkpoints = []
+        self.undone = []
         self.lint = None
         self.repo_map = None
         self.sandbox = None
@@ -214,6 +216,7 @@ class Workspace:
 
     def record_change(self, path: Path, before: str | None, after: str) -> None:
         self.checkpoints = (self.checkpoints + [Checkpoint(path, before, after)])[-MAX_CHECKPOINTS:]
+        self.undone = []
         self.note_seen(path, after)
 
     def undo_last(self) -> str:
@@ -225,6 +228,7 @@ class Workspace:
         if current != last.after:
             return f"Didn't undo the change to {shown}: it changed again after Arty changed it."
         self.checkpoints.pop()
+        self.undone = (self.undone + [last])[-MAX_CHECKPOINTS:]
         if last.before is None:
             remove_beneath(last.path, self.root)
             self.seen.pop(last.path, None)
@@ -232,6 +236,23 @@ class Workspace:
         write_text_beneath(last.path, last.before, self.root)
         self.note_seen(last.path, last.before)
         return f"Undid the last change to {shown}."
+
+    def next_redo(self) -> Checkpoint | None:
+        return self.undone[-1] if self.undone else None
+
+    def redo_last(self) -> str:
+        if not self.undone:
+            return NOTHING_TO_REDO
+        last = self.undone[-1]
+        shown = self.shown(last.path)
+        current = read_text(last.path) if last.path.is_file() else None
+        if current != last.before:
+            return f"Didn't redo the change to {shown}: it changed again after it was undone."
+        write_text_beneath(last.path, last.after, self.root)
+        self.undone.pop()
+        self.checkpoints = (self.checkpoints + [last])[-MAX_CHECKPOINTS:]
+        self.note_seen(last.path, last.after)
+        return f"Redid the {'creation of' if last.before is None else 'change to'} {shown}."
 
     def resolve(self, path: str) -> Path:
         return self.as_written(path).resolve()

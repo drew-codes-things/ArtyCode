@@ -13,6 +13,7 @@ THIS_SESSION = "  (this one)"
 RESUME_HINT = "Carry on with one here with /resume <id>, or start with arty-cli --resume <id>."
 NOTE_LEAD = "(I added this note to the project's ARTY.md; follow it from now on:)"
 UNDO_LEAD = "(I undid your last file change with /undo:)"
+REDO_LEAD = "(I put back the change I had undone with /redo:)"
 SHELL_LEAD = "(I ran `"
 ASIDE_LEADS = (NOTE_LEAD, UNDO_LEAD, SHELL_LEAD)
 AUTOMATIC_WORD = "auto"
@@ -27,6 +28,7 @@ HELP_GROUPS = (
     }),
     ("Going back", {
         "/undo": "put back the last file change Arty made (again for the one before)",
+        "/redo": "make the change you just undid again",
         "/rewind [number]": "list your requests, or go back to before one and its file changes",
         "/clear": "start a fresh conversation",
         "/resume [id]": "pick an earlier conversation in this project and carry on with it",
@@ -102,6 +104,23 @@ class Session(Conversation):
         self.terminal.note(outcome, "green" if outcome.startswith("Undid") else "error")
         if outcome.startswith("Undid"):
             self.messages.append({"role": "user", "content": f"{UNDO_LEAD} {outcome}"})
+            self.messages.append({"role": "assistant", "content": NOTE_ACK})
+            self.remember()
+
+    def redo(self) -> None:
+        pending = self.workspace.next_redo()
+        if pending is None:
+            self.terminal.note(tools.NOTHING_TO_REDO, "error")
+            return
+        refusal = self.gate.check("write_file", {"path": str(pending.path), "content": pending.after,
+                                                 "overwrite": pending.before is not None})
+        if refusal:
+            self.terminal.note(refusal, "error")
+            return
+        outcome = self.workspace.redo_last()
+        self.terminal.note(outcome, "green" if outcome.startswith("Redid") else "error")
+        if outcome.startswith("Redid"):
+            self.messages.append({"role": "user", "content": f"{REDO_LEAD} {outcome}"})
             self.messages.append({"role": "assistant", "content": NOTE_ACK})
             self.remember()
 
@@ -533,6 +552,7 @@ class Session(Conversation):
             "/context": lambda: self.context_command(rest.strip()),
             "/compact": lambda: self.compact() and self.terminal.note("Summarised."),
             "/undo": self.undo,
+            "/redo": self.redo,
             "/rewind": lambda: self.rewind(rest.strip()),
             "/resume": lambda: self.resume(rest.strip()),
             "/replay": lambda: self.replay_command(rest.strip()),

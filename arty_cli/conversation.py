@@ -499,7 +499,8 @@ class Conversation:
             self.terminal.note(outcome if undone else f"{outcome} Stopped putting files back there.",
                                "green" if undone else "error")
             if not undone:
-                return
+                break
+        self.workspace.undone = []
 
     def start_hook(self, source: str) -> None:
         outcome = self.extras.hook("SessionStart", {"source": source}, source)

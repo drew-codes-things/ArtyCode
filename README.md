@@ -160,6 +160,7 @@ arty --remote                                # chat, shared with your phone and 
 | `@path` | Attach a file with numbered lines, as if Arty had read it (so it can edit it at once); pictures go to the model's vision |
 | `!command` | Run a command yourself; the model sees the output |
 | `/undo` | Put back the last file change Arty made (again for the one before); a file Arty created is removed. Refused if the file changed again since |
+| `/redo` | Make the change you just undid again (and again for the one before it). It is a write, so your mode applies: plan mode refuses, the default mode asks, auto never asks and leaves alone what auto may not write. Refused if the file changed since the undo; any new change, or a `/rewind`, clears what could be redone |
 | `/model` | A numbered list of every model downloaded on your Arty brain, with small tags such as `[vision · tools · 32K]`, then the `outside/` models of an OpenAI-compatible server when one is logged in. The current one is marked with ●. Typing `/model` already shows them all in the menu. The list is fetched once and kept for a minute |
 | `/init` | Look through the project and write `ARTY.md` (notes read every session) |
 | `/context` | The model, its context limit, what fills the context, and how long the last turn spent reading the prompt, writing and waiting for the first token (`not reported` where the brain doesn't say), then a slider to set the window by hand: left/right or h/l step it, PageUp/PageDown jump, Home is Auto, End is the most, Enter saves, Esc cancels |
