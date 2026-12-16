@@ -190,7 +190,7 @@ class Workspace:
         self.jobs = {}
         self.seen = {}
         self.checkpoints = []
-        self.evicted_paths = {}
+        self.evicted = []
         self.undone = []
         self.lint = None
         self.repo_map = None
@@ -224,7 +224,7 @@ class Workspace:
 
     def keep_checkpoints(self, listed: list) -> None:
         for evicted in listed[:-MAX_CHECKPOINTS]:
-            self.evicted_paths[evicted.path] = None
+            self.evicted.append(evicted)
         self.checkpoints = listed[-MAX_CHECKPOINTS:]
 
     def record_change(self, path: Path, before: str | None, after: str) -> None:
@@ -1218,6 +1218,8 @@ def search(workspace, pattern, path=".", glob="*"):
 
 
 def clipped(output: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
     if len(output) <= limit:
         return output
     head = int(limit * OUTPUT_HEAD_SHARE)

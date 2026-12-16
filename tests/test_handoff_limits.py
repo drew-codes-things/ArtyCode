@@ -56,8 +56,7 @@ def test_instructions_that_fill_the_room_skip_the_automatic_handoff_say_so_once_
     brain = OverflowBrain(["Fine."] * 25, window=8_192, summary=SIX_HEADINGS)
     session = session_for(project, brain)
     assert ask_many(session, 2_000, 15) == 15
-    said = session.terminal.err.getvalue().count(handoff.DECLINED_NOTE)
-    assert 1 <= said <= brain.log.count(SUMMARY_MARK) + 1
+    assert session.terminal.err.getvalue().count(handoff.DECLINED_NOTE) == 1
 
 
 @pytest.mark.parametrize("window", [6_144, 8_192, 24_576, 40_960])
@@ -154,11 +153,12 @@ def test_the_current_request_is_carried_whole_through_an_overflow_handoff(projec
     brain = OverflowBrain(["Fine."] * 20, window=window, summary=SIX_HEADINGS)
     session = session_for(project, brain)
     fitted = 0
-    for number in range(3):
+    asks = 8 if instruction_tokens else 3
+    for number in range(asks):
         asked = request_of(number, chars)
         session.ask(asked)
         fitted += whole_in(newest_prompt(brain), asked)
-    assert fitted == 3
+    assert fitted == asks
 
 
 def test_a_request_too_big_for_the_window_is_not_silently_cut(project):
@@ -168,6 +168,8 @@ def test_a_request_too_big_for_the_window_is_not_silently_cut(project):
     session.ask(asked)
     sent = [str(message.get("content")) for prompt in brain.prompts for message in prompt]
     assert not any("BEGIN0" in text and "END0" not in text for text in sent)
+    assert any("still longer" in text for text in session.terminal.err.getvalue().splitlines())
+    assert session.terminal.err.getvalue().count("still longer") == 1
 
 
 def test_an_undone_file_is_not_listed_after_another_write(project):
@@ -189,3 +191,28 @@ def test_a_rewound_file_is_not_listed(project):
     session.rewind("1")
     session.ask("say hi")
     assert "rewound.py" not in session.changed_files(session.messages)
+
+
+def test_clearing_keeps_files_evicted_before_it_out_of_the_list(project):
+    session = session_for(project, ScriptedBrain(["Fine."], window=24_576, summary=SIX_HEADINGS))
+    for number in range(100):
+        tools.write_file(session.workspace, f"h{number:03d}.txt", "x")
+    session.clear()
+    for number in range(100, 103):
+        tools.write_file(session.workspace, f"h{number:03d}.txt", "x")
+    assert session.changed_files(session.messages) == ["h100.txt", "h101.txt", "h102.txt"]
+
+
+def test_sixty_writes_then_a_clear_then_fifty_more_lists_only_the_fifty(project):
+    session = session_for(project, ScriptedBrain(["Fine."], window=24_576, summary=SIX_HEADINGS))
+    for number in range(60):
+        tools.write_file(session.workspace, f"a{number:03d}.txt", "x")
+    session.clear()
+    for number in range(50):
+        tools.write_file(session.workspace, f"b{number:03d}.txt", "x")
+    assert session.changed_files(session.messages) == [f"b{number:03d}.txt" for number in range(50)]
+
+
+def test_clipping_to_no_room_returns_nothing():
+    assert tools.clipped("some output", 0) == ""
+    assert tools.clipped("some output", -5) == ""
