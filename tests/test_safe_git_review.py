@@ -268,3 +268,28 @@ def test_a_users_own_ext_allowance_never_lets_a_planted_ext_remote_run(place, mo
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(own))
     assert commands.git_output(repo, "fetch", "origin") is None
     assert fired(place) == set()
+
+
+@posix_only
+@pytest.mark.parametrize("variable", ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"])
+def test_user_config_named_inside_the_workspace_counts_as_planted(place, monkeypatch, variable):
+    repo = repository(place)
+    planted = repo / ".direnv-gitconfig"
+    planted.write_text(f"[core]\n\tfsmonitor = {trap(place, 'workspace-fsmonitor')}\n"
+                       f"[filter \"planted\"]\n\tclean = {trap(place, 'workspace-clean', 'exec cat')}\n")
+    (repo / ".gitattributes").write_text("*.txt filter=planted\n")
+    (repo / "a.txt").write_text("changed\n")
+    monkeypatch.setenv(variable, str(planted))
+    monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
+    assert commands.git_output(repo, "add", "a.txt") is not None
+    assert commands.git_output(repo, "status", "--porcelain") is not None
+    assert fired(place) == set()
+
+
+def test_only_user_config_files_inside_the_workspace_lose_trust(tmp_path):
+    inside, outside = tmp_path / "work" / "own.config", tmp_path / "home" / "own.config"
+    workspace = str(tmp_path / "work")
+    assert safe_git.trusted_scopes({"GIT_CONFIG_GLOBAL": str(inside)}, workspace) == {"system"}
+    assert safe_git.trusted_scopes({"GIT_CONFIG_SYSTEM": "own.config"}, workspace) == {"global"}
+    assert safe_git.trusted_scopes({"GIT_CONFIG_GLOBAL": str(outside)}, workspace) == {"system", "global"}
+    assert safe_git.trusted_scopes({}, workspace) == {"system", "global"}

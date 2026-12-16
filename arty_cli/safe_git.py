@@ -15,6 +15,8 @@ KEPT_FROM_USER = frozenset({"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_D
 QUIET_ENVIRONMENT = {"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GIT_EDITOR": ":", "GIT_SEQUENCE_EDITOR": ":",
                      "GIT_NO_LAZY_FETCH": "1"}
 TRUSTED_SCOPES = frozenset({"system", "global"})
+SCOPE_FILES = {"global": "GIT_CONFIG_GLOBAL", "system": "GIT_CONFIG_SYSTEM"}
+CHANGE_FOLDER = "-C"
 IMPLIED_VALUE = "true"
 NO_PROGRAM, OFF = "", "false"
 ALWAYS_SET = {"core.hooksPath": os.devnull, "gc.auto": "0", "maintenance.auto": OFF, "submodule.recurse": OFF,
@@ -95,8 +97,22 @@ def setting_entries(listed: str) -> list[tuple[str, str, str]]:
     return entries
 
 
-def is_hostile(scope: str) -> bool:
-    return scope not in TRUSTED_SCOPES
+def is_inside(path: str, folder: str) -> bool:
+    found, place = os.path.realpath(os.path.join(folder, path)), os.path.realpath(folder)
+    return os.path.commonpath([found, place]) == place
+
+
+def trusted_scopes(environ, folder: str) -> frozenset:
+    planted = {scope for scope, variable in SCOPE_FILES.items()
+               if environ.get(variable) and is_inside(environ[variable], folder)}
+    return TRUSTED_SCOPES - planted
+
+
+def working_folder(start: list[str], options: dict) -> str:
+    base = options.get("cwd") or os.getcwd()
+    if CHANGE_FOLDER in start[:-1]:
+        return os.path.join(base, start[start.index(CHANGE_FOLDER) + 1])
+    return str(base)
 
 
 def harmless_programs(environ) -> dict:
@@ -104,10 +120,10 @@ def harmless_programs(environ) -> dict:
     return {**FIXED_PROGRAMS, "core.sshcommand": shlex.quote(own_ssh)} if own_ssh else dict(FIXED_PROGRAMS)
 
 
-def overrides(entries, environ=os.environ) -> list[tuple[str, str]]:
+def overrides(entries, environ=os.environ, trusted_scope=TRUSTED_SCOPES) -> list[tuple[str, str]]:
     trusted, harmless = {}, {}
     for scope, name, value in entries:
-        if not is_hostile(scope):
+        if scope in trusted_scope:
             trusted.setdefault(name, []).append(value)
         elif neutral_value(name) is not None:
             harmless[name] = neutral_value(name)
@@ -130,8 +146,9 @@ def without_programs(words) -> list[str]:
     return [subcommand, *ADDED_WORDS.get(subcommand, ()), *rest]
 
 
-def unswitchable_setting(entries) -> str:
-    return next((name for scope, name, _ in entries if is_hostile(scope) and UNSWITCHABLE.fullmatch(name)), "")
+def unswitchable_setting(entries, trusted_scope=TRUSTED_SCOPES) -> str:
+    return next((name for scope, name, _ in entries if scope not in trusted_scope and UNSWITCHABLE.fullmatch(name)),
+                "")
 
 
 def is_partial_clone(entries) -> bool:
@@ -145,12 +162,13 @@ def run(start: list[str], words, run=subprocess.run, environ=os.environ, **optio
     if listed.returncode != 0:
         return listed
     entries = setting_entries(listed.stdout or "")
-    blocked = unswitchable_setting(entries)
+    trusted = trusted_scopes(quiet, working_folder(start, options))
+    blocked = unswitchable_setting(entries, trusted)
     if blocked:
         subcommand = words[0] if words else ""
         return subprocess.CompletedProcess([*start, *words], 1, "", REFUSED.format(subcommand=subcommand, name=blocked))
     lazy = [NO_LAZY_FETCH] if is_partial_clone(entries) else []
     if "input" not in options:
         options.setdefault("stdin", subprocess.DEVNULL)
-    safe = {**quiet, **settings_environment(overrides(entries, quiet))}
+    safe = {**quiet, **settings_environment(overrides(entries, quiet, trusted))}
     return run([*start, *lazy, *without_programs(words)], env=safe, **options)
