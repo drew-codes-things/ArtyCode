@@ -1,7 +1,8 @@
 import difflib
 import json
 import re
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 
 NEAR_MISS_RATIO = 0.85
 MAX_UNWRAPS = 3
@@ -12,7 +13,8 @@ MAX_TEXT_FORMAT_RETRIES = 3
 TEXT_FORMAT = "text"
 LENGTH = "length"
 OPENING_FENCE = re.compile(r"^```[A-Za-z0-9_-]*[ \t]*\n?")
-BLOCK = re.compile(r"```[ \t]*(?P<tag>[A-Za-z0-9_-]*)[ \t]*\n?(?P<body>.*?)(?:```|\Z)", re.S)
+OPENING = re.compile(r"```[ \t]*(?P<tag>[A-Za-z0-9_-]*)[ \t]*\n?")
+CLOSING = "```"
 TOOL_TAG = "tool"
 TEXT_CALL_ID = "text_call_{}"
 CLOSERS = {"{": "}", "[": "]"}
@@ -56,14 +58,35 @@ class Reliability:
     failures: int = 0
     text_mode: bool = False
     announced: bool = False
+    checked: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def record(self, unusable: bool) -> None:
+        with self.lock:
+            self.failures = self.failures + 1 if unusable else 0
+
+    def has_failed_enough(self) -> bool:
+        with self.lock:
+            return self.failures >= TEXT_FORMAT_AFTER_FAILURES
+
+    def enter_text_mode(self) -> bool:
+        with self.lock:
+            first = not self.text_mode
+            self.text_mode = True
+            return first
+
+    def announce_once(self) -> bool:
+        with self.lock:
+            first = not self.announced
+            self.announced = True
+            return first
 
 
-def state_of(workspace) -> Reliability:
-    found = getattr(workspace, "tool_repair", None)
-    if found is None:
-        found = Reliability()
-        workspace.tool_repair = found
-    return found
+def state_of(workspace, model: str = "", is_helper: bool = False) -> Reliability:
+    states = getattr(workspace, "tool_repair", None)
+    if states is None:
+        states = workspace.tool_repair = {}
+    return states.setdefault((model, is_helper), Reliability())
 
 
 def unfenced(text: str) -> str:
@@ -175,9 +198,20 @@ def matched_name(name, known) -> str | None:
     same = [each for each in known if squashed(each) == squashed(name)]
     if same:
         return same[0] if len(same) == 1 else None
+    if any(wraps_name(name, each) for each in known):
+        return None
     close = [each for each in known
              if difflib.SequenceMatcher(None, name.lower(), each.lower()).ratio() >= NEAR_MISS_RATIO]
     return close[0] if len(close) == 1 else None
+
+
+def wraps_name(name: str, known: str) -> bool:
+    return squashed(known) in squashed(name) and squashed(known) != squashed(name)
+
+
+def folded_match(name: str, candidates) -> str | None:
+    same = [each for each in candidates if squashed(each) == squashed(name)]
+    return same[0] if len(same) == 1 and squashed(name) else None
 
 
 def definition_named(name: str, definitions: list[dict]) -> dict | None:
@@ -193,7 +227,7 @@ def repaired_keys(arguments: dict, properties: dict) -> dict:
         return arguments
     unknown = [key for key in arguments if key not in properties]
     free = [name for name in properties if name not in arguments]
-    chosen = {key: matched_name(key, free) for key in unknown}
+    chosen = {key: folded_match(key, free) for key in unknown}
     targets = [target for target in chosen.values() if target]
     renamed = {key: target for key, target in chosen.items() if target and targets.count(target) == 1}
     return {renamed.get(key, key): value for key, value in arguments.items()}
@@ -312,12 +346,84 @@ def is_plain_call(entry, known: list[str]) -> bool:
     return isinstance(entry, dict) and entry.get("name") in known and ("arguments" in entry or "parameters" in entry)
 
 
+def decoded_end(text: str, start: int) -> int | None:
+    begun = start
+    while begun < len(text) and text[begun].isspace():
+        begun += 1
+    if begun >= len(text) or text[begun] not in "[{":
+        return None
+    try:
+        return json.JSONDecoder().raw_decode(text, begun)[1]
+    except ValueError:
+        return None
+
+
+def closing_after(text: str, position: int) -> int | None:
+    rest = text[position:]
+    stripped = rest.lstrip()
+    if stripped.startswith(CLOSING):
+        return position + len(rest) - len(stripped) + len(CLOSING)
+    return None
+
+
+def next_block(content: str, position: int) -> tuple[str, str, int] | None:
+    opening = OPENING.search(content, position)
+    if opening is None:
+        return None
+    start = opening.end()
+    json_end = decoded_end(content, start)
+    closed = closing_after(content, json_end) if json_end is not None else None
+    if closed is not None:
+        return opening.group("tag"), content[start:json_end], closed
+    found = content.find(CLOSING, start)
+    stop = found if found >= 0 else len(content)
+    return opening.group("tag"), content[start:stop], min(stop + len(CLOSING), len(content))
+
+
+def text_blocks(content: str) -> list[tuple[str, str]]:
+    blocks, position = [], 0
+    while position < len(content):
+        found = next_block(content, position)
+        if found is None:
+            break
+        tag, body, position = found
+        blocks.append((tag, body))
+    return blocks
+
+
+class TextCallHider:
+    def __init__(self, show):
+        self.show = show
+        self.held = ""
+        self.hiding = False
+
+    def write(self, text: str) -> None:
+        if self.hiding:
+            return
+        self.held += text
+        marker = self.held.find(CLOSING + TOOL_TAG)
+        if marker >= 0:
+            self.hiding = True
+            visible, self.held = self.held[:marker], ""
+        else:
+            keep = next((size for size in range(len(CLOSING + TOOL_TAG) - 1, 0, -1)
+                         if self.held.endswith((CLOSING + TOOL_TAG)[:size])), 0)
+            visible, self.held = self.held[:len(self.held) - keep], self.held[len(self.held) - keep:]
+        if visible:
+            self.show(visible)
+
+    def finish(self) -> None:
+        if self.held and not self.hiding:
+            self.show(self.held)
+        self.held = ""
+
+
 def text_calls(content: str, definitions: list[dict]) -> tuple[list[dict], list[str]]:
     calls, problems, known = [], [], tool_names(definitions)
-    for block in BLOCK.finditer(content or ""):
-        tagged = block.group("tag").lower() == TOOL_TAG
+    for tag, body in text_blocks(content or ""):
+        tagged = tag.lower() == TOOL_TAG
         try:
-            entries = block_entries(block.group("body"))
+            entries = block_entries(body)
         except ValueError as error:
             if tagged:
                 problems.append(f"it was not valid JSON ({error})")

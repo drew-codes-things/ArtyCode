@@ -4,7 +4,8 @@ import pytest
 
 from arty_cli import agent, brain, permissions, repair, settings, tools
 from tests.fake_messages import MODEL, message_stream, messages_server
-from tests.test_agent import Screen, ScriptedBrain, call
+from tests.test_agent import Screen as PlainScreen
+from tests.test_agent import ScriptedBrain, call, hook_script, with_hooks
 
 DEFINITIONS = tools.DEFINITIONS
 SEARCH_PAIR = [tools.function("search_file", "d", {"pattern": tools.TEXT}, ["pattern"]),
@@ -20,6 +21,15 @@ REAL_WORLD_BROKEN = {
     "stringified twice": json.dumps(json.dumps(json.dumps({"path": "a.txt"}))),
     "fenced and trailing comma": '```\n{"path": "a.txt",}\n```',
 }
+
+
+class Screen(PlainScreen):
+    def __init__(self):
+        super().__init__()
+        self.notes = []
+
+    def note(self, line, colour="dim"):
+        self.notes.append(line)
 
 
 def broken_call(name, raw, call_id="c1"):
@@ -77,16 +87,14 @@ def test_no_built_in_tool_name_is_taken_for_another_built_in_tool():
 
 def test_a_near_miss_parameter_name_is_repaired_only_when_one_parameter_matches():
     properties = tools.PROPERTIES["read_file"]
-    assert repair.repaired_keys({"pth": "a"}, properties) == {"path": "a"}
     assert repair.repaired_keys({"Path": "a"}, properties) == {"path": "a"}
-    assert repair.repaired_keys({"itm": 1}, {"items": tools.TEXT, "itemz": tools.TEXT}) == {"itm": 1}
-    assert repair.repaired_keys({"item": 1}, {"items": tools.TEXT, "itemz": tools.TEXT}) == {"item": 1}
+    assert repair.repaired_keys({"pth": "a"}, properties) == {"pth": "a"}
     assert repair.repaired_keys({"path": "x", "pth": "y"}, properties) == {"path": "x", "pth": "y"}
     assert repair.repaired_keys({"nonsense": 1}, properties) == {"nonsense": 1}
 
 
 def test_text_blocks_are_read_with_the_same_repair():
-    content = ('I will read it.\n```tool\n{"name": "Read_File", "arguments": {"pth": "a.txt",}}\n```\n'
+    content = ('I will read it.\n```tool\n{"name": "Read_File", "arguments": {"PATH": "a.txt",}}\n```\n'
                '```python\nprint("hi")\n```\n```json\n{"name": "rm", "arguments": {}}\n```')
     calls, problems = repair.text_calls(content, DEFINITIONS)
     assert problems == []
@@ -113,7 +121,7 @@ def test_a_broken_call_is_repaired_and_run_and_the_conversation_keeps_the_repair
 
 def test_a_wrong_case_tool_name_and_a_near_miss_parameter_run_as_the_right_call(tmp_path):
     (tmp_path / "a.txt").write_text("hello\n")
-    scripted = ScriptedBrain(("", [broken_call("Read_File", "{'pth': 'a.txt'}")]), ("Done.", []))
+    scripted = ScriptedBrain(("", [broken_call("Read_File", "{'PATH': 'a.txt'}")]), ("Done.", []))
     run(tmp_path, scripted)
     assert "1\thello" in results_sent(scripted, 1)[0]
 
@@ -244,7 +252,7 @@ class RefusingBrain(ScriptedBrain):
     def tools_refused(self):
         return True
 
-    def remember_text_tool_format(self):
+    def remember_text_tool_format(self, model=""):
         type(self).saved = True
 
 
@@ -273,12 +281,20 @@ def test_a_model_remembered_as_needing_text_starts_in_it(tmp_path):
     assert repair.state_of(workspace).text_mode
 
 
-def test_a_turn_that_ends_after_a_failed_call_does_not_claim_success(tmp_path):
-    scripted = ScriptedBrain(("", [call("read_file", path="missing.txt")]), ("All done, the file is fine!", []))
-    answer, messages, _, _ = run(tmp_path, scripted)
+def test_a_turn_that_ends_after_an_unreadable_call_does_not_claim_success(tmp_path):
+    scripted = ScriptedBrain(("", [call("no_such_tool", path="x")]), ("All done, the file is fine!", []))
+    answer, messages, screen, _ = run(tmp_path, scripted)
     assert answer.startswith("All done, the file is fine!")
-    assert "I did not finish: my last step failed (read_file: Error" in answer
+    assert "I did not finish: my last step failed (no_such_tool: Error" in answer
     assert messages[-1]["content"] == answer
+    assert any(line.startswith("I did not finish") for line in screen.notes)
+
+
+def test_an_ordinary_tool_error_such_as_a_probe_of_a_missing_file_adds_no_note(tmp_path):
+    scripted = ScriptedBrain(("", [call("read_file", path="missing.txt")]), ("There is no such file, so I made none.", []))
+    answer, _, screen, _ = run(tmp_path, scripted)
+    assert answer == "There is no such file, so I made none."
+    assert screen.notes == []
 
 
 def test_a_turn_that_recovers_after_a_failed_call_gets_no_warning(tmp_path):
@@ -344,3 +360,137 @@ def test_a_failed_file_change_is_left_to_the_claims_check_not_flagged_twice(tmp_
                              ("I could not change it.", []))
     answer, _, _, _ = run(tmp_path, scripted)
     assert answer == "I could not change it."
+
+
+NO_FLAGS = [("write_file", "no_overwrite", "overwrite"), ("write_file", "nooverwrite", "overwrite"),
+            ("run_command", "no_background", "background"), ("edit_file", "no_replace_all", "replace_all")]
+
+
+@pytest.mark.parametrize("tool,flag,real", NO_FLAGS)
+def test_a_negated_flag_is_never_turned_into_the_flag_it_negates(tool, flag, real):
+    assert real in tools.PROPERTIES[tool]
+    assert repair.repaired_keys({flag: True}, tools.PROPERTIES[tool]) == {flag: True}
+
+
+def test_a_negated_flag_on_a_tool_from_a_server_is_left_alone():
+    assert repair.repaired_keys({"no_recursive": True}, {"path": tools.TEXT, "recursive": {"type": "boolean"}}) == {
+        "no_recursive": True}
+
+
+def test_a_write_with_a_negated_overwrite_flag_does_not_overwrite(tmp_path):
+    (tmp_path / "keep.txt").write_text("original")
+    scripted = ScriptedBrain(("", [call("write_file", path="keep.txt", content="replacement", no_overwrite=True)]),
+                             ("Done.", []))
+    run(tmp_path, scripted)
+    assert (tmp_path / "keep.txt").read_text() == "original"
+
+
+def test_parameter_names_are_repaired_only_by_case_and_separators():
+    properties = {"file_path": tools.TEXT}
+    for written in ("filePath", "file-path", "FILE_PATH", "file path"):
+        assert repair.repaired_keys({written: "a"}, properties) == {"file_path": "a"}
+    assert repair.repaired_keys({"file_pth": "a"}, properties) == {"file_pth": "a"}
+
+
+def test_a_tool_name_wrapped_around_a_real_name_is_not_repaired():
+    names = ["read_file", "write_file"]
+    for wrapped in ("no_read_file", "read_file_now", "my_write_file_2", "dont_write_file"):
+        assert repair.matched_name(wrapped, names) is None
+
+
+def failing_model_brain(models, saved):
+    class Switching(ScriptedBrain):
+        def __init__(self, *replies):
+            super().__init__(*replies)
+            self.models = list(models)
+
+        @property
+        def model(self):
+            return self.models[min(len(self.sent), len(self.models) - 1)]
+
+        def remember_text_tool_format(self, model=""):
+            saved.append(model)
+
+    return Switching
+
+
+def test_the_failure_count_is_per_model_and_the_saved_choice_names_the_model_that_failed(tmp_path):
+    saved = []
+    brain_class = failing_model_brain(["a", "a", "a", "a", "b", "b"], saved)
+    scripted = brain_class(*unusable_rounds(repair.TEXT_FORMAT_AFTER_FAILURES), ("Sorry.", []))
+    _, _, _, workspace = run(tmp_path, scripted)
+    assert saved == ["a"]
+    assert repair.state_of(workspace, "a").text_mode and not repair.state_of(workspace, "b").text_mode
+
+
+def test_a_usable_call_resets_the_count_and_argument_type_errors_do_not_count(tmp_path):
+    (tmp_path / "a.txt").write_text("x\n")
+    rounds = []
+    for number in range(repair.TEXT_FORMAT_AFTER_FAILURES * 2):
+        rounds.append(("", [broken_call("no_such_tool", json.dumps({"n": number}), f"u{number}")]) if number % 2 == 0
+                      else ("", [call("read_file", f"r{number}", path="a.txt")]))
+    rounds += [("", [call("read_file", f"t{n}", path=5.5, limit="many")]) for n in range(5)]
+    scripted = ScriptedBrain(*rounds, ("Done.", []))
+    _, _, screen, workspace = run(tmp_path, scripted)
+    assert not repair.state_of(workspace, "").text_mode
+    assert repair.TEXT_SWITCH_NOTICE not in screen.activity
+
+
+def test_a_helper_keeps_its_own_failure_state(tmp_path):
+    workspace = tools.Workspace(tmp_path)
+    assert repair.state_of(workspace, "m", True) is not repair.state_of(workspace, "m", False)
+    assert repair.state_of(workspace, "m") is repair.state_of(workspace, "m")
+
+
+def test_text_blocks_may_carry_code_fences_inside_their_arguments(tmp_path):
+    readme = "# Title\n\n```python\nprint('hi')\n```\n\nDone.\n"
+    block = "```tool\n" + json.dumps({"name": "write_file", "arguments": {"path": "README.md", "content": readme}}) + "\n```"
+    scripted = ScriptedBrain(*unusable_rounds(repair.TEXT_FORMAT_AFTER_FAILURES), (block, []), ("Written.", []))
+    run(tmp_path, scripted)
+    assert (tmp_path / "README.md").read_text() == readme
+
+
+def test_a_lenient_text_block_with_a_raw_fence_in_a_value_still_ends_at_the_closing_fence():
+    calls, problems = repair.text_calls('```tool\n{"name": "read_file", "arguments": {"path": "a.txt",}}\n```\nafter', DEFINITIONS)
+    assert problems == [] and json.loads(calls[0]["function"]["arguments"]) == {"path": "a.txt"}
+
+
+def test_single_backslashes_in_paths_and_patterns_stay_literal_when_the_json_is_repaired():
+    raw = r"{'path': 'C:\Users\drew\app.py', 'pattern': '\d+\.py', }"
+    assert repair.loose_json(raw) == {"path": r"C:\Users\drew\app.py", "pattern": r"\d+\.py"}
+
+
+def test_raw_text_calls_are_hidden_from_the_screen_in_text_mode():
+    shown = []
+    hider = repair.TextCallHider(shown.append)
+    for piece in ("I will read it.\n``", "`to", "ol\n{\"name\": ", "\"read_file\"}\n```"):
+        hider.write(piece)
+    hider.finish()
+    assert "".join(shown) == "I will read it.\n"
+    plain = []
+    other = repair.TextCallHider(plain.append)
+    other.write("a ``")
+    other.finish()
+    assert "".join(plain) == "a ``"
+
+
+def test_an_unknown_tool_still_runs_the_pre_tool_hooks(tmp_path):
+    marker = tmp_path / "hook-ran"
+    script = hook_script(tmp_path, "mark", f"open({str(marker)!r}, 'w').write('yes')\n")
+    workspace = tools.Workspace(tmp_path)
+    scripted = ScriptedBrain(("", [call("mystery_tool", path="x")]), ("Sorry.", []))
+    agent.run_turn([{"role": "user", "content": "go"}], scripted, workspace,
+                   permissions.Gate(workspace, lambda q, p="", s="": "y"), Screen(),
+                   extras=with_hooks(workspace, ("PreToolUse", "", script)))
+    assert marker.read_text() == "yes"
+    assert results_sent(scripted, 1)[0].startswith(repair.UNKNOWN_TOOL_LEAD)
+
+
+def test_a_local_model_is_not_asked_whether_the_outside_server_takes_tools(monkeypatch):
+    client = brain.Brain(settings.Settings(base_url="http://127.0.0.1:1", api_key="k", model="arty/small"))
+
+    def fail():
+        raise AssertionError("must not look for an outside server")
+
+    monkeypatch.setattr(client, "known_target", fail)
+    assert client.tools_refused() is False

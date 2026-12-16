@@ -630,8 +630,6 @@ def result_of(call: dict, helpers: Helpers, can_explore: bool, done: list, extra
     name, arguments, problem = call_parts(call, helpers.offered)
     if arguments is None:
         return problem
-    if not is_known_tool(name, helpers.offered, extras):
-        return f"{repair.UNKNOWN_TOOL_LEAD} {name}. {repair.unknown_tool_help(helpers.offered)}"
     show_step(helpers.screen, name, arguments)
     before = extras.hook("PreToolUse", {"tool_name": name, "tool_input": arguments}, name)
     show_problems(helpers.screen, before)
@@ -639,6 +637,8 @@ def result_of(call: dict, helpers: Helpers, can_explore: bool, done: list, extra
         blocked = f"{HOOK_BLOCKED} {before.feedback}".strip()
         tell(helpers.screen, "show_outcome", one_line(blocked), True)
         return blocked
+    if not is_known_tool(name, helpers.offered, extras):
+        return f"{repair.UNKNOWN_TOOL_LEAD} {name}. {repair.unknown_tool_help(helpers.offered)}"
     with working(helpers.screen, step_line(name, arguments), threading.current_thread() is helpers.asking_thread):
         result = tool_result(name, arguments, helpers, can_explore, done, extras, before)
     tell(helpers.screen, "show_outcome", *outcome_line(name, result))
@@ -877,9 +877,12 @@ def still_too_long(error: Exception, brain) -> brain_module.WindowOverflow:
 
 def replied(brain, messages: list[dict], offered: list[dict], screen, squeeze, as_text: bool = False) -> dict:
     def ask() -> dict:
-        if as_text:
-            return brain.reply(repair.as_text_messages(messages), tools=[], on_text=screen.show_text)
-        return brain.reply(messages, tools=offered, on_text=screen.show_text)
+        if not as_text:
+            return brain.reply(messages, tools=offered, on_text=screen.show_text)
+        hider = repair.TextCallHider(screen.show_text)
+        reply = brain.reply(repair.as_text_messages(messages), tools=[], on_text=hider.write)
+        hider.finish()
+        return reply
 
     try:
         return ask()
@@ -916,28 +919,36 @@ def asks_brain(brain, method: str) -> bool:
     return bool(asked()) if asked is not None else False
 
 
-def remember_text_format(brain, screen) -> None:
+def remember_text_format(brain, screen, model: str) -> None:
     remembered = getattr(brain, "remember_text_tool_format", None)
     if remembered is None:
         return
     try:
-        remembered()
+        remembered(model)
     except (OSError, settings_module.SettingsError) as error:
         tell(screen, "show_activity", f"Couldn't save the text tool format for this model: {error}")
 
 
 def switch_to_text_format(state: repair.Reliability, brain, screen, notice: str, remember: bool = True) -> None:
-    state.text_mode = True
-    if not state.announced:
-        state.announced = True
+    if not state.enter_text_mode():
+        return
+    if state.announce_once():
         tell(screen, "show_activity", notice)
     if remember:
-        remember_text_format(brain, screen)
+        remember_text_format(brain, screen, str(getattr(brain, "model", "") or ""))
 
 
 def settle_tool_format(state: repair.Reliability, brain, screen) -> None:
     if not state.text_mode and asks_brain(brain, "tools_refused"):
         switch_to_text_format(state, brain, screen, repair.TEXT_UNSUPPORTED_NOTICE)
+
+
+def remembered_text_format(state: repair.Reliability, brain, screen) -> None:
+    if state.checked:
+        return
+    state.checked = True
+    if not state.text_mode and asks_brain(brain, "uses_text_tool_format"):
+        switch_to_text_format(state, brain, screen, repair.TEXT_REMEMBERED_NOTICE, remember=False)
 
 
 def is_known_tool(name: str, offered: list[dict], extras) -> bool:
@@ -946,15 +957,21 @@ def is_known_tool(name: str, offered: list[dict], extras) -> bool:
 
 
 def is_unusable(call: dict, offered: list[dict], extras) -> bool:
-    name, _arguments, problem = call_parts(call, offered)
-    return bool(problem) or not is_known_tool(name, offered, extras)
+    function = call.get("function") or {}
+    try:
+        parsed_arguments(function.get("arguments"))
+    except ValueError:
+        return True
+    return not is_known_tool(function.get("name", ""), offered, extras)
 
 
 def failed_calls(calls: list[dict], results: list[str], offered: list[dict], extras) -> list[tuple[str, str]]:
-    failed = [(call, result) for call, result in zip(calls, results) if result.startswith(ERROR_LEAD)]
-    unwatched = [(call, result) for call, result in failed if is_unusable(call, offered, extras)
-                 or (call.get("function") or {}).get("name") not in tools.CHANGING_TOOLS]
-    return [((call.get("function") or {}).get("name", ""), result) for call, result in unwatched]
+    return [((call.get("function") or {}).get("name", ""), result) for call, result in zip(calls, results)
+            if result.startswith(ERROR_LEAD) and (is_unusable(call, offered, extras) or is_refused_repair(call, offered))]
+
+
+def is_refused_repair(call: dict, offered: list[dict]) -> bool:
+    return bool(call_parts(call, offered)[2])
 
 
 def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None, can_explore=True, done=None,
@@ -971,14 +988,14 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
     recent, continued, steered_from, nudges = [], 0, None, []
     approved_with, reminded = None, False
     failures, steered_failures, misses, warned_near_window = [], set(), {}, False
-    state, failed_last = repair.state_of(workspace), []
+    failed_last = []
     empty_replies = cut_replies = unreadable_blocks = 0
     helpers.offered = offered
-    if not state.text_mode and asks_brain(brain, "uses_text_tool_format"):
-        switch_to_text_format(state, brain, screen, repair.TEXT_REMEMBERED_NOTICE, remember=False)
     while True:
         if stopped is not None and stopped.is_set():
             return HELPER_STOPPED
+        state = repair.state_of(workspace, str(getattr(brain, "model", "") or ""), not can_explore)
+        remembered_text_format(state, brain, screen)
         settle_tool_format(state, brain, screen)
         if state.text_mode:
             repair.with_text_prompt(messages, offered)
@@ -1045,8 +1062,10 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
                 continue
             if not failed_last:
                 return content
-            honest = f"{content}\n\n{repair.not_finished_note(failed_last)}"
+            note = repair.not_finished_note(failed_last)
+            honest = f"{content}\n\n{note}"
             messages[-1] = {"role": "assistant", "content": honest}
+            tell(screen, "note", note, "error")
             return honest
         nudges = []
         calls = repair.repaired_calls(calls, offered)
@@ -1056,7 +1075,8 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
         raw_results = results_of(calls, helpers, can_explore, done, extras)
         results = advised_results(calls, raw_results, misses, workspace, gate)
         failed_last = failed_calls(calls, raw_results, offered, extras)
-        state.failures += sum(is_unusable(call, offered, extras) for call in calls)
+        for call in calls:
+            state.record(is_unusable(call, offered, extras))
         for call, result in zip(calls, results):
             messages.append({"role": "tool", "tool_call_id": call.get("id") or "", "content": result})
             tell(screen, "show_tool_result", call, result)
@@ -1066,7 +1086,7 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
                 tell(screen, "tell_mode_entered", gate.mode, warning)
         offered = with_undo_offered(offered, workspace)
         helpers.offered = offered
-        if not state.text_mode and state.failures >= repair.TEXT_FORMAT_AFTER_FAILURES:
+        if not state.text_mode and state.has_failed_enough():
             switch_to_text_format(state, brain, screen, repair.TEXT_SWITCH_NOTICE)
         if squeeze:
             squeeze(messages)

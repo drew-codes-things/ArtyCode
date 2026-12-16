@@ -32,9 +32,11 @@ tells the model plainly about the rest, so it can try again.
 
 - **Repaired quietly:** arguments with a trailing comma, single quotes, a raw newline inside a text value, a code
   fence around them, a missing closing brace or bracket at the very end, or JSON sent as text inside text; a tool name
-  in the wrong case or spelled slightly differently (`Read_File`, `readFile`, `read_fil`); a parameter name that is a
-  near miss of the tool's own (`pth` for `path`). A name or parameter is only changed when exactly one tool or
-  parameter matches; two close candidates, or none, are left alone. A text value cut off in the middle is never
+  in the wrong case or spelled slightly differently (`Read_File`, `readFile`, `read_fil`); a parameter name that
+  differs from the tool's own only by case or separators (`filePath`, `file-path`, `FILE_PATH` for `file_path`).
+  A tool name is only changed when exactly one tool matches; two close candidates, none, or a name that is a real
+  tool name with something added (`no_read_file`) are left alone. Parameter names are never matched by spelling, so
+  `no_overwrite` is never read as `overwrite`. A text value cut off in the middle is never
   completed.
 - **Never widened:** a repaired call is exactly the call the model meant, with the same tool and the same
   arguments, and it meets the same permission checks, rules and hooks as any other call. The conversation keeps the
@@ -53,9 +55,12 @@ tells the model plainly about the rest, so it can try again.
   is told back, and after three of those in a row ArtyCode stops. ArtyCode saves the choice for that model as
   `tool_format: "text"` in its `model_overrides` entry (see [Configuration](configuration.md)), so the next session
   starts in the text format.
-- **No false "done":** when a turn ends and the last step failed (a tool error, or a call that could not be read or
-  repaired), the final message ends with a line saying it did not finish and which step failed. A failed file change is left to
-the existing check of claims against what was really done, which already sends a false "done" back.
+- **No false "done":** when a turn ends and the last step was a call that could not be read or repaired (bad
+  arguments, an unknown tool, arguments of the wrong type), the final message ends with a line saying it did not
+  finish and which step failed, and the same line is shown as a note. Ordinary tool errors (a missing file, a failed
+  edit) are not flagged here: the model usually explains them, and a failed file change is covered by the existing
+  check of claims against what was really done. The count that triggers the text format only counts calls that cannot
+  be read or name no tool, in a row, per model; a helper counts for itself.
 
 ## Pictures, pages and live checks
 

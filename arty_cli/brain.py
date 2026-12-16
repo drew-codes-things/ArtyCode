@@ -1233,6 +1233,8 @@ class Brain:
         return with_written_calls(reply, tools)
 
     def tools_refused(self) -> bool:
+        if not is_outside_model(self.model):
+            return False
         target = self.known_target()
         return target is not None and not self.facts_for(target).takes_tools()
 
@@ -1240,11 +1242,12 @@ class Brain:
         found = override_of(self.settings, self.model)
         return found is not None and found.tool_format == remote_model.TEXT_TOOL_FORMAT
 
-    def remember_text_tool_format(self) -> None:
-        settings_module.remember_text_tool_format(self.model)
+    def remember_text_tool_format(self, model: str = "") -> None:
+        model = model or self.model
+        settings_module.remember_text_tool_format(model)
         stored = {each.model: each for each in self.settings.model_overrides}
-        current = stored.get(self.model, remote_model.ModelOverride(self.model))
-        stored[self.model] = replace(current, tool_format=remote_model.TEXT_TOOL_FORMAT)
+        current = stored.get(model, remote_model.ModelOverride(model))
+        stored[model] = replace(current, tool_format=remote_model.TEXT_TOOL_FORMAT)
         self.settings = replace(self.settings, model_overrides=tuple(stored.values()))
 
     def chat_body(self, messages, tools) -> dict:
