@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 
 from arty_cli import cli, permissions, remote, screen
-from arty_cli.serve import is_within
+from arty_cli.serve import SESSION_MARK, is_within
 
 POLL_SECONDS = 0.2
 REQUEST_ID_BYTES = 6
@@ -97,7 +97,21 @@ class Channel:
         with self.answered:
             self.ended = True
             self.answered.notify_all()
+        self.drop_queued_prompts()
         self.prompts.put(None)
+
+    def drop_queued_prompts(self) -> None:
+        while True:
+            try:
+                self.prompts.get_nowait()
+            except queue.Empty:
+                return
+
+    def end_now(self) -> None:
+        self.end()
+        self.stopped_by = ANSWERED_BY
+        if not self.waker.stop_turn():
+            self.stopped_by = ""
 
     def take(self, item: dict) -> None:
         kind = item.get("type")
@@ -108,6 +122,8 @@ class Channel:
                 if item["request_id"] in self.open_requests:
                     self.answers[item["request_id"]] = item["allow"]
                     self.answered.notify_all()
+        elif kind == "end":
+            self.end_now()
         elif kind == "interrupt":
             self.stopped_by = ANSWERED_BY
             if not self.waker.stop_turn():
@@ -115,13 +131,14 @@ class Channel:
                 self.emit({"type": "status", "text": remote.NOTHING_TO_STOP})
 
     def next_prompt(self) -> str | None:
-        while True:
+        while not self.ended:
             try:
                 return self.prompts.get(timeout=POLL_SECONDS)
             except queue.Empty:
                 continue
             except KeyboardInterrupt:
                 continue
+        return None
 
     def answer(self, prompt: str, answers: dict, question: str, details: str = "") -> tuple[str, str]:
         request_id = secrets.token_hex(REQUEST_ID_BYTES)
@@ -192,7 +209,7 @@ def served(session, channel: Channel) -> int:
     channel.emit(init_event(session))
     while True:
         text = channel.next_prompt()
-        if text is None:
+        if text is None or channel.ended:
             return 0
         channel.emit({"type": "user", "text": text})
         answered = asked(session, text)
@@ -214,6 +231,7 @@ def parse_arguments(argv):
     parser.add_argument("--ceiling", choices=permissions.MODES, required=True)
     parser.add_argument("--model", default=None)
     parser.add_argument("--resume", default=None)
+    parser.add_argument("--mark", default="")
     found = parser.parse_args(argv)
     if not is_within(found.permission_mode, found.ceiling):
         parser.error("the permission mode is wider than the ceiling")
@@ -237,9 +255,19 @@ def event_stream():
     return events
 
 
+def private_input():
+    incoming = os.fdopen(os.dup(sys.stdin.fileno()), "rb")
+    nothing = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(nothing, sys.stdin.fileno())
+    os.close(nothing)
+    return incoming
+
+
 def main(argv=None) -> int:
     found = parse_arguments(sys.argv[1:] if argv is None else argv)
-    channel = Channel(event_stream(), sys.stdin.buffer, found.ceiling)
+    if found.mark:
+        os.environ[SESSION_MARK] = found.mark
+    channel = Channel(event_stream(), private_input(), found.ceiling)
     arguments = cli.parse_arguments(session_words(found))
     arguments.served = lambda session: served(session, channel)
     channel.start()

@@ -57,8 +57,10 @@ new key, stop the server, remove the file and start it again.
   `localhost` still are not. The traffic isn't encrypted, so an SSH tunnel to `127.0.0.1` is the safer way to reach it
   from elsewhere.
 
-Each session runs as its own ArtyCode process with the project as its folder. Ctrl-C (or `SIGTERM`) stops the server
-and ends every session; a session still working is told to stop first, given 5 seconds, then stopped.
+Each session runs as its own ArtyCode process with the project as its folder. Ctrl-C (or `SIGTERM` or `SIGHUP`) stops
+the server and ends every session at once; a session still working is told to stop first, given 5 seconds, then
+stopped. Ending a session drops the prompts still waiting in its queue and stops the commands it started, background
+ones too. On Linux the server also stops any command a session left behind when its process ended some other way.
 
 ## Endpoints
 
@@ -73,7 +75,7 @@ All paths start with `/v1`. Errors come back as `{"error": "..."}` with a fittin
 | `POST /v1/sessions/<id>/prompt` | `{"text": "..."}` | `202`; requests queue and run one after another |
 | `POST /v1/sessions/<id>/approvals` | `{"request_id": "...", "allow": true}` | `202`, or `404` when no such question is open |
 | `POST /v1/sessions/<id>/interrupt` | `{}` | `202`; stops the running request as Esc does, keeping what finished |
-| `DELETE /v1/sessions/<id>` | | `202`; ends the session (its conversation stays saved, `resume` carries on with it) |
+| `DELETE /v1/sessions/<id>` | | `202`; ends the session, dropping queued prompts (its conversation stays saved, `resume` carries on with it) |
 
 The last 5,000 events of a session are kept, so a stream opened late (or again) starts from the beginning or from
 `after`. The 20 most recent ended sessions stay in the list.

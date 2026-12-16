@@ -1,6 +1,8 @@
 import http.client
+import io
 import json
 import os
+import secrets
 import stat
 import sys
 import threading
@@ -547,3 +549,147 @@ def test_questions_go_to_the_api_as_events_not_as_terminal_choices(tmp_path, pro
                        for note in notes)
         assert not any("remote control" in note for note in notes)
         reader.close()
+
+
+LINUX_ONLY = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the process table in /proc")
+
+
+def unique_sleep() -> str:
+    return f"sleep {secrets.randbelow(10 ** 6) + 10 ** 6}"
+
+
+def processes_running(command: str) -> list[int]:
+    wanted = command.encode().split()
+    found = []
+    for entry in Path("/proc").iterdir():
+        try:
+            if entry.name.isdigit() and (entry / "cmdline").read_bytes().split(b"\0")[:-1] == wanted:
+                text = (entry / "stat").read_text()
+                found += [int(entry.name)] if text[text.rindex(")") + 2] not in "ZX" else []
+        except OSError:
+            continue
+    return found
+
+
+def seen_soon(command: str, wait: float = 30.0) -> bool:
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        if processes_running(command):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def gone_soon(command: str, wait: float = 10.0) -> bool:
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        if not processes_running(command):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_ending_the_channel_drops_prompts_still_waiting():
+    channel = api_session.Channel(io.StringIO(), io.BytesIO(), permissions.DEFAULT)
+    channel.take({"type": "message", "text": "queued before the end"})
+    channel.take({"type": "end"})
+    channel.take({"type": "message", "text": "sent after the end"})
+    assert channel.ended and channel.next_prompt() is None
+
+
+def test_ending_the_hub_tells_the_session_to_end_before_closing_its_input(tmp_path):
+    hub = serve.Hub(tmp_path, permissions.DEFAULT, 1, fake_start(tmp_path))
+    session = hub.start(permissions.DEFAULT, "", "", "")
+    sent = []
+    session.send = lambda event: sent.append(event)
+    hub.end(session).join(serve.END_GRACE_SECONDS * 3)
+    assert sent == [{"type": "end"}] and session.process.poll() is not None
+
+
+@LINUX_ONLY
+def test_a_queued_prompt_never_runs_after_the_session_is_deleted(tmp_path, project, monkeypatch):
+    first, second = unique_sleep(), unique_sleep()
+    with model_server(monkeypatch, ("", ("run_command", {"command": first})),
+                      ("", ("run_command", {"command": second})), ("done", None)), \
+            running(tmp_path, start=serve.started_process, project=project, ceiling=permissions.ALLOW_ALL) as served:
+        session_id, reader = started_session(served, prompt="one")
+        assert seen_soon(first)
+        call(served, "POST", f"/v1/sessions/{session_id}/prompt", body={"text": "two"})
+        call(served, "DELETE", f"/v1/sessions/{session_id}")
+        reader.until(lambda event: event["type"] == "ended", 30)
+        reader.close()
+    assert gone_soon(first) and not seen_soon(second, 2.0)
+
+
+@LINUX_ONLY
+@pytest.mark.parametrize("ending", ["terminate", "kill"])
+def test_a_running_command_never_outlives_its_session_process(tmp_path, project, monkeypatch, ending):
+    command = unique_sleep()
+    with model_server(monkeypatch, ("", ("run_command", {"command": command})), ("never", None)), \
+            running(tmp_path, start=serve.started_process, project=project, ceiling=permissions.ALLOW_ALL) as served:
+        session_id, reader = started_session(served, prompt="wait")
+        assert seen_soon(command)
+        getattr(served.hub.get(session_id).process, ending)()
+        reader.until(lambda event: event["type"] == "ended", 30)
+        reader.close()
+    assert gone_soon(command)
+
+
+def test_serve_stops_on_a_hang_up_as_on_terminate(tmp_path):
+    if not hasattr(serve.signal, "SIGHUP"):
+        pytest.skip("no hang-up signal here")
+    hub = serve.Hub(tmp_path, permissions.DEFAULT, 1, fake_start(tmp_path))
+    served = serve.Served(KEY, hub, 0, False, quiet=True)
+    server = serve.started_server(served, "127.0.0.1")
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    previous = serve.stop_on_signals(server)
+    try:
+        os.kill(os.getpid(), serve.signal.SIGHUP)
+        serving.join(10)
+        assert not serving.is_alive()
+    finally:
+        for number, handler in previous.items():
+            serve.signal.signal(number, handler)
+        server.server_close()
+
+
+def stubborn_start(tmp_path):
+    script = tmp_path / "stubborn.py"
+    script.write_text("import signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                      "sys.stdin.read()\ntime.sleep(300)\n")
+
+    def start(command, project):
+        return serve.subprocess.Popen([sys.executable, str(script)], stdin=serve.subprocess.PIPE,
+                                      stdout=serve.subprocess.PIPE, stderr=serve.subprocess.PIPE, cwd=str(project))
+    return start
+
+
+def test_sessions_are_ended_side_by_side_when_the_server_stops(tmp_path, monkeypatch):
+    monkeypatch.setattr(serve, "END_GRACE_SECONDS", 1.0)
+    hub = serve.Hub(tmp_path, permissions.DEFAULT, 3, stubborn_start(tmp_path))
+    sessions = [hub.start(permissions.DEFAULT, "", "", "") for _ in range(3)]
+    started = time.monotonic()
+    hub.end_all()
+    assert time.monotonic() - started < 3 * 2 * serve.END_GRACE_SECONDS
+    assert all(session.process.poll() is not None for session in sessions)
+
+
+def test_a_second_ctrl_c_while_stopping_still_stops_every_session(tmp_path, monkeypatch):
+    hub = serve.Hub(tmp_path, permissions.DEFAULT, 2, stubborn_start(tmp_path))
+    sessions = [hub.start(permissions.DEFAULT, "", "", "") for _ in range(2)]
+
+    def interrupted(_threads):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(serve, "wait_for_all", interrupted)
+    hub.end_all()
+    assert all(session.process.wait(5) is not None for session in sessions)
+
+
+def test_programs_the_session_runs_cannot_read_the_answers_channel():
+    code = ("import os, sys\nfrom arty_cli import api_session\nincoming = api_session.private_input()\n"
+            "print(repr(os.read(0, 64)), repr(incoming.readline()))\n")
+    found = serve.subprocess.run([sys.executable, "-c", code], input=b'{"type": "answer"}\n', capture_output=True,
+                                 env={**os.environ, "PYTHONPATH": str(Path(serve.__file__).resolve().parents[1])},
+                                 timeout=60)
+    assert found.stdout.decode().split() == ["b''", "b'{\"type\":", "\"answer\"}\\n'"]

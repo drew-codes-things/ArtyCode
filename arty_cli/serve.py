@@ -45,6 +45,9 @@ KEEP_ALIVE_SECONDS = 15
 MAX_KEPT_EVENTS = 5000
 MAX_ENDED_KEPT = 20
 END_GRACE_SECONDS = 5
+SESSION_MARK = "ARTY_API_SESSION"
+PROCESS_FOLDER = Path("/proc")
+STOP_SIGNALS = ("SIGTERM", "SIGHUP")
 MAX_EVENT_LINE_BYTES = 4_194_304
 MAX_NOTE_CHARS = 2000
 API = "/v1"
@@ -308,9 +311,12 @@ class ApiSession:
                     self.add(note_event(f"Closing the session's input failed: {error}"))
 
 
-def child_command(project: Path, mode: str, ceiling: str, model: str = "", resume: str = "") -> list[str]:
+def child_command(project: Path, mode: str, ceiling: str, model: str = "", resume: str = "",
+                  mark: str = "") -> list[str]:
     words = [sys.executable, "-P", "-m", "arty_cli.api_session", "--project", str(project),
              "--permission-mode", mode, "--ceiling", ceiling]
+    if mark:
+        words.append(f"--mark={mark}")
     if model:
         words.append(f"--model={model}")
     if resume:
@@ -365,12 +371,13 @@ class Hub:
                 raise RequestError(429, f"This server runs at most {self.max_sessions} sessions at once. End one "
                                         "(DELETE /v1/sessions/<id>) first.")
             self.forget_old()
-            command = child_command(self.project, mode, self.ceiling, model, resume)
+            session_id = secrets.token_hex(SESSION_ID_BYTES)
+            command = child_command(self.project, mode, self.ceiling, model, resume, session_id)
             try:
                 process = self.start_process(command, self.project)
             except OSError as error:
                 raise RequestError(500, f"The session couldn't start: {error}") from None
-            session = ApiSession(secrets.token_hex(SESSION_ID_BYTES), mode, process)
+            session = ApiSession(session_id, mode, process)
             self.sessions[session.id] = session
         watch(session)
         if prompt:
@@ -388,34 +395,84 @@ class Hub:
             found = list(self.sessions.values())
         return [session.described() for session in found]
 
-    def end(self, session: ApiSession) -> None:
+    def end(self, session: ApiSession) -> threading.Thread | None:
         if session.ended:
-            return
-        if session.state == WORKING:
-            try:
-                session.send({"type": "interrupt"})
-            except RequestError as error:
-                session.add(note_event(f"The running request couldn't be stopped first: {error}"))
+            return None
+        try:
+            session.send({"type": "end"})
+        except RequestError as error:
+            session.add(note_event(f"The session couldn't be told to end first: {error}"))
         session.close_input()
-        threading.Thread(target=stop_later, args=(session,), daemon=True, name="arty-api-stop").start()
+        stopping = threading.Thread(target=stop_later, args=(session,), daemon=True, name="arty-api-stop")
+        stopping.start()
+        return stopping
 
     def end_all(self) -> None:
-        for session in list(self.sessions.values()):
-            self.end(session)
-        for session in list(self.sessions.values()):
-            stop_later(session)
+        sessions = list(self.sessions.values())
+        stopping = [thread for thread in map(self.end, sessions) if thread is not None]
+        try:
+            wait_for_all(stopping)
+        except KeyboardInterrupt:
+            for session in sessions:
+                stop_now(session)
+
+
+def wait_for_all(threads: list[threading.Thread]) -> None:
+    for thread in threads:
+        thread.join()
 
 
 def stop_later(session: ApiSession) -> None:
     try:
         session.process.wait(END_GRACE_SECONDS)
-        return
     except subprocess.TimeoutExpired:
         session.process.terminate()
+        try:
+            session.process.wait(END_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            stop_now(session)
+    stop_left_behind(session.id)
+
+
+def stop_now(session: ApiSession) -> None:
+    session.process.kill()
+    if sys.platform != "win32":
+        signal_group(session.process.pid)
+    stop_left_behind(session.id)
+
+
+def signal_group(group: int) -> None:
+    if group == os.getpgrp():
+        return
     try:
-        session.process.wait(END_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        session.process.kill()
+        os.killpg(group, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def is_marked(environ_path: Path, wanted: bytes) -> bool:
+    try:
+        return wanted in environ_path.read_bytes().split(b"\0")
+    except OSError:
+        return False
+
+
+def processes_marked(session_id: str) -> list[int]:
+    wanted = f"{SESSION_MARK}={session_id}".encode()
+    try:
+        entries = [entry for entry in os.scandir(PROCESS_FOLDER) if entry.name.isdigit()]
+    except OSError:
+        return []
+    return [int(entry.name) for entry in entries if is_marked(Path(entry.path) / "environ", wanted)]
+
+
+def stop_left_behind(session_id: str) -> None:
+    for pid in processes_marked(session_id):
+        try:
+            signal_group(os.getpgid(pid))
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            continue
 
 
 def watch(session: ApiSession) -> None:
@@ -454,6 +511,7 @@ def read_notes(session: ApiSession) -> None:
 
 def wait_for_end(session: ApiSession, readers: list[threading.Thread]) -> None:
     code = session.process.wait()
+    stop_left_behind(session.id)
     for reader in readers:
         reader.join()
     session.exit_code = code
@@ -786,18 +844,24 @@ def serve_until_stopped(server: ApiServer, served: Served, host: str, project: P
     shown = f"[{host}]" if ":" in host else host
     served.log(f"ArtyCode API on http://{shown}:{served.port}{API} for {project} (sessions may go up to "
                f"{served.hub.ceiling} mode, {served.hub.max_sessions} at once). Ctrl-C stops it.")
-    previous = signal.signal(signal.SIGTERM, lambda number, frame: threading.Thread(
-        target=server.shutdown, daemon=True).start()) if hasattr(signal, "SIGTERM") else None
+    previous = stop_on_signals(server)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         served.log("Stopping.")
     finally:
-        if previous is not None:
-            signal.signal(signal.SIGTERM, previous)
+        for number, handler in previous.items():
+            signal.signal(number, handler)
         served.hub.end_all()
         server.server_close()
     return 0
+
+
+def stop_on_signals(server: ApiServer) -> dict:
+    def shut_down(_number, _frame) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+    numbers = [getattr(signal, name) for name in STOP_SIGNALS if hasattr(signal, name)]
+    return {number: signal.signal(number, shut_down) for number in numbers}
 
 
 def run(argv: list[str]) -> int:
