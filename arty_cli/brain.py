@@ -397,9 +397,11 @@ def outside_listing(url: str, key: str, seconds: float = LIST_SECONDS, name: str
         if error.code == REFUSED_KEY:
             raise SetupProblem(f"{outside_label(url, name=name)} refused the key. Run `arty-cli login outside` to give it "
                                "again.") from None
-        raise NoListing(f"{outside_label(url, name=name)} couldn't list its models: {error_message(error) or error.code}") from None
+        raise NoListing(f"{outside_label(url, name=name)} couldn't list its models: "
+                        f"{masked(error_message(error), key) or error.code}") from None
     except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError, AttributeError) as error:
-        raise BrainError(f"Couldn't get the models of {outside_label(url, name=name)}: {plain_reason(error)}") from None
+        raise BrainError(f"Couldn't get the models of {outside_label(url, name=name)}: "
+                         f"{masked(plain_reason(error), key)}") from None
     if not isinstance(listed, list):
         return []
     return [entry for entry in listed if isinstance(entry, dict) and entry.get("id")]
@@ -1080,8 +1082,9 @@ class Brain:
                           plain_reason(error)) from None
 
     def outside_refusal(self, error: urllib.error.HTTPError, found: dict) -> BrainError:
-        who = server_label(self.outside_target().server)
-        detail = str(found.get("message") or "")
+        server = self.outside_target().server
+        who = server_label(server)
+        detail = masked(str(found.get("message") or ""), server.key)
         if error.code == REFUSED_KEY:
             return SetupProblem(f"{who} refused the key. Run `arty-cli login outside` to give it again.")
         if error.code in MISSING_MODEL_CODES and MISSING_MODEL.search(detail):
@@ -1094,13 +1097,14 @@ class Brain:
 
     def messages_failure(self, problem: messages_api.MessagesProblem,
                          server: settings_module.RemoteServer | None = None) -> BrainError:
-        who = server_label(server or self.outside_target().server)
+        chosen = server or self.outside_target().server
+        who, detail = server_label(chosen), masked(problem.detail, chosen.key)
         if problem.kind == messages_api.CONNECTION:
-            return Dropped(f"Lost the connection to {who} ({problem.detail}).", problem.detail)
+            return Dropped(f"Lost the connection to {who} ({detail}).", detail)
         if problem.kind == messages_api.OVERFLOW:
-            return WindowOverflow(problem.detail or OVERFLOW_FALLBACK, self.model)
+            return WindowOverflow(detail or OVERFLOW_FALLBACK, self.model)
         failure, wording = MESSAGES_WORDING.get(problem.kind, MESSAGES_WORDING[messages_api.OTHER])
-        return failure(wording.format(who=who, model=self.model, detail=problem.detail or problem.kind,
+        return failure(wording.format(who=who, model=self.model, detail=detail or problem.kind,
                                       seconds=STREAM_IDLE_SECONDS, hint=self.unmatched_server_hint()))
 
     def messages_answer(self, target: Target, body: dict, definitions: list[dict], on_text) -> tuple:

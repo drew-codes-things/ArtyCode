@@ -349,3 +349,21 @@ def test_the_quick_checks_behind_the_header_wait_five_seconds_and_do_not_block_a
         assert talk(client)["content"] == "hello"
     assert waits == [brain.QUICK_LIST_SECONDS, brain.LIST_SECONDS]
 
+
+def echoing(method, path, count):
+    return 400, json.dumps({"error": {"message": f"bad request for key {ECHOED_KEY}: nope"}}), JSON
+
+
+ECHOED_KEY = "sk-echoed-0123456789"
+
+
+def test_a_server_that_echoes_the_key_in_its_errors_never_shows_it(home):
+    with scripted(echoing) as (url, _):
+        written({"outside_url": url, "outside_key": ECHOED_KEY, "model": "outside/x"})
+        client = brain.Brain(settings.load())
+        said = []
+        for call in (client.available_models, lambda: talk(client)):
+            with pytest.raises(brain.BrainError) as caught:
+                call()
+            said.append(str(caught.value))
+    assert all(ECHOED_KEY not in text and "***" in text for text in said), said
