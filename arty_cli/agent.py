@@ -401,13 +401,17 @@ def agree_without_asking(question: str, preview: str = "", scope: str = "") -> s
     return permissions.YES
 
 
+def hook_allow_stays_checked(name: str, gate) -> bool:
+    return gate.runs_like_auto() and name in tools.CHANGING_TOOLS
+
+
 def gate_refusal(name: str, arguments: dict, gate, extras, decision: str = "", reason: str = "") -> str | None:
     denied = gate.rule_refusal(name, arguments)
     if denied:
         return denied
     if decision == hooks.ALLOW and gate.mode != permissions.PLAN:
-        return None
-    if decision == hooks.ASK and gate.mode != permissions.AUTO:
+        return gate.check_auto_change(name, arguments) if hook_allow_stays_checked(name, gate) else None
+    if decision == hooks.ASK and not gate.runs_like_auto():
         return gate.confirm(f"A hook asks you to confirm {activity_line(name, arguments)}"
                             f"{f' ({reason})' if reason else ''}?")
     return extras.check(name, arguments, gate) if extras.handles(name) else gate.check(name, arguments)

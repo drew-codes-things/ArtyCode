@@ -348,3 +348,31 @@ def test_a_lint_that_cannot_start_its_sandbox_says_so_after_the_change(workspace
     workspace.lint = VanishedSandboxLint()
     note = workspace.lint_note(workspace.root / "a.py", "x = 1\n")
     assert sandbox.BWRAP_GONE.split("{")[0] in note
+
+
+@pytest.mark.parametrize("name, arguments", [
+    ("read_file", {"path": "~/.ssh/id"}),
+    ("run_command", {"command": "touch made-by-plan-helper"}),
+    ("write_file", {"path": "x.txt", "content": "x"}),
+])
+def test_a_hook_that_asks_cannot_open_a_read_only_helper_of_an_auto_session(workspace, name, arguments):
+    parent, asker = auto_gate(workspace)
+    helper = agent.Helpers(object(), workspace, parent, QuietScreen(), extras.NONE).helper_gate(permissions.PLAN)
+    plain = agent.gate_refusal(name, arguments, helper, extras.NONE)
+    asked = agent.gate_refusal(name, arguments, helper, extras.NONE, hooks.ASK, "hook")
+    assert plain is not None and asked == plain
+    assert asker.questions == []
+
+
+@pytest.mark.parametrize("path", PLACES_AUTO_LEAVES_ALONE)
+def test_a_hook_that_allows_does_not_open_what_auto_leaves_alone(workspace, path):
+    gate, asker = auto_gate(workspace)
+    refusal = agent.gate_refusal("write_file", change_arguments(path), gate, extras.NONE, hooks.ALLOW)
+    assert refusal and refusal.startswith(permissions.AUTO_LEFT_ALONE_LEAD)
+    assert asker.questions == []
+
+
+def test_a_hook_that_allows_still_lets_auto_change_the_project(workspace):
+    gate, asker = auto_gate(workspace)
+    assert agent.gate_refusal("write_file", change_arguments("a.py"), gate, extras.NONE, hooks.ALLOW) is None
+    assert asker.questions == []
