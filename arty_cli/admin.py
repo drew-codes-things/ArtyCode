@@ -456,6 +456,8 @@ GIT_HEAD_CONTENT = re.compile(rb"ref: \S|[0-9a-f]{40}\s*$|[0-9a-f]{64}\s*$")
 SEARCH_CAPPED_NOTE = ("{count} folders in the project were not searched for git repositories (more than "
                       f"{MAX_SEARCHED_ENTRIES:,} entries, or past {MAX_SEARCHED_FOLDERS:,} folders), so hooks in "
                       "them are not watched")
+LINKED_CAPPED_NOTE = ("{count} big folders reached through links out of the project (a link to a temp folder, say) were "
+                      "not searched for git repositories; that matters only if you run git inside them")
 SKIPPED_SEARCH_FOLDERS = {"node_modules", ".venv", "venv", "__pycache__", GIT_FOLDER}
 WINDOWS_SYSTEM_VARIABLES = ("SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
                             "ProgramData")
@@ -1383,8 +1385,17 @@ class RepositorySearch:
     def git_folders(self) -> list[Path]:
         return list(dict.fromkeys(folder for found in self.markers.values() for folder in found))
 
+    def unsearched_in_project(self) -> list[str]:
+        return [folder for folder in self.unsearched if is_within(Path(folder), self.root)]
+
+    def missed_project_folders(self) -> bool:
+        return bool(self.unsearched_in_project())
+
     def note(self) -> str:
-        return SEARCH_CAPPED_NOTE.format(count=len(self.unsearched)) if self.unsearched else ""
+        inside = len(self.unsearched_in_project())
+        linked = len(self.unsearched) - inside
+        notes = [SEARCH_CAPPED_NOTE.format(count=inside)] if inside else []
+        return "; ".join(notes + ([LINKED_CAPPED_NOTE.format(count=linked)] if linked else []))
 
 
 def folder_time(folder: str) -> int | None:

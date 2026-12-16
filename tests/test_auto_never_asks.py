@@ -2,6 +2,7 @@ import os
 import shutil
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -559,3 +560,27 @@ def test_a_failed_put_back_outside_auto_still_says_it_will_be_asked_about_again(
     again = auto_watch.reviewed(before, lambda question: False, asked_already=first.unsettled)
     assert "asked about again" in first.note and "asked about again" in first.failed
     assert again.repeated and "answer y" in again.failed
+
+
+def status_with(search) -> tuple[str, bool]:
+    box = types.SimpleNamespace(active=False, auto_problem=lambda: "", repositories=lambda: search)
+    return sandbox.Sandbox.auto_status(box)
+
+
+@pytest.mark.parametrize("crowded", ["linked temp", "project"])
+def test_a_crowded_temp_folder_reached_by_a_link_gets_a_calm_note_and_a_crowded_project_a_warning(tmp_path, monkeypatch,
+                                                                                                    crowded):
+    temp, project = tmp_path / "temp", tmp_path / "project"
+    project.mkdir()
+    big = temp / "big" if crowded == "linked temp" else project / "big"
+    big.mkdir(parents=True)
+    for number in range(5):
+        (big / f"entry{number}").touch()
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    monkeypatch.setattr(admin, "MAX_SEARCHED_ENTRIES", 3)
+    (project / "t").symlink_to(temp)
+    said, troubled = status_with(admin.searched(project))
+    if crowded == "linked temp":
+        assert not troubled and "through links" in said and "in the project" not in said, said
+    else:
+        assert troubled and "1 folders in the project were not searched" in said, said

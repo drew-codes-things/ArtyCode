@@ -548,8 +548,9 @@ class Sandbox:
         problem = self.auto_problem()
         if problem:
             return AUTO_UNSANDBOXED.format(reason=problem), True
-        capped = self.repositories().note()
-        return (f"{AUTO_SANDBOXED}; {capped}", True) if capped else (AUTO_SANDBOXED, False)
+        search = self.repositories()
+        capped = search.note()
+        return (f"{AUTO_SANDBOXED}; {capped}", search.missed_project_folders()) if capped else (AUTO_SANDBOXED, False)
 
     def note(self) -> str:
         if self.choice.mode == OFF or self.active:
