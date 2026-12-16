@@ -39,8 +39,8 @@ used as OpenAI-compatible for the session, as before, without saving anything. T
 the context window wait at most 5 seconds; a chat waits the usual 30. If a saved kind is ever wrong, run
 `arty-cli login outside` again with the same name to check and save it afresh. A server given only by environment
 variables is checked the same way but nothing is written. When the kind was found but the settings file can't be
-written, it is used for the session and a notice says so once. A request that carries a key (to an outside server or
-to Arty's brain) follows a redirect only to the same address: one to another host, port or from `http` to `https` is
+written, it is used for the session and a notice says so once. A request that carries a key (to an outside server, to
+Arty's brain or its sign-in) follows a redirect only to the same address: one to another host, port or from `http` to `https` is
 reported and not followed, so the key is never sent there; give the new address yourself if you trust it.
 `arty-cli login outside list` shows the saved servers without their keys and
 `arty-cli login outside remove <name>` removes one. Several servers can be saved at once and `/model` lists the models of

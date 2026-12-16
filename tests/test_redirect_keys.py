@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from arty_cli import brain, doctor, eyes, messages_api, remote, settings
+from arty_cli import authorise, brain, doctor, eyes, mcp, messages_api, remote, settings
 from tests.fake_messages import model_info
 
 KEY = "sk-redirect-0123456789"
@@ -138,3 +138,22 @@ def test_a_move_on_the_same_host_is_still_followed():
     with redirected() as (url, reached):
         listed = brain.outside_listing(f"{url}{STAYING}/v1", KEY, 5)
     assert [entry["id"] for entry in listed] == ["stand-in"] and reached == []
+
+
+@pytest.mark.parametrize("status", [302, 307])
+def test_an_arty_sign_in_request_moved_to_another_host_never_gets_the_access_secret(status):
+    with redirected(status) as (url, reached):
+        with pytest.raises(authorise.AuthoriseError, match="different address"):
+            authorise.post(f"{url}/device", {"name": "laptop"}, {"CF-Access-Client-Secret": KEY})
+    assert keys_seen(reached) == [] and reached == []
+
+
+@pytest.mark.parametrize("status", [302, 307])
+def test_a_web_mcp_server_moved_to_another_host_never_gets_its_headers(status):
+    with redirected(status) as (url, reached):
+        config = mcp.ServerConfig("tools", "", [], {}, "settings", url=f"{url}/mcp",
+                                  headers={"Authorization": f"Bearer {KEY}"})
+        with pytest.raises(mcp.McpError, match="different address"):
+            mcp.WebServer(config, follows_redirects=True).start()
+    assert keys_seen(reached) == [] and reached == []
+
