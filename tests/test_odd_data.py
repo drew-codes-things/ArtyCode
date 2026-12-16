@@ -111,3 +111,18 @@ def test_tool_calls_without_an_index_still_read():
                              tool_chunk({"function": {"name": "y", "arguments": "{}"}}))
     reply = brain.read_reply(iter(lines), lambda text: None)
     assert [call["function"]["name"] for call in reply["tool_calls"]] == ["x", "y"]
+
+
+def test_a_call_streamed_with_a_null_index_is_joined_back_together():
+    lines = stream_of_chunks(tool_chunk({"index": None, "id": "c1", "function": {"name": "x", "arguments": '{"a"'}}),
+                             tool_chunk({"index": None, "function": {"arguments": ": 1}"}}))
+    reply = brain.read_reply(iter(lines), lambda text: None)
+    assert len(reply["tool_calls"]) == 1
+    assert reply["tool_calls"][0]["function"] == {"name": "x", "arguments": '{"a": 1}'}
+
+
+def test_calls_with_a_null_index_and_their_own_ids_stay_apart():
+    lines = stream_of_chunks(tool_chunk({"index": None, "id": "c1", "function": {"name": "x", "arguments": "{}"}}),
+                             tool_chunk({"index": None, "id": "c2", "function": {"name": "y", "arguments": "{}"}}))
+    reply = brain.read_reply(iter(lines), lambda text: None)
+    assert [(call["id"], call["function"]["name"]) for call in reply["tool_calls"]] == [("c1", "x"), ("c2", "y")]

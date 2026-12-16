@@ -501,11 +501,23 @@ def checked_delta(choice: dict) -> dict:
     return delta
 
 
+def starts_a_call(call: dict) -> bool:
+    return bool(call.get("id")) or bool((call.get("function") or {}).get("name"))
+
+
+def slot_for(calls: dict, call: dict):
+    if "index" not in call:
+        return len(calls)
+    index = call.pop("index")
+    if index is not None:
+        return index
+    return next(reversed(calls)) if calls and not starts_a_call(call) else len(calls)
+
+
 def merged_calls(calls: dict, delta: dict) -> None:
     try:
         for call in delta.get("tool_calls") or []:
-            index = call.pop("index", None)
-            index = len(calls) if index is None else index
+            index = slot_for(calls, call)
             calls[index] = joined_call(calls[index], call) if index in calls else call
     except (AttributeError, TypeError, ValueError) as error:
         raise unreadable(str(error)) from None
