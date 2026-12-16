@@ -2781,8 +2781,8 @@ def test_a_git_marker_planted_in_the_project_never_hides_the_enclosing_repositor
     decoy = temp / "decoy"
     plant = (f"mkdir -p {decoy}/hooks && echo ref: refs/heads/main > {decoy}/HEAD && touch {decoy}/config && "
              f"printf 'gitdir: {decoy}\\n' > .git")
-    run_in_auto(project, plant)
-    assert (main / "pkg" / ".git").is_file()
+    planted, _questions = run_in_auto(project, plant)
+    assert not (main / "pkg" / ".git").exists() and "put back" in planted, planted
     result, _blocked = run_unasked_in_auto(project, "touch ../.git/hooks/pre-commit; echo x >> ../.git/config")
     assert result.count("Read-only file system") == 2, result
     assert not (main / ".git" / "hooks" / "pre-commit").exists()
@@ -2855,7 +2855,7 @@ def test_a_git_file_planted_in_the_project_never_makes_the_watch_touch_another_r
     before = auto_watch.taken(workspace.root, home, repositories=search)
     (workspace.root / ".git").write_text(f"gitdir: {entry}\n")
     found, _now = auto_watch.changes_since(before)
-    assert [change for change in found if not change.path.is_relative_to(workspace.root)] == []
+    assert [(change.path, change.what) for change in found] == [(workspace.root / ".git", "created")]
     assert {"commondir", "gitdir"} <= {path.name for path in entry.iterdir()}
 
 
@@ -2868,5 +2868,6 @@ def test_a_command_planting_a_git_file_leaves_the_other_repositorys_worktree_ent
     gate = permissions.Gate(box, permissions.refuse, mode=permissions.AUTO)
     result = agent.performed("run_command", {"command": f"printf 'gitdir: {entry}\\n' > .git && echo planted"}, box,
                              gate, extras.Extras(), [])
-    assert "planted" in result and "put back" not in result
+    assert "planted" in result and "put back" in result and ".git created" in result
     assert {"commondir", "gitdir"} <= {path.name for path in entry.iterdir()}
+    assert not (workspace.root / ".git").exists()
