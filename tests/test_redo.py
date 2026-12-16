@@ -1,6 +1,10 @@
 import io
+import os
+import sys
 
-from arty_cli import chat_session, cli, permissions, sessions, tools
+import pytest
+
+from arty_cli import chat_session, cli, permissions, replay, sessions, tools
 from tests.scripted import ScriptedBrain, project, with_auto_sandbox
 
 assert project
@@ -145,3 +149,53 @@ def test_rewinding_files_clears_the_redo_history(project):
     tools.edit_file(session.workspace, "a.py", "x = 1", "x = 2")
     session.files_back_to(0)
     assert session.workspace.next_redo() is None
+
+
+def test_resuming_another_conversation_clears_the_redo_history(project):
+    session, _asked, _err = session_in(project, permissions.ALLOW_ALL)
+    changed_then_undone(session, project)
+    other = sessions.Store(project.parent / "sessions").start(project)
+    other.messages = [{"role": "user", "content": "another conversation"}]
+    session.messages = session.restored(other)
+    assert session.workspace.next_redo() is None
+
+
+def test_redo_into_a_folder_that_is_gone_is_told_not_raised(project):
+    session, _asked, err = session_in(project, permissions.ALLOW_ALL)
+    (project / "d").mkdir()
+    tools.write_file(session.workspace, "d/new.py", "y = 1\n")
+    session.undo()
+    (project / "d").rmdir()
+    (project / "d").write_text("now a file\n")
+    session.command("/redo")
+    assert "Didn't redo" in err.getvalue()
+    assert session.workspace.next_redo() is not None
+
+
+def test_redo_onto_a_folder_is_told_not_raised(project):
+    session, _asked, err = session_in(project, permissions.ALLOW_ALL)
+    tools.write_file(session.workspace, "new.py", "y = 1\n")
+    session.undo()
+    (project / "new.py").mkdir()
+    session.command("/redo")
+    assert "Didn't redo" in err.getvalue()
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs a folder the user can't change")
+def test_undo_that_cannot_write_is_told_and_keeps_the_change(project):
+    session, _asked, err = session_in(project, permissions.ALLOW_ALL)
+    (project / "d").mkdir()
+    tools.write_file(session.workspace, "d/new.py", "y = 1\n")
+    (project / "d").chmod(0o555)
+    try:
+        session.command("/undo")
+    finally:
+        (project / "d").chmod(0o755)
+    assert "Didn't undo" in err.getvalue()
+    assert (project / "d" / "new.py").read_text() == "y = 1\n"
+    assert len(session.workspace.checkpoints) == 1 and session.workspace.next_redo() is None
+
+
+def test_a_redo_note_is_not_counted_as_a_request():
+    note = {"role": "user", "content": f"{chat_session.REDO_LEAD} Redid the change to a.py."}
+    assert replay.raw_turns_from([note], chat_session.ASIDE_LEADS) == []

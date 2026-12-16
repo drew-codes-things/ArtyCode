@@ -229,15 +229,23 @@ class Workspace:
         current = read_text(last.path) if last.path.is_file() else None
         if current != last.after:
             return f"Didn't undo the change to {shown}: it changed again after Arty changed it."
+        try:
+            self.put_back(last)
+        except (OSError, ToolError) as error:
+            return f"Didn't undo the change to {shown}: {error}"
         self.checkpoints.pop()
         self.undone = (self.undone + [last])[-MAX_CHECKPOINTS:]
         if last.before is None:
-            remove_beneath(last.path, self.root)
-            self.seen.pop(last.path, None)
             return f"Undid the creation of {shown} (removed it)."
-        write_text_beneath(last.path, last.before, self.root)
-        self.note_seen(last.path, last.before)
         return f"Undid the last change to {shown}."
+
+    def put_back(self, change: Checkpoint) -> None:
+        if change.before is None:
+            remove_beneath(change.path, self.root)
+            self.seen.pop(change.path, None)
+            return
+        write_text_beneath(change.path, change.before, self.root)
+        self.note_seen(change.path, change.before)
 
     def next_redo(self) -> Checkpoint | None:
         return self.undone[-1] if self.undone else None
@@ -250,7 +258,10 @@ class Workspace:
         current = read_text(last.path) if last.path.is_file() else None
         if current != last.before:
             return f"Didn't redo the change to {shown}: it changed again after it was undone."
-        write_text_beneath(last.path, last.after, self.root)
+        try:
+            write_text_beneath(last.path, last.after, self.root)
+        except (OSError, ToolError) as error:
+            return f"Didn't redo the change to {shown}: {error}"
         self.undone.pop()
         self.checkpoints = (self.checkpoints + [last])[-MAX_CHECKPOINTS:]
         self.note_seen(last.path, last.after)

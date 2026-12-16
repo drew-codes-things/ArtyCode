@@ -199,6 +199,7 @@ class Conversation:
     def restored(self, saved) -> list[dict]:
         self.workspace.todos = list(getattr(saved, "todos", None) or [])
         self.workspace.checkpoints = list(getattr(saved, "checkpoints", None) or [])
+        self.workspace.undone = []
         kept = list(saved.messages or [])
         self.scoped_loads = scoped_loads_from(list(getattr(saved, "scoped_loads", None) or []))
         self.scoped_from(kept)

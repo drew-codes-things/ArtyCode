@@ -15,7 +15,7 @@ NOTE_LEAD = "(I added this note to the project's ARTY.md; follow it from now on:
 UNDO_LEAD = "(I undid your last file change with /undo:)"
 REDO_LEAD = "(I put back the change I had undone with /redo:)"
 SHELL_LEAD = "(I ran `"
-ASIDE_LEADS = (NOTE_LEAD, UNDO_LEAD, SHELL_LEAD)
+ASIDE_LEADS = (NOTE_LEAD, UNDO_LEAD, REDO_LEAD, SHELL_LEAD)
 AUTOMATIC_WORD = "auto"
 HELP_GROUPS = (
     ("Asking", {
