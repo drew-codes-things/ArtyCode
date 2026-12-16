@@ -114,7 +114,7 @@ same `bwrap`.
   repository made in it, in a new folder inside it, under its name after it was removed, or by moving a `.git` into it
   is found and put back like any other, whether the link is new or was there before ArtyCode started. Not covered: a
   repository made deeper inside a folder that was already in such a target when it was first seen, while the folder
-  directly above it has not changed since; and, past 200,000 folders searched in all, the folders not reached (the
+  directly inside the target that holds it (`old` in `old/deep/D`) has not changed since; and, past 200,000 folders searched in all, the folders not reached (the
   status line keeps warning). A link made, pointed somewhere else, whose missing target was made, or whose folder
   grew past 200,000 names during the session, that leads to a temp folder itself or to a folder the search could not
   fully cover, counts as a change that can run code later: it is put back (moved aside, with a note), since what was
