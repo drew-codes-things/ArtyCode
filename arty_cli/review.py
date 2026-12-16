@@ -592,6 +592,8 @@ def is_ignored_character(character: str) -> bool:
 
 
 def matching_name(name: str) -> str:
+    if name.isascii():
+        return name.rstrip(TRAILING_STRIPPED).casefold()
     kept = "".join(character for character in unicodedata.normalize("NFKC", name)
                    if not is_ignored_character(character))
     return kept.rstrip(TRAILING_STRIPPED).casefold()

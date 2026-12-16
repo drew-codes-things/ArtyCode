@@ -1,5 +1,7 @@
 import os
 import subprocess
+import time
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1124,3 +1126,25 @@ def test_a_user_without_any_git_settings_can_still_apply(tmp_path, monkeypatch, 
     (job.copy / "a.txt").write_text("a\nchanged\n")
     review.applied(job, review.reviewed(job))
     assert (project / "a.txt").read_text() == "a\nchanged\n"
+
+
+def every_short_ascii_name():
+    letters = [chr(point) for point in range(128)]
+    yield from letters
+    yield from (first + second for first in letters for second in letters)
+    yield from ("HEAD.", "Config ", ".GIT..", "hooks. .", "package.json")
+
+
+def test_plain_ascii_names_match_exactly_as_the_full_rule_does():
+    for name in every_short_ascii_name():
+        full = "".join(character for character in unicodedata.normalize("NFKC", name)
+                       if not review.is_ignored_character(character)).rstrip(review.TRAILING_STRIPPED).casefold()
+        assert review.matching_name(name) == full, repr(name)
+
+
+def test_matching_a_large_tree_of_plain_names_is_quick():
+    names = [f"node_modules/pkg{number}/lib/file{number}.js" for number in range(200_000)]
+    started = time.monotonic()
+    for name in names:
+        review.matching_path(name)
+    assert time.monotonic() - started < 5
