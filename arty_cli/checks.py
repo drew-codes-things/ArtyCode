@@ -8,7 +8,7 @@ import tokenize
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from arty_cli import finish, rules, tools
+from arty_cli import contract, finish, rules, tools
 
 PYTHON_SUFFIXES = {".py", ".pyi"}
 HASH_SUFFIXES = {".sh", ".bash", ".zsh", ".rb", ".pl", ".pm", ".r", ".ps1", ".psm1", ".nim", ".ex", ".exs", ".jl",
@@ -87,6 +87,8 @@ class Turn:
     checked_at: int = 0
     comment_send_backs: int = 0
     failing_run: finish.TestRun | None = None
+    declared: dict = field(default_factory=dict)
+    contract_send_backs: int = 0
     asked: set = field(default_factory=set)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -248,8 +250,10 @@ def current_turn(workspace) -> Turn | None:
 
 
 def start_turn(workspace) -> None:
-    if rules.checked(workspace):
-        workspace.rules.turn = Turn()
+    if not rules.checked(workspace):
+        return
+    previous = workspace.rules.turn
+    workspace.rules.turn = Turn(declared=contract.carried(previous.declared) if isinstance(previous, Turn) else {})
 
 
 def watch(workspace, name: str, arguments: dict) -> Watched | None:
@@ -284,6 +288,7 @@ def after_command(turn: Turn, watched: Watched, result: str) -> None:
         turn.failing_run = run if run is not None and run.failed else None
         if turn.failing_run is None:
             turn.checked_at = turn.next_step()
+        contract.noted(turn.declared, watched.command, result, turn.next_step())
 
 
 def checked_result(workspace, watched: Watched | None, result: str) -> str:
@@ -369,3 +374,35 @@ def sent_for(reason: str) -> str:
     if reason.startswith(FAILING_LEAD):
         return "fix the failing tests"
     return "check the work"
+
+
+def contract_entries(workspace) -> list[dict]:
+    turn = current_turn(workspace)
+    return contract.report(turn.declared, turn.changed_at) if turn is not None else []
+
+
+def contract_is_green(workspace) -> bool:
+    turn = current_turn(workspace)
+    return turn is None or contract.is_green(turn.declared, turn.changed_at)
+
+
+def unmet_checks(workspace, planning: bool, answer: str) -> tuple[Turn | None, list[dict]]:
+    turn = current_turn(workspace)
+    if turn is None or planning or contract.reports_honestly(answer):
+        return None, []
+    return turn, contract.unmet(turn.declared, turn.changed_at)
+
+
+def contract_sent_back(workspace, planning: bool, messages: list[dict], answer: str, screen=None) -> bool:
+    turn, entries = unmet_checks(workspace, planning, answer)
+    if not entries or turn.contract_send_backs >= finish.MAX_FOLLOW_UPS:
+        return False
+    turn.contract_send_backs += 1
+    show(screen, contract.SHOWN_REQUEST.format(count=len(entries), plural=contract.plural_of(len(entries))))
+    messages.append({"role": "user", "content": contract.request_for(entries)})
+    return True
+
+
+def contract_statement(workspace, planning: bool, answer: str) -> str:
+    _turn, entries = unmet_checks(workspace, planning, answer)
+    return contract.statement_for(entries) if entries else ""

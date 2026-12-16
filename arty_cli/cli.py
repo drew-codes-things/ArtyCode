@@ -13,7 +13,7 @@ from pathlib import Path
 from arty_cli import extras as extras_module
 from arty_cli import local_servers
 from arty_cli import eyes
-from arty_cli import claims, finish
+from arty_cli import checks, claims, finish
 from arty_cli import rules
 
 from arty_cli import (__version__, agent, auto_watch, brain, commands, context, helpers, hooks, lint, mcp, mcp_sign_in,
@@ -51,6 +51,7 @@ OUTPUT_FORMATS = (TEXT_OUTPUT, JSON_OUTPUT, STREAM_JSON_OUTPUT)
 REMOTE_ONLY_IN_CHAT = "--remote works in the chat, not with a single question."
 NOTICE_GRACE_SECONDS = 1.0
 ACP_COMMAND = "acp"
+CHECKS_NOT_GREEN = 3
 
 
 def parse_arguments(argv):
@@ -65,6 +66,9 @@ def parse_arguments(argv):
     parser.add_argument("--output-format", choices=OUTPUT_FORMATS, default=TEXT_OUTPUT,
                         help="with -p: text (streamed), json (one object with the answer at the end) or "
                              "stream-json (one JSON object per line as the work happens)")
+    parser.add_argument("--require-green-checks", action="store_true",
+                        help="with -p: exit with code 3 when a test, build or lint check the work relied on is "
+                             "still failing, or has not run since the last change")
     parser.add_argument("-c", "--continue", dest="carry_on", action="store_true",
                         help="carry on with the last conversation in this project")
     parser.add_argument("-r", "--resume", metavar="ID", help="carry on with an earlier conversation (see /resume)")
@@ -628,11 +632,12 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
             terminal.note(REMOTE_ONLY_IN_CHAT, "error")
             return FAILED
         if once and arguments.output_format == JSON_OUTPUT:
-            return answered_as_json(session, once)
+            return green_exit(session, answered_as_json(session, once), arguments)
         if once and arguments.output_format == STREAM_JSON_OUTPUT:
-            return answered_as_stream(session, once)
+            return green_exit(session, answered_as_stream(session, once), arguments)
         if once:
-            return 0 if handle(session, once) is not False and session.messages[-1]["role"] == "assistant" else FAILED
+            code = 0 if handle(session, once) is not False and session.messages[-1]["role"] == "assistant" else FAILED
+            return green_exit(session, code, arguments)
         try:
             chat(session, share=arguments.remote, plain=arguments.plain, notice=started_update_notice(config))
         finally:
@@ -701,10 +706,17 @@ def answered_quietly(session: Session, request: str) -> bool:
         session.terminal.out = shown
 
 
+def green_exit(session: Session, code: int, arguments) -> int:
+    if code or not getattr(arguments, "require_green_checks", False) or checks.contract_is_green(session.workspace):
+        return code
+    return CHECKS_NOT_GREEN
+
+
 def result_event(session: Session, answered: bool) -> dict:
     result = str(session.messages[-1].get("content") or "") if answered else ""
     return {"type": "result", "is_error": not answered, "result": result, "session_id": session.saved.id,
-            "model": session.client.model}
+            "model": session.client.model, "checks": checks.contract_entries(session.workspace),
+            "checks_green": checks.contract_is_green(session.workspace)}
 
 
 def answered_as_json(session: Session, request: str) -> int:

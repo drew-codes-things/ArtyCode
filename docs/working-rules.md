@@ -30,6 +30,18 @@ They are also checked, not only told:
   build, lint or the program; looking around with `ls`, `cat` or `git` doesn't count) and the report doesn't say
   `UNVERIFIED` (a command that wasn't found, or a test run that failed, doesn't count; with the finish check off, a
   failing last test run is named in that send-back). Every send-back ends with the report shape.
+- The done contract: a request that changed files can't end as done while a check it ran is failing or has not run
+  since the last change. The checks are the tests, builds and lints the model ran in the request, plus the ones it ran
+  in earlier requests of the same chat (an edit means they must run again). A test is told by the same test-command
+  rules as the finish check; builds and lints come from a short list of known commands (`ruff`, `flake8`, `pylint`,
+  `mypy`, `pyright`, `eslint`, `shellcheck` and similar, `tsc`, `cargo build`, `cargo check`, `cargo clippy`,
+  `go build`, `go vet`, `make`, `npm run build` and `npm run lint`, `gradle build`, `dotnet build`, `python -m
+  build`), since a project has no list of its own. The model is sent back up to twice (the finish check's follow-up
+  limit) with the failing and unrun commands named. If it still isn't green, the final message starts with `Not done:`
+  and names each check that is failing or unrun, and the model's own text follows. A report whose Outcome is PARTIAL,
+  BLOCKED or `UNVERIFIED` is left as written. Plan mode, helpers, a request that changed nothing and the rules being
+  tell-only or off are untouched. ArtyCode only tells the model; any command still goes through the usual permission
+  mode and the sandbox.
 
 If the model writes `.arty/scratchpad.md` or `.arty/history.md` anyway, that is allowed without asking, and
 `.arty/history.md` only at its end: a change that alters an earlier entry is refused. Everything else under `.arty` is

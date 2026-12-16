@@ -244,10 +244,12 @@ def test_finishing_on_failing_tests_is_sent_back_with_the_failure_when_there_is_
         ("", [call("run_command", "c3", command=FAILING_PYTEST)]),
         ("Done.", []),
         ("Done anyway.", []),
+        ("Done anyway, again.", []),
+        ("Still done.", []),
     )
     [sent] = sent_back_texts(messages)
     assert "2 failed, 3 passed" in sent and checks.VERIFY_REQUEST not in sent
-    assert answer == "Done anyway."
+    assert answer.endswith("Still done.") and answer.startswith("Not done:")
 
 
 def test_with_the_finish_check_on_failing_tests_are_left_to_it(tmp_path):
@@ -261,11 +263,13 @@ def test_with_the_finish_check_on_failing_tests_are_left_to_it(tmp_path):
         ("", [call("run_command", "c3", command=FAILING_PYTEST)]),
         ("Done.", []),
         ("Cannot pass: the spec contradicts itself.", []),
+        ("Outcome: BLOCKED, the spec contradicts itself.", []),
     )
     assert sent_back_texts(messages) == []
     follow_ups = [m["content"] for m in messages if m["role"] == "user"][1:]
-    assert len(follow_ups) == 1 and "2 failed, 3 passed" in follow_ups[0]
-    assert answer == "Cannot pass: the spec contradicts itself."
+    assert len(follow_ups) == 2 and "2 failed, 3 passed" in follow_ups[0]
+    assert follow_ups[1].startswith("Done contract:")
+    assert answer == "Outcome: BLOCKED, the spec contradicts itself."
 
 
 def test_a_report_marked_unverified_with_a_history_entry_may_finish(tmp_path):
