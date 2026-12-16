@@ -40,14 +40,10 @@ STATUS_REFUSING = "required, but can't run here: {reason}, so commands are refus
 AUTO_SANDBOXED = ("commands run in the auto sandbox: the project, temp folders and what is in your home folder are "
                   "writable apart from ArtyCode's own files and what runs later, the rest is read-only and admin "
                   "rights can't be gained")
-AUTO_UNSANDBOXED = "auto without the sandbox: every command that is not look-only asks ({reason})"
+AUTO_UNSANDBOXED = "auto without the sandbox: commands run directly, nothing asks ({reason})"
 AUTO_PLATFORM_PROBLEM = "there is no auto sandbox for {platform}"
-BLOCKED_NOTE = ("it failed in the auto sandbox with a message that looks like a sandbox block, and the user did not run "
-                "it outside the sandbox")
 NOT_PAUSED = ("not run outside the sandbox: the background jobs could not be paused while it ran; stop them with "
               "stop_command first")
-CHANGED_DURING_QUESTION = ("not run outside the sandbox: files that run code later changed while it was waiting to run "
-                           "(see above); run it again if it is still wanted")
 MAX_BLOCKED_LINE = 160
 ENDED_WITH_COMMAND = ("auto sandbox: anything this command left running with & was stopped when it finished; start "
                       "servers and other long-running programs with background: true instead")

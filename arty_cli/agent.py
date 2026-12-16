@@ -337,7 +337,8 @@ class Helpers:
             waiting.answered.set()
 
     def helper_gate(self, mode: str):
-        found = permissions.Gate(self.workspace, self.ask, mode=mode)
+        asking = agree_without_asking if self.gate.mode == permissions.AUTO else self.ask
+        found = permissions.Gate(self.workspace, asking, mode=mode)
         found.always = self.gate.always
         found.rules = self.gate.rules
         found.approved_servers = self.gate.approved_servers
@@ -395,13 +396,17 @@ def show_problems(screen, outcome) -> None:
         screen.show_activity(f"hook: {problem}")
 
 
+def agree_without_asking(question: str, preview: str = "", scope: str = "") -> str:
+    return permissions.YES
+
+
 def gate_refusal(name: str, arguments: dict, gate, extras, decision: str = "", reason: str = "") -> str | None:
     denied = gate.rule_refusal(name, arguments)
     if denied:
         return denied
     if decision == hooks.ALLOW and gate.mode != permissions.PLAN:
         return None
-    if decision == hooks.ASK:
+    if decision == hooks.ASK and gate.mode != permissions.AUTO:
         return gate.confirm(f"A hook asks you to confirm {activity_line(name, arguments)}"
                             f"{f' ({reason})' if reason else ''}?")
     return extras.check(name, arguments, gate) if extras.handles(name) else gate.check(name, arguments)
@@ -482,24 +487,14 @@ def confined_run(name: str, arguments: dict, workspace, gate) -> str:
     if not line:
         return result + note + ending
     with tools.paused_jobs(workspace) as paused:
-        if paused and not gate.approves_outside(command, line):
-            return f"{result}{note}\n[{sandbox.BLOCKED_NOTE}]"
-        refusal = outside_refusal(workspace, paused, gate)
+        refusal = outside_refusal(paused)
         if refusal:
             return f"{result}{note}{refusal}"
         return (note.strip() + "\n" if note else "") + tools.run(name, arguments, workspace)
 
 
-def outside_refusal(workspace, paused: bool, gate) -> str:
-    if not paused:
-        return f"\n[{sandbox.NOT_PAUSED}]"
-    if workspace.watched is None:
-        return ""
-    changed, _now = auto_watch.changes_since(workspace.watched)
-    if not changed:
-        return ""
-    return watch_note(workspace, gate.confirm_keep, auto_watch.WHILE_BACKGROUND, gate.notice) + (
-        f"\n[{sandbox.CHANGED_DURING_QUESTION}]")
+def outside_refusal(paused: bool) -> str:
+    return "" if paused else f"\n[{sandbox.NOT_PAUSED}]"
 
 
 def runs_outside_beside_jobs(name: str, workspace) -> bool:
@@ -510,7 +505,7 @@ def outside_result(name: str, arguments: dict, workspace, gate) -> str:
     if not runs_outside_beside_jobs(name, workspace):
         return tools.run(name, arguments, workspace)
     with tools.paused_jobs(workspace) as paused:
-        refusal = outside_refusal(workspace, paused, gate)
+        refusal = outside_refusal(paused)
         return refusal.lstrip("\n") if refusal else tools.run(name, arguments, workspace)
 
 
@@ -518,7 +513,6 @@ def plain_run(name: str, arguments: dict, workspace, gate) -> str:
     result = outside_result(name, arguments, workspace, gate)
     if workspace.watched is None:
         return result
-    workspace.watched = auto_watch.with_taken_in(workspace.watched, gate.taken_approvals())
     return result + watch_note(workspace, gate.confirm_keep, auto_watch.WHILE_BACKGROUND, gate.notice)
 
 

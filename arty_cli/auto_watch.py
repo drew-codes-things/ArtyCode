@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from arty_cli import admin, elevation, settings
@@ -522,27 +522,6 @@ def put_back_folder() -> tuple[Path, int]:
 
 def pruned_notice(removed: int) -> str:
     return PRUNED_NOTICE.format(count=removed, kept=KEPT_STAMPS) if removed else ""
-
-
-def is_under(key: str, places: list[Path]) -> bool:
-    return any(Path(key).is_relative_to(place) for place in places)
-
-
-def is_taken_in(key: str, entry: Entry | None, places: list[Path]) -> bool:
-    return is_under(key, places) and (entry is None or entry.kind != LINK)
-
-
-def with_entries_from(earlier: Snapshot, now: Snapshot, places: list[Path]) -> Snapshot:
-    keys = set(earlier.entries) | set(now.entries)
-    entries = {key: earlier.entries[key] for key in keys
-               if key in earlier.entries and not is_taken_in(key, now.entries.get(key), places)}
-    entries.update({key: now.entries[key] for key in keys
-                    if key in now.entries and is_taken_in(key, now.entries[key], places)})
-    return replace(earlier, entries=entries)
-
-
-def with_taken_in(earlier: Snapshot, places: list[Path]) -> Snapshot:
-    return with_entries_from(earlier, taken_again(earlier), places) if places else earlier
 
 
 def still_there(found: list[Change], earlier: Snapshot) -> str:
