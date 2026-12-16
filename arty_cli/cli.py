@@ -17,7 +17,7 @@ from arty_cli import rules
 
 from arty_cli import (__version__, agent, auto_watch, brain, commands, context, helpers, hooks, lint, mcp, mcp_sign_in,
                       memory, permissions, prompt_line, providers, remote, repomap, sandbox, screen, sessions, settings,
-                      sign_ins, skills, speed, tools, websearch, wrap)
+                      sign_ins, skills, speed, tools, websearch, worktrees, wrap)
 from arty_cli import update, upkeep
 from arty_cli import look, notify, view
 from arty_cli.chat_session import SESSIONS_FOLDER, Session
@@ -64,6 +64,9 @@ def parse_arguments(argv):
     parser.add_argument("-r", "--resume", metavar="ID", help="carry on with an earlier conversation (see /resume)")
     parser.add_argument("--model", help="model for this session, e.g. arty/qwen3:14b")
     parser.add_argument("--project", type=Path, default=None, help="project folder (default: here)")
+    parser.add_argument("--worktree", nargs="?", const="", default=None, metavar="NAME",
+                        help="work in a git worktree of the project on its own branch arty/NAME, made if missing "
+                             "(named for you without NAME); /worktree lists, opens and finishes them")
     parser.add_argument("--permission-mode", choices=permissions.MODES, default=permissions.DEFAULT,
                         help="how much to ask first (auto never asks: commands run in a sandbox where there is one, "
                              "and what it blocks is reported, not run outside; allow-all runs commands outside it and "
@@ -493,20 +496,39 @@ def main_session(arguments) -> int:
                 terminal.note("ArtyCode isn't logged in to Arty yet. Run `arty-cli login` first.", "error")
             return NOT_SET_UP
         settings.positive_number(config, "context_tokens")
-        workspace = tools.Workspace(arguments.project or Path.cwd())
-        workspace.max_command_seconds = settings.positive_number(config, "max_command_seconds") or tools.MAX_COMMAND_SECONDS
-        workspace.finish_check = finish.FinishCheck(enabled=settings.is_on(config, "finish_check"))
-        workspace.claim_check = claims.ClaimCheck(enabled=settings.is_on(config, "finish_check"))
-        settings.is_on(config, "update_notice")
-        try:
-            return run_session(arguments, config, workspace, terminal)
-        finally:
-            workspace.stop_jobs()
-            agent.settle_watch(workspace, kept_by(terminal), terminal,
-                               wording=workspace.watch_wording or auto_watch.ASKING)
-    except (*providers.ERRORS, settings.SettingsError) as error:
+        if arguments.worktree is not None:
+            arguments.project = worktree_folder(arguments, terminal)
+        while True:
+            code = session_in_folder(arguments, config, terminal)
+            moved = getattr(arguments, "moving_to", None)
+            if moved is None:
+                return code
+            arguments.project, arguments.moving_to = moved, None
+            arguments.carry_on, arguments.resume = False, None
+    except (*providers.ERRORS, settings.SettingsError, worktrees.WorktreeError) as error:
         terminal.note(str(error), "error")
         return FAILED
+
+
+def worktree_folder(arguments, terminal: Terminal) -> Path:
+    worktree, made = worktrees.opened_for_flag(arguments.project or Path.cwd(), arguments.worktree)
+    said = "Made" if made else "Opened"
+    terminal.note(f"{said} the worktree {worktree.name} at {worktree.path} on branch {worktree.branch}.", "green")
+    return worktree.path
+
+
+def session_in_folder(arguments, config, terminal: Terminal) -> int:
+    workspace = tools.Workspace(arguments.project or Path.cwd())
+    workspace.max_command_seconds = settings.positive_number(config, "max_command_seconds") or tools.MAX_COMMAND_SECONDS
+    workspace.finish_check = finish.FinishCheck(enabled=settings.is_on(config, "finish_check"))
+    workspace.claim_check = claims.ClaimCheck(enabled=settings.is_on(config, "finish_check"))
+    settings.is_on(config, "update_notice")
+    try:
+        return run_session(arguments, config, workspace, terminal)
+    finally:
+        workspace.stop_jobs()
+        agent.settle_watch(workspace, kept_by(terminal), terminal,
+                           wording=workspace.watch_wording or auto_watch.ASKING)
 
 
 def kept_by(terminal: Terminal):
@@ -576,6 +598,7 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
             chat(session, share=arguments.remote, plain=arguments.plain, notice=started_update_notice(config))
         finally:
             say_how_to_resume(session)
+        arguments.moving_to = session.moving_to
         return 0
     finally:
         workspace.watch_wording = agent.watch_wording(gate)

@@ -7,7 +7,7 @@ import threading
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
 from arty_cli import (auto_watch, checks, claims, context, finish, hooks, offering, permissions, prune, receipts,
-                      remote, sandbox, tools)
+                      remote, sandbox, tools, worktrees)
 
 STUCK_REPEATS = 3
 BACKGROUNDING = re.compile(r"(?<![&>|<])&(?![&>])")
@@ -246,7 +246,11 @@ def helper_definition(found: dict) -> dict:
         HELPER_TOOL,
         "Hand a job to one of the user's own helpers, each with its own instructions, tools and fresh conversation; "
         f"it reports back when done. Call it several times in one reply to run up to four at once. Helpers:\n{listed}",
-        {"name": {"type": "string", "enum": list(found)}, "task": tools.TEXT}, ["name", "task"])
+        {"name": {"type": "string", "enum": list(found)}, "task": tools.TEXT,
+         "worktree": {"type": "boolean", "description": "true to let a helper that changes files work in its own git "
+                                                         "worktree and branch, so helpers run at once don't collide; "
+                                                         "its changes stay there for you to review and merge"}},
+        ["name", "task"])
 
 
 def request_of(messages: list[dict]) -> str:
@@ -310,6 +314,7 @@ class Helpers:
         self.screen = screen
         self.extras = extras.without_stop_hooks()
         self.lock = threading.Lock()
+        self.making_worktree = threading.Lock()
         self.stopped = threading.Event()
         self.asking_thread = threading.current_thread()
         self.waiting = queue.Queue()
@@ -336,9 +341,10 @@ class Helpers:
             waiting.answer = self.ask(waiting.question, waiting.preview, waiting.scope)
             waiting.answered.set()
 
-    def helper_gate(self, mode: str):
+    def helper_gate(self, mode: str, workspace=None):
         auto_parented = self.gate.runs_like_auto()
-        found = permissions.Gate(self.workspace, agree_without_asking if auto_parented else self.ask, mode=mode)
+        found = permissions.Gate(workspace or self.workspace, agree_without_asking if auto_parented else self.ask,
+                                 mode=mode)
         found.auto_parented = auto_parented
         found.always = self.gate.always
         found.rules = self.gate.rules
@@ -357,8 +363,21 @@ class Helpers:
         offered = [definition for definition in tools.DEFINITIONS + self.extras.definitions()
                    if definition["function"]["name"] in helper.tools]
         planning = self.gate.mode == permissions.PLAN or not helper.changes_things()
-        return self.helped(helper.name, f"{HELPER_ROLE}\n\n{helper.prompt}", str(arguments.get("task") or ""),
-                           offered, permissions.PLAN if planning else self.gate.mode)
+        prompt, task = f"{HELPER_ROLE}\n\n{helper.prompt}", str(arguments.get("task") or "")
+        if planning or not tools.strict_boolean("worktree", arguments.get("worktree")):
+            return self.helped(helper.name, prompt, task, offered, permissions.PLAN if planning else self.gate.mode)
+        return self.helped_in_worktree(helper.name, prompt, task, offered)
+
+    def helped_in_worktree(self, name: str, prompt: str, task: str, offered: list[dict]) -> str:
+        if self.gate.runs_like_auto():
+            return worktrees.HELPER_IN_AUTO
+        try:
+            with self.making_worktree:
+                worktree, workspace = worktrees.helper_worktree(self.workspace, name)
+        except worktrees.WorktreeError as error:
+            return f"Error: the helper's worktree couldn't be made: {error}"
+        answer = self.helped(name, prompt, task, offered, self.gate.mode, workspace)
+        return f"{answer}\n\n{worktrees.helper_note(worktree)}"
 
     def kept_in_room(self, offered: list[dict]):
         limit = context.compact_limit(self.brain, offered)
@@ -370,12 +389,13 @@ class Helpers:
 
         return squeeze
 
-    def helped(self, kind: str, prompt: str, task: str, offered: list[dict], mode: str) -> str:
-        gate = self.helper_gate(mode)
+    def helped(self, kind: str, prompt: str, task: str, offered: list[dict], mode: str, workspace=None) -> str:
+        workspace = workspace or self.workspace
+        gate = self.helper_gate(mode, workspace)
         messages = [{"role": "system", "content": prompt}, {"role": "user", "content": task}]
         continued = 0
         while True:
-            answer = run_turn(messages, self.brain, self.workspace, gate, Quiet(self.screen, self.lock),
+            answer = run_turn(messages, self.brain, workspace, gate, Quiet(self.screen, self.lock),
                               offered=offered, can_explore=False, extras=self.extras, stop_hooks=False,
                               stopped=self.stopped, squeeze=self.kept_in_room(offered))
             if self.stopped.is_set() or not self.sent_back(kind, task, answer, messages, continued):

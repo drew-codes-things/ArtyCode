@@ -151,6 +151,7 @@ arty -p "fix the build" --output-format stream-json  # one JSON line per step as
 arty --continue                              # carry on with the last conversation here
 arty --resume <id>                           # an earlier one (/resume picks one in the chat)
 arty --remote                                # chat, shared with your phone and starfire.ai (see docs/remote.md)
+arty --worktree fix-login                    # chat in a git worktree on its own branch (see docs/worktrees.md)
 ```
 
 ## Most-used commands and keys
@@ -217,6 +218,7 @@ The details live in [`docs/`](docs):
 | [Checks after edits, project map and sandbox](docs/checks-and-sandbox.md) | Linting after edits, the project map, `--sandbox` |
 | [Built-in working rules](docs/working-rules.md) | The engineering rules Arty works by and the `.arty/history.md` record |
 | [Remote control](docs/remote.md) | Following and steering a chat from the Arty apps and starfire.ai |
+| [Worktrees](docs/worktrees.md) | Tasks and helpers in their own git worktrees and branches, merged back by fast-forward |
 | [Skills](docs/skills.md), [Helpers](docs/helpers.md), [Hooks](docs/hooks.md), [MCP servers](docs/mcp-servers.md) | Your own instructions, helpers, commands on events and extra tools, including online services you sign in to in the browser |
 | [Configuration](docs/configuration.md) | Environment variables, limits and what error messages tell you |
 | [Checking the setup and updating](docs/checking-and-updating.md) | `arty doctor` and `arty update` in full |
