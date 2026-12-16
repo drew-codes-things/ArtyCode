@@ -257,3 +257,14 @@ def test_the_users_own_connection_variables_are_kept_and_redirects_dropped():
     assert not {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_EXEC_PATH",
                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CONFIG_PARAMETERS", "GIT_ASKPASS"} & set(kept)
     assert "GIT_CONFIG_COUNT" not in kept
+
+
+@posix_only
+def test_a_users_own_ext_allowance_never_lets_a_planted_ext_remote_run(place, monkeypatch):
+    repo = repository(place)
+    git(repo, "config", "remote.origin.url", f"ext::{trap(place, 'ext', 'exit 1')}")
+    own = place / "own.gitconfig"
+    own.write_text('[protocol "ext"]\n\tallow = always\n[protocol]\n\tallow = always\n')
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(own))
+    assert commands.git_output(repo, "fetch", "origin") is None
+    assert fired(place) == set()

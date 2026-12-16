@@ -17,11 +17,12 @@ QUIET_ENVIRONMENT = {"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GIT_EDITOR
 TRUSTED_SCOPES = frozenset({"system", "global"})
 IMPLIED_VALUE = "true"
 NO_PROGRAM, OFF = "", "false"
-ALWAYS_SET = {"core.hooksPath": os.devnull, "gc.auto": "0", "maintenance.auto": OFF, "submodule.recurse": OFF}
+ALWAYS_SET = {"core.hooksPath": os.devnull, "gc.auto": "0", "maintenance.auto": OFF, "submodule.recurse": OFF,
+              "protocol.ext.allow": "never"}
 FIXED_PROGRAMS = {"core.fsmonitor": OFF, "core.sshcommand": "ssh", "core.askpass": NO_PROGRAM, "core.pager": "cat",
                   "core.editor": ":", "sequence.editor": ":", "diff.external": NO_PROGRAM,
                   "core.alternaterefscommand": NO_PROGRAM, "gpg.program": "gpg", "gpg.openpgp.program": "gpg",
-                  "gpg.x509.program": "gpgsm", "gpg.ssh.program": "ssh-keygen", "protocol.ext.allow": "never"}
+                  "gpg.x509.program": "gpgsm", "gpg.ssh.program": "ssh-keygen"}
 NEUTRAL_VALUES = tuple((re.compile(pattern, re.IGNORECASE | re.DOTALL), value) for pattern, value in (
     (r"core\.fsmonitor", OFF),
     (r"core\.sshcommand", "ssh"),
@@ -48,7 +49,6 @@ NEUTRAL_VALUES = tuple((re.compile(pattern, re.IGNORECASE | re.DOTALL), value) f
     (r"trailer\..+\.(command|cmd)", NO_PROGRAM),
     (r"tar\..+\.command", NO_PROGRAM),
     (r"(sendemail\.sendmailcmd|imap\.tunnel|browser\..+\.cmd)", NO_PROGRAM),
-    (r"protocol\.ext\.allow", "never"),
 ))
 UNSWITCHABLE = re.compile(r"remote\..+\.(uploadpack|receivepack|vcs)|core\.gitproxy|gc\.recentobjectshook",
                           re.IGNORECASE | re.DOTALL)
