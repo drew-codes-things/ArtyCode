@@ -26,7 +26,8 @@ CONTEXT_WORDING = re.compile(r"context|prompt is too long|input is too long|too 
 OUTPUT_WORDING = re.compile(r"max_tokens|max_completion_tokens|output tokens", re.I)
 WINDOW_IN_ERROR = re.compile(r"(?:maximum|max)\D{0,40}?(\d[\d,]{3,})\s*tokens|>\s*(\d[\d,]{3,})", re.I)
 OUTPUT_IN_ERROR = re.compile(r">\s*(\d[\d,]*)|(?:at most|up to|limited to|maximum(?: of)?(?: is)?)\s*(\d[\d,]*)", re.I)
-MESSAGE_PATH = re.compile(r"messages(?:\[\d+\]|\.\d+)[\w.\[\]]*", re.I)
+MESSAGE_PATH = re.compile(r"messages\[\d+\][\w.\[\]]*", re.I)
+DOTTED_MESSAGE_PATH = re.compile(r"messages\.\d+\.", re.I)
 PER_TOOL_PATH = re.compile(r"^\W*tools\.\d+\.", re.I)
 NO_IMAGE_NOTE = "(an image was here; this model cannot see images)"
 ORIGIN_SERVER, ORIGIN_SETTINGS, ORIGIN_LEARNED = "server", "model-settings", "learned"
@@ -167,7 +168,7 @@ def field_position(detail: str, word: str) -> int:
 
 
 def refused_field(detail: str) -> str:
-    if not REFUSAL_WORDING.search(detail):
+    if not REFUSAL_WORDING.search(detail) or DOTTED_MESSAGE_PATH.search(detail):
         return ""
     shown = MESSAGE_PATH.sub("", detail).strip()
     positions = {name: max(field_position(shown, word) for word in words)
