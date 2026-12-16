@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from arty_cli import __version__, settings
+from arty_cli import __version__, safe_git, settings
 
 PROJECT_URL = "https://github.com/drew-codes-things/ArtyCode"
 ARCHIVE_URL = f"{PROJECT_URL}/archive/refs/heads/main.tar.gz"
@@ -224,8 +224,8 @@ class Clone:
         self.world = world
 
     def git(self, *arguments: str, seconds: int = GIT_SECONDS):
-        command = ["git", "-C", str(self.folder), *arguments]
-        return self.world.run(command, capture_output=True, text=True, timeout=seconds)
+        start = ["git", "-C", str(self.folder)]
+        return safe_git.run(start, arguments, run=self.world.run, capture_output=True, text=True, timeout=seconds)
 
     def answer(self, *arguments: str) -> str:
         finished = self.git(*arguments)

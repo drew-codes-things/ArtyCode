@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import admin, elevation, eyes, finish, rules, sandbox, settings, tools
+from arty_cli import admin, elevation, eyes, finish, rules, safe_git, sandbox, settings, tools
 
 YES, NO, ALWAYS, SAVE = "y", "n", "a", "s"
 AUTO_ANSWER = "u"
@@ -758,7 +758,8 @@ def git_settings_run_programs(root) -> bool:
         return True
     try:
         listed = subprocess.run([git, "config", "--list", "--show-scope", "--includes"], cwd=root, text=True,
-                                capture_output=True, timeout=GIT_CONFIG_SECONDS, stdin=subprocess.DEVNULL)
+                                capture_output=True, timeout=GIT_CONFIG_SECONDS, stdin=subprocess.DEVNULL,
+                                env=safe_git.environment())
     except (OSError, subprocess.TimeoutExpired):
         return True
     for line in listed.stdout.splitlines():
