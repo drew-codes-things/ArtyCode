@@ -19,6 +19,7 @@ REPORTED_ORIGIN = "brain"
 ORIGIN_WORDS = {"settings": "set in your settings", REPORTED_ORIGIN: "reported by Arty's brain",
                 "server": "reported by the model's server",
                 "model-settings": "set for this model in your settings",
+                "project-settings": "set for this model in this project's settings",
                 "learned": "learned from the server's answer to an earlier request",
                 "engine-auto": "worked out by ArtyEngine from the free memory",
                 "engine-request": "asked of ArtyEngine in the request",

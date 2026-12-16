@@ -1,3 +1,4 @@
+import fnmatch
 import hashlib
 import json
 import os
@@ -10,7 +11,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from arty_cli.origins import LOOPBACK_HOSTS
-from arty_cli.remote_model import TEXT_TOOL_FORMAT, THINKING_CHOICES, TOOL_FORMAT_CHOICES, ModelOverride
+from arty_cli.remote_model import (TEXT_TOOL_FORMAT, THINKING_CHOICES, TOOL_FORMAT_CHOICES, ModelOverride,
+                                   merged_profile)
 
 APP_FOLDER = "arty-cli"
 AUTO_CACHES_FOLDER = "auto-caches"
@@ -26,6 +28,10 @@ RETIRED_MODEL_PATH = "arty/hf.co/"
 PRIVATE_FILE_MODE = 0o600
 OPTIONAL_SETTINGS = ("context_tokens", "max_command_seconds", "search_with", "finish_check", "notify", "outside_url",
                      "outside_key", "outside_protocol", "remote_servers", "model_overrides", "update_notice", "skipped_update")
+PROJECT_SETTINGS = Path(".arty") / "settings.json"
+GLOB_CHARACTERS = "*?["
+NOT_STORED = ("project_model_overrides",)
+MOST_TEMPERATURE = 2
 SWITCHED_ON = ("on", "true", "yes", "1")
 SWITCHED_OFF = ("off", "false", "no", "0")
 LEGACY_SERVER_NAME = "outside"
@@ -83,6 +89,7 @@ class Settings:
     outside_protocol: str = ""
     remote_servers: tuple[RemoteServer, ...] = ()
     model_overrides: tuple[ModelOverride, ...] = ()
+    project_model_overrides: tuple[ModelOverride, ...] = ()
     model: str = DEFAULT_MODEL
     context_tokens: str = ""
     max_command_seconds: str = ""
@@ -112,7 +119,11 @@ class Settings:
         return self.remote_servers + (legacy,)
 
     def override_for(self, model: str) -> ModelOverride | None:
-        return next((override for override in self.model_overrides if override.model == model), None)
+        entries = [*profiles_matching(self.project_model_overrides, model), *profiles_matching(self.model_overrides, model)]
+        return merged_profile(model, entries) if entries else None
+
+    def context_comes_from_project(self, model: str) -> bool:
+        return any(entry.context_tokens for entry in profiles_matching(self.project_model_overrides, model))
 
     def uses_only_the_legacy_server(self) -> bool:
         return not self.remote_servers and self.has_legacy_server()
@@ -186,6 +197,17 @@ def config_path(environ=os.environ) -> Path:
     return config_dir(environ) / CONFIG_NAME
 
 
+def is_glob(name: str) -> bool:
+    return any(character in name for character in GLOB_CHARACTERS)
+
+
+def profiles_matching(profiles: tuple[ModelOverride, ...], model: str) -> list[ModelOverride]:
+    exact = [profile for profile in profiles if profile.model == model]
+    patterns = [profile for profile in profiles if profile.model != model and is_glob(profile.model)
+                and fnmatch.fnmatchcase(model, profile.model)]
+    return exact + patterns
+
+
 def stored_object(path: Path) -> dict:
     if not path.exists():
         return {}
@@ -200,7 +222,7 @@ def stored_object(path: Path) -> dict:
 
 def read_file(path: Path) -> dict:
     stored = stored_object(path)
-    known = {field.name for field in fields(Settings)}
+    known = {field.name for field in fields(Settings)} - set(NOT_STORED)
     return {name: stored_value(name, value, path) for name, value in stored.items()
             if name in known and value is not None}
 
@@ -209,6 +231,15 @@ def stored_value(name: str, value, path: Path):
     if name == "remote_servers":
         return stored_servers_in(value, path)
     return stored_overrides_in(value, path) if name == "model_overrides" else str(value)
+
+
+def temperature_or_none(value, path: Path) -> float | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= MOST_TEMPERATURE:
+        raise SettingsError(f"temperature in model_overrides in {path} should be a number from 0 to "
+                            f"{MOST_TEMPERATURE}, not {value!r}.")
+    return float(value)
 
 
 def count_or_none(value, name: str, path: Path) -> int | None:
@@ -236,7 +267,8 @@ def stored_overrides_in(value, path: Path) -> tuple[ModelOverride, ...]:
                                 f", not {tool_format!r}.")
         found.append(ModelOverride(entry["model"], count_or_none(entry.get("context_tokens"), "context_tokens", path),
                                    count_or_none(entry.get("output_tokens"), "output_tokens", path), thinking,
-                                   tool_format))
+                                   tool_format, temperature_or_none(entry.get("temperature"), path),
+                                   count_or_none(entry.get("thinking_tokens"), "thinking_tokens", path)))
     return tuple(found)
 
 
@@ -275,6 +307,14 @@ def load(path: Path | None = None, environ=os.environ) -> Settings:
     return replace(loaded, **overrides)
 
 
+def with_project_profiles(config: Settings, root: Path, trusted: bool) -> Settings:
+    path = Path(root) / PROJECT_SETTINGS
+    if not trusted or not path.exists():
+        return config
+    return replace(config, project_model_overrides=stored_overrides_in(stored_object(path).get("model_overrides", []),
+                                                                       path))
+
+
 def replaced(source: Path, target: Path, platform: str = sys.platform) -> None:
     for attempt in range(1, REPLACE_ATTEMPTS + 1):
         try:
@@ -310,7 +350,8 @@ def save(settings: Settings, path: Path | None = None) -> Path:
     asked = path or config_path()
     target = linked_target(asked)
     target.parent.mkdir(parents=True, exist_ok=True)
-    kept = {name: value for name, value in asdict(settings).items() if value or name not in OPTIONAL_SETTINGS}
+    kept = {name: value for name, value in asdict(settings).items()
+            if name not in NOT_STORED and (value or name not in OPTIONAL_SETTINGS)}
     write_private_json(target, kept, indent=2)
     return asked
 

@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import quote_plus, urlparse
 
-from arty_cli import __version__, capabilities, messages_api, origins, remote_model, repair, retry, speed
+from arty_cli import __version__, capabilities, context, messages_api, origins, remote_model, repair, retry, speed
 from arty_cli import settings as settings_module
 
 CONNECT_SECONDS = 3
@@ -97,6 +97,10 @@ LEARNING_CODES = (400, 404, 422)
 UNAVAILABLE = 503
 MODEL_UNAVAILABLE = "model_unavailable"
 OFFLINE_MARK = "(offline)"
+EXCEEDED_CONTEXT_TYPE = "exceed_context_size_error"
+EXCEEDED_CONTEXT_WORDING = re.compile(r"exceeds? the available context size", re.I)
+CONTEXT_WINDOW_FIELD = "n_ctx"
+THINKING_OVERRAN = "The model thought past its limit of {cap} tokens, so this turn is asked again with thinking off."
 BRAIN_OFFLINE_LEAD = "offline · "
 MISSING_MODEL = re.compile(r"isn't downloaded|model\b.*\bnot found|no such model", re.I)
 ERRNO_LEAD = re.compile(r"^\[Errno -?\d+\]\s*")
@@ -737,6 +741,34 @@ def is_token_count(value) -> bool:
     return capabilities.is_token_count(value)
 
 
+class ThinkingOverrun(Exception):
+    pass
+
+
+class ThinkingMeter:
+    def __init__(self, cap: int, forward):
+        self.cap = cap
+        self.forward = forward
+        self.characters = 0
+
+    def feed(self, text: str) -> None:
+        if self.forward is not None:
+            self.forward(text)
+        self.characters += len(text)
+        if self.characters / context.CHARS_PER_TOKEN > self.cap:
+            raise ThinkingOverrun
+
+    def cut_while_thinking(self, reply: dict) -> bool:
+        is_empty = not reply.get("content") and not reply.get("tool_calls")
+        return reply.get("finish_reason") == repair.LENGTH and is_empty and self.characters > 0
+
+
+@dataclass(frozen=True)
+class Turn:
+    on_thinking: object = None
+    thinking_suppressed: bool = False
+
+
 class Brain:
     name = "arty"
 
@@ -764,6 +796,9 @@ class Brain:
 
     def address(self) -> str:
         return self.route.url if self.route else ""
+
+    def adopt_project_profiles(self, root: Path, trusted: bool) -> None:
+        self.settings = settings_module.with_project_profiles(self.settings, root, trusted)
 
     def pick_route(self) -> Route:
         if self.route:
@@ -1085,9 +1120,14 @@ class Brain:
         if not self.reported_size(CONTEXT_MARK):
             return ""
         if is_outside_model(self.model):
-            return self.facts_for(self.outside_target()).context_origin
+            origin = self.facts_for(self.outside_target()).context_origin
+            return remote_model.ORIGIN_PROJECT if origin == remote_model.ORIGIN_SETTINGS \
+                and self.profile_window_is_the_projects() else origin
         engine = self.engine_context_origin()
         return f"{ENGINE_ORIGIN_PREFIX}{engine}" if engine else BRAIN_ORIGIN
+
+    def profile_window_is_the_projects(self) -> bool:
+        return any(self.settings.context_comes_from_project(name) for name in override_names(self.model))
 
     def engine_context_origin(self) -> str:
         own = [capabilities.engine_origin_of(entry) for entry in self.sized_models or []
@@ -1115,7 +1155,7 @@ class Brain:
                if is_same_model(str(entry.get("id", "")), self.model) and is_token_count(own_size_of(entry, mark))]
         return own[0] if own else min(sizes, default=None)
 
-    def streamed_reply(self, route: Route, body: dict, on_text) -> dict:
+    def streamed_reply(self, route: Route, body: dict, on_text, on_thinking=None) -> dict:
         timing = speed.Request(started_at=self.clock())
 
         def note_first_token() -> None:
@@ -1126,15 +1166,15 @@ class Brain:
             if "html" in (response.headers.get("Content-Type") or ""):
                 raise BrainError("The remote address answered with a web page: Cloudflare Access turned the "
                                  "request away. Check access_client_id and access_client_secret.")
-            reply = read_reply(decoded_lines(response), on_text, self.on_thinking, note_first_token)
+            reply = read_reply(decoded_lines(response), on_text, on_thinking, note_first_token)
         timing.total_seconds = self.clock() - timing.started_at
         timing.usage = reply.get("usage")
         self.requests.append(timing)
         return reply
 
-    def answered_once(self, body: dict, on_text) -> dict:
+    def answered_once(self, body: dict, on_text, on_thinking=None) -> dict:
         if is_outside_model(self.model):
-            return self.outside_answer(body, on_text)
+            return self.outside_answer(body, on_text, on_thinking)
         try:
             route = self.pick_route()
         except BrainError:
@@ -1143,7 +1183,7 @@ class Brain:
                               "again. Is the server still on?", UNREACHABLE_REASON) from None
             raise
         try:
-            return self.streamed_reply(route, body, on_text)
+            return self.streamed_reply(route, body, on_text, on_thinking)
         except urllib.error.HTTPError:
             raise
         except TimeoutError:
@@ -1154,11 +1194,11 @@ class Brain:
             raise Dropped(f"Lost the connection to Arty's brain at {route.url} ({plain_reason(error)}). "
                           "Is the server still on?", plain_reason(error)) from None
 
-    def outside_answer(self, body: dict, on_text) -> dict:
+    def outside_answer(self, body: dict, on_text, on_thinking=None) -> dict:
         route = self.outside_route()
         label = server_label(self.outside_target().server)
         try:
-            return self.streamed_reply(route, body, on_text)
+            return self.streamed_reply(route, body, on_text, on_thinking)
         except urllib.error.HTTPError as error:
             if error.code == UNAVAILABLE and error_object(error).get("code") == MODEL_UNAVAILABLE:
                 raise BrainError(f"{self.model} is offline right now on {label}. Pick another model "
@@ -1196,14 +1236,14 @@ class Brain:
         return failure(wording.format(who=who, model=self.model, detail=detail or problem.kind,
                                       seconds=STREAM_IDLE_SECONDS, hint=self.unmatched_server_hint()))
 
-    def messages_answer(self, target: Target, body: dict, definitions: list[dict], on_text) -> tuple:
+    def messages_answer(self, target: Target, body: dict, definitions: list[dict], on_text, on_thinking=None) -> tuple:
         timing = speed.Request(started_at=self.clock())
 
         def note_first_token() -> None:
             if timing.first_token_seconds is None:
                 timing.first_token_seconds = self.clock() - timing.started_at
 
-        message = messages_api.streamed_message(self.messages_client(target.server), body, on_text, self.on_thinking,
+        message = messages_api.streamed_message(self.messages_client(target.server), body, on_text, on_thinking,
                                                 note_first_token)
         calls = messages_api.checked_message(message, definitions)
         timing.total_seconds = self.clock() - timing.started_at
@@ -1211,22 +1251,23 @@ class Brain:
         self.requests.append(timing)
         return message, calls
 
-    def messages_reply(self, messages, tools, on_text, may_learn: bool = True) -> dict:
+    def messages_reply(self, messages, tools, on_text, may_learn: bool = True, turn: Turn = Turn()) -> dict:
         target = self.outside_target()
         facts = self.facts_for(target)
+        facts = replace(facts, thinking=False) if turn.thinking_suppressed else facts
         definitions, system = messages_api.sent_definitions(messages_api.tool_definitions(tools), facts), \
             messages_api.system_text(messages)
         replay = self.replays.of(messages)
         converted = replay.prepared(self.model, system, definitions, facts.sees_images())
         body = messages_api.request_body(target.model, system, converted, definitions, facts, self.effort)
         try:
-            message, calls = retry.with_retries(lambda: self.messages_answer(target, body, definitions, on_text),
+            message, calls = retry.with_retries(lambda: self.messages_answer(target, body, definitions, on_text, turn.on_thinking),
                                                 messages_busy_of)
         except messages_api.MessagesProblem as problem:
             learned = problem.kind in (messages_api.OTHER, messages_api.OVERFLOW) and \
                 self.learn_from_refusal(problem.detail)
             if learned and may_learn and problem.kind != messages_api.OVERFLOW:
-                return self.messages_reply(messages, tools, on_text, may_learn=False)
+                return self.messages_reply(messages, tools, on_text, may_learn=False, turn=turn)
             raise self.messages_failure(problem, target.server) from None
         reply = messages_api.reply_from(message, calls)
         replay.remember(message, reply)
@@ -1250,7 +1291,7 @@ class Brain:
         stored[model] = replace(current, tool_format=remote_model.TEXT_TOOL_FORMAT)
         self.settings = replace(self.settings, model_overrides=tuple(stored.values()))
 
-    def chat_body(self, messages, tools) -> dict:
+    def chat_body(self, messages, tools, thinking_suppressed: bool = False) -> dict:
         body = {"model": self.model, "messages": shared_messages(messages), "stream": True}
         facts = self.facts_for(self.outside_target()) if is_outside_model(self.model) else remote_model.RemoteModel()
         if tools and facts.takes_tools():
@@ -1258,28 +1299,66 @@ class Brain:
         if not facts.sees_images():
             body["messages"] = remote_model.text_only(body["messages"])
         chosen = facts.effort_to_send(self.effort, when_unreported=True) if is_outside_model(self.model) else None
-        if chosen:
+        if chosen and not thinking_suppressed:
             body["reasoning_effort"] = chosen
+        if thinking_suppressed and facts.takes_thinking_switch():
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        if facts.sends_temperature():
+            body["temperature"] = facts.temperature
         chosen_window = self.sent_window()
         if chosen_window:
             body["options"] = {"num_ctx": chosen_window}
         return body
 
     def reply(self, messages, tools, on_text) -> dict:
-        if is_outside_model(self.model) and self.speaks_messages():
-            return self.messages_reply(messages, tools, on_text)
-        return self.chat_reply(messages, tools, on_text, may_learn=is_outside_model(self.model))
-
-    def chat_reply(self, messages, tools, on_text, may_learn: bool) -> dict:
-        body = self.chat_body(messages, tools)
+        cap = self.thinking_cap()
+        shown = self.on_thinking
+        if not cap:
+            return self.single_reply(messages, tools, on_text, Turn(shown))
+        meter = ThinkingMeter(cap, shown)
         try:
-            reply = retry.with_retries(lambda: self.answered_once(body, on_text), busy_of)
+            reply = self.single_reply(messages, tools, on_text, Turn(meter.feed))
+            overran = meter.cut_while_thinking(reply)
+        except ThinkingOverrun:
+            overran = True
+        if not overran:
+            return reply
+        self.tell(THINKING_OVERRAN.format(cap=cap))
+        return self.single_reply(messages, tools, on_text, Turn(shown, thinking_suppressed=True))
+
+    def single_reply(self, messages, tools, on_text, turn: Turn = Turn()) -> dict:
+        if is_outside_model(self.model) and self.speaks_messages():
+            return self.messages_reply(messages, tools, on_text, turn=turn)
+        return self.chat_reply(messages, tools, on_text, may_learn=is_outside_model(self.model), turn=turn)
+
+    def thinking_cap(self) -> int | None:
+        found = override_of(self.settings, self.model) if is_outside_model(self.model) else None
+        return found.thinking_tokens if found else None
+
+    def chat_reply(self, messages, tools, on_text, may_learn: bool, turn: Turn = Turn()) -> dict:
+        body = self.chat_body(messages, tools, turn.thinking_suppressed)
+        try:
+            reply = retry.with_retries(lambda: self.answered_once(body, on_text, turn.on_thinking), busy_of)
         except urllib.error.HTTPError as error:
             found = error_object(error)
             if may_learn and error.code in LEARNING_CODES and self.learn_from_refusal(str(found.get("message") or "")):
-                return self.chat_reply(messages, tools, on_text, may_learn=False)
+                return self.chat_reply(messages, tools, on_text, may_learn=False, turn=turn)
+            overflow = self.learned_overflow(found) if is_outside_model(self.model) else None
+            if overflow:
+                raise overflow from None
             raise self.refusal_error(error, found) from None
         return with_written_calls(reply, tools)
+
+    def learned_overflow(self, found: dict) -> WindowOverflow | None:
+        message = str(found.get("message") or "")
+        if found.get("type") != EXCEEDED_CONTEXT_TYPE and not EXCEEDED_CONTEXT_WORDING.search(message):
+            return None
+        window = found.get(CONTEXT_WINDOW_FIELD)
+        target = self.known_target()
+        if target is not None and is_token_count(window):
+            key = (target.server.name, target.model)
+            self.lessons[key] = replace(self.lessons.get(key, remote_model.Lessons()), context_tokens=window)
+        return WindowOverflow(message or OVERFLOW_FALLBACK, self.model, window if is_token_count(window) else None)
 
     def refusal_error(self, error: urllib.error.HTTPError, found: dict) -> BrainError:
         if is_outside_model(self.model):
