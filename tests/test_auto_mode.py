@@ -2871,3 +2871,37 @@ def test_a_command_planting_a_git_file_leaves_the_other_repositorys_worktree_ent
     assert "planted" in result and "put back" in result and ".git created" in result
     assert {"commondir", "gitdir"} <= {path.name for path in entry.iterdir()}
     assert not (workspace.root / ".git").exists()
+
+
+def settings_outside(home: Path) -> Path:
+    outside = home / "elsewhere" / "keys"
+    (outside / "hooks").mkdir(parents=True)
+    (outside / "config").write_text("Host *\n")
+    (outside / "HEAD").write_text("ref: refs/heads/main\n")
+    (outside / "hooks" / "keep").write_text("mine\n")
+    return outside
+
+
+@needs_git
+def test_a_common_folder_named_during_the_session_is_never_watched_outside_the_project(workspace, home):
+    committed_repository(workspace.root)
+    outside = settings_outside(home)
+    before = auto_watch.taken(workspace.root, home, repositories=admin.searched(workspace.root))
+    (workspace.root / ".git" / "commondir").write_text(f"{outside}\n")
+    found, _now = auto_watch.changes_since(before)
+    assert [(change.path, change.what) for change in found] == [(workspace.root / ".git" / "commondir", "created")]
+
+
+@needs_auto_box
+@needs_git
+def test_a_command_naming_an_outside_common_folder_leaves_that_folder_alone(workspace, home):
+    committed_repository(workspace.root)
+    outside = settings_outside(home)
+    box = auto_workspace(workspace.root)
+    assert not box.sandbox.auto_problem(), box.sandbox.auto_problem()
+    gate = permissions.Gate(box, permissions.refuse, mode=permissions.AUTO)
+    result = agent.performed("run_command", {"command": f"echo {outside} > .git/commondir && echo named"}, box,
+                             gate, extras.Extras(), [])
+    assert "named" in result and "commondir created" in result and "put back" in result, result
+    assert (outside / "config").read_text() == "Host *\n" and (outside / "hooks" / "keep").read_text() == "mine\n"
+    assert not (workspace.root / ".git" / "commondir").exists()

@@ -205,7 +205,9 @@ to make it yourself with `!command` or in `allow-all`. A hook or git setting wri
 made after the session started are looked for again before each sandboxed command, so their hooks and settings are
 read-only from the next command on. The watch only puts back files of git folders that were in reach when the session
 started or that sit inside the project: a `.git` file a command writes that points at another repository's git folder
-never makes ArtyCode move anything in that repository. If you leave auto while a job is still being watched, the question
+never makes ArtyCode move anything in that repository. The same holds for a `commondir` a command writes into a git
+folder that names a folder outside the project: that `commondir` is put back, and nothing in the folder it named is
+moved. If you leave auto while a job is still being watched, the question
 `Keep this change? (y/N)` is asked as in the other modes. No or Enter puts the change back (moving the new version into
 `put-back` in ArtyCode's config folder, the last 20 are kept). When a change can't be put back (a folder on the way
 was swapped for a link, say), the note and the notice name it; in auto they say it will be put back again at the next

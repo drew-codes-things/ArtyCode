@@ -280,12 +280,18 @@ def foreign_links(root: Path, repositories: admin.RepositorySearch | None,
             for folder in admin.marked_git_folders(marker) if not is_inside_any(folder, places)]
 
 
+def foreign_common_folders(folders: list[Path], places: tuple) -> list[Path]:
+    named = [admin.named_common_folder(folder) for folder in folders if is_inside_any(folder, places)]
+    return [common for common in named if common is not None and not is_inside_any(common, places)]
+
+
 def watched_git_places(root: Path, repositories: admin.RepositorySearch | None,
                        known: frozenset[str]) -> tuple[list[Path], list[Path]]:
     links = foreign_links(root, repositories, known)
-    foreign = [folder for _marker, folder in links]
-    kept = [folder for folder in current_git_folders(root, repositories)
-            if is_inside_any(folder, (root, *known)) or not is_inside_any(folder, foreign)]
+    found = current_git_folders(root, repositories)
+    places = (root, *known)
+    foreign = [*(folder for _marker, folder in links), *foreign_common_folders(found, places)]
+    kept = [folder for folder in found if is_inside_any(folder, places) or not is_inside_any(folder, foreign)]
     hooks, git_files = admin.places_in_git_folders(kept)
     planted = [marker for marker, _folder in links if is_inside_any(marker, (root,))]
     return hooks, [*git_files, *dict.fromkeys(planted)]
