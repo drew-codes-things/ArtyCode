@@ -1325,8 +1325,8 @@ class Brain:
         return self.chat_reply(messages, tools, on_text, may_learn=is_outside_model(self.model))
 
     def thinking_cap(self) -> int | None:
-        target = self.known_target()
-        return self.facts_for(target).thinking_cap if target else None
+        found = override_of(self.settings, self.model) if is_outside_model(self.model) else None
+        return found.thinking_tokens if found else None
 
     def chat_reply(self, messages, tools, on_text, may_learn: bool) -> dict:
         body = self.chat_body(messages, tools)
