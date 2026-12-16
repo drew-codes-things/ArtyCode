@@ -163,3 +163,14 @@ def test_the_two_tool_fields_and_a_bare_tools_refusal_are_still_learned(detail, 
 ])
 def test_a_request_level_field_beside_per_tool_entries_is_learned(detail, fields):
     assert learned(detail).rejected == fields
+
+
+@pytest.mark.parametrize("detail,fields", [
+    ("[{'loc': ('body', 'tools', 0, 'strict'), 'msg': 'Extra inputs are not permitted'}, "
+     "{'loc': ('body', 'thinking'), 'msg': 'Field required'}]", set()),
+    ("[{'loc': ('body', 'tools', 0, 'strict'), 'msg': 'Extra inputs are not permitted'}, "
+     "{'loc': ('body', 'output_config', 'effort'), 'msg': 'Input should be a valid dictionary'}, "
+     "{'loc': ('body', 'thinking'), 'msg': 'Extra inputs are not permitted'}]", {"thinking"}),
+])
+def test_only_request_entries_whose_own_message_refuses_the_field_are_learned(detail, fields):
+    assert learned(detail).rejected == fields

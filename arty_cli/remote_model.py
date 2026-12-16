@@ -31,6 +31,7 @@ DOTTED_MESSAGE_PATH = re.compile(r"messages\.\d+\.", re.I)
 DOTTED_TOOL_PATH = re.compile(r"^\s*(?:body\.)?tools\.\d+[.:]", re.I)
 TUPLE_TOOL_PATH = re.compile(r"\(\s*(?:['\"]body['\"]\s*,\s*)?['\"]tools['\"]\s*,\s*\d+[^)]*\)", re.I)
 LOCATION_TUPLE = re.compile(r"\(\s*((?:['\"]\w+['\"]|\d+)(?:\s*,\s*(?:['\"]\w+['\"]|\d+))*)\s*,?\s*\)")
+ENTRY_MESSAGE = re.compile(r"['\"]msg['\"]\s*:\s*(['\"])(.*?)\1")
 REQUEST_BODY = "body"
 MESSAGES_PART = "messages"
 TOOL_FIELDS = (EAGER_FIELD, CACHE_FIELD)
@@ -198,12 +199,20 @@ def field_named(word: str) -> str:
     return next((name for name, words in REJECTED_FIELD_WORDS.items() if word.lower() in words), "")
 
 
+def entry_refuses(entry_text: str) -> bool:
+    stated = ENTRY_MESSAGE.search(entry_text)
+    return bool(REFUSAL_WORDING.search(stated.group(2) if stated else entry_text))
+
+
 def request_level_fields(detail: str) -> set[str]:
     found = set()
-    for location in LOCATION_TUPLE.finditer(detail):
+    locations = list(LOCATION_TUPLE.finditer(detail))
+    for index, location in enumerate(locations):
         parts = [part.strip("'\" ") for part in location.group(1).split(",")]
         parts = parts[1:] if parts[0].lower() == REQUEST_BODY else parts
-        if parts and parts[0].lower() != MESSAGES_PART and not any(part.isdigit() for part in parts):
+        entry_end = locations[index + 1].start() if index + 1 < len(locations) else len(detail)
+        if (parts and parts[0].lower() != MESSAGES_PART and not any(part.isdigit() for part in parts)
+                and entry_refuses(detail[location.end():entry_end])):
             found.add(field_named(parts[-1]))
     return found - {""}
 
