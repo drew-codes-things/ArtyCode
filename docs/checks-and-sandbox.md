@@ -103,8 +103,9 @@ them before you say yes.
   anything changed since it was shown, then writes the changes into your folder as uncommitted changes (a patch: you
   look at them with your own `git diff` and commit them yourself).
   `/discard` throws every change away and starts the copy again from your folder. With `-p`,
-  `--review-result diff` prints the diff when the answer is done and `--review-result apply` brings the changes in
-  when the answer finished (exit code 1 when it was refused); with `--output-format json` or `stream-json` the result
+  `--review-result diff` prints the diff when the answer is done and `--review-result apply` brings in whatever the
+  copy holds at the end of that run, when the answer finished, and prints the summary of what it applied (exit code 1
+  when it was refused); with `--output-format json` or `stream-json` the result
   object gets `review_result` and `review` fields instead.
 - ArtyCode brings changes back itself, outside the sandbox, by comparing file contents with a record of where the copy
   started (kept in the state folder, where commands can't write). It never runs git in the copy to do it, so the
@@ -118,13 +119,16 @@ them before you say yes.
 - Never applied, only listed: anything under a `.git` file or folder at any depth (a nested repository or a `.git`
   file pointing elsewhere), `.arty`, `.gitattributes`, `.gitmodules`, `.gitconfig`, `.lfsconfig`, hook managers'
   files (`.githooks`, `.husky`, `.pre-commit-config.yaml`, `lefthook.yml` and its kin, `.overcommit.yml`,
-  `.lintstagedrc*`, `lint-staged.config.*`, `simple-git-hooks` files, `commitlint.config.*`, `.commitlintrc*`), a
-  `package.json` whose hook keys (`simple-git-hooks`, `lint-staged`, `husky`, `pre-commit`, `commitlint`,
-  `gitHooks`) changed, the hooks folder and included config files that any of your git settings name
+  `.lintstagedrc*`, `lint-staged.config.*`, `simple-git-hooks` files, `commitlint.config.*`, `.commitlintrc*`,
+  `.huskyrc*`, `husky.config.*`, `lefthook` files in any format, `.pre-commit-config.yml`), a `package.json` at any
+  depth whose hook keys changed (`simple-git-hooks`, `lint-staged`, `husky`, `commitlint`, `gitHooks`, `ghooks`,
+  `pre-git`, git hook names such as `pre-commit` or `prepush` at the top, in `scripts` or under `config`), the hooks folder and included config files that any of your git settings name
   (`core.hooksPath`, `include.path`, `includeIf`, from the system, your own, the repository's and the worktree's
   settings) and anything that would replace a folder on their way, and the git parts (`HEAD`, `config`, `commondir`,
   `gitdir`, `packed-refs`, `objects`, `refs`, `hooks`, `info`, `worktrees` and the like, with everything under them)
-  of any folder that holds an entry named `HEAD`, in the copy or in your folder.
+  of any folder that holds an entry named `HEAD`, in the copy or in your folder. Names are matched in any case
+  (`head`, `CONFIG`, `.GITATTRIBUTES`), since git finds them that way on case-insensitive drives such as exFAT. If
+  git can't read your git settings, nothing is applied until it can.
 - `/apply` refuses, changing nothing, when a file it would touch has unsaved changes in your folder (in a git
   repository: it differs from the commit the copy started from; elsewhere: it changed since the copy was made), or
   when a new file would land where your folder already has one. A file that changes in the copy between being read
