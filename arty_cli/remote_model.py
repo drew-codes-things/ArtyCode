@@ -21,7 +21,11 @@ REJECTED_FIELD_WORDS = {EFFORT_FIELD: ("reasoning_effort", "output_config", "eff
                         VISION_FIELD: ("image", "vision", "multimodal")}
 REFUSAL_WORDING = re.compile(r"unknown|unrecogni[sz]ed|unsupported|not supported|does not support|doesn't support|"
                              r"invalid|extra|unexpected|not allowed|not permitted|forbidden", re.I)
+CONTEXT_WORDING = re.compile(r"context|prompt is too long|input is too long|too many tokens", re.I)
+OUTPUT_WORDING = re.compile(r"max_tokens|max_completion_tokens|output tokens", re.I)
 WINDOW_IN_ERROR = re.compile(r"(?:maximum|max)\D{0,40}?(\d[\d,]{3,})\s*tokens|>\s*(\d[\d,]{3,})", re.I)
+OUTPUT_IN_ERROR = re.compile(r">\s*(\d[\d,]*)|(?:at most|up to|limited to|maximum(?: of)?(?: is)?)\s*(\d[\d,]*)", re.I)
+MESSAGE_PATH = re.compile(r"messages\[\d+\][\w.\[\]]*", re.I)
 NO_IMAGE_NOTE = "(an image was here; this model cannot see images)"
 ORIGIN_SERVER, ORIGIN_SETTINGS, ORIGIN_LEARNED = "server", "model-settings", "learned"
 
@@ -83,6 +87,10 @@ class ModelOverride:
 class Lessons:
     rejected: frozenset[str] = field(default_factory=frozenset)
     context_tokens: int | None = None
+    output_tokens: int | None = None
+
+    def needs_a_new_request(self, earlier: "Lessons") -> bool:
+        return self.rejected != earlier.rejected or self.output_tokens != earlier.output_tokens
 
 
 def text_only(messages: list[dict]) -> list[dict]:
@@ -147,21 +155,36 @@ def from_openai_entry(entry: dict) -> RemoteModel:
                        stated_flag(entry, "tools") if "tools" not in flags else flags["tools"])
 
 
+def names_field(detail: str, word: str) -> bool:
+    return bool(re.search(rf"(?:^|[:'\"`]\s*){re.escape(word)}(?=\s*(?::|['\"`.,]|$))", detail, re.I))
+
+
 def refused_field(detail: str) -> str:
     if not REFUSAL_WORDING.search(detail):
         return ""
-    lowered = detail.lower()
-    return next((name for name, words in REJECTED_FIELD_WORDS.items() if any(word in lowered for word in words)), "")
+    shown = MESSAGE_PATH.sub("", detail).strip()
+    return next((name for name, words in REJECTED_FIELD_WORDS.items()
+                 if any(names_field(shown, word) for word in words)), "")
 
 
-def window_in_error(detail: str) -> int | None:
-    found = WINDOW_IN_ERROR.search(detail)
-    counted = int((found.group(1) or found.group(2)).replace(",", "")) if found else None
+def count_in(found: re.Match | None) -> int | None:
+    stated = next((group for group in found.groups() if group), None) if found else None
+    counted = int(stated.replace(",", "")) if stated else None
     return counted if capabilities.is_token_count(counted) else None
 
 
+def window_in_error(detail: str) -> int | None:
+    return count_in(WINDOW_IN_ERROR.search(detail)) if CONTEXT_WORDING.search(detail) else None
+
+
+def output_cap_in_error(detail: str) -> int | None:
+    return count_in(OUTPUT_IN_ERROR.search(detail)) if OUTPUT_WORDING.search(detail) else None
+
+
 def learned_from(detail: str, lessons: Lessons) -> Lessons:
-    window, refused = window_in_error(detail), refused_field(detail)
+    cap, window, refused = output_cap_in_error(detail), window_in_error(detail), refused_field(detail)
+    if cap:
+        return replace(lessons, output_tokens=cap)
     if window:
         return replace(lessons, context_tokens=window)
     return replace(lessons, rejected=lessons.rejected | {refused}) if refused else lessons
@@ -189,4 +212,6 @@ def combined(detected: RemoteModel, lessons: Lessons | None, override: ModelOver
     model = replace(detected, rejected=detected.rejected | learned.rejected)
     if learned.context_tokens:
         model = replace(model, max_input_tokens=learned.context_tokens, context_origin=ORIGIN_LEARNED)
+    if learned.output_tokens:
+        model = replace(model, max_tokens=learned.output_tokens)
     return override_applied(model, override)

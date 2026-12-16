@@ -5,7 +5,7 @@ import re
 import secrets
 import sys
 import time
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
 from arty_cli.remote_model import THINKING_CHOICES, ModelOverride
@@ -56,7 +56,7 @@ class SettingsError(Exception):
 class RemoteServer:
     name: str
     url: str
-    key: str
+    key: str = field(repr=False)
     protocol: str = ""
 
     def is_valid(self) -> bool:
