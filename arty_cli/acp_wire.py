@@ -1,7 +1,10 @@
 import contextlib
 import json
+import re
 import signal
 import threading
+
+from arty_cli import view
 
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
@@ -14,6 +17,8 @@ JSONRPC_VERSION = "2.0"
 MAX_FRAME_BYTES = 8 * 1024 * 1024
 DISCARD_CHUNK_BYTES = 65_536
 ENCODING = "utf-8"
+LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+REPLACEMENT = "\ufffd"
 
 
 class RpcError(Exception):
@@ -24,7 +29,7 @@ class RpcError(Exception):
         self.data = data
 
     def body(self) -> dict:
-        found = {"code": self.code, "message": self.message}
+        found = {"code": self.code, "message": view.readable(self.message)}
         if self.data is not None:
             found["data"] = self.data
         return found
@@ -92,13 +97,23 @@ def interrupts_held():
             signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
+def without_lone_surrogates(value):
+    if isinstance(value, str):
+        return LONE_SURROGATE.sub(REPLACEMENT, value)
+    if isinstance(value, dict):
+        return {without_lone_surrogates(key): without_lone_surrogates(inner) for key, inner in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [without_lone_surrogates(inner) for inner in value]
+    return value
+
+
 class FrameWriter:
     def __init__(self, stream):
         self.stream = stream
         self.lock = threading.Lock()
 
     def write(self, message: dict) -> None:
-        data = (json.dumps({"jsonrpc": JSONRPC_VERSION, **message}, ensure_ascii=True) + "\n").encode(ENCODING)
+        data = (json.dumps(without_lone_surrogates({"jsonrpc": JSONRPC_VERSION, **message}), ensure_ascii=True) + "\n").encode(ENCODING)
         with self.lock, interrupts_held():
             try:
                 self.stream.write(data)

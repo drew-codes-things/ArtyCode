@@ -114,8 +114,8 @@ terminal; diffs are sent as they are, since they are your own files.
   settings.
 - Pictures and audio in a prompt are not sent on. Text, linked files inside the project (taken as `@file`) and
   attached text are.
-- At most 8 threads stay open at once; opening a ninth closes the oldest. Closing a thread (the editor's close, a
-  closed connection, or the process being ended) stops its background jobs and MCP servers and, for changes made
+- At most 8 threads stay open at once; opening a ninth closes the one used least recently (never one that is working or asking a question). Closing a thread (the editor's close, a
+  closed connection, or the process being ended; closing a busy thread stops its work first) stops its background jobs and MCP servers and, for changes made
   while it ran in the background, puts them back rather than asking.
 - One prompt runs at a time; a second one, in the same or another thread, waits for the first to finish.
 - Messages above 8 MiB, JSON that cannot be read and unknown methods get a proper error back and the connection carries

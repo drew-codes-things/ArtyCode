@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import random
@@ -722,4 +723,191 @@ def test_ending_on_a_terminate_signal_closes_the_sessions(project):
     finally:
         acp_sessions.Closer.close = original
     assert stopped.value.code == 128 + signal.SIGTERM
+    assert client.server.ending is True
     assert len(torn_down) == 1
+
+
+def test_closing_a_session_with_a_question_open_cancels_the_turn_and_the_agent_stays_alive(made, project):
+    client = made([[WRITE], "Done."], answers={"session/request_permission": None})
+    client.initialize()
+    session_id = client.new_session(project)
+    pending = client.start("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "x"}]})
+    client.wait_until(lambda: client.requests_seen)
+    closing = client.start("session/close", {"sessionId": session_id})
+    assert client.wait_for(pending)["result"] == {"stopReason": "cancelled"}
+    assert client.wait_for(closing)["result"] == {}
+    assert not (project / "made.txt").exists()
+    assert client.new_session(project)
+
+
+def test_closing_a_session_during_a_long_model_call_stops_it(made, project):
+    client = made([hang_forever])
+    client.initialize()
+    session_id = client.new_session(project)
+    pending = client.start("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "slow"}]})
+    client.wait_until(lambda: client.brain.prompts)
+    closing = client.start("session/close", {"sessionId": session_id})
+    assert client.wait_for(pending)["result"] == {"stopReason": "cancelled"}
+    assert client.wait_for(closing)["result"] == {}
+    assert session_id not in client.server.open
+    assert client.new_session(project)
+
+
+def test_the_session_evicted_is_the_one_used_least_recently(made, project):
+    client = made(["a"] * 4)
+    client.initialize()
+    active = client.new_session(project)
+    others = [client.new_session(project) for _ in range(acp_server.MAX_OPEN_SESSIONS - 1)]
+    assert client.prompt(active, "still using this one")["result"]["stopReason"] == "end_turn"
+    client.new_session(project)
+    assert active in client.server.open
+    assert others[0] not in client.server.open
+
+
+def test_a_session_that_fails_to_open_evicts_nothing(made, project):
+    client = made([])
+    client.initialize()
+    first = client.new_session(project)
+    for _ in range(acp_server.MAX_OPEN_SESSIONS - 1):
+        client.new_session(project)
+    client.server.factory.load_settings = lambda: (_ for _ in ()).throw(acp_sessions.settings.SettingsError("broken"))
+    assert "error" in client.call("session/new", {"cwd": str(project), "mcpServers": []})
+    assert first in client.server.open and len(client.server.open) == acp_server.MAX_OPEN_SESSIONS
+
+
+def test_a_session_with_a_question_open_is_never_evicted(made, project):
+    client = made([])
+    client.initialize()
+    session_id = client.new_session(project)
+    for _ in range(acp_server.MAX_OPEN_SESSIONS - 1):
+        client.new_session(project)
+    client.server.open[session_id].terminal.asking = 1
+    client.new_session(project)
+    assert session_id in client.server.open
+
+
+def test_the_interruptible_flag_is_cleared_even_when_the_interrupt_arrives_before_the_clearing(project, monkeypatch):
+    real_held = acp_server.interrupts_held
+    in_window = threading.Event()
+    state = {"leaving": False}
+
+    @contextlib.contextmanager
+    def held_after_a_gap():
+        if state["leaving"]:
+            state["leaving"] = False
+            in_window.set()
+            time.sleep(0.3)
+        with real_held():
+            yield
+
+    monkeypatch.setattr(acp_server, "interrupts_held", held_after_a_gap)
+    real_leave = acp_server.TurnGate.leave
+
+    def leave(self):
+        state["leaving"] = True
+        real_leave(self)
+
+    monkeypatch.setattr(acp_server.TurnGate, "leave", leave)
+    real_settle = agent.settle_watch
+    seen = {"entered": 0, "finished": 0}
+    in_settle = threading.Event()
+    client = FakeClient(StreamingBrain(["ok", "ok"]), interrupt=remote.interrupt_main_thread)
+
+    def slow_settle(*arguments, **keywords):
+        seen["entered"] += 1
+        in_settle.set()
+        time.sleep(0.6)
+        real_settle(*arguments, **keywords)
+        seen["finished"] += 1
+
+    monkeypatch.setattr(agent, "settle_watch", slow_settle)
+
+    def drive() -> None:
+        client.initialize()
+        session_id = client.new_session(project)
+        pending = client.start("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "q"}]})
+        in_window.wait(10)
+        client.notify("session/cancel", {"sessionId": session_id})
+        in_settle.wait(10)
+        time.sleep(0.1)
+        client.notify("session/cancel", {"sessionId": session_id})
+        client.wait_for(pending)
+        client.stdin_of_server.close()
+
+    driver = threading.Thread(target=drive, daemon=True)
+    driver.start()
+    client.server.run()
+    driver.join(30)
+    assert seen["finished"] == seen["entered"]
+
+
+def test_a_request_cut_short_by_an_interrupt_still_gets_an_answer_and_the_server_goes_on(made, project):
+    client = made([])
+    client.initialize()
+    session_id = client.new_session(project)
+
+    def interrupted(params):
+        raise KeyboardInterrupt
+
+    client.server.methods["session/set_mode"] = interrupted
+    answer = client.call("session/set_mode", {"sessionId": session_id, "modeId": "plan"})
+    assert answer["error"]["code"] == acp_wire.INTERNAL_ERROR
+    assert client.initialize()["result"]["protocolVersion"] == 1
+
+
+def test_a_prompt_cut_short_by_an_interrupt_before_it_starts_is_answered_as_cancelled(made, project):
+    client = made([])
+    client.initialize()
+    session_id = client.new_session(project)
+
+    def interrupted(params):
+        raise KeyboardInterrupt
+
+    client.server.methods["session/prompt"] = interrupted
+    flags = client.server.flags_for(session_id)
+    answer = client.call("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "x"}]})
+    assert answer["result"] == {"stopReason": "cancelled"}
+    assert flags.running is False
+
+
+def test_a_lone_surrogate_is_replaced_before_it_is_written(made, project):
+    os.close(os.open(os.path.join(os.fsencode(project), b"bad\xff.txt"), os.O_CREAT | os.O_WRONLY))
+    client = made([[("list_files", {"pattern": "*"})], "Listed."])
+    written = []
+    real_write = client.server.writer.stream.write
+    client.server.writer.stream.write = lambda data: written.append(data) or real_write(data)
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "list")
+    frames = b"".join(written)
+    assert b"\\udcff" not in frames and b"\\ufffd" in frames
+
+
+def test_error_text_that_echoes_the_client_has_control_codes_removed(made):
+    client = made([])
+    client.initialize()
+    client.send_raw(b'{"jsonrpc":"2.0","id":9,"method":"x\\u001b[2Jy\\u202e","params":{}}\n')
+    client.wait_until(lambda: 9 in client.responses)
+    message = client.responses[9]["error"]["message"]
+    assert "\x1b" not in message and "\u202e" not in message
+
+
+def test_bidi_and_control_characters_in_a_diff_are_marked_like_the_terminal_marks_them(made, project):
+    content = "name = 'a\u202eb'\nbell\x07\n"
+    client = made([[("write_file", {"path": "made.txt", "content": content})], "Done."],
+                  answers={"session/request_permission": allow})
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "make it")
+    shown = client.updates_of("tool_call")[0]["content"][0]["newText"]
+    assert "\u202e" not in shown and "\x07" not in shown
+
+
+def test_a_session_that_is_ending_does_not_wait_on_the_editor(made, project):
+    client = made([])
+    client.initialize()
+    session_id = client.new_session(project)
+    client.server.ending = True
+    assert client.server.ask_client(session_id, {"toolCallId": "t", "title": "x"},
+                                    [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]) is None
+    assert client.requests_seen == []

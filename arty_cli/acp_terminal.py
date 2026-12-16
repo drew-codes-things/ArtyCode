@@ -69,7 +69,8 @@ def diff_content(workspace, name: str, arguments: dict) -> list[dict]:
         return []
     if len(before) + len(after) > MAX_DIFF_CHARS:
         return []
-    return [{"type": "diff", "path": str(target), "oldText": before if existed else None, "newText": after}]
+    return [{"type": "diff", "path": str(target), "oldText": view.marked(before) if existed else None,
+             "newText": view.marked(after)}]
 
 
 def locations_of(workspace, arguments: dict) -> list[dict]:
@@ -98,6 +99,7 @@ class AcpTerminal(Terminal):
         self.sent_mode: str | None = None
         self.asked_count = 0
         self.turn_gate = None
+        self.asking = 0
 
     def tell(self, update: dict) -> None:
         try:
@@ -216,11 +218,17 @@ class AcpTerminal(Terminal):
             found["content"] = content
         return found
 
+    def is_asking(self) -> bool:
+        return self.asking > 0
+
     def chosen_option(self, tool_call: dict, options: tuple) -> str | None:
+        self.asking += 1
         try:
             return self.request_permission(self.session_id, tool_call, list(options))
         except ClientGone:
             return None
+        finally:
+            self.asking -= 1
 
     def ask(self, question: str, preview: str = "", scope: str = "") -> str:
         options = KEEP_OPTIONS if scope == permissions.KEEP_OR_PUT_BACK else ASK_OPTIONS

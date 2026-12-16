@@ -4,6 +4,7 @@ import itertools
 import os
 import queue
 import re
+import signal
 import sys
 import threading
 import traceback
@@ -219,6 +220,8 @@ class Server:
         self.flags: dict[str, Flags] = {}
         self.flag_lock = threading.Lock()
         self.client_capabilities: dict = {}
+        self.ending = False
+        self.replied = True
         self.initialized = False
         self.methods = {"initialize": self.initialize, "session/new": self.new_session,
                         "session/load": self.load_session, "session/prompt": self.prompt,
@@ -265,6 +268,9 @@ class Server:
             self.connection.resolve(message)
         elif message.get("method") == "session/cancel":
             self.cancel(message.get("params"))
+        elif message.get("method") == "session/close":
+            self.cancel(message.get("params"))
+            self.inbox.put(message)
         elif not isinstance(message.get("method"), str):
             self.reply_error(message.get("id") if is_valid_id(message.get("id")) else None,
                              RpcError(INVALID_REQUEST, "the message has no method"))
@@ -312,14 +318,15 @@ class Server:
                 self.interrupt()
 
     def uninterrupted(self, action):
-        outcome = []
-        try:
-            with interrupts_held():
-                outcome.append(action())
-        except KeyboardInterrupt:
-            if not outcome:
-                raise
-        return outcome[0]
+        while True:
+            outcome = []
+            try:
+                with interrupts_held():
+                    outcome.append(action())
+            except KeyboardInterrupt:
+                if not outcome:
+                    continue
+            return outcome[0]
 
     def stop_everything(self) -> None:
         with self.flag_lock:
@@ -335,10 +342,11 @@ class Server:
                 continue
             if message is CLOSED:
                 return
+            self.replied = "id" not in message
             try:
                 self.handle(message)
             except KeyboardInterrupt:
-                continue
+                self.answer_interrupted(message)
             except ClientGone:
                 return
             except Exception:
@@ -368,16 +376,34 @@ class Server:
             if method != "initialize" and not self.initialized:
                 self.drop_queued_prompt(message)
                 raise RpcError(INVALID_REQUEST, NEEDS_INITIALIZE)
-            self.writer.result(request_id, handler(params))
+            result = handler(params)
+            self.replied = True
+            self.writer.result(request_id, result)
         except RpcError as error:
-            self.writer.error(request_id, error)
+            self.send_error(request_id, error)
         except Cancelled:
-            self.writer.error(request_id, RpcError(INTERNAL_ERROR, "cancelled"))
+            self.send_error(request_id, RpcError(INTERNAL_ERROR, "cancelled"))
         except ClientGone:
             raise
         except Exception as error:
             self.say(traceback.format_exc())
-            self.writer.error(request_id, RpcError(INTERNAL_ERROR, f"ArtyCode hit an unexpected problem: {error}"))
+            self.send_error(request_id, RpcError(INTERNAL_ERROR, f"ArtyCode hit an unexpected problem: {error}"))
+
+    def send_error(self, request_id, error: RpcError) -> None:
+        self.replied = True
+        self.writer.error(request_id, error)
+
+    def answer_interrupted(self, message: dict) -> None:
+        flags = self.queued_flags(message)
+        if flags is not None:
+            self.uninterrupted(lambda: self.end_turn(flags))
+        if self.replied or not is_valid_id(message.get("id")):
+            return
+        self.replied = True
+        if flags is not None:
+            self.writer.result(message["id"], {"stopReason": STOP_CANCELLED})
+        else:
+            self.writer.error(message["id"], RpcError(INTERNAL_ERROR, "the request was interrupted"))
 
     def initialize(self, params: dict) -> dict:
         asked = params.get("protocolVersion")
@@ -398,6 +424,8 @@ class Server:
         self.writer.notify("session/update", {"sessionId": session_id, "update": update})
 
     def ask_client(self, session_id: str, tool_call: dict, options: list[dict]) -> str | None:
+        if self.ending:
+            return None
         flags = self.flags_for(session_id)
         cancelled = flags.cancel if flags is not None else None
         try:
@@ -413,7 +441,18 @@ class Server:
 
     def make_room(self) -> None:
         while len(self.open) >= MAX_OPEN_SESSIONS:
-            self.release(next(iter(self.open)))
+            idle = [session_id for session_id, found in self.open.items() if not self.is_busy(found)]
+            if not idle:
+                raise RpcError(INTERNAL_ERROR, f"{MAX_OPEN_SESSIONS} sessions are busy; close one first")
+            self.release(idle[0])
+
+    def is_busy(self, found: Open) -> bool:
+        with self.flag_lock:
+            return found.flags.running or found.flags.interruptible or found.terminal.is_asking()
+
+    def used(self, session_id: str) -> None:
+        if session_id in self.open:
+            self.open[session_id] = self.open.pop(session_id)
 
     def release(self, session_id: str) -> None:
         found = self.open.pop(session_id, None)
@@ -429,7 +468,6 @@ class Server:
             self.say(f"couldn't close session {found.session.saved.id}: {error}")
 
     def opened(self, saved, folder: Path) -> Open:
-        self.make_room()
         terminal = AcpTerminal(saved.id, self.send_update, self.ask_client, err=self.log)
         try:
             session, closer = self.factory.assemble(folder, saved, terminal)
@@ -438,6 +476,11 @@ class Server:
         flags = Flags()
         terminal.turn_gate = TurnGate(self, flags)
         found = Open(session, terminal, closer, flags)
+        try:
+            self.make_room()
+        except RpcError:
+            self.tear_down(found)
+            raise
         with self.flag_lock:
             self.flags[saved.id] = flags
         self.open[saved.id] = found
@@ -459,6 +502,7 @@ class Server:
             if saved is None:
                 raise RpcError(SESSION_NOT_FOUND, f"no saved conversation {wanted} in {folder}")
             found = self.opened(saved, folder)
+        self.used(wanted)
         self.replay(found)
         return {"modes": self.modes_of(found)}
 
@@ -518,6 +562,7 @@ class Server:
         if found is None:
             raise RpcError(SESSION_NOT_FOUND, f"no open session {wanted}")
         flags = found.flags
+        self.used(wanted)
         try:
             text = prompt_text(params.get("prompt"), found.session.workspace.root)
         except RpcError:
@@ -537,8 +582,18 @@ class Server:
         for session_id in list(self.open):
             self.release(session_id)
 
+    def end_on_signal(self, number, _frame) -> None:
+        self.ending = True
+        with self.flag_lock:
+            for flags in self.flags.values():
+                flags.cancel.set()
+        raise SystemExit(cli.SIGNAL_EXIT_BASE + number)
+
     def run_ending_on_signals(self) -> int:
         with cli.signals_end_cleanly(takes_interrupt_back=True):
+            for name in cli.ENDING_SIGNALS:
+                if hasattr(signal, name):
+                    signal.signal(getattr(signal, name), self.end_on_signal)
             return self.run()
 
 
