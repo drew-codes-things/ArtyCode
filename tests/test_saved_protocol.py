@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from arty_cli import brain, cli, context, doctor, login_flow, messages_api, settings
+from arty_cli import brain, cli, context, doctor, login_flow, messages_api, remote_model, settings
 from tests.fake_messages import GOOD_KEY, MODEL, message_stream, messages_server, model_info
 from tests.fake_openai import GOOD_KEY as OPENAI_KEY
 from tests.fake_openai import outside_server
@@ -420,3 +420,18 @@ def test_a_web_page_instead_of_an_openai_model_list_is_not_a_list(home):
     with scripted(lambda method, path, count: PORTAL) as (url, _):
         with pytest.raises(brain.NoListing, match="not a model list"):
             brain.outside_listing(url, "k", 5)
+
+
+DEEPLY_NESTED = (200, "[" * 100000 + "]" * 100000, "application/json")
+
+
+def test_a_deeply_nested_model_list_is_unreadable_not_a_crash(home):
+    with scripted(lambda method, path, count: DEEPLY_NESTED) as (url, _):
+        with pytest.raises(messages_api.MessagesProblem) as caught:
+            messages_api.model_entries(messages_api.make_client(url, "k", 5))
+        with pytest.raises(brain.NoListing, match="not a model list"):
+            brain.outside_listing(url, "k", 5)
+        assert messages_api.retrieved_model(messages_api.make_client(url, "k", 5), "x") == remote_model.RemoteModel()
+        written({"outside_url": url, "outside_key": "k", "model": "outside/x"})
+        assert brain.detected_outside(url, "k", 5) == ("", [])
+    assert caught.value.kind == messages_api.UNREADABLE

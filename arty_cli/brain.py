@@ -404,7 +404,7 @@ def outside_listing(url: str, key: str, seconds: float = LIST_SECONDS, name: str
                          f"{masked(plain_reason(error), key)}") from None
     try:
         listed = json.loads(body or b"{}").get("data") or []
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, RecursionError):
         raise NoListing(f"{outside_label(url, name=name)} couldn't list its models: its answer was not a model list "
                         "(it may be a web page, such as a sign-in page)") from None
     if not isinstance(listed, list):
