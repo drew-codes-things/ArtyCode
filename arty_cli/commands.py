@@ -2,7 +2,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import admin
+from arty_cli import admin, safe_git
 
 PLACEHOLDER = "$ARGUMENTS"
 COMMAND_FOLDER = "commands"
@@ -66,8 +66,8 @@ def git_output(root: Path, *words: str) -> str | None:
         git = admin.system_program(admin.GIT_PROGRAM, Path(root))
         if not git:
             return None
-        finished = subprocess.run([git, *words], cwd=root, capture_output=True, text=True, errors="replace",
-                                  timeout=GIT_SECONDS)
+        finished = safe_git.run([git], words, cwd=root, capture_output=True, text=True, errors="replace",
+                                timeout=GIT_SECONDS)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return finished.stdout.strip() if finished.returncode == 0 else None

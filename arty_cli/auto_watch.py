@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from arty_cli import admin, elevation, settings
+from arty_cli import admin, elevation, safe_git, settings
 
 MAX_KEPT_BYTES = 256 * 1024
 MAX_FOLDER_ENTRIES = 5000
@@ -127,7 +127,7 @@ def git_settings(content: bytes | None) -> tuple | None:
         return None
     try:
         listed = subprocess.run([git, *GIT_LISTING], input=content, capture_output=True, timeout=GIT_LIST_SECONDS,
-                                env=admin.git_environment())
+                                env=admin.git_environment(safe_git.environment()))
     except (OSError, subprocess.TimeoutExpired):
         return None
     if listed.returncode != 0:
