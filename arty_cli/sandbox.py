@@ -25,8 +25,8 @@ ARTY_FOLDER = ".arty"
 CONFIG_FOLDER = ".config"
 LINUX_ISOLATION = ["--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session"]
 SESSION_VARIABLES = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "DBUS_SESSION_BUS_ADDRESS", "GPG_AGENT_INFO")
-SECRET_NAME = re.compile(r"(^|_)(KEYS?|TOKENS?|SECRETS?|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|AUTH|COOKIE)(_|$)"
-                         r"|(KEY|TOKEN|SECRET|PASSWORD)$")
+SECRET_NAME = re.compile(r"(^|_)(KEYS?|TOKENS?|SECRETS?|PASSWORD|PASSWD|PASS|PASSPHRASE|CREDENTIALS?|AUTH|COOKIE|DSN"
+                         r"|WEBHOOK)(_|$)|(KEY|TOKEN|SECRET|PASSWORD)$|(^|_)DATABASE_URL$")
 BUS_PATH_PREFIX = "unix:path="
 FALLBACK_NOTE = ("The sandbox is switched on but can't run here ({reason}), so commands run without the sandbox, "
                  "behind the usual approvals.")

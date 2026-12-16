@@ -125,7 +125,8 @@ as well:
 - The network stays on. `/dev/dri`, `/dev/nvidia*`, `/dev/kvm`, `/dev/fuse` and `/dev/bus/usb` are passed in when
   they exist. The microphone, speakers and cameras (`/dev/snd`, `/dev/video*`) are left out, so a quiet command can't
   record; set `"autoSoundAndCamera": true` in your personal settings to pass them in.
-- Secret-looking variables (names with `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `AUTH` and the like), the agent and
+- Secret-looking variables (names with `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASS`, `AUTH`, `DSN`, `WEBHOOK` and the
+  like, and `DATABASE_URL`), the agent and
   session bus variables, and `DISPLAY`, `XAUTHORITY`, `WAYLAND_DISPLAY` and `KONSOLE_DBUS_*` are left out of the
   environment (a command that needs a display fails with "cannot open display" and is reported as blocked), apart from `GPG_TTY`, `GNUPGHOME`, `GH_TOKEN` and
   `GITHUB_TOKEN`, so `git push` over https and `gh` keep working. `~/.ssh` is readable, since git over ssh needs the

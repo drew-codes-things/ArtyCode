@@ -1003,6 +1003,22 @@ def test_the_auto_environment_strips_secrets_and_agents_but_keeps_github_tokens(
     assert set(kept) == {"PATH", "GH_TOKEN", "GITHUB_TOKEN", "HOME"}
 
 
+CONNECTION_SECRETS = ["DATABASE_URL", "DB_PASS", "REDIS_PASS", "SMTP_PASSWORD", "PGPASSWORD", "SENTRY_DSN", "DSN",
+                      "SLACK_WEBHOOK_URL", "DISCORD_WEBHOOK_URL", "TEAMS_WEBHOOK"]
+NOT_SECRETS = ["BYPASS_CACHE", "COMPASS_HOME", "PASSIVE_MODE", "DATABASE_NAME", "WEBHOOKS_ENABLED_COUNT_X"]
+
+
+@pytest.mark.parametrize("name", CONNECTION_SECRETS)
+def test_connection_strings_passwords_and_webhooks_never_reach_a_sandboxed_command(name):
+    assert name not in sandbox.auto_environment({name: "secret", "PATH": "/usr/bin"})
+    assert name not in sandbox.sandbox_environment({name: "secret", "PATH": "/usr/bin"})
+
+
+@pytest.mark.parametrize("name", NOT_SECRETS)
+def test_names_that_only_contain_pass_or_database_are_kept(name):
+    assert name in sandbox.auto_environment({name: "1"})
+
+
 def write_git_config(root: Path, text: str) -> None:
     (root / ".git" / "hooks").mkdir(parents=True, exist_ok=True)
     (root / ".git" / "config").write_text(text)
