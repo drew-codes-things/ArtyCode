@@ -442,3 +442,13 @@ def test_a_repository_made_after_the_sandbox_started_is_protected_at_the_next_la
     run, environment = box.sandbox.confined_program(["git", "-C", "sub", "config", "core.fsmonitor", f"touch {marker}"])
     subprocess.run(run, cwd=project, env=environment, capture_output=True)
     assert "fsmonitor" not in (project / "sub" / ".git" / "config").read_text()
+def test_an_install_place_holding_the_project_does_not_turn_every_project_write_into_own_settings(sandboxed_home,
+                                                                                                  monkeypatch):
+    code = sandboxed_home / "code"
+    project = code / "app"
+    project.mkdir(parents=True)
+    monkeypatch.setattr(sandbox, "named_install_places", lambda: [code])
+    gate, asker = auto_gate(with_auto_sandbox(tools.Workspace(project)))
+    assert gate.check("write_file", change_arguments("a.py")) is None
+    assert asker.questions == []
+    assert sandbox.install_places(project, [sandboxed_home]) == []

@@ -223,7 +223,8 @@ def named_install_places() -> list[Path]:
 def install_places(root: Path, writable: list[Path]) -> list[Path]:
     project = Path(os.path.realpath(root))
     found = unique_places(named_install_places())
-    return [place for place in found if is_inside_any(place, writable) and not place.is_relative_to(project)]
+    return [place for place in found if is_inside_any(place, writable) and not place.is_relative_to(project)
+            and not holds_project(place, project)]
 
 
 def named_private_folders(home: Path, environ=os.environ) -> list[Path]:
