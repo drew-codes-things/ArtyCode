@@ -703,3 +703,10 @@ def test_a_request_to_an_outside_model_never_carries_a_context_size(remote):
     client.model = "outside/some-model"
     client.reply([{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
     assert FakeBrain.seen and "options" not in FakeBrain.seen[-1]["body"]
+
+
+def test_a_saved_context_size_above_the_reported_window_is_capped_when_sent(remote):
+    client = brain.Brain(settings.Settings(remote_url=remote, api_key="key", context_tokens="1000000"))
+    client.reported_size = lambda mark: 32768 if mark == brain.CONTEXT_MARK else None
+    client.reply([{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
+    assert FakeBrain.seen[-1]["body"]["options"] == {"num_ctx": 32768}

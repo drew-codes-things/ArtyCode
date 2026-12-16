@@ -18,6 +18,7 @@ SETTINGS_ORIGIN = "set by you with /context"
 ENVIRONMENT_WINS = f" {settings_module.ENVIRONMENT_NAMES[SETTING_NAME]} is set, so it wins next time."
 CAPPED_NOTE = "{asked:,} is more than the {reported:,} tokens the model reports, so the window is set to {reported:,}."
 PLAIN_DIGITS = re.compile(r"[0-9]+")
+MAX_SIZE_DIGITS = 8
 
 
 class SliderError(Exception):
@@ -109,7 +110,7 @@ def takes_a_chosen_window(client) -> bool:
 
 def largest_size(automatic: int | None, current: int | None) -> int:
     if automatic:
-        return max(automatic, MIN_TOKENS)
+        return automatic
     return max(FALLBACK_CEILING_TOKENS, current or 0)
 
 
@@ -128,6 +129,9 @@ def parse_size(text: str) -> int:
     digits = word.removesuffix("k")
     if not PLAIN_DIGITS.fullmatch(digits):
         raise SliderError(f"{text!r} is not a number of tokens. Try /context 16384, /context 16k or /context auto.")
+    if len(digits) > MAX_SIZE_DIGITS:
+        raise SliderError(f"A context window has to be between {MIN_TOKENS:,} and {LARGEST_ACCEPTED_TOKENS:,} "
+                          f"tokens, not a number with {len(digits):,} digits.")
     size = int(digits) * multiplier
     if not MIN_TOKENS <= size <= LARGEST_ACCEPTED_TOKENS:
         raise SliderError(f"A context window has to be between {MIN_TOKENS:,} and {LARGEST_ACCEPTED_TOKENS:,} "

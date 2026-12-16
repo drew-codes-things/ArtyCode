@@ -211,3 +211,9 @@ def test_a_saved_model_named_by_its_download_path_falls_back_to_the_default(tmp_
     assert not settings.model_was_chosen(path, environ={})
     path.write_text(json.dumps({"model": "arty/qwen3.8-27b-q2:latest"}))
     assert settings.load(path, environ={}).model == "arty/qwen3.8-27b-q2:latest"
+
+
+@pytest.mark.parametrize("given", ["²", "１６", "٣٢٧٦٨", "9" * 5000])
+def test_a_number_setting_in_other_digits_or_far_too_long_is_explained_not_a_crash(given):
+    with pytest.raises(settings.SettingsError):
+        settings.positive_number(settings.Settings(context_tokens=given), "context_tokens")

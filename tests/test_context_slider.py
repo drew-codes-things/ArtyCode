@@ -301,3 +301,16 @@ def test_the_plain_prompt_slider_jumps_with_home_end_and_pages():
 def test_the_plain_prompt_slider_cancels_on_escape_ctrl_c_and_q(leaving):
     slider = context_slider.slider_for(WindowedBrain())
     assert ask_with_keys(slider, RIGHT + leaving) is False
+
+
+@pytest.mark.parametrize("typed", ["9" * 5000, "9" * 5000 + "k", "123456789"])
+def test_a_size_with_more_digits_than_any_window_is_refused_with_a_message(typed):
+    with pytest.raises(context_slider.SliderError):
+        context_slider.parse_size(typed)
+
+
+def test_a_reported_window_below_the_smallest_step_is_the_slider_s_only_stop(project, saved_settings):
+    slider = context_slider.slider_for(WindowedBrain(reported=2048))
+    assert slider.sizes == [2048]
+    slider.jump(to_auto=False)
+    assert slider.value == 2048

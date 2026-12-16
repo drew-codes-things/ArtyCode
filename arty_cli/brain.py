@@ -654,6 +654,13 @@ class Brain:
             return chosen
         return self.reported_size(CONTEXT_MARK)
 
+    def sent_window(self) -> int | None:
+        chosen = settings_module.positive_number(self.settings, "context_tokens")
+        if not chosen or is_outside_model(self.model):
+            return None
+        reported = self.reported_size(CONTEXT_MARK)
+        return min(chosen, reported) if reported else chosen
+
     def reply_tokens(self) -> int | None:
         return self.reported_size(REPLY_MARK)
 
@@ -755,8 +762,8 @@ class Brain:
         body = {"model": self.model, "messages": shared_messages(messages), "stream": True}
         if tools:
             body["tools"] = tools
-        chosen_window = settings_module.positive_number(self.settings, "context_tokens")
-        if chosen_window and not is_outside_model(self.model):
+        chosen_window = self.sent_window()
+        if chosen_window:
             body["options"] = {"num_ctx": chosen_window}
         try:
             reply = retry.with_retries(lambda: self.answered_once(body, on_text), busy_of)
