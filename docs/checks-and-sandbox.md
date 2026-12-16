@@ -36,8 +36,8 @@ library and cached in the config folder's `repomap/`, so only changed files are 
 `"repoMap": false`.
 
 `--sandbox`, or `"sandbox": true` in `settings.json`, runs every command in a sandbox as well as asking first as
-usual. On Linux it also works in a copy of the project, so nothing a command plants reaches your folder
-([Working in a copy](#working-in-a-copy-review-then-apply) below):
+usual. On Linux it also works in a copy of the project, and changes reach your folder only when you bring them in
+with `/apply` ([Working in a copy](#working-in-a-copy-review-then-apply) below):
 
 - Linux: bubblewrap (`bwrap`, install it with your package manager). The system is read-only, the project folder is
   writable except the parts that make programs run later (`.git/config`, `.git/hooks`, `.git/info`, the same parts of
@@ -58,10 +58,11 @@ usual. On Linux it also works in a copy of the project, so nothing a command pla
   made a new repository, look at `.git/config` and `.git/hooks` before you run git there yourself.
   Even in a project that has them, a sandboxed command can still plant git settings that run a program the next
   time you use git there, for example a nested repository or a `.git` file in a subfolder that points at a folder
-  it controls. Working in a copy (the default, below) closes that gap. With `"sandboxReview": false` the sandbox works
-  directly in your folder, doesn't look for those, and the welcome screen and `/status` say so; for repositories that
-  matter then use auto mode, which watches the files that can run code later after every command and puts changes
-  back.
+  it controls. Working in a copy (the default, below) keeps git's own files, links and the usual hook files from
+  being brought back, but `/apply` still brings in every ordinary file the diff shows, so read it. With
+  `"sandboxReview": false` the sandbox works directly in your folder, doesn't look for those, and the welcome screen
+  and `/status` say so; for repositories that matter then use auto mode, which watches the files that can run code
+  later after every command and puts changes back.
 - Windows: an AppContainer and a Job Object. The command can change only the project folder (it starts in a
   `Project:` drive there), can't read your user folder, and everything it started ends with it. A project folder that
   holds your whole user folder is refused. A program only runs inside it when app containers may read its folder
@@ -83,7 +84,9 @@ when there is one.
 ## Working in a copy (review, then apply)
 
 With the sandbox on Linux, ArtyCode doesn't let commands or edits touch your project folder. It works in a copy, and
-you bring the changes back once you have looked at them:
+you bring the changes back once you have looked at them. `/apply` brings in whatever the diff shows: a changed
+`Makefile`, `.vscode` settings or `package.json` scripts are ordinary changes that can run programs later, so read
+them before you say yes.
 
 - In a git repository with at least one commit the copy is a git worktree beside the project, in
   `<project>.worktrees/review-<key>`, on its own branch `arty/review-<key>`, made from the last commit (uncommitted
@@ -91,10 +94,14 @@ you bring the changes back once you have looked at them:
   (`~/.local/state/arty-cli/review/`). The start note says where it is. Inside the sandbox only the copy is writable;
   your folder and its git folder are read-only, so git can read the history in the copy (`git status`, `git diff`,
   `git log`) but can't commit there, and nothing written in the copy can change git's settings or hooks for your
-  folder.
-- `/diff` shows what the copy changed against your folder: a unified diff for text, one line for binary files, links
-  and files that only became runnable, and renames as one line. `/apply` lists the changes, asks, and writes them into
-  your folder as uncommitted changes (a patch: you look at them with your own `git diff` and commit them yourself).
+  folder. ArtyCode's own file tools refuse any path in your folder or its git folder, in every mode (allow-all too),
+  and name the matching path in the copy instead.
+- `/diff` stops the session's background commands and shows what the copy changed against your folder: a unified diff
+  for text, one line for binary files and files that only became runnable, and renames as one line. `/apply` stops
+  them too and reads the copy again: when that is exactly what `/diff` showed it lists the changes, otherwise it shows
+  the whole diff it is about to apply first. After your yes it reads the copy once more and applies nothing if
+  anything changed since it was shown, then writes the changes into your folder as uncommitted changes (a patch: you
+  look at them with your own `git diff` and commit them yourself).
   `/discard` throws every change away and starts the copy again from your folder. With `-p`,
   `--review-result diff` prints the diff when the answer is done and `--review-result apply` brings the changes in
   when the answer finished (exit code 1 when it was refused); with `--output-format json` or `stream-json` the result
@@ -102,16 +109,22 @@ you bring the changes back once you have looked at them:
 - ArtyCode brings changes back itself, outside the sandbox, by comparing file contents with a record of where the copy
   started (kept in the state folder, where commands can't write). It never runs git in the copy to do it, so the
   copy's git settings, hooks and attributes play no part. The only git it runs is on your folder (to make and remove
-  the worktree, and to ask which new files your `.gitignore` leaves out), with hooks and fsmonitor switched off and
-  every `GIT_` variable taken out of its environment.
+  the worktree, to read your git settings, and to ask which new files your `.gitignore` leaves out), with hooks and
+  fsmonitor switched off and every `GIT_` variable taken out of its environment.
+- Links are never applied: a new or changed link in the copy is only listed, and you make it yourself if you want it
+  (removing a link your folder already has is applied). Nothing is written through a link or a file on the way in
+  your folder, and nothing is read or written by following a link: a folder swapped for a link while `/apply` runs
+  stops it.
 - Never applied, only listed: anything under a `.git` file or folder at any depth (a nested repository or a `.git`
   file pointing elsewhere), `.arty`, `.gitattributes`, `.gitmodules`, `.gitconfig`, `.lfsconfig`, hook managers'
-  files (`.githooks`, `.husky`, `.pre-commit-config.yaml`, `lefthook.yml` and its kin, `.overcommit.yml`), the hooks
-  folder and included config files your repository's own settings name (`core.hooksPath`, `include.path`), and the
-  git parts (`HEAD`, `config`, `commondir`, `objects`, `refs`, `hooks` and the like) of any folder that would look like
-  a git folder (a `HEAD` file beside `objects` or `refs`). Links that point outside the project or into those files
-  are refused, and so is anything that would have to be written through a link or a file in your folder. Nothing is
-  read or written by following a link: a folder swapped for a link while `/apply` runs stops it.
+  files (`.githooks`, `.husky`, `.pre-commit-config.yaml`, `lefthook.yml` and its kin, `.overcommit.yml`,
+  `.lintstagedrc*`, `lint-staged.config.*`, `simple-git-hooks` files, `commitlint.config.*`, `.commitlintrc*`), a
+  `package.json` whose hook keys (`simple-git-hooks`, `lint-staged`, `husky`, `pre-commit`, `commitlint`,
+  `gitHooks`) changed, the hooks folder and included config files that any of your git settings name
+  (`core.hooksPath`, `include.path`, `includeIf`, from the system, your own, the repository's and the worktree's
+  settings) and anything that would replace a folder on their way, and the git parts (`HEAD`, `config`, `commondir`,
+  `gitdir`, `packed-refs`, `objects`, `refs`, `hooks`, `info`, `worktrees` and the like, with everything under them)
+  of any folder that holds an entry named `HEAD`, in the copy or in your folder.
 - `/apply` refuses, changing nothing, when a file it would touch has unsaved changes in your folder (in a git
   repository: it differs from the commit the copy started from; elsewhere: it changed since the copy was made), or
   when a new file would land where your folder already has one. A file that changes in the copy between being read
