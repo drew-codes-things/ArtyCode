@@ -17,6 +17,10 @@ REDO_LEAD = "(I put back the change I had undone with /redo:)"
 SHELL_LEAD = "(I ran `"
 ASIDE_LEADS = (NOTE_LEAD, UNDO_LEAD, REDO_LEAD, SHELL_LEAD)
 AUTOMATIC_WORD = "auto"
+COMMIT_CHOICES = ("on", "off")
+COMMIT_MEANINGS = {"on": "after each request that changed files in a git project, only those files are committed "
+                         "with your own git name, never pushed.",
+                   "off": "ArtyCode never commits for you."}
 HELP_GROUPS = (
     ("Asking", {
         "@path": "attach a file (pictures too)",
@@ -42,6 +46,7 @@ HELP_GROUPS = (
         "/status": "model, mode, project and conversation size",
         "/remote [off]": "share this chat with your phone or starfire.ai (off to stop)",
         "/rules [on|tell-only|off]": "built-in working rules: told and checked, told only, or off",
+        "/commits [on|off]": "commit the files Arty changed after each request, in a git project (remembered)",
     }),
     ("Looking at the setup", {
         "/todos": "the current checklist",
@@ -568,6 +573,7 @@ class Session(Conversation):
             "/replay": lambda: self.replay_command(rest.strip()),
             "/remote": lambda: self.switch_remote(rest.strip()),
             "/rules": lambda: self.set_rules(rest.strip()),
+            "/commits": lambda: self.set_commits(rest.strip()),
             "/mcp": lambda: self.mcp_command(rest.strip()),
             "/skills": self.show_skills,
             "/helpers": self.show_helpers,
@@ -600,6 +606,19 @@ class Session(Conversation):
                 self.messages[0] = self.fresh()[0]
         level = rules_level(self.workspace)
         self.terminal.note(f"Rules: {level}: {rules.MEANINGS[level]}")
+
+    def set_commits(self, wanted: str) -> None:
+        if wanted and wanted not in COMMIT_CHOICES:
+            self.terminal.note(f"Use /commits on or /commits off, not {wanted}.", "error")
+            return
+        if wanted:
+            self.workspace.git_commits = wanted == "on"
+            try:
+                settings.remember(git_commits=wanted)
+            except (settings.SettingsError, OSError) as error:
+                self.terminal.note(f"Switched for this session, but it could not be saved: {error}", "error")
+        state = "on" if self.workspace.git_commits else "off"
+        self.terminal.note(f"Commits: {state}: {COMMIT_MEANINGS[state]}")
 
     def loaded_models(self) -> models.Choices:
         listed = self.listing.fresh()

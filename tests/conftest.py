@@ -30,6 +30,12 @@ def settings_stay_in_a_temp_folder(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def no_scan_of_this_computers_ports(monkeypatch):
+    from arty_cli import local_servers
+    monkeypatch.setattr(local_servers, "scan", lambda *arguments, **options: [])
+
+
+@pytest.fixture(autouse=True)
 def console_keys_come_from_typed_lines(monkeypatch):
     from arty_cli import prompt_line
     monkeypatch.setattr(prompt_line, "console_keys", keys_from_typed_lines)

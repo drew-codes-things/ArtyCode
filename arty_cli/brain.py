@@ -392,9 +392,13 @@ def outside_model_entries(url: str, key: str, seconds: float = LIST_SECONDS,
             for entry in outside_listing(url, key, seconds, name)]
 
 
+def key_header(key: str) -> dict:
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
 def outside_listing(url: str, key: str, seconds: float = LIST_SECONDS, name: str = "") -> list[dict]:
     request = urllib.request.Request(f"{url.rstrip('/')}{OUTSIDE_MODELS}", headers={
-        "Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": f"arty-cli/{__version__}"})
+        **key_header(key), "Accept": "application/json", "User-Agent": f"arty-cli/{__version__}"})
     try:
         with origins.open_at_origin(request, timeout=seconds) as response:
             body = response.read()
@@ -839,7 +843,7 @@ class Brain:
             raise problem from None
 
     def outside_request(self, route: Route, body: dict) -> urllib.request.Request:
-        headers = {"Authorization": f"Bearer {route.key}", "Content-Type": "application/json",
+        headers = {**key_header(route.key), "Content-Type": "application/json",
                    "Accept": "text/event-stream", "User-Agent": f"arty-cli/{__version__}"}
         sent = {**body, "model": self.outside_target().model}
         return urllib.request.Request(f"{route.url}/chat/completions", data=json.dumps(sent).encode(), headers=headers,

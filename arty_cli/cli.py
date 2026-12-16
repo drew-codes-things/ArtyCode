@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from arty_cli import extras as extras_module
+from arty_cli import local_servers
 from arty_cli import eyes
 from arty_cli import claims, finish
 from arty_cli import rules
@@ -22,7 +23,8 @@ from arty_cli import update, upkeep
 from arty_cli import look, notify, view
 from arty_cli.chat_session import SESSIONS_FOLDER, Session
 from arty_cli.conversation import HELP_MARK, NOTE_MARK, RESUME, SHELL_MARK, STARTUP
-from arty_cli.login_flow import FAILED, list_outside_servers, login, outside_server, remove_outside_server
+from arty_cli.login_flow import (FAILED, list_outside_servers, local_server, login, outside_server,
+                                 remove_outside_server)
 from arty_cli.screen import NOTIFICATION_LEADS, PERMISSION_PROMPT, PLAN_APPROVAL, JsonLines, Terminal
 from arty_cli.welcome import say_how_to_resume, welcome, welcome_header
 
@@ -53,7 +55,7 @@ def parse_arguments(argv):
     parser = argparse.ArgumentParser(prog="arty-cli", description="ArtyCode: reads, edits and runs code in the "
                                      "current folder, asking before it changes anything. Runs on your Arty.")
     parser.add_argument("words", nargs="*", help="`login` to connect to Arty (`login outside` to add a server, "
-                        "`login outside list` and `login outside remove <name>` to see and remove them), `doctor` to check the setup, `update` to get the newest version, "
+                        "`login outside list` and `login outside remove <name>` to see and remove them, `login local` to use a model server running on this computer), `doctor` to check the setup, `update` to get the newest version, "
                         "or a question to ask once")
     parser.add_argument("-p", "--print", dest="once", help="ask once, print the answer and exit")
     parser.add_argument("--output-format", choices=OUTPUT_FORMATS, default=TEXT_OUTPUT,
@@ -418,11 +420,18 @@ def ready_settings(arguments, terminal: Terminal) -> tuple[settings.Settings, bo
     tried_login = not config.is_ready() and screen.is_interactive()
     if tried_login:
         terminal.note("First run: choose how ArtyCode connects.", "accent")
-        login(terminal)
+        if not found_local_server(terminal):
+            login(terminal)
         config = settings.load()
     if arguments.model:
         config = replace(config, model=arguments.model)
     return config, tried_login
+
+
+def found_local_server(terminal: Terminal) -> bool:
+    terminal.note("Looking for a model server on this computer...")
+    found = local_servers.scan()
+    return bool(found) and local_server(terminal, found) == 0
 
 
 def saved_conversation(arguments, store: sessions.Store, project: Path, terminal: Terminal):
@@ -481,6 +490,8 @@ def main_session(arguments) -> int:
     try:
         if arguments.words in (["login"], ["setup"]):
             return login(terminal)
+        if arguments.words == ["login", "local"]:
+            return local_server(terminal)
         if arguments.words == ["login", "outside"]:
             return outside_server(terminal)
         if arguments.words == ["login", "outside", "list"]:
@@ -490,13 +501,14 @@ def main_session(arguments) -> int:
         config, tried_login = ready_settings(arguments, terminal)
         if not config.is_ready():
             if not tried_login:
-                terminal.note("ArtyCode isn't logged in to Arty yet. Run `arty-cli login` first.", "error")
+                terminal.note("ArtyCode isn't logged in to Arty yet. Run `arty-cli login` first (or `arty-cli login local` for a model server on this computer).", "error")
             return NOT_SET_UP
         settings.positive_number(config, "context_tokens")
         workspace = tools.Workspace(arguments.project or Path.cwd())
         workspace.max_command_seconds = settings.positive_number(config, "max_command_seconds") or tools.MAX_COMMAND_SECONDS
         workspace.finish_check = finish.FinishCheck(enabled=settings.is_on(config, "finish_check"))
         workspace.claim_check = claims.ClaimCheck(enabled=settings.is_on(config, "finish_check"))
+        workspace.git_commits = settings.is_enabled(config, "git_commits")
         settings.is_on(config, "update_notice")
         try:
             return run_session(arguments, config, workspace, terminal)

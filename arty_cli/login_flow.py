@@ -5,7 +5,7 @@ import webbrowser
 from dataclasses import replace
 from urllib.parse import urlparse
 
-from arty_cli import authorise, brain, settings, webfetch
+from arty_cli import authorise, brain, local_servers, settings, webfetch
 from arty_cli.screen import Terminal
 
 FAILED = 1
@@ -15,7 +15,8 @@ HOME_ADDRESS = "http://<brain address>:8081/v1"
 ANYWHERE_ADDRESS = "https://<your address>/v1"
 ACCESS_NOTE = "with ARTY_ACCESS_CLIENT_ID and ARTY_ACCESS_CLIENT_SECRET too if Cloudflare Access guards it"
 OUTSIDE_HINT = ("To use another OpenAI-compatible server instead (an address and a key, such as an app key), run "
-                "arty-cli login outside.")
+                "arty-cli login outside. To use a model server already running on this computer, run "
+                "arty-cli login local.")
 OUTSIDE_NAME_PROMPT = "A short name for this server (letters, digits, - and _): "
 OUTSIDE_ADDRESS_PROMPT = "Server address (such as https://models.example.com/v1): "
 OUTSIDE_KEY_PROMPT = "Key for that server: "
@@ -114,6 +115,41 @@ def outside_server(terminal: Terminal) -> int:
     names = ", ".join(f"{brain.OUTSIDE_PREFIX}{name}/{model}" for model in listed)
     terminal.note(f"Saved {name} ({PROTOCOL_WORDS[protocol]}) to {saved}. Its models: {names}. Pick one with /model.",
                   "green")
+    return 0
+
+
+def local_choice(terminal: Terminal, found: list[local_servers.LocalServer]) -> local_servers.LocalServer | None:
+    terminal.note("Model servers answering on this computer:", "accent")
+    for number, server in enumerate(found, 1):
+        what = ("needs a key (add it with arty-cli login outside)" if server.needs_key
+                else f"{PROTOCOL_WORDS[server.protocol]}, {len(server.models)} model(s): {', '.join(server.models[:3])}")
+        terminal.note(f"  {number}. port {server.port}: {what}")
+    while True:
+        answer = input(f"Use which one? 1-{len(found)}, or Enter for none: ").strip()
+        if not answer:
+            return None
+        if answer.isdigit() and 1 <= int(answer) <= len(found):
+            return found[int(answer) - 1]
+
+
+def local_server(terminal: Terminal, found: list[local_servers.LocalServer] | None = None) -> int:
+    found = local_servers.scan() if found is None else found
+    if not found:
+        terminal.note(local_servers.NO_LOCAL_SERVER.format(ports=", ".join(map(str, local_servers.LOCAL_PORTS))),
+                      "error")
+        return FAILED
+    chosen = local_choice(terminal, found)
+    if chosen is None:
+        return FAILED
+    if chosen.needs_key:
+        terminal.note("That server wants a key, so nothing was saved. Run arty-cli login outside to give one.", "error")
+        return FAILED
+    kept = tuple(each for each in settings.stored_servers() if each.name != chosen.name)
+    changes = {} if settings.load().has_arty() else {"model": f"{brain.OUTSIDE_PREFIX}{chosen.name}/{chosen.models[0]}"}
+    saved = settings.remember_servers(kept + (chosen.remote_server(),), **changes)
+    names = ", ".join(f"{brain.OUTSIDE_PREFIX}{chosen.name}/{model}" for model in chosen.models)
+    terminal.note(f"Saved {chosen.name} ({PROTOCOL_WORDS[chosen.protocol]}, no key) to {saved}. Its models: {names}. "
+                  "Pick one with /model.", "green")
     return 0
 
 

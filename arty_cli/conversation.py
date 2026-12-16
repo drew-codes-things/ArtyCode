@@ -7,7 +7,7 @@ from pathlib import Path
 from arty_cli import extras as extras_module
 from arty_cli import rules
 
-from arty_cli import (agent, brain, claims, context, memory, mentions, models, offering, permissions, prompts,
+from arty_cli import (agent, brain, claims, commits, context, memory, mentions, models, offering, permissions, prompts,
                       providers, prune, receipts, remote, sandbox, settings, skills, speed, tools)
 from arty_cli.screen import ERROR_MARK
 
@@ -363,6 +363,7 @@ class Conversation:
         self.turns.append(Turn(self.turn_start, len(self.workspace.checkpoints), text, content,
                                  claims.steps_so_far(self.workspace)))
         self.request, self.done = text, []
+        before_turn = commits.snapshot_before(self.workspace.root) if self.workspace.git_commits else None
         self.last_checkpoint = self.workspace.checkpoints[-1] if self.workspace.checkpoints else None
         self.terminal.start_turn()
         try:
@@ -384,9 +385,18 @@ class Conversation:
             self.tell_mode()
         self.terminal.end_line()
         self.terminal.finish_turn()
+        self.commit_turn(before_turn)
         self.keep_history(str(self.messages[-1].get("content") or "") if self.messages else "")
         self.remember()
         return True
+
+    def commit_turn(self, before_turn) -> None:
+        if before_turn is None:
+            return
+        paths = list(dict.fromkeys(kept.path for kept in self.changes_this_request()))
+        outcome = commits.commit_changes(self.workspace.root, paths, before_turn)
+        for note in outcome.notes:
+            self.terminal.note(note, "green" if outcome.committed and note.startswith("Committed") else "error")
 
     def changes_this_request(self) -> list:
         checkpoints = self.workspace.checkpoints
