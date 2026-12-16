@@ -37,7 +37,7 @@ The footer, the prompt and `/status` show `auto` and `allow-all` in the warning 
 
 ### Auto mode
 
-In `auto` ArtyCode never asks, with one exception: pushing a branch and opening a pull request (`/pr open`, see [Pull requests](usage.md#pull-requests)) is an outward publish, not a local command, and asks in every mode. Nothing waits for an answer: sudo, administrator rights, a write outside the project, a
+In `auto` ArtyCode never asks. Nothing waits for an answer: sudo, administrator rights, a write outside the project, a
 container, a download that is run straight away, all of it is tried without a question. When there is an auto sandbox
 (below), every command runs inside it, and what the sandbox blocks is reported back to the model as blocked, never run
 again outside it (below). With a sandbox the file tools change only what a sandboxed command could change (the

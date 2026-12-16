@@ -26,7 +26,7 @@ HELP_GROUPS = (
         "/init": "look through the project and write ARTY.md",
         "/review": "review the uncommitted changes",
         "/worktree [new|open|finish] [name]": "list git worktrees, start a task in its own one, or merge one back",
-        "/pr [open|checks|comments|tasks]": "the pull request of this branch: open it (always asks first), CI, review",
+        "/pr [open|checks|comments|tasks]": "the pull request of this branch: open it, CI, review",
         "/diff, /apply, /discard": "in a sandbox copy: see its changes, bring them into your folder, or throw them away",
     }),
     ("Going back", {

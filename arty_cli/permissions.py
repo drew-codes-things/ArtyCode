@@ -2274,8 +2274,10 @@ class Gate:
     def confirm_once(self, question: str) -> str | None:
         return None if self.ask(question, "") in AGREEING else self.refused()
 
-    def confirm_every_time(self, question: str, preview: str = "") -> str | None:
-        return None if self.ask(question, preview) in AGREEING else self.refused()
+    def confirm_outward(self, question: str, preview: str = "") -> str | None:
+        if self.mode in QUIET_MODES or pullrequests.TOOL in self.always:
+            return None
+        return self.confirm(question, preview, remember=pullrequests.TOOL)
 
     def check_pull_request(self, arguments: dict) -> str | None:
         if self.mode == PLAN and pullrequests.publishes(arguments):

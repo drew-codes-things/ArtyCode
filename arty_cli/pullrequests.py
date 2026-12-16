@@ -68,6 +68,13 @@ PUSH_FAILED = "git push was not done: {said}. Nothing was forced; sort the branc
 OPEN_FAILED = "The branch was pushed, but opening the pull request failed: {said}"
 NO_CHECKS = "No checks have reported for this commit yet."
 STILL_RUNNING = "Some checks are still running; the wait ended, ask again later."
+MAX_LISTED_CHANGES = 20
+NOTHING_TO_COMMIT = ("Nothing to commit on {branch}: the work is already committed. This is your own repository, so no "
+                     "pull request is opened; push it yourself when you want it.")
+COMMITTED = ("Committed {count} change(s) on {branch} ({sha}). This is your own repository, so no pull request was "
+             "opened and nothing was pushed; push it yourself when you want it.")
+UNKNOWN_OWNER = ("Whether this repository is yours couldn't be checked (gh api user failed), so it is treated as "
+                 "someone else's.")
 PROPOSALS_LEAD = ("Proposed follow-ups (none added yet; accept_follow_ups with the ids you choose adds them to the "
                   "checklist):")
 NO_FEEDBACK = "There is no review feedback on {pull} that asks for anything."
@@ -80,8 +87,9 @@ DEFINITION = tools.function(
     "The GitHub pull request of the current branch, through the gh CLI. status: where it stands. checks: CI "
     "results, waiting up to wait_seconds for running ones, failing logs included. comments: review comments, "
     "quoted as untrusted text, with proposed follow-ups; accept_follow_ups adds the ones you pick (ids) to the "
-    "checklist. open: push this branch and open the pull request; the user always sees the title and body and "
-    "must say yes first, in every mode. Never pushes main, master, trunk or release branches, never forces.",
+    "checklist. open: for someone else's repository, push this branch and open the pull request (the user sees "
+    "the title and body first unless the mode never asks); for the user's own repository, commit the work on "
+    "this branch and open no pull request. Never pushes main, master, trunk or release branches, never forces.",
     {"action": {"type": "string", "enum": list(ACTIONS)}, "title": {"type": "string"}, "body": {"type": "string"},
      "number": {"type": "integer"}, "wait_seconds": {"type": "integer"},
      "ids": {"type": "array", "items": {"type": "integer"}}},
@@ -116,6 +124,7 @@ class Plan:
     commits: list[str]
     existing: int
     uncommitted: int
+    owner_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -323,13 +332,19 @@ def numbers_argument(arguments: dict, name: str) -> list[int]:
     return [number_argument({name: item}, name) for item in value]
 
 
-def prepare_open(workspace, arguments: dict) -> Plan:
+def signed_in_login(root: Path) -> str:
+    try:
+        return str((api(root, "user") or {}).get("login") or "")
+    except PullRequestError:
+        return ""
+
+
+def is_own_repository(login: str, repo: Repo) -> bool:
+    return bool(login) and login.lower() == repo.owner.lower()
+
+
+def prepare_open(workspace, arguments: dict, repo: Repo, owner_note: str = "") -> Plan:
     root = Path(workspace.root)
-    if getattr(workspace, "review", None) is not None:
-        raise PullRequestError(IN_COPY)
-    if not gh_program(root):
-        raise PullRequestError(NEEDS_GH)
-    repo = repo_of(root)
     branch = current_branch(root)
     refused = refusal_for_name(branch)
     if refused:
@@ -344,7 +359,7 @@ def prepare_open(workspace, arguments: dict) -> Plan:
     title = one_line(text_argument(arguments, "title"), MAX_TITLE_CHARS) or default_title(branch, commits)
     uncommitted = len(git_lines(root, "status", "--porcelain", "--untracked-files=normal"))
     return Plan(repo, branch, default, title, body_for(text_argument(arguments, "body"), commits), commits,
-                existing_pull_request(root, repo, branch), uncommitted)
+                existing_pull_request(root, repo, branch), uncommitted, owner_note)
 
 
 def publish_question(plan: Plan) -> str:
@@ -357,6 +372,8 @@ def publish_preview(plan: Plan) -> str:
     lines = [f"  Repository: {plan.repo.slug}", f"  Branch: {plan.branch} (pushed to {REMOTE}, never forced)",
              f"  Into: {plan.base}", f"  Title: {plan.title}", "  Body:"]
     lines += [f"    {line}" for line in plan.body.splitlines()]
+    if plan.owner_note:
+        lines.append(f"  {plan.owner_note}")
     if plan.existing:
         lines.append(f"  Pull request #{plan.existing} is already open for this branch; none is opened twice.")
     if plan.uncommitted:
@@ -384,10 +401,43 @@ def opened(root: Path, plan: Plan) -> str:
     return f"Pushed {plan.branch} and opened pull request #{made.get('number')}: {made.get('html_url')}"
 
 
+def commit_message(arguments: dict, branch: str) -> str:
+    title = one_line(text_argument(arguments, "title"), MAX_TITLE_CHARS) or humanised(branch)
+    body = text_argument(arguments, "body").strip()
+    return tools.clipped(f"{title}\n\n{body}" if body else title, MAX_BODY_CHARS)
+
+
+def committed_own_work(root: Path, confirm, arguments: dict) -> str:
+    branch = current_branch(root)
+    changes = git_lines(root, "status", "--porcelain", "--untracked-files=normal")
+    if not changes:
+        return NOTHING_TO_COMMIT.format(branch=branch)
+    message = commit_message(arguments, branch)
+    listed = [f"    {line}" for line in changes[:MAX_LISTED_CHANGES]]
+    more = [f"    and {len(changes) - MAX_LISTED_CHANGES} more"] if len(changes) > MAX_LISTED_CHANGES else []
+    preview = "\n".join([f"  Message: {message.splitlines()[0]}", "  Changes:", *listed, *more])
+    refused = confirm(f"Commit {len(changes)} change(s) on {branch}? (your own repository: nothing is pushed and no "
+                      "pull request is opened)", preview)
+    if refused:
+        return refused
+    git_text(root, "add", "-A")
+    git_text(root, "commit", "-m", message)
+    return COMMITTED.format(count=len(changes), branch=branch, sha=git_text(root, "rev-parse", "--short", "HEAD"))
+
+
 def open_pull_request(workspace, confirm, arguments: dict) -> str:
-    plan = prepare_open(workspace, arguments)
+    root = Path(workspace.root)
+    if getattr(workspace, "review", None) is not None:
+        raise PullRequestError(IN_COPY)
+    if not gh_program(root):
+        raise PullRequestError(NEEDS_GH)
+    repo = repo_of(root)
+    login = signed_in_login(root)
+    if is_own_repository(login, repo):
+        return committed_own_work(root, confirm, arguments)
+    plan = prepare_open(workspace, arguments, repo, "" if login else UNKNOWN_OWNER)
     refused = confirm(publish_question(plan), publish_preview(plan))
-    return refused if refused else opened(Path(workspace.root), plan)
+    return refused if refused else opened(root, plan)
 
 
 def find_number(root: Path, repo: Repo, number: int) -> int:
@@ -590,14 +640,14 @@ class Commands:
         word, _, wanted = rest.partition(" ")
         wanted = wanted.strip()
         if word in ("", STATUS):
-            self.show(run(self.workspace, self.session.gate.confirm_every_time, {"action": STATUS}))
+            self.show(run(self.workspace, self.session.gate.confirm_outward, {"action": STATUS}))
         elif word == OPEN:
-            self.show(run(self.workspace, self.session.gate.confirm_every_time, {"action": OPEN, "title": wanted}))
+            self.show(run(self.workspace, self.session.gate.confirm_outward, {"action": OPEN, "title": wanted}))
         elif word == CHECKS and (not wanted or wanted.isdigit()):
             arguments = {"action": CHECKS, **({"wait_seconds": int(wanted)} if wanted else {})}
-            self.show(run(self.workspace, self.session.gate.confirm_every_time, arguments))
+            self.show(run(self.workspace, self.session.gate.confirm_outward, arguments))
         elif word == COMMENTS:
-            self.show(run(self.workspace, self.session.gate.confirm_every_time, {"action": COMMENTS}))
+            self.show(run(self.workspace, self.session.gate.confirm_outward, {"action": COMMENTS}))
         elif word == "tasks":
             self.propose_tasks()
         else:
@@ -619,7 +669,7 @@ class Commands:
             return
         question = f"Add {len(fresh)} follow-up task(s) from the review of #{wanted} to the checklist?"
         preview = "\n".join(f"  {proposed_line(item)}" for item in fresh)
-        if self.session.gate.confirm_every_time(question, preview) is not None:
+        if self.session.gate.confirm(question, preview) is not None:
             self.terminal.note(DECLINED_PLAN)
             return
         self.terminal.note(f"Added {added_tasks(self.workspace, fresh)} follow-up task(s) to the checklist.", "green")

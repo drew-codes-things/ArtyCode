@@ -592,7 +592,7 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
             done.append(activity_line(name, arguments))
         return result
     if name == pullrequests.TOOL:
-        result = pullrequests.run(workspace, gate.confirm_every_time, arguments)
+        result = pullrequests.run(workspace, gate.confirm_outward, arguments)
         claims.record(workspace, name, arguments, result)
         done.append(f"{name}: {one_line(result)}")
         return result

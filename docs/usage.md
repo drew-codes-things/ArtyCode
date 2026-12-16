@@ -63,7 +63,7 @@ Programs that want a session to keep going, send it more requests and answer its
 | `/model <number or name>` | Switch to that model (`/model 3`, `/model arty/qwen2.5:72b`). Remembered for next time |
 | `/init` | Look through the project and write `ARTY.md` (notes read every session) |
 | `/worktree`, `/worktree new [name]`, `/worktree open <name>`, `/worktree finish [name]` | List this repository's ArtyCode worktrees, start a task in a new one on its own branch, carry on in one, or merge one back by fast-forward (or keep its branch) and remove its folder after you say yes ([Worktrees](worktrees.md)) |
-| `/pr`, `/pr open [title]`, `/pr checks [seconds]`, `/pr comments`, `/pr tasks` | The GitHub pull request of the branch you are on, through the `gh` CLI ([Pull requests](#pull-requests)): where it stands, push the branch and open it (always asks first, even in auto), CI results, review comments, and review comments as checklist items |
+| `/pr`, `/pr open [title]`, `/pr checks [seconds]`, `/pr comments`, `/pr tasks` | The GitHub pull request of the branch you are on, through the `gh` CLI ([Pull requests](#pull-requests)): where it stands, push the branch and open it (or, in your own repository, commit the work and open nothing), CI results, review comments, and review comments as checklist items |
 | `/diff`, `/apply`, `/discard` | With the sandbox working in a copy of the project: show what the copy changed, bring those changes into your folder after you say yes (everything the diff shows, so read it; refused when a file it touches has unsaved changes there or the copy changed since it was shown; git settings, hooks, links and `.arty` files are never applied, only listed), or throw them away and start the copy again ([Working in a copy](checks-and-sandbox.md#working-in-a-copy-review-then-apply)) |
 | `/review` | Review the uncommitted changes. If the project has a `REVIEW.md` on its default branch (`origin/HEAD`, or `main` or `master`), it is read from there, not from your working folder, so the change being reviewed can't rewrite its own checklist; the review says which branch and commit it came from. Only in a trusted folder; with no `REVIEW.md` it works as before |
 | `/context` | Why a turn was slow, in numbers: the model and what it can do, the context limit (and where that number came from: your settings, a model profile in `model_overrides` (yours or the project's), the model's own server, the brain, or ArtyEngine, which says whether it was asked for, set for the model, or worked out from the free memory), roughly how many tokens go to the instructions, the tool list and the conversation, the room kept for the reply, and for the last turn the tokens the brain had already cached against the new ones it read, the time spent reading the prompt, the time spent writing, the time to the first token and the total. Anything the brain doesn't report says `not reported`; nothing is guessed. It also lists the rule files in use. In a terminal it then opens a slider for the window: left/right or `h`/`l` move between the steps (4096, 6144, 8192, 12288 and so on up to the most the model reports, or 131072 when it reports nothing; a larger window saved earlier is shown as it is and brought down to that most when you save), PageUp and PageDown jump four steps, Home is `Auto` (the setting is cleared and the number above applies), End is the most, Enter saves it as `context_tokens` and Esc leaves it as it was. `/context 16384`, `/context 16k` and `/context auto` do the same without the slider (a number above the window the model reports is set to that window, and a note says so; only plain digits are read), and without a terminal `/context` only shows the numbers. A window set this way is also asked of ArtyEngine as `num_ctx` in each request, where the server decides whether to honour it |
@@ -90,14 +90,20 @@ yourself and ArtyCode relies on gh's own login. The tool is only offered to the 
 | `/pr checks [seconds]` | The CI result, one line per check (`pass`, `fail` or `pending`), waiting up to that many seconds (default 60, at most 600) for checks that are still running; the end of the log of each failing run (at most 40 lines of 3 runs) is quoted underneath |
 | `/pr comments` | The inline review comments and the review summaries that ask for something, quoted, with proposed follow-ups |
 | `/pr tasks` | Asks, then adds one checklist item for each review comment not already on it (see `/todos`) |
-| `/pr open [title]` | Pushes this branch to `origin` and opens the pull request, or pushes to update it when one is already open |
+| `/pr open [title]` | Someone else's repository: pushes this branch to `origin` and opens the pull request, or pushes to update it when one is already open. Your own: commits the work, no push, no pull request |
 
-**Publishing always asks.** Pushing a branch and opening a pull request show other people your work, so
-`/pr open` and the tool's `open` action ask for your explicit yes **every time, in every permission mode, `auto` and
-`allow-all` included**. This is a deliberate exception to "auto never asks": an outward publish is not a local
-command. The question shows the repository, branch, target branch, title, body and commits first. A hook that allows
-the call, an allow rule, "always" or "save" answers, and an earlier yes do not skip or remember it; with no terminal to
-answer in (a `-p` run) nothing is published. Plan mode refuses it. Reading status, checks and comments needs no
+**Your own repository: commit, no pull request.** When the repository belongs to the account `gh` is signed in as (the
+owner of `origin` is compared with `gh api user`, ignoring case), `/pr open` and the tool's `open` action do not push
+and do not open a pull request. They commit the work on the current branch (`git add -A`, then a normal commit with
+the title you give or one made from the branch name; never an amend, never forced) and say so; you push it yourself.
+Nothing to commit is said plainly. For a repository owned by someone else the branch is pushed and a pull request
+opened as described below. If ArtyCode can't tell who owns the repository (`gh api user` failed), it treats it as
+someone else's and says so in the question.
+
+**Permissions.** Pushing and opening a pull request, like committing, follow the permission mode as any other outward
+action does: `auto` and `allow-all` never ask, `default` and `auto-edit` ask first (showing the repository, branch,
+target branch, title, body and commits, and remembering an "always" for the session), plan mode refuses it, and
+with no terminal to answer in a mode that asks, nothing is published. Reading status, checks and comments needs no
 approval.
 
 **What is pushed.** Only the current branch, as `refs/heads/<branch>:refs/heads/<branch>` to `origin`, never with

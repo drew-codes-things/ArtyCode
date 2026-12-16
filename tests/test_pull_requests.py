@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from arty_cli import admin, agent, extras, helpers, hooks, offering, permissions, pullrequests, screen, tools
+from arty_cli import admin, agent, extras, helpers, offering, permissions, pullrequests, screen, tools
 from tests.fake_gh import FakeGh
 from tests.test_agent import ScriptedBrain, Screen, call
 
@@ -58,6 +58,8 @@ def repo(tmp_path, remote):
     root = tmp_path / "shop"
     root.mkdir()
     plain_git(root, "init", "-q", "-b", "main")
+    plain_git(root, "config", "user.name", "Tester")
+    plain_git(root, "config", "user.email", "tester@example.invalid")
     (root / "app.py").write_text("print('one')\n")
     plain_git(root, "add", "-A")
     plain_git(root, "commit", "-q", "-m", "first")
@@ -76,6 +78,7 @@ def repo(tmp_path, remote):
 def gh(tmp_path, monkeypatch):
     fake = FakeGh(tmp_path / "fakegh")
     fake.apply(monkeypatch, admin)
+    fake.route("GET user", {"login": "somebody-else"})
     fake.route(REPO_ROUTE, {"default_branch": "main"})
     fake.route("GET repos/acme/shop/branches/" + "arty%2Ffix-login", "", 1, "gh: Not Found (HTTP 404)")
     fake.route(PULLS_ROUTE, [])
@@ -169,31 +172,40 @@ def test_a_no_publishes_nothing(repo, gh, remote):
     assert posted(gh) == []
 
 
-@pytest.mark.parametrize("mode", [permissions.DEFAULT, permissions.AUTO_EDIT, permissions.AUTO, permissions.ALLOW_ALL])
-@pytest.mark.parametrize("decision", ["", hooks.ALLOW])
-def test_opening_asks_in_every_mode_even_auto_and_even_when_a_hook_allows_it(repo, gh, remote, mode, decision):
+@pytest.mark.parametrize("mode", [permissions.DEFAULT, permissions.AUTO_EDIT])
+def test_opening_someone_elses_pull_request_asks_in_the_modes_that_ask_and_a_no_publishes_nothing(
+        repo, gh, remote, mode):
     workspace = workspace_in(repo)
     gate, asker = gate_for(workspace, mode, permissions.NO)
-    result = call_tool(workspace, gate, decision=decision, action="open")
+    result = call_tool(workspace, gate, action="open")
     assert len(asker.questions) == 1
     assert result.startswith(permissions.REFUSED_LEAD)
     assert BRANCH not in remote_branches(remote) and posted(gh) == []
 
 
-@pytest.mark.parametrize("remembering", [permissions.ALWAYS, permissions.SAVE])
-def test_a_yes_for_always_is_not_remembered_so_the_next_publish_asks_again(repo, gh, remote, remembering):
+@pytest.mark.parametrize("mode", [permissions.AUTO, permissions.ALLOW_ALL])
+def test_auto_and_allow_all_never_ask_before_pushing_and_opening_someone_elses_pull_request(repo, gh, remote, mode):
     workspace = workspace_in(repo)
-    gate, asker = gate_for(workspace, permissions.AUTO, remembering, permissions.NO)
+    gate, asker = gate_for(workspace, mode)
+    result = call_tool(workspace, gate, action="open")
+    assert asker.questions == []
+    assert PR_URL in result and BRANCH in remote_branches(remote) and len(posted(gh)) == 1
+
+
+def test_an_always_answer_is_remembered_for_the_session_like_any_other_outward_action(repo, gh, remote):
+    workspace = workspace_in(repo)
+    gate, asker = gate_for(workspace, permissions.DEFAULT, permissions.ALWAYS)
     assert PR_URL in call_tool(workspace, gate, action="open")
-    plain_git(repo, "commit", "-q", "--allow-empty", "-m", "another")
-    again = call_tool(workspace, gate, action="open")
-    assert len(asker.questions) == 2 and again.startswith(permissions.REFUSED_LEAD)
+    gh.route(PULLS_ROUTE, [{"number": 7, "html_url": PR_URL, "state": "open"}])
+    call_tool(workspace, gate, action="open")
+    assert len(asker.questions) == 1
 
 
-def test_without_a_terminal_to_answer_nothing_is_published(repo, gh, remote, monkeypatch):
+def test_without_a_terminal_to_answer_nothing_is_published_in_a_mode_that_asks(repo, gh, remote, monkeypatch):
     monkeypatch.setattr(screen, "is_interactive", lambda: False)
     workspace = workspace_in(repo)
-    gate = permissions.Gate(workspace, lambda question, preview="", scope="": permissions.NO, mode=permissions.AUTO)
+    gate = permissions.Gate(workspace, lambda question, preview="", scope="": permissions.NO,
+                            mode=permissions.DEFAULT)
     assert call_tool(workspace, gate, action="open").startswith(permissions.REFUSED_LEAD)
     assert BRANCH not in remote_branches(remote)
 
@@ -479,7 +491,7 @@ def command_in(repo, gate, workspace):
 
 def test_the_slash_command_opens_after_a_yes_and_reports(repo, gh, remote):
     workspace = workspace_in(repo)
-    gate, asker = gate_for(workspace, permissions.AUTO, permissions.YES)
+    gate, asker = gate_for(workspace, permissions.DEFAULT, permissions.YES)
     commands, terminal = command_in(repo, gate, workspace)
     assert commands.run("open") is True
     assert len(asker.questions) == 1 and BRANCH in remote_branches(remote)
@@ -488,7 +500,7 @@ def test_the_slash_command_opens_after_a_yes_and_reports(repo, gh, remote):
 
 def test_the_slash_command_with_a_no_publishes_nothing(repo, gh, remote):
     workspace = workspace_in(repo)
-    gate, asker = gate_for(workspace, permissions.ALLOW_ALL, permissions.NO)
+    gate, asker = gate_for(workspace, permissions.DEFAULT, permissions.NO)
     commands, terminal = command_in(repo, gate, workspace)
     commands.run("open Fix the login")
     assert BRANCH not in remote_branches(remote) and posted(gh) == []
@@ -520,14 +532,16 @@ def test_the_slash_command_explains_itself_when_unsure(repo, gh):
     assert "/pr" in "\n".join(terminal.notes)
 
 
-def test_the_docs_state_the_always_ask_exception():
-    text = (Path(__file__).resolve().parent.parent / "docs" / "usage.md").read_text(encoding="utf-8")
-    assert "/pr" in text and "even in auto" in text.lower()
+def test_the_docs_describe_the_own_repository_rule_and_drop_the_always_ask_exception():
+    folder = Path(__file__).resolve().parent.parent / "docs"
+    text = (folder / "usage.md").read_text(encoding="utf-8").lower()
+    assert "/pr" in text and "your own repository" in text and "even in auto" not in text
+    assert "asks in every mode" not in (folder / "permissions.md").read_text(encoding="utf-8").lower()
 
 
-def test_a_model_turn_in_auto_mode_that_opens_a_pull_request_is_asked_and_refused_on_a_no(repo, gh, remote):
+def test_a_model_turn_that_opens_a_pull_request_is_asked_and_refused_on_a_no(repo, gh, remote):
     workspace = workspace_in(repo)
-    gate, asker = gate_for(workspace, permissions.AUTO, permissions.NO)
+    gate, asker = gate_for(workspace, permissions.DEFAULT, permissions.NO)
     scripted = ScriptedBrain(("", [call(TOOL, action="open")]), ("Left it unpublished.", []))
     offered = agent.offered_definitions(extras.NONE, {TOOL})
     answer = agent.run_turn([{"role": "user", "content": "open a pull request"}], scripted, workspace, gate, Screen(),
@@ -548,3 +562,89 @@ def test_a_model_turn_that_reads_checks_asks_nothing(repo, gh):
                    offered=agent.offered_definitions(extras.NONE, {TOOL}))
     result = [message for message in scripted.sent[1]["messages"] if message["role"] == "tool"][0]["content"]
     assert "pass  lint" in result and asker.questions == []
+
+
+OWN_LOGIN = "acme"
+
+
+def own_repository(gh, login=OWN_LOGIN):
+    gh.route("GET user", {"login": login})
+
+
+def commits_on(root):
+    return int(plain_git(root, "rev-list", "--count", "HEAD").strip())
+
+
+@pytest.mark.parametrize("mode", [permissions.DEFAULT, permissions.AUTO, permissions.ALLOW_ALL])
+def test_in_your_own_repository_open_commits_the_work_and_neither_pushes_nor_opens_a_pull_request(
+        repo, gh, remote, mode):
+    own_repository(gh)
+    (repo / "app.py").write_text("print('three')\n")
+    (repo / "notes.txt").write_text("fresh\n")
+    workspace = workspace_in(repo)
+    before = commits_on(repo)
+    gate, asker = gate_for(workspace, mode, permissions.YES)
+    result = call_tool(workspace, gate, action="open", title="Finish the login fix")
+    assert commits_on(repo) == before + 1
+    assert plain_git(repo, "log", "-1", "--format=%s").strip() == "Finish the login fix"
+    assert plain_git(repo, "status", "--porcelain").strip() == ""
+    assert "no pull request" in result and "committed" in result.lower()
+    assert BRANCH not in remote_branches(remote) and posted(gh) == []
+    assert not any(any(word.startswith("repos/acme/shop/pulls") for word in call["argv"]) for call in gh.calls())
+    assert len(asker.questions) == (1 if mode == permissions.DEFAULT else 0)
+
+
+def test_the_owner_is_compared_without_regard_to_case(repo, gh, remote):
+    own_repository(gh, "ACME")
+    (repo / "app.py").write_text("print('three')\n")
+    workspace = workspace_in(repo)
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    assert "no pull request" in call_tool(workspace, gate, action="open")
+    assert BRANCH not in remote_branches(remote)
+
+
+def test_a_no_commits_nothing_in_your_own_repository(repo, gh):
+    own_repository(gh)
+    (repo / "app.py").write_text("print('three')\n")
+    workspace = workspace_in(repo)
+    before = commits_on(repo)
+    gate, asker = gate_for(workspace, permissions.DEFAULT, permissions.NO)
+    assert call_tool(workspace, gate, action="open").startswith(permissions.REFUSED_LEAD)
+    assert commits_on(repo) == before and asker.questions
+
+
+def test_nothing_to_commit_in_your_own_repository_is_said_plainly(repo, gh):
+    own_repository(gh)
+    workspace = workspace_in(repo)
+    before = commits_on(repo)
+    gate, asker = gate_for(workspace, permissions.DEFAULT, permissions.YES)
+    result = call_tool(workspace, gate, action="open")
+    assert "Nothing to commit" in result and "no pull request" in result
+    assert commits_on(repo) == before and asker.questions == []
+
+
+def test_commits_are_never_amended_and_keep_the_earlier_history(repo, gh):
+    own_repository(gh)
+    earlier = plain_git(repo, "rev-parse", "HEAD").strip()
+    (repo / "app.py").write_text("print('three')\n")
+    workspace = workspace_in(repo)
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    call_tool(workspace, gate, action="open")
+    assert plain_git(repo, "rev-parse", "HEAD~1").strip() == earlier
+
+
+def test_when_ownership_cannot_be_checked_it_is_treated_as_someone_elses_and_says_so(repo, gh, remote):
+    gh.route("GET user", "", 1, "gh: connection reset")
+    workspace = workspace_in(repo)
+    gate, asker = gate_for(workspace, permissions.DEFAULT, permissions.YES)
+    result = call_tool(workspace, gate, action="open")
+    assert "couldn't be checked" in asker.previews[0]
+    assert PR_URL in result and BRANCH in remote_branches(remote)
+
+
+def test_someone_elses_repository_in_auto_still_refuses_main_without_a_question(repo, gh, remote):
+    plain_git(repo, "checkout", "-q", "main")
+    workspace = workspace_in(repo)
+    gate, asker = gate_for(workspace, permissions.AUTO)
+    assert "won't push" in call_tool(workspace, gate, action="open")
+    assert asker.questions == []
