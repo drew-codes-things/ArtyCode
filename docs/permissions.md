@@ -174,10 +174,14 @@ Before the first sandboxed command ArtyCode notes the files that run code later,
 folder, the Python user site's `.pth` and `.py` files and its top-level packages, and the `hooks`, `info/attributes`
 and program settings in `config` of every git folder in reach (nested repositories, submodules and bare repositories
 included). After each command, at the start and end of every step while a background job runs, when a request ends
-and when ArtyCode exits, whatever differs from that baseline is listed in a note that ends `; kept`, so the model and
-you see that, say, `~/.bash_aliases` was created. In auto every change is kept without a question, including one that
-plants a `sudo` look-alike, touches a file that runs code later or changes a program on `PATH`; the note names it so
-you can undo it by hand. If you leave auto while a job is still being watched, the question
+and when ArtyCode exits, whatever differs from that baseline is put back without a question, so a change that plants a
+`sudo` look-alike, touches a file that runs code later, changes a program on `PATH` or makes a new repository whose
+settings name a program for git to run never waits for you to run it outside the sandbox. The note names it, says it
+was blocked by the auto sandbox and put back, and says where the changed versions are kept, so the model can tell you
+to make it yourself with `!command` or in `allow-all`. A hook or git setting written by an ordinary tool
+(`pre-commit install`, a hooks path set by a package manager) is put back the same way. Repositories
+made after the session started are looked for again before each sandboxed command, so their hooks and settings are
+read-only from the next command on. If you leave auto while a job is still being watched, the question
 `Keep this change? (y/N)` is asked as in the other modes. No or Enter puts the change back (moving the new version into
 `put-back` in ArtyCode's config folder, the last 20 are kept).
 

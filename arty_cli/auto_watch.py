@@ -38,6 +38,9 @@ QUESTION = ("{lead}\n{changes}\nPutting it back:\n{moves}\nKeep this change? (y/
 WILL_MOVE = "will move {path} aside"
 ONLY_MAKES_AGAIN = "moves nothing aside, it only makes the earlier versions again"
 PUT_BACK_NOTE = "\n[auto: {changes}; it was put back, the changed versions are in {kept}]"
+BLOCKED_PUT_BACK_NOTE = ("\n[auto: {changes}; blocked by the auto sandbox and put back, the changed versions are in "
+                         "{kept}. Tell the user they can make this change by typing the command at the prompt after ! "
+                         "(as !command) or by switching to allow-all]")
 PROBLEM_NOTE = "\n[auto: {changes}; putting it back failed for {problems}, so it will be asked about again]"
 FAILED_NOTICE = "Putting a change back failed, so it will be asked about again: {problems}"
 STILL_THERE = ("Still not put back: {paths}. Move it away by hand to clear this, or answer y when it is asked about "
@@ -522,7 +525,8 @@ def still_there(found: list[Change], earlier: Snapshot) -> str:
     return STILL_THERE.format(paths=", ".join(shown(change.path, earlier.root, earlier.home) for change in found))
 
 
-def reviewed(earlier: Snapshot, confirm, lead: str = AFTER_COMMAND, asked_already: frozenset = frozenset()) -> Review:
+def reviewed(earlier: Snapshot, confirm, lead: str = AFTER_COMMAND, asked_already: frozenset = frozenset(),
+             put_back_note: str = PUT_BACK_NOTE) -> Review:
     found, now = changes_since(earlier)
     if not found:
         return Review("", earlier)
@@ -537,7 +541,7 @@ def reviewed(earlier: Snapshot, confirm, lead: str = AFTER_COMMAND, asked_alread
     kept, removed = put_back_folder()
     failed = put_back(found, earlier, kept)
     if not failed:
-        return Review(PUT_BACK_NOTE.format(changes=said, kept=kept), earlier, pruned=pruned_notice(removed))
+        return Review(put_back_note.format(changes=said, kept=kept), earlier, pruned=pruned_notice(removed))
     problems = "; ".join(f"{shown(change.path, earlier.root, earlier.home)} ({change.what})" for change in failed)
     failed_paths = {change.path for change in failed}
     unsettled = frozenset(change for change in found if change.path in failed_paths or any(

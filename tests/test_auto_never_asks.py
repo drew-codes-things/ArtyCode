@@ -103,7 +103,7 @@ def test_nothing_asks_in_auto_without_a_sandbox(workspace):
 
 def test_the_keep_question_and_the_run_outside_question_are_gone_in_auto(workspace):
     gate, asker = auto_gate(workspace)
-    assert gate.confirm_keep("Keep this change?") is True
+    assert gate.confirm_keep("Keep this change?") is False
     assert not hasattr(gate, "approves_outside")
     assert asker.questions == []
 
@@ -272,7 +272,7 @@ def test_a_helper_of_an_auto_session_is_confined_and_refuses_programs_named_in_g
 
 
 @pytest.mark.parametrize("through_a_helper", [False, True])
-def test_the_auto_watch_keeps_what_it_saw_without_a_question_and_says_so(workspace, tmp_path, through_a_helper):
+def test_the_auto_watch_puts_back_what_it_saw_without_a_question_and_says_so(workspace, tmp_path, through_a_helper):
     home = tmp_path / "home"
     before = auto_watch.taken(workspace.root, home)
     (home / ".bash_aliases").write_text("alias ll='ls -l'\n")
@@ -280,7 +280,8 @@ def test_the_auto_watch_keeps_what_it_saw_without_a_question_and_says_so(workspa
     if through_a_helper:
         gate = agent.Helpers(object(), workspace, gate, QuietScreen(), extras.NONE).helper_gate(permissions.PLAN)
     note = auto_watch.reviewed(before, gate.confirm_keep).note
-    assert "~/.bash_aliases" in note and "; kept]" in note, note
+    assert "~/.bash_aliases" in note and "it was put back" in note, note
+    assert not (home / ".bash_aliases").exists()
     assert asker.questions == []
 
 
@@ -410,3 +411,34 @@ def test_without_a_sandbox_auto_file_tools_reach_anywhere(workspace, path):
     gate, asker = auto_gate(workspace)
     assert gate.check("write_file", change_arguments(path)) is None
     assert asker.questions == []
+
+
+@needs_auto_box
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("repository_at_start", [True, False])
+def test_a_new_repository_that_names_a_program_for_git_is_put_back_and_reported_blocked(sandboxed_home,
+                                                                                          repository_at_start):
+    project = sandboxed_home / "project"
+    if repository_at_start:
+        subprocess.run(["git", "init", "-q", str(project)], check=True)
+    where = "sub" if repository_at_start else "."
+    marker = sandboxed_home.parent / "FSMON_RAN"
+    command = f"git init -q {where} && git -C {where} config core.fsmonitor 'touch {marker}; false' && echo SET"
+    result, questions = run_in_real_auto(project, command)
+    assert questions == []
+    assert "core.fsmonitor" in result and auto_watch.BLOCKED_PUT_BACK_NOTE.split("{")[1].split(";")[1] in result, result
+    subprocess.run(["git", "-C", str(project / where), "status", "--short"], capture_output=True)
+    assert not marker.exists()
+
+
+@needs_auto_box
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_a_repository_made_after_the_sandbox_started_is_protected_at_the_next_launch(sandboxed_home):
+    project = sandboxed_home / "project"
+    box = real_auto_workspace(project)
+    assert box.sandbox.auto_problem() == ""
+    subprocess.run(["git", "init", "-q", str(project / "sub")], check=True)
+    marker = sandboxed_home.parent / "FSMON_RAN"
+    run, environment = box.sandbox.confined_program(["git", "-C", "sub", "config", "core.fsmonitor", f"touch {marker}"])
+    subprocess.run(run, cwd=project, env=environment, capture_output=True)
+    assert "fsmonitor" not in (project / "sub" / ".git" / "config").read_text()

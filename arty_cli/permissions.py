@@ -1867,7 +1867,7 @@ class Gate:
 
     def confirm_keep(self, question: str) -> bool:
         if self.runs_like_auto():
-            return True
+            return False
         return self.ask(question, "", KEEP_OR_PUT_BACK) in AGREEING
 
     def auto_sandboxed(self) -> bool:

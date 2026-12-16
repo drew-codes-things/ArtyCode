@@ -533,6 +533,9 @@ class Sandbox:
             self.repository_search = admin.searched(self.root)
         return self.repository_search
 
+    def fresh_repositories(self) -> admin.RepositorySearch:
+        return admin.refreshed(self.repositories())
+
     def auto_problem(self) -> str:
         if self.auto_reason is None:
             self.auto_reason = auto_problem(self.root, self.home, os.environ, self.repositories(), self.bwrap)
@@ -591,7 +594,7 @@ class Sandbox:
         if self.auto_problem():
             return None
         wrapped = auto_arguments(self.bwrap_program(), self.root, shlex.join(arguments), self.home, os.environ,
-                                 self.repositories())
+                                 self.fresh_repositories())
         return wrapped, auto_environment(os.environ, self.root)
 
     def start(self, command: str, confined: bool = False, **options):
@@ -603,6 +606,6 @@ class Sandbox:
         if not confined or self.auto_problem():
             return None
         confining = auto_arguments(self.bwrap_program(), self.root, command, self.home, os.environ,
-                                   self.repositories())
+                                   self.fresh_repositories())
         environment = auto_environment(os.environ, self.root)
         return subprocess.Popen(confining, start_new_session=True, env=environment, **options)

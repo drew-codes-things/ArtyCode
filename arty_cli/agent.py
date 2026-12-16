@@ -441,10 +441,11 @@ def has_running_jobs(workspace) -> bool:
     return any(job.process.poll() is None for job in workspace.jobs.values())
 
 
-def watch_review(workspace, confirm, lead: str, warn=None) -> auto_watch.Review | None:
+def watch_review(workspace, confirm, lead: str, warn=None,
+                 put_back_note: str = auto_watch.PUT_BACK_NOTE) -> auto_watch.Review | None:
     if workspace.watched is None:
         return None
-    review = auto_watch.reviewed(workspace.watched, confirm, lead, workspace.unsettled)
+    review = auto_watch.reviewed(workspace.watched, confirm, lead, workspace.unsettled, put_back_note)
     workspace.unsettled = review.unsettled
     keeps_watching = has_running_jobs(workspace) or bool(review.failed)
     workspace.watched = review.baseline if keeps_watching else None
@@ -455,9 +456,14 @@ def watch_review(workspace, confirm, lead: str, warn=None) -> auto_watch.Review 
     return review
 
 
-def watch_note(workspace, confirm, lead: str, warn=None) -> str:
-    review = watch_review(workspace, confirm, lead, warn)
+def watch_note(workspace, confirm, lead: str, warn=None, put_back_note: str = auto_watch.PUT_BACK_NOTE) -> str:
+    review = watch_review(workspace, confirm, lead, warn, put_back_note)
     return review.note if review is not None else ""
+
+
+def gate_watch_note(workspace, gate, lead: str) -> str:
+    put_back_note = auto_watch.BLOCKED_PUT_BACK_NOTE if gate.runs_like_auto() else auto_watch.PUT_BACK_NOTE
+    return watch_note(workspace, gate.confirm_keep, lead, gate.notice, put_back_note)
 
 
 def settle_watch(workspace, confirm, screen) -> None:
@@ -482,7 +488,7 @@ def confined_run(name: str, arguments: dict, workspace, gate) -> str:
         workspace.watched = auto_watch.taken(workspace.root, repositories=workspace.sandbox.repositories())
     with tools.confined(True):
         result = tools.run(name, arguments, workspace)
-    note = watch_note(workspace, gate.confirm_keep, auto_watch.AFTER_COMMAND, gate.notice)
+    note = gate_watch_note(workspace, gate, auto_watch.AFTER_COMMAND)
     if arguments.get("background"):
         return result + note
     command = str(arguments.get("command") or "")
@@ -521,11 +527,11 @@ def plain_run(name: str, arguments: dict, workspace, gate) -> str:
     result = outside_result(name, arguments, workspace)
     if workspace.watched is None:
         return result
-    return result + watch_note(workspace, gate.confirm_keep, auto_watch.WHILE_BACKGROUND, gate.notice)
+    return result + gate_watch_note(workspace, gate, auto_watch.WHILE_BACKGROUND)
 
 
 def run_where_allowed(name: str, arguments: dict, workspace, gate) -> str:
-    earlier = watch_note(workspace, gate.confirm_keep, auto_watch.WHILE_BACKGROUND, gate.notice)
+    earlier = gate_watch_note(workspace, gate, auto_watch.WHILE_BACKGROUND)
     if gate.confines(name, arguments) and is_auto_sandboxed(workspace):
         result = confined_run(name, arguments, workspace, gate)
     else:

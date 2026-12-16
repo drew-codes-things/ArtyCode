@@ -1163,7 +1163,7 @@ SLOW_WRITER = ("{python} -c \"import os, time; place = os.path.expanduser('~/" +
 
 
 @needs_auto_box
-def test_a_change_made_while_another_tool_waits_is_kept_without_asking_in_auto(workspace, home):
+def test_a_change_made_while_another_tool_waits_is_put_back_without_asking_in_auto(workspace, home):
     (home / ".bashrc").write_text(f". ~/{SOURCED_IN_PROJECT}\n")
     ask = Asker(permissions.NO, permissions.NO)
     gate = permissions.Gate(workspace, ask, mode=permissions.AUTO)
@@ -1171,10 +1171,11 @@ def test_a_change_made_while_another_tool_waits_is_kept_without_asking_in_auto(w
     command = SLOW_WRITER.format(python=sys.executable)
     agent.run_where_allowed("run_command", {"command": command, "background": True}, box, gate)
     waited = agent.run_where_allowed("command_output", {"job": "1", "wait_seconds": 2}, box, gate)
-    assert "env/arty.sh created" in waited and "kept" in waited
+    assert "env/arty.sh created" in waited and "blocked by the auto sandbox and put back" in waited
     later = agent.run_where_allowed("command_output", {"job": "1", "wait_seconds": 6}, box, gate)
     assert ask.questions == []
-    assert (home / SOURCED_IN_PROJECT).read_text() == "two" and "changed" in later
+    assert "env/arty.sh created" in later and "put back" in later
+    assert not (home / SOURCED_IN_PROJECT).exists()
     assert box.watched is None
 
 

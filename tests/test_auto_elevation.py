@@ -371,7 +371,7 @@ def test_a_command_that_is_not_elevation_never_reaches_the_asker_even_with_backg
 def test_the_keep_question_is_never_asked_in_auto(workspace):
     ask = Asker(permissions.YES)
     gate = permissions.Gate(workspace, ask, mode=permissions.AUTO)
-    assert gate.confirm_keep("Keep this change?") is True
+    assert gate.confirm_keep("Keep this change?") is False
     assert ask.questions == []
     gate.mode = permissions.DEFAULT
     assert gate.confirm_keep("Keep this change?") is True
