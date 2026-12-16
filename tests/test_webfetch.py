@@ -1,3 +1,6 @@
+import ipaddress
+import socket
+import ssl
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -124,6 +127,143 @@ def test_private_loopback_and_link_local_addresses_are_never_fetched(url):
         webfetch.fetch(url)
 
 
-def test_every_redirect_step_is_checked_for_a_local_address():
+NAME = "pages.example"
+PUBLIC = "93.184.216.34"
+LOOPBACK = "127.0.0.1"
+
+
+class StandIn(BaseHTTPRequestHandler):
+    hosts = []
+
+    def do_GET(self):
+        StandIn.hosts.append(self.headers.get("Host"))
+        if self.path == "/old":
+            self.send_response(302)
+            self.send_header("Location", "/docs")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"stand-in page")
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def stand_in():
+    StandIn.hosts = []
+    server = ThreadingHTTPServer((LOOPBACK, 0), StandIn)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server.server_address[1]
+    server.shutdown()
+
+
+def is_address(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return True
+
+
+class FakeNetwork:
+    def __init__(self, monkeypatch, port: int, answers: list[str]):
+        self.port = port
+        self.answers = list(answers)
+        self.given = []
+        self.reached = []
+        self.real_resolve = socket.getaddrinfo
+        self.real_connect = socket.create_connection
+        monkeypatch.setattr(socket, "getaddrinfo", self.resolve)
+        monkeypatch.setattr(socket, "create_connection", self.connect)
+
+    def resolve(self, host, port=None, *rest, **options):
+        if host != NAME:
+            return self.real_resolve(host, port, *rest, **options)
+        address = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        self.given.append(address)
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        place = (address, port or 0, 0, 0) if family == socket.AF_INET6 else (address, port or 0)
+        return [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", place)]
+
+    def connect(self, address, timeout=None, *rest, **options):
+        host = address[0]
+        self.reached.append(host if is_address(host) else self.resolve(host, address[1])[0][4][0])
+        return self.real_connect((LOOPBACK, self.port), timeout)
+
+
+def test_a_name_is_looked_up_once_and_only_the_checked_address_is_reached(monkeypatch, stand_in):
+    network = FakeNetwork(monkeypatch, stand_in, [PUBLIC, LOOPBACK])
+    text = webfetch.fetch(f"http://{NAME}:{stand_in}/docs")
+    assert text.endswith("stand-in page")
+    assert network.given == [PUBLIC] and network.reached == [PUBLIC]
+    assert StandIn.hosts == [f"{NAME}:{stand_in}"]
+
+
+def test_every_redirect_step_is_looked_up_once_and_pinned(monkeypatch, stand_in):
+    network = FakeNetwork(monkeypatch, stand_in, [PUBLIC, PUBLIC, PUBLIC, LOOPBACK])
+    assert webfetch.fetch(f"http://{NAME}:{stand_in}/old").endswith("stand-in page")
+    assert network.reached == [PUBLIC, PUBLIC]
+    assert StandIn.hosts == [f"{NAME}:{stand_in}"] * 2
+
+
+def test_a_redirect_step_whose_name_now_answers_a_local_address_is_refused(monkeypatch, stand_in):
+    network = FakeNetwork(monkeypatch, stand_in, [PUBLIC, LOOPBACK])
     with pytest.raises(webfetch.FetchError, match="local"):
-        webfetch.checked_redirect("http://localhost/a", "http://localhost/b")
+        webfetch.fetch(f"http://{NAME}:{stand_in}/old")
+    assert network.reached == [PUBLIC]
+
+
+def test_a_name_with_any_local_answer_is_refused_before_connecting(monkeypatch, stand_in):
+    network = FakeNetwork(monkeypatch, stand_in, ["64:ff9b::7f00:1"])
+    with pytest.raises(webfetch.FetchError, match="local"):
+        webfetch.fetch(f"http://{NAME}:{stand_in}/docs")
+    assert network.reached == []
+
+
+class FakeTls:
+    def __init__(self):
+        self.names = []
+
+    def wrap_socket(self, connection, server_hostname=None, **options):
+        self.names.append(server_hostname)
+        return connection
+
+
+def test_https_reaches_the_checked_address_but_checks_the_certificate_for_the_name(monkeypatch, stand_in):
+    network = FakeNetwork(monkeypatch, stand_in, [PUBLIC, LOOPBACK])
+    tls = FakeTls()
+    monkeypatch.setattr(webfetch, "tls_context", lambda: tls)
+    assert webfetch.fetch(f"https://{NAME}:{stand_in}/docs").endswith("stand-in page")
+    assert network.reached == [PUBLIC] and tls.names == [NAME]
+    assert StandIn.hosts == [f"{NAME}:{stand_in}"]
+
+
+def test_the_real_tls_settings_check_the_certificate_and_its_name():
+    context = webfetch.tls_context()
+    assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+
+
+def test_proxy_settings_are_not_used_so_the_checked_address_is_the_one_reached(monkeypatch, stand_in):
+    monkeypatch.setenv("http_proxy", f"http://{LOOPBACK}:9")
+    monkeypatch.setenv("HTTP_PROXY", f"http://{LOOPBACK}:9")
+    network = FakeNetwork(monkeypatch, stand_in, [PUBLIC])
+    assert webfetch.fetch(f"http://{NAME}:{stand_in}/docs").endswith("stand-in page")
+    assert network.reached == [PUBLIC]
+
+
+@pytest.mark.parametrize("address", ["64:ff9b::c0a8:10a", "64:ff9b::808:808", "64:ff9b:1::1", "::ffff:127.0.0.1",
+                                     "::ffff:8.8.8.8", "::ffff:0:808:808", "::808:808", "100.64.0.1", "100.127.255.254",
+                                     "2002:c0a8:10a::1", "2002:808:808::1", "2001::1", "2001:db8::1", "fd00::1",
+                                     "fe80::1%eth0", "fec0::1", "::", "::1", "0.0.0.0", "0.1.2.3", "192.0.0.8",
+                                     "198.18.0.1", "240.0.0.1", "255.255.255.255", "224.0.0.1", "ff02::1",
+                                     "169.254.169.254", "100::1"])
+def test_addresses_that_are_not_on_the_public_internet_are_not_public(address):
+    assert not webfetch.is_public(address)
+
+
+@pytest.mark.parametrize("address", ["8.8.8.8", "93.184.216.34", "2606:4700:4700::1111", "2a00:1450:4009:81f::200e"])
+def test_public_addresses_stay_public(address):
+    assert webfetch.is_public(address)

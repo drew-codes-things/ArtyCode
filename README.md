@@ -233,8 +233,8 @@ The details live in [`docs/`](docs):
   plus a chat in the full-screen interface over SSH (questions answered with a letter, refused with Esc). Not run
   yet: Windows 11, Windows on ARM, a physical Windows PC, PowerShell 7 as the shell, and Windows Terminal or the
   classic console window opened directly on the machine.
-- `web_fetch` checks that an address is public before connecting; a name whose address changes in between could
-  still reach a local one.
+- `web_fetch` does not use the `http_proxy` and `https_proxy` settings: a proxy would look the name up itself, so the
+  check that the address is public could not hold.
 - `screenshot` talks to the browser through its debugging port on 127.0.0.1 for the few seconds a shot takes, and a
   page opened from a file can show other files on this computer the way any local page can.
 - A request sent from afar while you are typing at the prompt here clears the line you were typing.
