@@ -2,7 +2,7 @@ import socket
 import sys
 from pathlib import Path
 
-from arty_cli import (commands, context, context_slider, context_view, handoff, helpers, hooks, mcp, mcp_sign_in, memory, models, oauth,
+from arty_cli import (commands, context, context_slider, context_view, handoff, helpers, hooks, learned, mcp, mcp_sign_in, memory, models, oauth,
                       permissions, providers, remote, replay, review, rules, sandbox, screen, sessions, settings, sign_ins, skills,
                       slider_prompt, suggest, tools, view, worktrees)
 from arty_cli.conversation import NOTE_ACK, RESUME, SUMMARY_ACK, SUMMARY_LEADS, TODO_MARKS, Conversation
@@ -50,6 +50,7 @@ HELP_GROUPS = (
         "/todos": "the current checklist",
         "/last": "everything the last step gave back (only a few lines are shown)",
         "/memory": "which ARTY.md and AGENTS.md notes are loaded",
+        "/learned [forget <number|all>]": "short facts Arty learned about this repo from earlier sessions, and forget them",
         "/context [tokens|auto]": "the model, its context limit, what fills it, and a slider to set the window by hand (or give a number, or auto)",
         "/mcp, /skills": "MCP servers and skills",
         "/mcp add [service]": "pick an online service and sign in to it in the browser",
@@ -215,6 +216,37 @@ class Session(Conversation):
         if not files:
             self.terminal.note(f"No notes yet. /init writes {self.workspace.root / memory.MEMORY_FILE}; "
                                f"'# note' adds one line; {self.personal / memory.MEMORY_FILE} holds notes for every project.")
+
+    def learned_command(self, wanted: str) -> None:
+        learner = learned.learner_of(self.workspace)
+        if learner is None:
+            self.terminal.note(learned.OFF_NOTE)
+            return
+        action, _, which = wanted.partition(" ")
+        if action == "forget":
+            self.forget_learned(learner, which.strip())
+            return
+        if action:
+            self.terminal.note(learned.USAGE_NOTE, "error")
+            return
+        stated = learner.stated_facts()
+        for number, fact in enumerate(stated, 1):
+            self.terminal.note(f"{number}. {fact.line()}")
+        if not stated:
+            self.terminal.note(learned.EMPTY_NOTE)
+
+    def forget_learned(self, learner, which: str) -> None:
+        if which != learned.FORGET_ALL and not which.isdigit():
+            self.terminal.note(learned.USAGE_NOTE, "error")
+            return
+        everything = which == learned.FORGET_ALL
+        removed = learner.forget(None if everything else int(which))
+        if not removed and not everything:
+            self.terminal.note(learned.NOT_FOUND_NOTE.format(which=which), "error")
+            return
+        if self.messages and self.messages[0].get("role") == "system":
+            self.messages[0] = self.fresh()[0]
+        self.terminal.note(learned.FORGOT_ALL_NOTE if everything else learned.FORGOT_ONE_NOTE)
 
     def resumable(self) -> list:
         listed = sessions.Store(self.personal / SESSIONS_FOLDER).listed(self.workspace.root)
@@ -574,6 +606,7 @@ class Session(Conversation):
             "/status": self.show_status,
             "/todos": self.show_todos,
             "/memory": self.show_memory,
+            "/learned": lambda: self.learned_command(rest.strip()),
             "/context": lambda: self.context_command(rest.strip()),
             "/compact": self.compact,
             "/transcripts": lambda: self.search_transcripts(rest.strip()),

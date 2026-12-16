@@ -72,9 +72,32 @@ Programs that want a session to keep going, send it more requests and answer its
 | `/mcp add [service]`, `/mcp login <name>`, `/mcp remove <name>` | Pick an online service from a lettered list and sign in to it in the browser (or add it with no sign-in if it needs none); sign in again; or remove it ([MCP servers](mcp-servers.md#online-services-you-sign-in-to)) |
 | `/remote`, `/remote name <new name>`, `/remote off` | Share this chat with the Arty apps and starfire.ai, rename it there, or stop sharing ([Remote control](remote.md)) |
 | `/rules`, `/rules on`, `/rules tell-only`, `/rules off` | Show or change the built-in working rules for this session ([Built-in working rules](working-rules.md)) |
+| `/learned`, `/learned forget <number>`, `/learned forget all` | List the short facts ArtyCode has learned about this repo, or forget one or all of them ([Learned facts](#learned-facts-about-each-repo)) |
 | `?` or `/help` | The commands and keys, in short groups (your own commands last) |
 | `/last` (or Ctrl-O in the interface) | Everything the last step with output gave back, where only a few lines were shown |
 | `/mode`, `/plan`, `/status`, `/todos`, `/memory`, `/resume`, `/clear`, `/exit` | The rest. `/status` includes a Sandbox line, and `/memory` lists the `ARTY.md` and `AGENTS.md` files in use and where each applies |
+
+## Learned facts about each repo
+
+After a few sessions in a repo, ArtyCode states a handful of short facts about it at the start of the conversation, such
+as `tests: python -m pytest -q` or `before npm test worked: npm install`. They come from what happened, never from what
+the model said: a test command counts once per session in which it passed after ArtyCode had changed files, and a
+setup command counts when it ran between a failing test run and the passing one that followed, in at least two
+sessions. A fact is stated once it has two sessions more than it has failed ones; a session that ends with the command
+failing counts against it, and it is dropped when the failures catch up. At most 8 facts are stated, each with how
+many sessions it was seen in and the last date; facts not seen for 120 days fade out. The model is told they were
+observed and may be wrong. Commands with anything that looks like a token, key, password or secret, or with backticks
+or `$(`, are never kept.
+
+The facts live in the config folder's `learned/` (one private file per repo, found by its folder and git remote),
+never in the repo, so a repo can't plant them. `/learned` lists them, `/learned forget 2` drops one and `/learned
+forget all` clears everything learned about the repo. `"learnRepos": false` in `settings.json` turns learning off.
+
+ArtyCode also notes which tools each session used, for the last 5 sessions. The notebook tool and the picture tools
+(`view_image`, `screenshot`) are normally offered because a repo holds notebooks or web or picture files; once 5
+sessions in a row have used none of them they are no longer offered for that reason alone, and come back as soon as a
+request mentions notebooks, pictures, screenshots or web pages. The core tools (reading, writing, editing, searching,
+running commands) are never dropped.
 
 ## Project notes, trusted folders and saved conversations
 
