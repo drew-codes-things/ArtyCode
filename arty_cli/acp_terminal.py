@@ -19,7 +19,7 @@ PLAN_OPTIONS = ({"optionId": ALLOW_OPTION_ID, "name": "Approve the plan and keep
 AGREEING_OPTION_IDS = {ALLOW_OPTION_ID: permissions.YES, KEEP_OPTION_ID: permissions.YES}
 PLAN_IN_PLAN_MODE = ("This session was started in plan mode, so a plan can't be approved here. Start `arty-cli acp` with "
                      "a wider --permission-mode to let a plan lead to changes.")
-KINDS = {"read_file": "read", "list_files": "read", "search": "search", "search_transcripts": "search", "web_search": "search", "web_fetch": "fetch",
+KINDS = {"read_file": "read", "list_files": "read", "search": "search", "search_code": "search", "impact": "search", "search_transcripts": "search", "web_search": "search", "web_fetch": "fetch",
          "write_file": "edit", "edit_file": "edit", "multi_edit": "edit", "notebook_edit": "edit",
          "run_command": "execute", permissions.PLAN_TOOL: "switch_mode"}
 PLAN_STATUSES = {"pending": "pending", "in_progress": "in_progress", "done": "completed"}
