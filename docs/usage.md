@@ -14,6 +14,7 @@ arty --continue                              # carry on with the last conversati
 arty --resume <id>                           # an earlier one (/resume picks one in the chat)
 arty --remote                                # chat, shared with your phone and starfire.ai (see Remote control)
 arty --worktree fix-login                    # chat in a git worktree on its own branch (see Worktrees)
+arty serve                                   # a local HTTP API for other programs (see Local API)
 ```
 
 ## Output for scripts
@@ -34,6 +35,9 @@ along:
 | `result` | last, once | the same fields as `json` above |
 
 Notes and questions still go to standard error, so standard output is only the JSON lines.
+
+Programs that want a session to keep going, send it more requests and answer its questions can use the
+[local API](serve.md) instead: `arty serve` streams the same events over HTTP.
 
 ## In the chat
 

@@ -18,7 +18,7 @@ from arty_cli import rules
 from arty_cli import (__version__, agent, auto_watch, brain, commands, context, helpers, hooks, lint, mcp, mcp_sign_in,
                       memory, permissions, prompt_line, providers, remote, repomap, sandbox, screen, sessions, settings,
                       sign_ins, skills, speed, tools, websearch, worktrees, wrap)
-from arty_cli import update, upkeep
+from arty_cli import serve, update, upkeep
 from arty_cli import look, notify, view
 from arty_cli.chat_session import SESSIONS_FOLDER, Session
 from arty_cli.conversation import HELP_MARK, NOTE_MARK, RESUME, SHELL_MARK, STARTUP
@@ -54,6 +54,7 @@ def parse_arguments(argv):
                                      "current folder, asking before it changes anything. Runs on your Arty.")
     parser.add_argument("words", nargs="*", help="`login` to connect to Arty (`login outside` to add a server, "
                         "`login outside list` and `login outside remove <name>` to see and remove them), `doctor` to check the setup, `update` to get the newest version, "
+                        "`serve` for a local API other programs can drive (see `serve --help`), "
                         "or a question to ask once")
     parser.add_argument("-p", "--print", dest="once", help="ask once, print the answer and exit")
     parser.add_argument("--output-format", choices=OUTPUT_FORMATS, default=TEXT_OUTPUT,
@@ -474,13 +475,15 @@ def main(argv=None) -> int:
         return upkeep.run(argv)
     if mcp_sign_in.handles(argv):
         return mcp_sign_in.run(argv)
+    if serve.handles(argv):
+        return serve.run(argv)
     arguments = parse_arguments(argv)
     with signals_end_cleanly(takes_interrupt_back=is_chat_session(arguments)):
         return main_session(arguments)
 
 
-def main_session(arguments) -> int:
-    terminal = Terminal()
+def main_session(arguments, terminal: Terminal | None = None) -> int:
+    terminal = terminal or Terminal()
     try:
         if arguments.words in (["login"], ["setup"]):
             return login(terminal)
@@ -585,6 +588,9 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
         warning = sandbox.auto_warning(workspace) if gate.mode == permissions.AUTO else ""
         terminal.tell_mode_entered(gate.mode, warning if once else "")
         session.start_hook(RESUME if saved.messages else STARTUP)
+        served = getattr(arguments, "served", None)
+        if served is not None:
+            return served(session)
         if once and arguments.remote:
             terminal.note(REMOTE_ONLY_IN_CHAT, "error")
             return FAILED
