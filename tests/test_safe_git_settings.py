@@ -62,6 +62,8 @@ def test_a_partial_clone_is_told_not_to_fetch_lazily():
 
 
 def test_listed_settings_keep_their_scope_and_value():
-    listed = "global\0core.sshcommand\nssh -i k\0local\0Filter.Up.CLEAN\n./x\0local\0core.bare\0"
-    assert safe_git.setting_entries(listed) == [("global", "core.sshcommand", "ssh -i k"),
-                                                ("local", "filter.Up.clean", "./x"), ("local", "core.bare", "true")]
+    listed = ("global\0file:/home/u/.gitconfig\0core.sshcommand\nssh -i k\0local\0file:.git/config\0"
+              "Filter.Up.CLEAN\n./x\0local\0file:.git/config\0core.bare\0global\0file:/w/p\0core.pager\nx\0")
+    entries = safe_git.setting_entries(listed, lambda origin: origin == "file:/w/p")
+    assert entries == [("global", "core.sshcommand", "ssh -i k"), ("local", "filter.Up.clean", "./x"),
+                       ("local", "core.bare", "true"), ("planted", "core.pager", "x")]

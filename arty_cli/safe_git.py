@@ -4,7 +4,11 @@ import shlex
 import subprocess
 
 LIST_SECONDS = 10
-SETTING_LISTING = ("config", "--list", "--show-scope", "--includes", "--null")
+SETTING_LISTING = ("config", "--list", "--show-origin", "--show-scope", "--includes", "--null")
+PLACE_LISTING = ("rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel")
+FILE_ORIGIN = "file:"
+PLANTED_SCOPE = "planted"
+OWN_HOME_CONFIG = ".gitconfig"
 INHERITED_PREFIX = "GIT_"
 KEPT_FROM_USER = frozenset({"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME",
                             "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "GIT_SSH_COMMAND", "GIT_SSH",
@@ -15,7 +19,6 @@ KEPT_FROM_USER = frozenset({"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_D
 QUIET_ENVIRONMENT = {"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GIT_EDITOR": ":", "GIT_SEQUENCE_EDITOR": ":",
                      "GIT_NO_LAZY_FETCH": "1"}
 TRUSTED_SCOPES = frozenset({"system", "global"})
-SCOPE_FILES = {"global": "GIT_CONFIG_GLOBAL", "system": "GIT_CONFIG_SYSTEM"}
 CHANGE_FOLDER = "-C"
 IMPLIED_VALUE = "true"
 NO_PROGRAM, OFF = "", "false"
@@ -86,26 +89,41 @@ def neutral_value(name: str) -> str | None:
     return next((value for pattern, value in NEUTRAL_VALUES if pattern.fullmatch(name)), None)
 
 
-def setting_entries(listed: str) -> list[tuple[str, str, str]]:
+def setting_entries(listed: str, is_planted=lambda origin: False) -> list[tuple[str, str, str]]:
     fields = listed.split("\0")
-    records = zip(fields[0::2], fields[1::2])
     entries = []
-    for scope, record in records:
+    for scope, origin, record in zip(fields[0::3], fields[1::3], fields[2::3]):
         name, has_value, value = record.partition("\n")
         if name:
-            entries.append((scope, canonical(name), value if has_value else IMPLIED_VALUE))
+            seen_scope = PLANTED_SCOPE if is_planted(origin) else scope
+            entries.append((seen_scope, canonical(name), value if has_value else IMPLIED_VALUE))
     return entries
 
 
 def is_inside(path: str, folder: str) -> bool:
-    found, place = os.path.realpath(os.path.join(folder, path)), os.path.realpath(folder)
+    found, place = os.path.realpath(path), os.path.realpath(folder)
     return os.path.commonpath([found, place]) == place
 
 
-def trusted_scopes(environ, folder: str) -> frozenset:
-    planted = {scope for scope, variable in SCOPE_FILES.items()
-               if environ.get(variable) and is_inside(environ[variable], folder)}
-    return TRUSTED_SCOPES - planted
+def own_home_config(environ) -> str:
+    home = environ.get("HOME")
+    return os.path.realpath(os.path.join(home, OWN_HOME_CONFIG)) if home else ""
+
+
+def origin_is_planted(origin: str, places: list[str], environ) -> bool:
+    if not origin.startswith(FILE_ORIGIN):
+        return False
+    named = origin[len(FILE_ORIGIN):]
+    found = {os.path.realpath(os.path.join(place, named)) for place in places}
+    if own_home_config(environ) in found:
+        return False
+    return any(is_inside(path, place) for path in found for place in places)
+
+
+def project_places(start: list[str], run, environ, options: dict) -> list[str]:
+    found = run([*start, *PLACE_LISTING], cwd=options.get("cwd"), env=environ, capture_output=True, text=True,
+                errors="surrogateescape", timeout=LIST_SECONDS, stdin=subprocess.DEVNULL)
+    return [working_folder(start, options), *(line for line in (found.stdout or "").splitlines() if line)]
 
 
 def working_folder(start: list[str], options: dict) -> str:
@@ -120,10 +138,10 @@ def harmless_programs(environ) -> dict:
     return {**FIXED_PROGRAMS, "core.sshcommand": shlex.quote(own_ssh)} if own_ssh else dict(FIXED_PROGRAMS)
 
 
-def overrides(entries, environ=os.environ, trusted_scope=TRUSTED_SCOPES) -> list[tuple[str, str]]:
+def overrides(entries, environ=os.environ) -> list[tuple[str, str]]:
     trusted, harmless = {}, {}
     for scope, name, value in entries:
-        if scope in trusted_scope:
+        if scope in TRUSTED_SCOPES:
             trusted.setdefault(name, []).append(value)
         elif neutral_value(name) is not None:
             harmless[name] = neutral_value(name)
@@ -146,8 +164,8 @@ def without_programs(words) -> list[str]:
     return [subcommand, *ADDED_WORDS.get(subcommand, ()), *rest]
 
 
-def unswitchable_setting(entries, trusted_scope=TRUSTED_SCOPES) -> str:
-    return next((name for scope, name, _ in entries if scope not in trusted_scope and UNSWITCHABLE.fullmatch(name)),
+def unswitchable_setting(entries) -> str:
+    return next((name for scope, name, _ in entries if scope not in TRUSTED_SCOPES and UNSWITCHABLE.fullmatch(name)),
                 "")
 
 
@@ -161,14 +179,14 @@ def run(start: list[str], words, run=subprocess.run, environ=os.environ, **optio
                  errors="surrogateescape", timeout=LIST_SECONDS, stdin=subprocess.DEVNULL)
     if listed.returncode != 0:
         return listed
-    entries = setting_entries(listed.stdout or "")
-    trusted = trusted_scopes(quiet, working_folder(start, options))
-    blocked = unswitchable_setting(entries, trusted)
+    places = project_places(start, run, quiet, options)
+    entries = setting_entries(listed.stdout or "", lambda origin: origin_is_planted(origin, places, quiet))
+    blocked = unswitchable_setting(entries)
     if blocked:
         subcommand = words[0] if words else ""
         return subprocess.CompletedProcess([*start, *words], 1, "", REFUSED.format(subcommand=subcommand, name=blocked))
     lazy = [NO_LAZY_FETCH] if is_partial_clone(entries) else []
     if "input" not in options:
         options.setdefault("stdin", subprocess.DEVNULL)
-    safe = {**quiet, **settings_environment(overrides(entries, quiet, trusted))}
+    safe = {**quiet, **settings_environment(overrides(entries, quiet))}
     return run([*start, *lazy, *without_programs(words)], env=safe, **options)

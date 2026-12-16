@@ -286,10 +286,64 @@ def test_user_config_named_inside_the_workspace_counts_as_planted(place, monkeyp
     assert fired(place) == set()
 
 
-def test_only_user_config_files_inside_the_workspace_lose_trust(tmp_path):
-    inside, outside = tmp_path / "work" / "own.config", tmp_path / "home" / "own.config"
-    workspace = str(tmp_path / "work")
-    assert safe_git.trusted_scopes({"GIT_CONFIG_GLOBAL": str(inside)}, workspace) == {"system"}
-    assert safe_git.trusted_scopes({"GIT_CONFIG_SYSTEM": "own.config"}, workspace) == {"global"}
-    assert safe_git.trusted_scopes({"GIT_CONFIG_GLOBAL": str(outside)}, workspace) == {"system", "global"}
-    assert safe_git.trusted_scopes({}, workspace) == {"system", "global"}
+def planted_place(place: Path) -> tuple[Path, Path]:
+    repo = repository(place)
+    (repo / "sub").mkdir()
+    (repo / "sub" / "b.txt").write_text("b\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "b")
+    planted = repo / "planted.gitconfig"
+    planted.write_text(f"[core]\n\tfsmonitor = {trap(place, 'fsmonitor')}\n")
+    (repo / "xdg" / "git").mkdir(parents=True)
+    (repo / "xdg" / "git" / "config").write_text(planted.read_text())
+    (place / "linked").symlink_to(repo)
+    os.utime(repo / "sub" / "b.txt", (LONG_AGO, LONG_AGO))
+    return repo, planted
+
+
+PLANTED_USER_CONFIG = [
+    ("subfolder", "repo/sub", [], {"GIT_CONFIG_GLOBAL": "{planted}"}),
+    ("dot dot", "repo/sub", [], {"GIT_CONFIG_GLOBAL": "{repo}/sub/../planted.gitconfig"}),
+    ("change folder", ".", ["-C", "{repo}/sub"], {"GIT_CONFIG_GLOBAL": "{planted}"}),
+    ("relative", "repo/sub", [], {"GIT_CONFIG_GLOBAL": "planted.gitconfig"}),
+    ("system", "repo/sub", [], {"GIT_CONFIG_SYSTEM": "{planted}", "GIT_CONFIG_NOSYSTEM": ""}),
+    ("xdg", "repo", [], {"XDG_CONFIG_HOME": "{repo}/xdg"}),
+    ("symlink", "linked/sub", [], {"GIT_CONFIG_GLOBAL": "{place}/linked/planted.gitconfig"}),
+]
+
+
+@posix_only
+@pytest.mark.parametrize("label, folder, change, variables", PLANTED_USER_CONFIG)
+def test_a_user_config_file_inside_the_repository_counts_as_planted(place, monkeypatch, label, folder, change,
+                                                                     variables):
+    repo, planted = planted_place(place)
+    names = {"planted": planted, "repo": repo, "place": place}
+    monkeypatch.setenv("HOME", str(place))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value.format(**names))
+    start = ["git", *(word.format(**names) for word in change)]
+    finished = safe_git.run(start, ["status", "--porcelain"], cwd=str(place / folder), capture_output=True, text=True)
+    assert finished.returncode == 0, finished.stderr
+    assert fired(place) == set(), label
+
+
+@posix_only
+def test_a_user_config_file_outside_the_repository_stays_trusted(place, monkeypatch):
+    repo = repository(place)
+    own = place / "own.gitconfig"
+    own.write_text(f"[core]\n\tfsmonitor = {trap(place, 'own-fsmonitor')}\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(own))
+    os.utime(repo / "a.txt", (LONG_AGO, LONG_AGO))
+    assert commands.git_output(repo, "status", "--porcelain") is not None
+    assert fired(place) == {"own-fsmonitor"}
+
+
+def test_only_file_origins_inside_a_project_place_are_planted(tmp_path):
+    places = [str(tmp_path / "repo"), str(tmp_path / "repo" / ".git")]
+    environ = {"HOME": str(tmp_path / "home")}
+    assert safe_git.origin_is_planted(f"file:{tmp_path}/repo/x.config", places, environ)
+    assert safe_git.origin_is_planted("file:x.config", places, environ)
+    assert not safe_git.origin_is_planted(f"file:{tmp_path}/home/.gitconfig", places, environ)
+    assert not safe_git.origin_is_planted("command line:", places, environ)
+    assert not safe_git.origin_is_planted(f"file:{tmp_path}/elsewhere.config", places, environ)
