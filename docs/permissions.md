@@ -269,6 +269,7 @@ Every path is read the way the shell would: `~`, `~+` and `~-`, wildcards (each 
 Windows backslash, drive and network paths. A wildcard that starts with a dot (`.*`, `.?`) asks, since some shells
 match it to `..`, the folder above the project. Anything that reaches outside the project, or can't be read, asks first,
 in plan mode and in helpers too; so does a file with more than one hard link, since another of its names may be outside.
+A value glued to a short option counts as a path as well, read from each letter after the first, so `grep -fFILE`, `file -bfFILE`, `rg -fFILE`, `du -XFILE` and `git blame -SFILE` ask when `FILE` (or a link of that name) reaches outside the project.
 Program names are matched letter for letter (`CAT` is not `cat`), except on Windows and for PowerShell commands. A command also asks when it uses an option that writes, runs a program or follows
 links out of the project (`rg --pre`, `find -fprint`, `find -L`, `grep -R`, `ls -L`, `du -L`, `tree -l`, `tree -o`,
 `file -C`, `diff -r`, `git log --output`, `git branch -D`), and look-only git asks when the git settings of the

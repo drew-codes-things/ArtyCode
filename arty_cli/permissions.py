@@ -73,7 +73,6 @@ POWERSHELL_DRIVES = {"alias", "cert", "env", "function", "hkcu", "hklm", "variab
 PROVIDER_QUALIFIER = "::"
 POWERSHELL_LIST_MARK = ","
 FLAG_VALUE_MARKS = ":="
-PATH_MARKS = set("/\\~")
 GLOB_CHARACTERS = set("*?[")
 SHELL_EXPANDING_CHARACTERS = GLOB_CHARACTERS | {"~"}
 PARENT_FOLDER = ".."
@@ -668,7 +667,7 @@ def is_read_only_piece(command: str) -> bool:
 
 def flag_values(word: str) -> list[str]:
     values = [word[index + 1:] for index, character in enumerate(word) if character in FLAG_VALUE_MARKS]
-    if not word.startswith("--") and PATH_MARKS & set(word):
+    if not word.startswith("--"):
         values += [word[index:] for index in range(2, len(word))]
     return values
 

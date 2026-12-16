@@ -638,6 +638,20 @@ def test_a_path_glued_to_a_flag_is_still_seen_as_outside(workspace, command):
     assert asked_about(workspace, command) == [f"Look outside the project: {command}?"]
 
 
+@pytest.mark.parametrize("command", ["file -flinkfile", "file -bflinkfile", "file -zflinkfile", "grep -flinkfile a.py",
+                                     "grep -e x -flinkfile a.py", "grep -rflinkfile .", "rg -flinkfile",
+                                     "du -Xlinkfile", "git blame -Slinkfile a.py"])
+def test_a_link_name_glued_to_a_short_option_is_read_as_a_path(workspace, command):
+    (workspace.root / "linkfile").symlink_to(Path(os.devnull))
+    assert asked_about(workspace, command) == [f"Look outside the project: {command}?"]
+
+
+@pytest.mark.parametrize("command", ["grep -rn x .", "ls -la", "du -sh .", "head -n1 a.py", "ls -d .git*"])
+def test_short_options_naming_nothing_outside_stay_quiet(workspace, command):
+    (workspace.root / "linkfile").symlink_to(Path(os.devnull))
+    assert asked_about(workspace, command) == []
+
+
 @pytest.mark.parametrize("command", ["Get-ChildItem Env:", r"Get-ChildItem HKCU:\Software", "Get-Content Variable:",
                                      "Get-ChildItem Cert:", "Get-ChildItem Env:ARTY_API_KEY",
                                      "Get-Content -Path:Env:ARTY_API_KEY", "Get-ChildItem -Path HKLM:\\SOFTWARE",
