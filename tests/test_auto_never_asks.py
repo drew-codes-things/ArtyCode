@@ -67,7 +67,7 @@ def change_arguments(path: str) -> dict:
     return {"path": path, "content": "x", "old_text": "a", "new_text": "b"}
 
 
-@pytest.mark.parametrize("path", ["a.py", "../outside.txt", "/etc/hosts"])
+@pytest.mark.parametrize("path", ["a.py", "new/b.txt", "../outside-in-temp.txt"])
 @pytest.mark.parametrize("name", CHANGING_TOOL_NAMES)
 def test_an_ordinary_file_change_never_asks_in_auto(workspace, name, path):
     gate, asker = auto_gate(workspace)
@@ -375,4 +375,38 @@ def test_a_hook_that_allows_does_not_open_what_auto_leaves_alone(workspace, path
 def test_a_hook_that_allows_still_lets_auto_change_the_project(workspace):
     gate, asker = auto_gate(workspace)
     assert agent.gate_refusal("write_file", change_arguments("a.py"), gate, extras.NONE, hooks.ALLOW) is None
+    assert asker.questions == []
+
+
+PLACES_NO_SANDBOXED_COMMAND_CAN_CHANGE = [
+    "~/.xinitrc", "~/.zlogout", "~/.emacs.d/init.el", "~/.config/tmux/tmux.conf", "~/.config/i3/config",
+    "~/.config/sway/config", "~/.config/hypr/hyprland.conf", "~/.ipython/profile_default/startup/00.py",
+    "~/.config/direnv/direnvrc", "~/.local/share/nautilus/scripts/x", "~/.julia/config/startup.jl", "~/.Rprofile",
+    "~/.config/mimeapps.list", "~/Documents/notes.txt", "/etc/hosts",
+]
+
+
+@pytest.mark.parametrize("path", PLACES_NO_SANDBOXED_COMMAND_CAN_CHANGE)
+@pytest.mark.parametrize("name", CHANGING_TOOL_NAMES)
+def test_auto_file_tools_change_only_what_a_sandboxed_command_could(workspace, name, path):
+    gate, asker = auto_gate(workspace)
+    refusal = gate.check(name, change_arguments(path))
+    assert refusal and refusal.startswith(permissions.AUTO_LEFT_ALONE_LEAD), refusal
+    assert asker.questions == []
+
+
+def test_a_link_in_the_project_does_not_carry_an_auto_change_out_of_reach(workspace, tmp_path):
+    (tmp_path / "home" / ".emacs.d").mkdir()
+    (workspace.root / "editor").symlink_to(tmp_path / "home" / ".emacs.d")
+    gate, asker = auto_gate(workspace)
+    refusal = gate.check("write_file", change_arguments("editor/init.el"))
+    assert refusal and refusal.startswith(permissions.AUTO_LEFT_ALONE_LEAD)
+    assert asker.questions == []
+
+
+@pytest.mark.parametrize("path", PLACES_NO_SANDBOXED_COMMAND_CAN_CHANGE)
+def test_without_a_sandbox_auto_file_tools_reach_anywhere(workspace, path):
+    with_auto_sandbox(workspace, MissingAutoSandbox())
+    gate, asker = auto_gate(workspace)
+    assert gate.check("write_file", change_arguments(path)) is None
     assert asker.questions == []

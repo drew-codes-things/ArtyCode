@@ -1421,12 +1421,14 @@ def test_a_write_while_a_job_runs_is_not_asked_about_by_the_gate_or_the_watch(wo
     gate = permissions.Gate(workspace, ask, mode=permissions.AUTO)
     box = auto_workspace(workspace.root)
     agent.run_where_allowed("run_command", {"command": "sleep 3", "background": True}, box, gate)
-    arguments = {"path": "~/elsewhere/notes.txt", "content": "notes\n"}
+    arguments = {"path": "notes.txt", "content": "notes\n"}
     assert gate.check("write_file", arguments) is None
     agent.run_where_allowed("write_file", arguments, box, gate)
+    outside = {"path": "~/elsewhere/notes.txt", "content": "notes\n"}
+    assert gate.check("write_file", outside).startswith(permissions.AUTO_LEFT_ALONE_LEAD)
     box.stop_jobs()
     assert ask.questions == []
-    assert (home / "elsewhere" / "notes.txt").exists()
+    assert (workspace.root / "notes.txt").exists() and not (home / "elsewhere" / "notes.txt").exists()
 
 
 @posix_only

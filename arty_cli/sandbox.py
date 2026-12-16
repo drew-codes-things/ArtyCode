@@ -411,8 +411,8 @@ def bwrap_problem(bwrap: str, environ=os.environ) -> str:
 def auto_problem(root: Path, home: Path, environ=os.environ, repositories=None, bwrap=None) -> str:
     if not sys.platform.startswith("linux"):
         return AUTO_PLATFORM_PROBLEM.format(platform=sys.platform)
-    bwrap = trusted_bwrap(root, environ) if bwrap is None else bwrap
-    missing = bwrap_problem(bwrap, environ)
+    bwrap = trusted_bwrap(root) if bwrap is None else bwrap
+    missing = bwrap_problem(bwrap)
     if missing:
         return missing
     linked = linked_own_place(root, home, environ)

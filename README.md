@@ -187,7 +187,8 @@ Every command is in [Use](docs/usage.md#in-the-chat), and every key in
   there) are writable, while `/`, your whole home folder, ArtyCode's own settings and the project's git hooks and
   settings are read-only, agents are out of reach, root can't be gained and nothing a command starts outlives it unless
   it is a tracked background job; a command the sandbox blocks, sudo included, is reported to the model as blocked and
-  never run outside it, and the file tools leave alone what runs later and ArtyCode's own settings; run a blocked
+  never run outside it, and the file tools change only what a sandboxed command could, leaving alone what runs later
+  and ArtyCode's own settings; run a blocked
   command yourself with `!command`, or use `allow-all` to run commands outside the sandbox without questions; without
   that sandbox (Windows, macOS) every command and edit simply runs; see [Auto mode](docs/permissions.md#auto-mode)), `plan` (look and plan
   only) and `allow-all` (only for a folder you can throw away).

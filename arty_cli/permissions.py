@@ -112,8 +112,10 @@ MODE_MEANINGS = {DEFAULT: "asks before it changes anything",
 PLAN_MODES = {ALWAYS: AUTO_EDIT, AUTO_ANSWER: AUTO}
 OWN_SETTINGS_FOLDER = ".arty"
 REFUSED_LEAD = "The user didn't allow that, so it wasn't done."
-AUTO_LEFT_ALONE_LEAD = ("Not changed: auto mode with the sandbox leaves alone files that need administrator rights, run "
-                        "code later or hold ArtyCode's own settings")
+AUTO_LEFT_ALONE_LEAD = ("Not changed: auto mode with the sandbox changes only files a sandboxed command could change (in "
+                        "the project and temporary folders), and leaves alone files that need administrator rights, "
+                        "run code later or hold ArtyCode's own settings")
+AUTO_OUT_OF_REACH = "a sandboxed command can't change {path}"
 AUTO_LEFT_ALONE = (AUTO_LEFT_ALONE_LEAD + " ({reason}). Don't try another way round it; say so. To change it, switch "
                    "to allow-all or another mode, or change it by hand.")
 AUTO_HELPER_REFUSAL = ("Not done: a helper working for an auto session doesn't look outside the project or run git where "
@@ -1885,8 +1887,12 @@ class Gate:
         except (tools.ToolError, OSError, ValueError):
             return None
         reason = (elevation.place_reason(str(place)) or admin.place_reason_of_own_settings(place, self.own_settings())
-                  or self.later_place_reason(place))
+                  or self.later_place_reason(place) or self.out_of_sandbox_reach_reason(place))
         return AUTO_LEFT_ALONE.format(reason=reason) if reason else None
+
+    def out_of_sandbox_reach_reason(self, place: Path) -> str:
+        binds = sandbox.auto_binds(self.workspace.root, Path.home())
+        return "" if sandbox.is_writable_in(place, binds) else AUTO_OUT_OF_REACH.format(path=place)
 
     def own_settings(self) -> list[Path]:
         root = self.workspace.root

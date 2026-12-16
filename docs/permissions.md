@@ -40,9 +40,10 @@ The footer, the prompt and `/status` show `auto` and `allow-all` in the warning 
 In `auto` ArtyCode never asks. Nothing waits for an answer: sudo, administrator rights, a write outside the project, a
 container, a download that is run straight away, all of it is tried without a question. When there is an auto sandbox
 (below), every command runs inside it, and what the sandbox blocks is reported back to the model as blocked, never run
-again outside it (below). With a sandbox the file tools also leave alone files that need administrator rights, files
-that run code later (start files, git hooks and settings, autostart entries, the `PATH` folders in your home) and
-ArtyCode's own settings: the call is refused with a message saying so, not asked about. The other things that stop a
+again outside it (below). With a sandbox the file tools change only what a sandboxed command could change (the
+project and the temp folders), and even there leave alone files that need administrator rights, files that run code
+later (start files, git hooks and settings, autostart entries, the `PATH` folders in your home) and ArtyCode's own
+settings: the call is refused with a message saying so, not asked about. The other things that stop a
 call are the ones that were never questions: deny rules, hooks, folder trust and the files ArtyCode keeps
 append-only. To run a blocked command yourself, type it at the prompt after `!`; to let the model run commands outside
 the sandbox without questions, use `allow-all`, not `auto`. In `default`, `auto-edit`, `plan` and `allow-all` nothing
