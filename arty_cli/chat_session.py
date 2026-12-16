@@ -239,6 +239,7 @@ class Session(Conversation):
         self.goal, self.handoff_floor, self.declined_told = "", None, False
         self.messages = self.restored(found)
         self.settle_unfinished_actions()
+        self.forget_wakes()
         self.turns = []
         self.start_hook(RESUME)
         self.terminal.note(f"Carrying on with {found.id}: {found.first_request}", "green")

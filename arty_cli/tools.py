@@ -1534,7 +1534,7 @@ def wait_for_output(process: subprocess.Popen, seconds: float, poll_seconds: flo
 def run_command(workspace, command, timeout_seconds=DEFAULT_COMMAND_SECONDS, background=False, cwd="",
                 wake_on_exit=False, wake_on_match="", wake_when_quiet=None):
     run_as = in_folder(command, command_folder(workspace, cwd) if cwd else "")
-    rules = (wake_on_exit, wake_on_match, wake_when_quiet)
+    rules = (bool(wake_on_exit), wake_on_match or "", wake_when_quiet or None)
     if background:
         return start_job(workspace, command, run_as, rules)
     if rules != NO_WAKE:
@@ -1620,18 +1620,20 @@ DEFINITIONS = [
     function("search", "Search file contents with a regular expression. Returns file:line:text.",
              {"pattern": TEXT, "path": TEXT, "glob": {**TEXT, "description": "file name filter, e.g. *.py"}},
              ["pattern"]),
-    function("run_command", "Run a shell command in the project folder (bash on Linux, PowerShell on Windows), "
-                            "Returns the output with stderr included, and the exit code; "
-                            "long output is trimmed to its start and end, so there is no need for 2>&1 or tail. "
-                            f"It is stopped after timeout_seconds (default {DEFAULT_COMMAND_SECONDS}); give long installs and "
-                            "builds more. Servers and watchers never end: background: true, with wake_on_exit, "
-                            "wake_on_match (regex) or wake_when_quiet (seconds) to be told, not polling command_output.",
+    function("run_command", "Run a shell command in the project folder (bash on Linux, PowerShell on Windows). "
+                            "Returns the output with stderr included, and the exit code; long output is trimmed to "
+                            "its start and end, so there is no need for 2>&1 or tail. To run it in a subfolder pass "
+                            "cwd instead of cd. It is stopped after timeout_seconds "
+                            f"(default {DEFAULT_COMMAND_SECONDS}); give long installs and builds more. Servers and "
+                            "watchers never end, so start them with background: true. Instead of polling "
+                            "command_output add wake_on_exit, wake_on_match (text in a line) or "
+                            f"wake_when_quiet (seconds); -p waits {wake.PRINT_WAIT_SECONDS} s at most.",
              {"command": TEXT, "timeout_seconds": NUMBER,
-              "background": {"type": "boolean", "description": "start it and return at once"},
+              "background": {"type": "boolean"},
               "wake_on_exit": {"type": "boolean"}, "wake_on_match": TEXT, "wake_when_quiet": NUMBER,
-              "cwd": {**TEXT, "description": "folder inside the project, default the project folder"}},
+              "cwd": {**TEXT, "description": "folder inside the project"}},
              ["command"]),
-    function("command_output", "Read new output from a background job started by run_command. Waits up to "
+    function("command_output", "Read new output from a background job. Waits up to "
                                f"wait_seconds (default {DEFAULT_OUTPUT_WAIT_SECONDS}) for the job to finish first; "
                                "pass more to wait for a long build.",
              {"job": TEXT, "wait_seconds": NUMBER}, ["job"]),

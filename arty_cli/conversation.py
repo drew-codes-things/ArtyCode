@@ -405,19 +405,19 @@ class Conversation:
         if not program:
             self.auto_wakes = 0
         self.keep_wakes_that_fired()
-        self.messages.extend({"role": "user", "content": held} for held in self.held_wakes)
-        self.held_wakes = []
+        held, self.held_wakes = "\n\n".join(self.held_wakes), []
         self.turn_start, self.compacted_in_turn = len(self.messages), False
         speed.begin_turn(self.client)
         self.refresh_budget()
         if not program:
             self.touched |= {path for _name, path in mentions.mentioned_files(allowed, self.workspace)}
         content = allowed if program else mentions.expand(allowed, self.workspace)
+        content = f"{content}\n\n{held}" if held else content
         self.messages.append({"role": "user", "content": content})
-        self.turns.append(Turn(self.turn_start, len(self.workspace.checkpoints), text, content,
-                                 claims.steps_so_far(self.workspace)))
-        self.request, self.done = text, []
-        self.goal = self.goal or text
+        self.turns.append(Turn(self.turn_start, len(self.workspace.checkpoints), wake.WOKEN_TURN if program else text,
+                                 content, claims.steps_so_far(self.workspace)))
+        self.request, self.done = (self.request if program else text), []
+        self.goal = self.goal or (self.request if program else text)
         self.last_checkpoint = self.workspace.checkpoints[-1] if self.workspace.checkpoints else None
         self.terminal.start_turn()
         try:
@@ -480,6 +480,10 @@ class Conversation:
         note = self.show_wake_note()
         if note:
             self.held_wakes.append(wake.message_of(note))
+
+    def forget_wakes(self) -> None:
+        self.workspace.stop_watching()
+        self.held_wakes, self.auto_wakes = [], 0
 
     def wake_ready(self) -> bool:
         return wake.ready(self.workspace)
@@ -621,8 +625,7 @@ class Conversation:
         self.messages = self.fresh()
         self.goal, self.handoff_floor, self.declined_told = "", None, False
         self.cleared_changes = list(self.workspace.checkpoints)
-        self.workspace.stop_watching()
-        self.held_wakes, self.auto_wakes = [], 0
+        self.forget_wakes()
         self.workspace.evicted, self.originals = {}, {}
         self.turns = []
         self.touched = set()

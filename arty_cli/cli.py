@@ -249,9 +249,10 @@ def handle(session: Session, line: str) -> bool:
 
 def handle_once(session: Session, line: str) -> bool:
     carried_on = handle(session, line)
+    answered = carried_on is not False and session.messages[-1]["role"] == "assistant"
     if carried_on is not False:
         session.carry_on_after_wakes()
-    return carried_on
+    return answered
 
 
 def context_room(session: Session) -> context.ContextRoom | None:
@@ -731,7 +732,7 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
         if once and arguments.output_format == STREAM_JSON_OUTPUT:
             return answered_as_stream(session, once, review_result(arguments, workspace))
         if once:
-            answered = handle_once(session, once) is not False and session.messages[-1]["role"] == "assistant"
+            answered = handle_once(session, once)
             return printed_review_end(session, review_result(arguments, workspace), answered)
         try:
             chat(session, share=arguments.remote, plain=arguments.plain, notice=started_update_notice(config))
@@ -810,7 +811,7 @@ def project_rule_file(workspace, terminal: Terminal) -> TrustKeepingRuleFile:
 def answered_quietly(session: Session, request: str) -> bool:
     shown, session.terminal.out = session.terminal.out, io.StringIO()
     try:
-        return handle_once(session, request) is not False and session.messages[-1]["role"] == "assistant"
+        return handle_once(session, request)
     finally:
         session.terminal.out = shown
 
