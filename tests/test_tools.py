@@ -707,8 +707,9 @@ def test_a_list_sent_as_a_json_string_is_read_as_a_list():
     assert typed == {"items": [{"text": "a", "status": "pending"}]}
 
 
-def test_a_string_that_is_not_json_is_left_for_the_tool_to_refuse():
-    assert tools.typed_arguments("todo_write", {"items": "not a list"}) == {"items": "not a list"}
+def test_a_string_that_is_not_json_is_refused_as_the_wrong_type():
+    with pytest.raises(tools.ToolError, match="items should be a list"):
+        tools.typed_arguments("todo_write", {"items": "not a list"})
 
 
 def test_common_other_names_for_arguments_become_the_right_ones():

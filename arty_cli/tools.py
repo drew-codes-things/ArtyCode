@@ -51,6 +51,8 @@ UNIX_LINE_END = "\n"
 SKIPPED_FOLDERS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache",
                    ".pytest_cache", ".gradle", "build", "dist"}
 NOT_TEXT_COMMAND = "command must be text"
+WRONG_TYPE_ECHO_CHARS = 80
+WHOLE_NUMBER_TEXT = re.compile(r"-?\d{1,12}")
 CHANGING_TOOLS = ("write_file", "edit_file", "multi_edit", "notebook_edit")
 NOTEBOOK_SUFFIX = ".ipynb"
 CELL_TYPES = ("code", "markdown", "raw")
@@ -1524,7 +1526,62 @@ def typed_values(properties: dict, values: dict) -> dict:
 def typed_arguments(name: str, arguments: dict) -> dict:
     if name == "run_command" and not isinstance(arguments.get("command", ""), str):
         raise ToolError(NOT_TEXT_COMMAND)
-    return typed_values(PROPERTIES.get(name, {}), arguments)
+    properties = PROPERTIES.get(name, {})
+    typed = typed_values(properties, arguments)
+    return {key: checked_value(key, properties.get(key, {}), value) for key, value in typed.items()}
+
+
+def checked_value(key: str, schema: dict, value):
+    if value is None:
+        return value
+    kind = schema.get("type")
+    if kind == "string":
+        return text_value(key, value)
+    if kind == "integer":
+        return whole_number(key, value)
+    if kind == "array":
+        return checked_list(key, schema, value)
+    if kind == "object":
+        return checked_object(key, schema, value)
+    return value
+
+
+def wrong_type(key: str, expected: str, value) -> ToolError:
+    return ToolError(f"wrong arguments: {key} should be {expected}, not {clipped(repr(value), WRONG_TYPE_ECHO_CHARS)}")
+
+
+def text_value(key: str, value) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    raise wrong_type(key, "text", value)
+
+
+def whole_number(key: str, value) -> int:
+    if isinstance(value, bool):
+        raise wrong_type(key, "a whole number", value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and WHOLE_NUMBER_TEXT.fullmatch(value.strip()):
+        return int(value)
+    raise wrong_type(key, "a whole number", value)
+
+
+def checked_list(key: str, schema: dict, value) -> list:
+    if not isinstance(value, list):
+        raise wrong_type(key, "a list", value)
+    item_schema = schema.get("items") or {}
+    return [checked_value(f"{key}[{position}]", item_schema, item) for position, item in enumerate(value)]
+
+
+def checked_object(key: str, schema: dict, value) -> dict:
+    if not isinstance(value, dict):
+        raise wrong_type(key, "an object", value)
+    properties = schema.get("properties") or {}
+    return {name: checked_value(f"{key}.{name}", properties.get(name, {}), found) for name, found in value.items()}
 
 
 def parameter_note(name: str) -> str:
@@ -1546,3 +1603,5 @@ def run(name: str, arguments: dict, workspace: Workspace) -> str:
         return f"Error: wrong arguments for {name}: {error}{parameter_note(name)}"
     except (ToolError, OSError, ValueError) as error:
         return f"Error: {error}"
+    except Exception as error:
+        return f"Error: {name} failed unexpectedly ({type(error).__name__}: {error})"
