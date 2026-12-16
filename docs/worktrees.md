@@ -103,8 +103,16 @@ settings name (fsmonitor, filters, diff and merge drivers, credential helpers an
 setting that names a program ArtyCode can't switch off stops the command. ArtyCode never pushes, never fetches, never
 uses `--force`, and never deletes a branch that holds work not merged into the main folder's branch.
 
-With the sandbox on, or in auto mode, a session in a worktree may write the repository's shared git data the way a
-session in the main folder may write its own `.git`: objects, branches, logs and its own worktree's index and `HEAD`,
-so `git add` and `git commit` work there. The repository's hooks, `config` and `info`, the other worktrees' entries,
-and the files that link this worktree to the repository stay read-only. If one of those is a link to somewhere else,
-the shared git data stays read-only as a whole, and commits in the worktree fail with a read-only error.
+With the sandbox on, or in auto mode, a session in a worktree ArtyCode made may write the parts of the repository's
+shared git data a commit needs: objects, branches (`refs`), logs and its own worktree's entry (its index and `HEAD`),
+so `git add` and `git commit` work there, also from a subfolder of the worktree. Everything else in the shared git
+folder stays read-only: hooks, `config`, `info`, `HEAD` and the rest of the main folder's state, submodules, the other
+worktrees' entries, and the files that link this worktree to the repository. ArtyCode's own file tools in auto follow
+the same lines. git prints `Unable to create '.../packed-refs.lock'` after a commit there, since it tries to lock that
+file in the read-only shared folder even when nothing is packed; the commit is made, and deleting a branch or tag fails.
+
+ArtyCode decides this once, when the session starts, and only for a worktree it made itself (on an `arty/` branch with
+a recorded base, in the `<project>.worktrees` folder) whose entry in the repository points back at it. A `.git` file
+written later, in a folder that isn't a git repository or in a subfolder, gives a sandboxed command no access to
+another repository's git data. If one of the shared parts is a link to somewhere else, the shared git data stays
+read-only as a whole, and commits in the worktree fail with a read-only error.

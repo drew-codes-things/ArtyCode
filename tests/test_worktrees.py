@@ -320,17 +320,88 @@ def test_a_boxed_worktree_session_can_commit_but_never_change_git_settings_or_ho
     assert (own / "commondir").read_text() == commondir and (own / "gitdir").read_text() == gitdir
 
 
-def test_a_worktree_whose_git_parts_are_links_gets_no_extra_write_access(repo, tmp_path):
+def test_a_worktree_whose_shared_git_parts_are_links_gets_no_extra_write_access(repo, tmp_path):
     made = worktrees.create(repo, "linked")
-    elsewhere = tmp_path / "elsewhere-hooks"
-    elsewhere.mkdir()
-    hooks = repo / ".git" / "hooks"
-    for item in hooks.iterdir():
-        item.unlink()
-    hooks.rmdir()
-    hooks.symlink_to(elsewhere)
-    assert sandbox.worktree_git_mounts(made.path) == []
-    assert sandbox.worktree_git_mounts(repo) == []
+    logs = repo / ".git" / "logs"
+    logs.rename(tmp_path / "elsewhere-logs")
+    logs.symlink_to(tmp_path / "elsewhere-logs")
+    assert sandbox.worktree_git_mounts(sandbox.verified_worktree_git(made.path)) == []
+    assert sandbox.verified_worktree_git(repo) is None
+
+
+def shared_mounts(box: sandbox.Sandbox, common: Path) -> list[str]:
+    plain = box.wrapped("true") if box.active else []
+    granted = [str(place) for place, _kind in sandbox.auto_binds(box.root, box.home, box.linked_git)]
+    return [word for word in (*plain, *granted) if word.startswith(str(common))]
+
+
+def plant_git_file(root: Path, entry: Path) -> None:
+    (root / ".git").write_text(f"gitdir: {entry}\n")
+
+
+def test_only_a_worktree_made_by_arty_that_points_back_is_trusted(repo, tmp_path):
+    made = worktrees.create(repo, "trusted")
+    (made.path / "sub").mkdir()
+    found = sandbox.verified_worktree_git(made.path)
+    assert found == sandbox.LinkedGit(made.path, repo / ".git", repo / ".git" / "worktrees" / "trusted")
+    assert sandbox.verified_worktree_git(made.path / "sub") == found
+    plain_git(repo, "worktree", "add", "-q", "-b", "by-hand", str(tmp_path / "by-hand"))
+    assert sandbox.verified_worktree_git(tmp_path / "by-hand") is None
+    (repo / ".git" / "worktrees" / "trusted" / "gitdir").chmod(0o644)
+    (repo / ".git" / "worktrees" / "trusted" / "gitdir").write_text(f"{tmp_path / 'other' / '.git'}\n")
+    assert sandbox.verified_worktree_git(made.path) is None
+
+
+@pytest.mark.parametrize("where", ["plain folder", "subfolder of a repository"])
+def test_a_git_file_planted_during_a_session_never_binds_another_repositorys_git_folder(repo, tmp_path, where):
+    worktrees.create(repo, "victim")
+    entry = repo / ".git" / "worktrees" / "victim"
+    if where == "plain folder":
+        root = tmp_path / "plain"
+        root.mkdir()
+    else:
+        other = tmp_path / "other"
+        other.mkdir()
+        plain_git(other, "init", "-q", "-b", "main")
+        root = other / "sub"
+        root.mkdir()
+    for kind in (sandbox.ON, sandbox.OFF):
+        box = sandbox.Sandbox(root, sandbox.Choice(kind, False))
+        plant_git_file(root, entry)
+        assert box.linked_git is None and shared_mounts(box, repo / ".git") == []
+        (root / ".git").unlink()
+
+
+@SANDBOX_RUNS
+def test_auto_tool_writes_follow_the_sandboxs_worktree_mounts(repo):
+    made = worktrees.create(repo, "mine")
+    worktrees.create(repo, "other")
+    common, own = repo / ".git", repo / ".git" / "worktrees" / "mine"
+    workspace = boxed_workspace(made.path, "auto")
+    gate = permissions.Gate(workspace, permissions.refuse, mode=permissions.AUTO)
+    refused = [common / "worktrees" / "other" / "HEAD", common / "worktrees" / "planted" / "HEAD",
+               common / "rebase-merge" / "git-rebase-todo", common / "MERGE_MSG", common / "HEAD",
+               common / "modules" / "m" / "config", own / "commondir", own / "gitdir", common / "objects" / "info" / "x"]
+    allowed = [own / "MERGE_MSG", common / "refs" / "heads" / "arty" / "new", common / "objects" / "ab" / "cd",
+               made.path / "a.txt"]
+    for place in refused:
+        assert gate.check_auto_change("write_file", {"path": str(place)}), place
+    for place in allowed:
+        assert gate.check_auto_change("write_file", {"path": str(place)}) is None, place
+
+
+@SANDBOX_RUNS
+@pytest.mark.parametrize("kind", ["sandbox", "auto"])
+def test_a_boxed_session_in_a_worktree_subfolder_can_commit(repo, kind):
+    made = worktrees.create(repo, "deep")
+    (made.path / "sub").mkdir()
+    workspace = boxed_workspace(made.path / "sub", kind)
+    with tools.confined(kind == "auto"):
+        result = tools.run_command(workspace, "echo z > z.txt && git add z.txt && git -c user.name=T "
+                                              "-c user.email=t@e.invalid -c commit.gpgsign=false commit -qm deep; "
+                                              "echo rc=$?")
+    assert "rc=0" in result, result
+    assert plain_git(made.path, "log", "-1", "--format=%s").strip() == "deep"
 
 
 def test_finishing_a_helpers_worktree_from_a_session_worktree_merges_into_the_session_branch(repo, asking):

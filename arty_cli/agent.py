@@ -527,7 +527,7 @@ def confined_run(name: str, arguments: dict, workspace, gate) -> str:
 
 def blocked_note(result: str, arguments: dict, workspace, gate) -> str:
     home = workspace.sandbox.home
-    if sandbox.blocked_line(result, home, sandbox.auto_binds(workspace.root, home)):
+    if sandbox.blocked_line(result, home, sandbox.auto_binds(workspace.root, home, workspace.sandbox.linked_git)):
         return f"\n[{sandbox.BLOCKED_NOTE.format(reason='')}]"
     if not sandbox.failed(result):
         return ""

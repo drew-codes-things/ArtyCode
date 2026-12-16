@@ -2522,7 +2522,8 @@ class Gate:
         return AUTO_LEFT_ALONE.format(reason=reason) if reason else None
 
     def out_of_sandbox_reach_reason(self, place: Path) -> str:
-        binds = sandbox.auto_binds(self.workspace.root, Path.home())
+        linked = getattr(getattr(self.workspace, "sandbox", None), "linked_git", None)
+        binds = sandbox.auto_binds(self.workspace.root, Path.home(), linked)
         return "" if sandbox.is_writable_in(place, binds) else AUTO_OUT_OF_REACH.format(path=place)
 
     def own_settings(self) -> list[Path]:

@@ -7,9 +7,9 @@ from pathlib import Path
 from arty_cli import admin, lint, permissions, safe_git, sandbox, screen, tools
 
 GIT_SECONDS = 60
-BRANCH_PREFIX = "arty/"
+BRANCH_PREFIX = sandbox.WORKTREE_BRANCH_PREFIX
 BRANCH_REFS = "refs/heads/"
-FOLDER_SUFFIX = ".worktrees"
+FOLDER_SUFFIX = sandbox.WORKTREES_FOLDER_SUFFIX
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
 LOCK_SUFFIX = ".lock"
 NAME_TOKEN_BYTES = 3
@@ -18,7 +18,7 @@ WORKTREE_FIELD, BRANCH_FIELD, HEAD_FIELD = "worktree ", "branch ", "HEAD "
 RESERVED_NAMES = frozenset({"con", "prn", "aux", "nul", *(f"{device}{number}" for device in ("com", "lpt")
                                                           for number in range(1, 10))})
 GIT_HEAD_NAME = "head"
-BASE_SETTING = "arty-base"
+BASE_SETTING = sandbox.WORKTREE_BASE_SETTING
 MAX_LISTED_COMMITS = 20
 NAME_RULE = ("Worktree names are 1 to 40 letters, digits, '.', '_' or '-', starting with a letter or digit, without "
              "'..' and not ending in '.lock' or '.'. HEAD and Windows device names (con, nul, com1, lpt1 and the "
