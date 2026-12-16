@@ -3,11 +3,14 @@ import os
 import socket
 import stat
 import sys
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from arty_cli import brain, cli, doctor, settings
-from tests.fake_messages import GOOD_KEY, MODEL, message_stream, messages_server
+from arty_cli import brain, cli, doctor, login_flow, settings
+from tests.fake_messages import GOOD_KEY, MODEL, message_stream, messages_server, model_info
 from tests.fake_openai import GOOD_KEY as OPENAI_KEY
 from tests.fake_openai import outside_server
 
@@ -173,14 +176,15 @@ def test_a_settings_file_that_cannot_be_written_is_reported_once_and_the_kind_is
     with messages_server(posts=[(200, message_stream([{"type": "text", "text": "hello"}]))]) as (url, _):
         path = written({"outside_url": url, "outside_key": GOOD_KEY, "model": f"outside/{MODEL}"})
         client = brain.Brain(settings.load())
+        told = []
+        client.on_notice = told.append
         os.chmod(path.parent, 0o500)
         try:
-            with pytest.raises(brain.BrainError, match="couldn't save that in the settings file") as caught:
-                talk(client)
-            reply = talk(client)
+            replies = [talk(client), talk(client)]
         finally:
             os.chmod(path.parent, 0o700)
-    assert reply["content"] == "hello" and GOOD_KEY not in str(caught.value)
+    assert [reply["content"] for reply in replies] == ["hello", "hello"]
+    assert len(told) == 1 and "couldn't save that in the settings file" in told[0] and GOOD_KEY not in told[0]
     assert "outside_protocol" not in stored(path)
 
 
@@ -189,3 +193,159 @@ def test_the_server_list_says_when_a_kind_is_not_checked_yet(home, capsys):
     assert cli.main(["login", "outside", "list"]) == 0
     shown = capsys.readouterr()
     assert "work: https://work.example/v1 (kind checked when first used)" in shown.out + shown.err
+
+
+class Scripted(BaseHTTPRequestHandler):
+    answers = None
+
+    def log_message(self, *args):
+        pass
+
+    def respond(self):
+        self.server.seen.append((self.command, self.path))
+        status, body, kind = self.server.answer(self.command, self.path, len(self.server.seen))
+        data = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self.respond()
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.respond()
+
+
+@contextmanager
+def scripted(answer):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Scripted)
+    server.answer, server.seen = answer, []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/v1", server.seen
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+JSON = "application/json"
+NOT_FOUND = (404, json.dumps({"error": {"message": "no such route"}}), JSON)
+
+
+def chat_only(method, path, count):
+    if method == "POST" and path == "/v1/chat/completions":
+        return 200, lines_of("from the proxy"), "text/event-stream"
+    return NOT_FOUND
+
+
+def lines_of(text):
+    return "\n".join(["data: " + json.dumps({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]}),
+                      "data: [DONE]", ""])
+
+
+def model_listings(seen):
+    return [path for method, path in seen if method == "GET" and path.startswith("/v1/models")]
+
+
+def test_an_openai_compatible_proxy_without_a_model_list_still_chats_and_nothing_is_saved(home):
+    with scripted(chat_only) as (url, seen):
+        path = written({"outside_url": url, "outside_key": "k", "model": "outside/x"})
+        client = brain.Brain(settings.load())
+        replies = [talk(client)["content"], talk(client)["content"]]
+    assert replies == ["from the proxy"] * 2
+    assert "outside_protocol" not in stored(path)
+    assert len([listed for listed in model_listings(seen) if "limit=" in listed]) == 1
+
+
+@pytest.mark.parametrize("entry, pin", [
+    ({"outside_url": "{url}", "outside_key": "k", "model": "outside/x"}, ['"outside_protocol"', "ARTY_OUTSIDE_PROTOCOL"]),
+    ({"remote_servers": [{"name": "work", "url": "{url}", "key": "k"}], "model": "outside/work/x"},
+     ['"protocol"', "remote_servers"]),
+])
+def test_a_server_that_cannot_be_checked_says_how_to_set_its_kind(home, entry, pin):
+    written(json.loads(json.dumps(entry).replace("{url}", closed_address())))
+    with pytest.raises(brain.BrainError) as caught:
+        talk(brain.Brain(settings.load()))
+    assert all(words in str(caught.value) for words in pin), str(caught.value)
+
+
+def messages_error(status, kind):
+    return status, json.dumps({"type": "error", "error": {"type": kind, "message": "slow down"}}), JSON
+
+
+def busy_then_messages(status, kind):
+    def answer(method, path, count):
+        if method == "GET" and path.startswith("/v1/models?") and count == 1:
+            return messages_error(status, kind)
+        if method == "GET" and path.startswith("/v1/models"):
+            return 200, json.dumps({"data": [model_info(MODEL)], "has_more": False}), JSON
+        return NOT_FOUND
+    return answer
+
+
+@pytest.mark.parametrize("status, kind", [(429, "rate_limit_error"), (529, "overloaded_error"), (500, "api_error")])
+def test_a_busy_or_failing_messages_listing_is_not_taken_for_openai(home, status, kind):
+    with scripted(busy_then_messages(status, kind)) as (url, _):
+        path = written({"outside_url": url, "outside_key": "k", "model": f"outside/{MODEL}"})
+        client = brain.Brain(settings.load())
+        now = [0.0]
+        client.clock = lambda: now[0]
+        with pytest.raises(brain.BrainError, match="Nothing was saved"):
+            client.available_models()
+        assert "outside_protocol" not in stored(path)
+        now[0] = brain.SIZE_REFRESH_SECONDS + 1
+        client.available_models()
+    assert stored(path)["outside_protocol"] == "messages"
+
+
+def listings(messages_list, openai_list):
+    def answer(method, path, count):
+        if method == "GET" and path.startswith("/v1/models") and count == 1:
+            return 200, json.dumps(messages_list), JSON
+        if method == "GET" and path.startswith("/v1/models"):
+            return 200, json.dumps(openai_list), JSON
+        return chat_only(method, path, count)
+    return answer
+
+
+@pytest.mark.parametrize("openai_list", [
+    {"object": "list", "data": []},
+    {"data": [{"type": "model", "id": "looks-like-messages"}]},
+])
+def test_an_empty_or_messages_shaped_openai_list_is_never_saved_as_openai(home, openai_list):
+    with scripted(listings({"data": [], "has_more": False}, openai_list)) as (url, _):
+        path = written({"outside_url": url, "outside_key": "k", "model": "outside/x"})
+        assert talk(brain.Brain(settings.load()))["content"] == "from the proxy"
+    assert "outside_protocol" not in stored(path)
+
+
+def test_login_to_a_busy_messages_server_saves_nothing(home, monkeypatch):
+    with scripted(busy_then_messages(429, "rate_limit_error")) as (url, _):
+        answers = ["work", url]
+        monkeypatch.setattr("builtins.input", lambda prompt="": answers.pop(0))
+        monkeypatch.setattr(login_flow.getpass, "getpass", lambda prompt="": "k")
+        assert cli.main(["login", "outside"]) != 0
+    assert not settings.config_path().exists() or "remote_servers" not in stored(settings.config_path())
+
+
+def test_the_quick_checks_behind_the_header_wait_five_seconds_and_do_not_block_a_chat(home, monkeypatch):
+    with messages_server(posts=[(200, message_stream([{"type": "text", "text": "hello"}]))]) as (url, _):
+        written({"outside_url": url, "outside_key": GOOD_KEY, "model": f"outside/{MODEL}"})
+        client = brain.Brain(settings.load())
+        waits = []
+        real = brain.detected_outside
+
+        def detecting(address, key, seconds=brain.LIST_SECONDS):
+            waits.append(seconds)
+            if seconds == brain.QUICK_LIST_SECONDS:
+                raise brain.SetupProblem("did not list its models in time")
+            return real(address, key, seconds)
+
+        monkeypatch.setattr(brain, "detected_outside", detecting)
+        assert client.context_tokens() is None and client.model_features() == ""
+        assert talk(client)["content"] == "hello"
+    assert waits == [brain.QUICK_LIST_SECONDS, brain.LIST_SECONDS]
+

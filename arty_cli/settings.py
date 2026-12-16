@@ -110,6 +110,9 @@ class Settings:
     def uses_only_the_legacy_server(self) -> bool:
         return not self.remote_servers and self.has_legacy_server()
 
+    def is_legacy(self, server: RemoteServer) -> bool:
+        return server.name == LEGACY_SERVER_NAME and not any(each.name == server.name for each in self.remote_servers)
+
     def with_server(self, server: RemoteServer) -> "Settings":
         if any(each.name == server.name for each in self.remote_servers):
             return replace(self, remote_servers=tuple(server if each.name == server.name else each

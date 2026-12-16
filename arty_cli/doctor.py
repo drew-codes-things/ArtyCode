@@ -155,8 +155,9 @@ def brain_checks(world: World, config: settings.Settings) -> list[Check]:
     problem = key_problem(world, config, route)
     if problem:
         return [reached, missing(f"API key: {problem}"), *skipped("the key wasn't accepted")[1:]]
-    return [reached, good("API key accepted by the brain"), models_check(client, config), coding_check(client),
-            context_check(client), search_check(client, config)]
+    checks = [reached, good("API key accepted by the brain"), models_check(client, config), coding_check(client),
+              context_check(client), search_check(client, config)]
+    return checks + [extra(False, notice) for notice in getattr(client, "notices", [])]
 
 
 def sandbox_check(world: World) -> Check:

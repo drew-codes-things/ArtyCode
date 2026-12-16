@@ -150,6 +150,7 @@ class Conversation:
         self.request, self.done = "", []
         self.last_checkpoint = None
         client.on_thinking = terminal.count_thinking
+        client.on_notice = lambda text: terminal.note(text, "error")
         self.remote = None
         self.remote_name = ""
         self.situational = set()

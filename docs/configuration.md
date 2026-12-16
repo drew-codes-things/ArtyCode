@@ -30,8 +30,16 @@ settings file (name, url, key, protocol; the protocol is `messages` or `openai`)
 update that server. A server saved without a protocol (by an older ArtyCode, or in the `outside_url` fields below) is
 checked the same way the first time it is used, by a chat, `/model` or `arty doctor`, and the answer is written into
 that server's entry in the settings file, which stays private; nothing else in the file changes and the key is never
-shown. If the server can't be reached the message says so, nothing is saved and it is checked again next time (at most
-once a minute). A server given only by environment variables is checked the same way but nothing is written. `arty-cli login outside list` shows the saved servers without their keys and
+shown. Only a clear answer is saved: a model list in the Messages API form saves `messages`, and a non-empty
+OpenAI-style list saves `openai`. A server that is busy, failing or can't be reached is not taken for either: the message
+says so and how to set the kind yourself (`"protocol"` in its `remote_servers` entry, or `"outside_protocol"` and
+`ARTY_OUTSIDE_PROTOCOL` for the `outside_url` server), nothing is saved and it is checked again next time (at most once a
+minute). A server that answers both checks but lists no models (a proxy that only serves `/chat/completions`, say) is
+used as OpenAI-compatible for the session, as before, without saving anything. The checks behind the welcome line and
+the context window wait at most 5 seconds; a chat waits the usual 30. If a saved kind is ever wrong, run
+`arty-cli login outside` again with the same name to check and save it afresh. A server given only by environment
+variables is checked the same way but nothing is written. When the kind was found but the settings file can't be
+written, it is used for the session and a notice says so once. `arty-cli login outside list` shows the saved servers without their keys and
 `arty-cli login outside remove <name>` removes one. Several servers can be saved at once and `/model` lists the models of
 all of them as `outside/<name>/<model>`; a server that can't be reached shows as a line `outside/<name>: unreachable (<reason>)` that cannot be picked, without hiding the others.
 

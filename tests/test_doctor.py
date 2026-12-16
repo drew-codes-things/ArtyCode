@@ -213,3 +213,11 @@ def test_a_brain_that_does_not_report_its_window_is_said_so(world):
     FakeClient.window = None
     _code, shown = report(world)
     assert "doesn't report" in line_about(shown, "Context window")
+
+
+def test_a_notice_from_the_client_is_shown_as_an_optional_line(world, monkeypatch):
+    monkeypatch.setattr(FakeClient, "notices", ["Found that this is the Messages API server, but couldn't save that"],
+                        raising=False)
+    code, shown = report(world)
+    assert code == 0
+    assert f"{doctor.CROSS} Found that this is the Messages API server, but couldn't save that {doctor.OPTIONAL}" in shown
