@@ -45,29 +45,61 @@ LEADING_CD = re.compile(r"^\s*cd\s+([\w./-]+)\s*&&\s*(.+)$", re.S)
 REMOTE_URL = re.compile(r'\[remote "origin"\][^\[]*?\burl\s*=\s*(\S+)')
 URL_CREDENTIALS = re.compile(r"(?<=//)[^/@\s]+@")
 PLAIN_FOLDER = re.compile(r"[\w./-]{1,80}")
-WORD = r"[\w./:=@,+-]+"
-ARGUMENTS = rf"(?: {WORD})*"
-FLAGS = r"(?: -{1,2}[\w=.:-]+)*"
-TEST_RUNNERS = re.compile("|".join((
-    rf"(?:python3?(?:\.\d+)? -m )?(?:pytest|unittest){ARGUMENTS}",
-    rf"(?:tox|nox){ARGUMENTS}",
-    rf"(?:npm|yarn|pnpm|bun|cargo|go|make) test{ARGUMENTS}",
-    rf"(?:npm|yarn|pnpm) run test{ARGUMENTS}",
-)))
+PLAIN_PATH = re.compile(r"[\w./:-]+")
+PLAIN_WORD = re.compile(r"[\w.-]+")
+NUMBER_OR_AUTO = re.compile(r"\d+|auto")
+NUMBER = re.compile(r"\d+")
+CONTROL_CHARACTERS = re.compile(r"[\n\r\t\x00]")
+PYTHON_WORDS = re.compile(r"python3?(?:\.\d+)?")
+NO_VALUE, WORD_VALUE, NUMBER_VALUE, AUTO_VALUE, PATH_VALUE, FILE_VALUE, DOT_VALUE = (
+    "none", "word", "number", "auto", "path", "file", "dot")
+NO_POSITIONAL, ANY_PATH, AFTER_DASHES, DOT_ONLY = "no", "path", "after--", "dot"
+DASHES = "--"
+CACHE_PROVIDER = "no:cacheprovider"
+TRACEBACK_STYLES = ("short", "long", "no", "line")
+PYTEST_FLAGS = {"-q": NO_VALUE, "-x": NO_VALUE, "-v": NO_VALUE, "-vv": NO_VALUE, "-s": NO_VALUE, "--lf": NO_VALUE,
+                "--ff": NO_VALUE, "-k": WORD_VALUE, "-m": WORD_VALUE, "-n": AUTO_VALUE, "--maxfail": NUMBER_VALUE,
+                "--tb": TRACEBACK_STYLES, "-p": (CACHE_PROVIDER,)}
+GO_FLAGS = {"-v": NO_VALUE, "-race": NO_VALUE, "-short": NO_VALUE, "-cover": NO_VALUE, "-count": NUMBER_VALUE,
+            "-run": WORD_VALUE}
+CARGO_FLAGS = {"--all": NO_VALUE, "--workspace": NO_VALUE, "--release": NO_VALUE, "-q": NO_VALUE, "-p": WORD_VALUE}
+NPM_INSTALL_FLAGS = {"--no-audit": NO_VALUE, "--no-fund": NO_VALUE, "--silent": NO_VALUE, "--ignore-scripts": NO_VALUE}
+LOCKED_INSTALL_FLAGS = {**NPM_INSTALL_FLAGS, "--frozen-lockfile": NO_VALUE, "--immutable": NO_VALUE}
+Rule = tuple[tuple, dict, str]
+TEST_RULES: tuple[Rule, ...] = (
+    ((PYTHON_WORDS, "-m", "pytest"), PYTEST_FLAGS, ANY_PATH),
+    (("pytest",), PYTEST_FLAGS, ANY_PATH),
+    ((PYTHON_WORDS, "-m", "unittest"), {"-v": NO_VALUE, "-q": NO_VALUE}, ANY_PATH),
+    (("go", "test"), GO_FLAGS, ANY_PATH),
+    (("cargo", "test"), CARGO_FLAGS, NO_POSITIONAL),
+    (("tox",), {"-e": WORD_VALUE}, NO_POSITIONAL),
+    (("nox",), {"-e": WORD_VALUE}, NO_POSITIONAL),
+    (("make", "test"), {}, NO_POSITIONAL),
+    *(((manager, "test"), {DASHES: NO_VALUE}, AFTER_DASHES) for manager in ("npm", "yarn", "pnpm", "bun")),
+    *(((manager, "run", "test"), {DASHES: NO_VALUE}, AFTER_DASHES) for manager in ("npm", "yarn", "pnpm")),
+)
+SETUP_RULES: tuple[Rule, ...] = (
+    *(((manager, step), NPM_INSTALL_FLAGS, NO_POSITIONAL) for manager in ("npm",) for step in ("ci", "install", "i")),
+    *(((manager, step), LOCKED_INSTALL_FLAGS, NO_POSITIONAL) for manager in ("pnpm",)
+      for step in ("ci", "install", "i")),
+    (("yarn", "install"), LOCKED_INSTALL_FLAGS, NO_POSITIONAL),
+    (("yarn",), LOCKED_INSTALL_FLAGS, NO_POSITIONAL),
+    ((PYTHON_WORDS, "-m", "pip", "install"), {"-q": NO_VALUE, "-e": DOT_VALUE, "-r": FILE_VALUE}, DOT_ONLY),
+    (("pip", "install"), {"-q": NO_VALUE, "-e": DOT_VALUE, "-r": FILE_VALUE}, DOT_ONLY),
+    (("pip3", "install"), {"-q": NO_VALUE, "-e": DOT_VALUE, "-r": FILE_VALUE}, DOT_ONLY),
+    (("poetry", "install"), {"--no-root": NO_VALUE, "--sync": NO_VALUE, "-q": NO_VALUE}, NO_POSITIONAL),
+    (("bundle", "install"), {}, NO_POSITIONAL),
+    (("uv", "sync"), {"--frozen": NO_VALUE, "--locked": NO_VALUE, "-q": NO_VALUE}, NO_POSITIONAL),
+    (("make",), {}, NO_POSITIONAL),
+    (("make", "build"), {}, NO_POSITIONAL),
+    (("make", "all"), {}, NO_POSITIONAL),
+    *(((manager, "run", "build"), {}, NO_POSITIONAL) for manager in ("npm", "pnpm", "yarn")),
+    (("cargo", "build"), {"--release": NO_VALUE, "-q": NO_VALUE}, NO_POSITIONAL),
+    (("go", "build"), {}, ANY_PATH),
+    ((PYTHON_WORDS, "-m", "build"), {}, NO_POSITIONAL),
+    (("tsc",), {"-p": FILE_VALUE, "--noEmit": NO_VALUE}, NO_POSITIONAL),
+)
 TEST_SCRIPT = re.compile(r"(?:ba)?sh ([\w./-]+)")
-SETUP_COMMANDS = re.compile("|".join((
-    rf"(?:npm|pnpm) (?:ci|install|i){FLAGS}",
-    rf"yarn(?: install)?{FLAGS}",
-    rf"(?:python3? -m )?pip3? install (?:-e \.|-r [\w./-]+|\.){FLAGS}",
-    rf"(?:poetry|bundle) install{FLAGS}",
-    rf"uv sync{FLAGS}",
-    rf"make(?: build| all)?{FLAGS}",
-    rf"(?:npm|pnpm|yarn) run build{FLAGS}",
-    rf"cargo build{FLAGS}",
-    rf"go build(?: \./[\w./]*)?{FLAGS}",
-    rf"python3? -m build{FLAGS}",
-    rf"tsc{FLAGS}",
-)))
 TEST, SETUP = "test", "setup"
 
 
@@ -154,16 +186,83 @@ def normalised(command: str) -> str:
 
 
 def is_plain_folder(folder: str) -> bool:
-    return bool(PLAIN_FOLDER.fullmatch(folder)) and ".." not in Path(folder).parts and not Path(folder).is_absolute()
+    plain = bool(PLAIN_FOLDER.fullmatch(folder)) and not folder.startswith("-")
+    return plain and ".." not in Path(folder).parts and not Path(folder).is_absolute()
+
+
+def is_inside_repo(root: Path, path: str) -> bool:
+    if not PLAIN_PATH.fullmatch(path) or path.startswith(("-", "/", "~")) or ".." in Path(path).parts:
+        return False
+    try:
+        return (Path(root) / path.split("::")[0]).resolve().is_relative_to(Path(root).resolve())
+    except OSError:
+        return False
+
+
+def is_file_in_repo(root: Path, path: str) -> bool:
+    return is_inside_repo(root, path) and (Path(root) / path).is_file()
 
 
 def is_script_in_repo(root: Path, script: str) -> bool:
-    if not is_plain_folder(script):
+    return is_plain_folder(script) and is_file_in_repo(root, script)
+
+
+def is_valid_value(root: Path, kind, value: str) -> bool:
+    checks_by_kind = {WORD_VALUE: lambda: bool(PLAIN_WORD.fullmatch(value)),
+                      NUMBER_VALUE: lambda: bool(NUMBER.fullmatch(value)),
+                      AUTO_VALUE: lambda: bool(NUMBER_OR_AUTO.fullmatch(value)),
+                      PATH_VALUE: lambda: is_inside_repo(root, value),
+                      FILE_VALUE: lambda: is_file_in_repo(root, value),
+                      DOT_VALUE: lambda: value == "."}
+    if isinstance(kind, tuple):
+        return value in kind
+    return checks_by_kind[kind]()
+
+
+def matches_head(words: list[str], head: tuple) -> bool:
+    if len(words) < len(head):
         return False
-    try:
-        return (Path(root) / script).resolve().is_relative_to(Path(root).resolve()) and (Path(root) / script).is_file()
-    except OSError:
-        return False
+    return all(piece.fullmatch(word) if isinstance(piece, re.Pattern) else piece == word
+               for piece, word in zip(head, words))
+
+
+def arguments_are_allowed(root: Path, words: list[str], flags: dict, positional: str) -> bool:
+    index, after_dashes = 0, False
+    while index < len(words):
+        word = words[index]
+        index += 1
+        if after_dashes or not word.startswith("-"):
+            allowed = positional == ANY_PATH or (positional == AFTER_DASHES and after_dashes)
+            if positional == DOT_ONLY and word == ".":
+                continue
+            if not (allowed and is_inside_repo(root, word)):
+                return False
+            continue
+        name, equals, inline = word.partition("=")
+        kind = flags.get(name)
+        if kind is None:
+            return False
+        if name == DASHES:
+            after_dashes = True
+            continue
+        if kind == NO_VALUE:
+            if equals:
+                return False
+            continue
+        if not equals:
+            if index >= len(words):
+                return False
+            inline, index = words[index], index + 1
+        if not is_valid_value(root, kind, inline):
+            return False
+    return True
+
+
+def is_allowed_by(root: Path, words: list[str], rules: tuple) -> bool:
+    for head, flags, positional in sorted(rules, key=lambda rule: -len(rule[0])):
+        if matches_head(words, head) and arguments_are_allowed(root, words[len(head):], flags, positional):
+            return True
+    return False
 
 
 def kind_of(root: Path, command: str) -> str:
@@ -171,10 +270,11 @@ def kind_of(root: Path, command: str) -> str:
         return ""
     if receipts.scrubbed(command, limit=max(len(command), 1)) != command:
         return ""
+    words = command.split(" ")
     script = TEST_SCRIPT.fullmatch(command)
-    if TEST_RUNNERS.fullmatch(command) or (script and is_script_in_repo(root, script.group(1))):
+    if is_allowed_by(root, words, TEST_RULES) or (script and is_script_in_repo(root, script.group(1))):
         return TEST
-    return SETUP if SETUP_COMMANDS.fullmatch(command) else ""
+    return SETUP if is_allowed_by(root, words, SETUP_RULES) else ""
 
 
 def split_folder(root: Path, command: str, cwd: str) -> tuple[str, str]:
@@ -190,7 +290,9 @@ def split_folder(root: Path, command: str, cwd: str) -> tuple[str, str]:
         return NO_FOLDER, ""
     if folder == ".":
         return NO_FOLDER, normalised(command)
-    return (folder, normalised(command)) if is_plain_folder(folder) and is_plain_folder(given) else (NO_FOLDER, "")
+    given_is_plain = bool(PLAIN_FOLDER.fullmatch(given.lstrip("/") or "x")) and not given.startswith("-") \
+        and ".." not in Path(given).parts
+    return (folder, normalised(command)) if is_plain_folder(folder) and given_is_plain else (NO_FOLDER, "")
 
 
 def today_text() -> str:
@@ -254,8 +356,10 @@ class Learner:
     def write(self, state: State) -> None:
         state.facts = ranked(state.facts)[:MAX_STORED_FACTS]
         try:
+            is_new = not self.path.parent.exists()
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=PRIVATE_FOLDER_MODE)
-            os.chmod(self.path.parent, PRIVATE_FOLDER_MODE)
+            if is_new:
+                os.chmod(self.path.parent, PRIVATE_FOLDER_MODE)
             settings.write_private_json(self.path, state.stored())
         except OSError as error:
             self.complain(WRITE_FAILED.format(path=self.path.parent, error=error))
@@ -323,6 +427,8 @@ class Learner:
         self.write(state)
 
     def note_command(self, command: str, cwd: str, result: str, edited: bool) -> None:
+        if CONTROL_CHARACTERS.search(str(command or "")):
+            return
         folder, plain = split_folder(self.root, str(command or ""), cwd)
         if not plain:
             return
