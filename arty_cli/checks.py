@@ -308,7 +308,7 @@ def tree_of(root: Path) -> dict:
 
 def stat_of(path: Path) -> tuple | None:
     try:
-        info = path.stat()
+        info = path.lstat()
     except OSError:
         return None
     return info.st_mtime_ns, info.st_size
@@ -376,7 +376,8 @@ def git_hashes(root: Path, names: list[str]) -> dict | None:
     hashable = [name for name in names if "\n" not in name]
     if not hashable:
         return {}
-    printed = git_output(root, GIT_HASH_WORDS, "\n".join(hashable) + "\n", GIT_HASHING_SECONDS)
+    top = Path(root).resolve()
+    printed = git_output(root, GIT_HASH_WORDS, "".join(f"{top / name}\n" for name in hashable), GIT_HASHING_SECONDS)
     ids = printed.split() if printed is not None else []
     return dict(zip(hashable, ids)) if len(ids) == len(hashable) else None
 

@@ -749,3 +749,66 @@ def test_crlf_rewrites_of_committed_files_stay_green_with_autocrlf(tmp_path):
     in_git(tmp_path, "config", "core.autocrlf", "true")
     answer, _messages, _brain = turn_in(workspace, *alternating_runs(3), ("All good.", []))
     assert finished_green(workspace, answer, "All good.")
+
+
+def subfolder_project(tmp_path, top_app="x = 1\n", **programs):
+    folder = tmp_path / "pkg"
+    folder.mkdir(exist_ok=True)
+    (tmp_path / "app.py").write_text(top_app)
+    (folder / "app.py").write_text("x = 1\n")
+    workspace = project_with(folder, **programs)
+    for words in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "start"]):
+        in_git(tmp_path, *words)
+    return workspace
+
+
+REWRITES_PKG_APP = "open('app.py', 'w').write('x = 7\\n')\nprint('=== 1 passed ===')\n"
+
+
+@NEEDS_GIT
+@pytest.mark.parametrize("dirty, top_app", [(True, "x = 1\n"), (False, "x = 1\n"), (True, "x = 9\n")])
+def test_a_project_inside_a_larger_repository_sees_a_check_rewriting_its_file(tmp_path, dirty, top_app):
+    workspace = subfolder_project(tmp_path, top_app, pytest=REWRITES_PKG_APP, build=PASSING)
+    if dirty:
+        (tmp_path / "pkg" / "app.py").write_text("x = 2\n")
+    answer, _messages, _brain = turn_in(workspace, run(BUILD_COMMAND), run(TEST_COMMAND), ("Done.", []),
+                                        ("Done.", []), ("Done.", []), ("Done.", []))
+    assert "-m build" in not_done_line(answer)
+
+
+@NEEDS_GIT
+def test_checks_rewriting_committed_files_with_the_same_content_stay_green_in_a_subfolder_project(tmp_path):
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "snap_a.txt").write_text("A\n")
+    (tmp_path / "pkg" / "snap_b.txt").write_text("B\n")
+    workspace = subfolder_project(tmp_path, pytest=REWRITES_SNAP_A, build=REWRITES_SNAP_B)
+    answer, _messages, _brain = turn_in(workspace, *alternating_runs(3), ("All good.", []))
+    assert finished_green(workspace, answer, "All good.")
+
+
+@NEEDS_GIT
+def test_a_tracked_file_named_with_quotes_is_hashed_as_itself_not_as_its_twin(tmp_path):
+    (tmp_path / '"a.txt"').write_text("one\n")
+    (tmp_path / "a.txt").write_text("one\n")
+    quoting = "open('\"a.txt\"', 'w').write('two\\n')\nprint('=== 1 passed ===')\n"
+    workspace = git_project(tmp_path, pytest=quoting, build=PASSING)
+    answer, _messages, _brain = turn_in(workspace, run(BUILD_COMMAND), run(TEST_COMMAND), ("Done.", []),
+                                        ("Done.", []), ("Done.", []), ("Done.", []))
+    assert "-m build" in not_done_line(answer)
+
+
+@NEEDS_GIT
+def test_the_hashes_match_git_hash_object_run_from_the_subfolder(tmp_path):
+    subfolder_project(tmp_path, pytest=PASSING)
+    (tmp_path / "pkg" / '"q.txt"').write_text("quoted\n")
+    names = ["app.py", "pytest.py", '"q.txt"']
+    wanted = {name: subprocess.run(["git", "hash-object", "--", name], cwd=tmp_path / "pkg", capture_output=True,
+                                   text=True).stdout.strip() for name in names}
+    assert checks.git_hashes(tmp_path / "pkg", names) == wanted
+
+
+@pytest.mark.skipif(ON_WINDOWS, reason="symlinks")
+def test_a_symlink_is_measured_itself_not_by_what_it_points_at(tmp_path):
+    (tmp_path / "target.txt").write_text("x" * 100)
+    (tmp_path / "link").symlink_to("target.txt")
+    assert checks.stat_of(tmp_path / "link")[1] == len("target.txt")
