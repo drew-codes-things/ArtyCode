@@ -22,11 +22,17 @@ NOT_COMMITTING = "Not committing: "
 UNFINISHED_NOTE = NOT_COMMITTING + "a merge, rebase, cherry-pick or revert is in progress here."
 NO_IDENTITY_NOTE = NOT_COMMITTING + "git has no user.name and user.email of yours set."
 NO_GIT_NOTE = NOT_COMMITTING + "git was not found."
+EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+TROUBLE_NOTE = NOT_COMMITTING + "git or a file name gave trouble ({reason}), so this request is not committed."
+RESTORE_FAILED_NOTE = "ArtyCode could not put your git index back exactly as it was; check git status."
+IGNORE_CHECK_FAILED_NOTE = "Left out of the commit because git could not say whether they are ignored: {names}"
+UNMERGED_NOTE = "Left out of the commit because they have unresolved merge entries: {names}"
 SNAPSHOT_FAILED_NOTE = NOT_COMMITTING + "git would not say which files you had already changed, so this request is not committed."
 DETACHED_NOTE = NOT_COMMITTING + "git is on a detached HEAD, where a commit would be easy to lose."
 HOME_REPOSITORY_NOTE = NOT_COMMITTING + "the repository is your home folder, not this project."
 FAILED_NOTE = "The commit did not go through: {reason}"
 LEFT_OUT_NOTE = "Left out of the commit because you had uncommitted changes in them: {names}"
+MISSING_NOTE = "Left out of the commit because they are no longer there: {names}"
 CHANGED_SINCE_NOTE = "Left out of the commit because they changed since ArtyCode wrote them: {names}"
 COMMITTED_NOTE = "Committed {names} ({short})."
 
@@ -66,8 +72,8 @@ def run_git(root: Path, *words: str, text_input: str | None = None, literal: boo
         return None
     options = {"input": text_input} if text_input is not None else {}
     try:
-        return safe_git.run([program, *([LITERAL_PATHSPECS] if literal else [])], words, cwd=root, capture_output=True, text=True,
-                            errors="surrogateescape", timeout=GIT_SECONDS, **options)
+        return safe_git.run([program, *([LITERAL_PATHSPECS] if literal else [])], words, cwd=root, capture_output=True,
+                            encoding=TEXT_ENCODING, errors="surrogateescape", timeout=GIT_SECONDS, **options)
     except (OSError, subprocess.TimeoutExpired) as error:
         return subprocess.CompletedProcess([program, *words], 1, "", f"git did not finish ({type(error).__name__})")
 
@@ -202,11 +208,19 @@ def tracked_files(top: Path, relatives: list[str]) -> tuple[set[str], set[str]] 
     return tracked, hidden
 
 
-def ignored_among(top: Path, relatives: list[str]) -> set[str]:
-    found = run_git(top, "check-ignore", "-z", "--stdin", text_input="\0".join(relatives) + "\0", literal=False)
+def ignored_among(top: Path, relatives: list[str]) -> set[str] | None:
+    found = run_git(top, "check-ignore", "-z", "--stdin", text_input="\0".join(f"./{name}" for name in relatives)
+                    + "\0", literal=False)
     if found is None or found.returncode not in (0, 1):
+        return None
+    return {entry.removeprefix("./") for entry in found.stdout.split("\0") if entry}
+
+
+def unmerged_among(top: Path, relatives: list[str]) -> set[str]:
+    found = run_git(top, "ls-files", "-u", "-z", "--", *relatives)
+    if not succeeded(found):
         return set(relatives)
-    return {entry for entry in found.stdout.split("\0") if entry}
+    return {entry.partition("\t")[2] for entry in found.stdout.split("\0") if entry}
 
 
 def commit_message(relatives: list[str]) -> str:
@@ -238,33 +252,63 @@ def index_entries(top: Path, relatives: list[str]) -> str:
     return found.stdout if succeeded(found) else ""
 
 
-def restore_index(top: Path, relatives: list[str], entries: str) -> None:
+def intent_to_add_among(top: Path, relatives: list[str], entries: str) -> list[str]:
+    empty = {entry.partition("\t")[2] for entry in entries.split("\0") if f" {EMPTY_BLOB} " in entry}
+    found = run_git(top, "diff", "--name-only", "-z", "--diff-filter=A", "--", *relatives)
+    added = {name for name in found.stdout.split("\0") if name} if succeeded(found) else set()
+    return sorted(empty & added)
+
+
+def restore_index(top: Path, relatives: list[str], entries: str, intent_to_add: list[str]) -> bool:
     recorded = {entry.partition("\t")[2] for entry in entries.split("\0") if entry}
     untracked = [relative for relative in relatives if relative not in recorded]
+    steps = []
     if entries:
-        run_git(top, "update-index", "-z", "--index-info", text_input=entries)
+        steps.append(run_git(top, "update-index", "-z", "--index-info", text_input=entries))
     if untracked:
-        run_git(top, "update-index", "--force-remove", "--", *untracked)
+        steps.append(run_git(top, "update-index", "--force-remove", "--", *untracked))
+    if intent_to_add:
+        steps.append(run_git(top, "update-index", "--force-remove", "--", *intent_to_add))
+        steps.append(run_git(top, "add", "-N", "--", *intent_to_add))
+    return all(succeeded(step) for step in steps)
+
+
+def head_of(top: Path) -> str:
+    found = run_git(top, "rev-parse", "-q", "--verify", "HEAD")
+    return found.stdout.strip() if succeeded(found) else ""
+
+
+def committed_outcome(top: Path, relatives: list[str]) -> Outcome:
+    names = ", ".join(shown_name(relative) for relative in relatives)
+    return Outcome([COMMITTED_NOTE.format(names=names, short=short_commit(top))], True)
+
+
+def failed_outcome(top: Path, relatives: list[str], entries: str, intent_to_add: list[str], reason: str) -> Outcome:
+    notes = [FAILED_NOTE.format(reason=reason)]
+    if not restore_index(top, relatives, entries, intent_to_add):
+        notes.append(RESTORE_FAILED_NOTE)
+    return Outcome(notes)
 
 
 def commit_files(top: Path, relatives: list[str]) -> Outcome:
     entries = index_entries(top, relatives)
+    intent_to_add = intent_to_add_among(top, relatives, entries)
+    head = head_of(top)
     try:
         staged = run_git(top, "add", "--", *relatives)
         if not succeeded(staged):
-            restore_index(top, relatives, entries)
-            return Outcome([FAILED_NOTE.format(reason=failure_reason(staged))])
+            return failed_outcome(top, relatives, entries, intent_to_add, failure_reason(staged))
         if has_nothing_staged(top, relatives):
             return Outcome()
         made = run_git(top, "commit", "--only", "-m", commit_message(relatives), "--", *relatives)
         if not succeeded(made):
-            restore_index(top, relatives, entries)
-            return Outcome([FAILED_NOTE.format(reason=failure_reason(made))])
+            return failed_outcome(top, relatives, entries, intent_to_add, failure_reason(made))
     except KeyboardInterrupt:
-        restore_index(top, relatives, entries)
+        if head_of(top) != head:
+            return committed_outcome(top, relatives)
+        restore_index(top, relatives, entries, intent_to_add)
         raise
-    names = ", ".join(shown_name(relative) for relative in relatives)
-    return Outcome([COMMITTED_NOTE.format(names=names, short=short_commit(top))], True)
+    return committed_outcome(top, relatives)
 
 
 def refusal_for(top: Path) -> str:
@@ -287,9 +331,24 @@ def normalised(text: str) -> str:
 def differs_from_written(change: Change) -> bool:
     try:
         current = change.path.read_text(encoding=TEXT_ENCODING, errors="surrogateescape")
-    except OSError:
-        return False
+    except (OSError, ValueError):
+        return True
     return normalised(current) != normalised(change.after)
+
+
+def refreshed_carried(carried: dict) -> dict:
+    return {path: change if not change.was_dirty and not differs_from_written(change)
+            else replace(change, was_dirty=True) for path, change in carried.items()}
+
+
+@dataclass
+class Sorted:
+    wanted: list = field(default_factory=list)
+    mixed: list = field(default_factory=list)
+    changed: list = field(default_factory=list)
+    missing: list = field(default_factory=list)
+    unmerged: list = field(default_factory=list)
+    unchecked: list = field(default_factory=list)
 
 
 def in_workspace_and_plain(top: Path, root: Path, changes: list[Change]) -> dict[str, Change]:
@@ -301,32 +360,40 @@ def in_workspace_and_plain(top: Path, root: Path, changes: list[Change]) -> dict
     return found
 
 
-def wanted_among(top: Path, root: Path, changes: list[Change]) -> tuple[list[str], list[str], list[str]]:
+def wanted_among(top: Path, root: Path, changes: list[Change]) -> Sorted:
+    sorted_out = Sorted()
     candidates = in_workspace_and_plain(top, root, changes)
     if not candidates:
-        return [], [], []
+        return sorted_out
     named = list(candidates)
     state = tracked_files(top, named)
     if state is None:
-        return [], [], []
+        return sorted_out
     tracked, hidden = state
     fold = str.casefold if ignores_case(top) else str
     tracked_names, hidden_names = {fold(name) for name in tracked}, {fold(name) for name in hidden}
-    ignored = {fold(name) for name in ignored_among(top, named)}
-    wanted, mixed, changed = [], [], []
+    ignored = ignored_among(top, named)
+    unmerged = {fold(name) for name in unmerged_among(top, named)}
+    ignored_names = {fold(name) for name in ignored or ()}
     for relative, change in candidates.items():
-        is_tracked = fold(relative) in tracked_names
-        if fold(relative) in ignored or fold(relative) in hidden_names:
+        name = fold(relative)
+        if ignored is None:
+            sorted_out.unchecked.append(relative)
+        elif name in ignored_names or name in hidden_names:
             continue
-        if not is_tracked and (not change.created or not change.path.exists()):
+        elif name in unmerged:
+            sorted_out.unmerged.append(relative)
+        elif name not in tracked_names and (not change.created or not change.path.exists()):
             continue
-        if change.was_dirty:
-            mixed.append(relative)
+        elif change.was_dirty:
+            sorted_out.mixed.append(relative)
+        elif name in tracked_names and not change.path.exists():
+            sorted_out.missing.append(relative)
         elif change.path.exists() and differs_from_written(change):
-            changed.append(relative)
+            sorted_out.changed.append(relative)
         else:
-            wanted.append(relative)
-    return wanted, mixed, changed
+            sorted_out.wanted.append(relative)
+    return sorted_out
 
 
 def commit_changes(root: Path, changes: list[Change], before: Snapshot) -> Outcome:
@@ -340,13 +407,12 @@ def commit_changes(root: Path, changes: list[Change], before: Snapshot) -> Outco
     refusal = refusal_for(top)
     if refusal:
         return Outcome([refusal])
-    wanted, mixed, changed = wanted_among(top, Path(root), changes)
-    notes = []
-    if mixed:
-        notes.append(LEFT_OUT_NOTE.format(names=", ".join(shown_name(name) for name in mixed)))
-    if changed:
-        notes.append(CHANGED_SINCE_NOTE.format(names=", ".join(shown_name(name) for name in changed)))
-    if not wanted:
+    sorted_out = wanted_among(top, Path(root), changes)
+    labels = ((sorted_out.mixed, LEFT_OUT_NOTE), (sorted_out.changed, CHANGED_SINCE_NOTE),
+              (sorted_out.missing, MISSING_NOTE), (sorted_out.unmerged, UNMERGED_NOTE),
+              (sorted_out.unchecked, IGNORE_CHECK_FAILED_NOTE))
+    notes = [template.format(names=", ".join(shown_name(name) for name in names)) for names, template in labels if names]
+    if not sorted_out.wanted:
         return Outcome(notes)
-    outcome = commit_files(top, wanted)
+    outcome = commit_files(top, sorted_out.wanted)
     return Outcome(notes + outcome.notes, outcome.committed)

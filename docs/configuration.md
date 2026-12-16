@@ -45,11 +45,12 @@ ran (rather than its edit tools) are not committed.
 once, no key and nothing else sent), lists every server that answers with its kind and models, and saves your pick as
 a server named `local-<port>` with no key. Only a server on this computer (127.0.0.1, localhost or ::1) may be saved
 without a key; requests to it carry no `Authorization` or `x-api-key` header (no key from the environment is ever sent
-either), and they skip any proxy settings. A server that answers 401 or 403 is listed as needing a key, to be added
-with `arty-cli login outside`. On a first run with nothing set up this search runs before the login menu. With a local
-server saved and no Arty brain, the first of its models becomes the model, ArtyCode talks to it as to any outside
-server, and the context window is read from its model list where it reports one (otherwise 12,288 tokens are assumed;
-`/context` sets it). ArtyCode does not download or start models.
+either), they skip any proxy settings, and for a Messages API server on this computer the SDK's custom-headers
+environment variable is not applied (outside servers elsewhere keep it). A server that answers 401 or 403 is listed as
+needing a key, to be added with `arty-cli login outside`. On a first run with nothing set up this search runs before
+the login menu. With a local server saved and no Arty brain, the first of its models becomes the model, ArtyCode talks
+to it as to any outside server, and the context window is read from its model list where it reports one (otherwise
+12,288 tokens are assumed; `/context` sets it). ArtyCode does not download or start models.
 
 ## Remote servers
 

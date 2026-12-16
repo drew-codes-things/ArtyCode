@@ -395,7 +395,13 @@ class Conversation:
         return True
 
     def snapshot_for_commit(self):
-        return commits.snapshot_before(self.workspace.root) if self.workspace.git_commits else None
+        if not self.workspace.git_commits:
+            return None
+        try:
+            self.unfinished_changes = commits.refreshed_carried(self.unfinished_changes)
+            return commits.snapshot_before(self.workspace.root)
+        except (OSError, ValueError) as error:
+            return commits.Snapshot(problem=commits.TROUBLE_NOTE.format(reason=error))
 
     def merged_changes(self, before_turn) -> dict:
         return commits.merge_changes(self.workspace.root, self.changes_this_request(), before_turn,
@@ -411,15 +417,26 @@ class Conversation:
     def commit_turn(self, before_turn) -> None:
         if before_turn is None:
             return
-        merged = self.merged_changes(before_turn)
+        try:
+            merged = self.merged_changes(before_turn)
+        except (OSError, ValueError) as error:
+            self.show_commit_notes(commits.Outcome([commits.TROUBLE_NOTE.format(reason=error)]))
+            return
         try:
             outcome = commits.commit_changes(self.workspace.root, list(merged.values()), before_turn)
         except KeyboardInterrupt:
             self.unfinished_changes = merged
             self.terminal.note("Stopped before committing; the changes stay for the next commit.", "error")
             return
+        except (OSError, ValueError) as error:
+            self.unfinished_changes = merged
+            self.show_commit_notes(commits.Outcome([commits.TROUBLE_NOTE.format(reason=error)]))
+            return
         refused = any(note.startswith(commits.NOT_COMMITTING) for note in outcome.notes)
         self.unfinished_changes = merged if refused else {}
+        self.show_commit_notes(outcome)
+
+    def show_commit_notes(self, outcome) -> None:
         for note in outcome.notes:
             if note.startswith(commits.NOT_COMMITTING) and note in self.told_once:
                 continue
@@ -428,7 +445,7 @@ class Conversation:
 
     def changes_this_request(self) -> list:
         checkpoints = self.workspace.checkpoints
-        start = checkpoints.index(self.last_checkpoint) + 1 if self.last_checkpoint in checkpoints else 0
+        start = next((number + 1 for number, kept in enumerate(checkpoints) if kept is self.last_checkpoint), 0)
         return checkpoints[start:]
 
     def changed_in_turn(self) -> list[str]:

@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 
 import pytest
 
@@ -335,7 +336,7 @@ def test_a_carried_file_the_user_changed_since_is_left_out(project):
     session.client = ScriptedBrain(["fine"])
     session.ask("carry on")
     assert git(project, "log", "--oneline").count("\n") == 1
-    assert "changed since ArtyCode wrote them" in session.terminal.err.getvalue()
+    assert "uncommitted changes" in session.terminal.err.getvalue()
 
 
 def test_undo_and_rewind_forget_what_a_stopped_turn_left(project):
@@ -463,3 +464,136 @@ def test_git_errors_while_listing_leave_paths_out_instead_of_in(project, monkeyp
     monkeypatch.setattr(commits, "run_git", broken)
     outcome, _ = turn_in(project, [("app.py", "x = 3\n")])
     assert not outcome.committed
+
+
+def test_a_carried_file_the_user_edited_between_turns_stays_out_even_if_the_model_edits_it_again(project):
+    repository(project)
+    session = session_for(project, StoppedAfterEditing(edit_app()))
+    session.workspace.git_commits = True
+    session.ask("change it")
+    (project / "app.py").write_text("x = 2\n# added by me\n")
+    session.client = ScriptedBrain([[("read_file", {"path": "app.py"})], [("edit_file", {
+        "path": "app.py", "old_text": "x = 2", "new_text": "x = 3"})], "done"])
+    session.ask("again")
+    assert git(project, "log", "--oneline").count("\n") == 1
+    assert "added by me" not in git(project, "log", "-p", "--format=")
+
+
+def test_a_tracked_file_that_is_now_missing_is_not_committed_as_a_deletion(project):
+    repository(project)
+    before = commits.snapshot_before(project)
+    (project / "other.py").unlink()
+    changes = [commits.Change(project / "other.py", False, "y = 1\n", False)]
+    outcome = commits.commit_changes(project, changes, before)
+    assert not outcome.committed and "no longer there" in outcome.notes[0]
+    assert "other.py" in git(project, "ls-tree", "--name-only", "HEAD")
+
+
+def test_a_name_with_accents_is_committed_even_when_the_local_code_page_is_ascii(project):
+    repository(project)
+    script = project / "child.py"
+    script.write_text(
+        "import os, sys, subprocess\nsys.path.insert(0, %r)\nfrom pathlib import Path\nfrom arty_cli import commits, tools\n"
+        "root = Path(sys.argv[1])\nbefore = commits.snapshot_before(root)\ntarget = root / os.fsdecode(bytes.fromhex(sys.argv[2]))\n"
+        "open(target, 'w', encoding='utf-8').write('x\\n')\nmerged = commits.merge_changes(root, [tools.Checkpoint(target, None, 'x\\n')], before, {})\n"
+        "outcome = commits.commit_changes(root, list(merged.values()), before)\nprint(outcome.committed, outcome.notes)\n"
+        % str(__import__('pathlib').Path(commits.__file__).resolve().parents[1]))
+    environment = {**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0", "PYTHONIOENCODING": "utf-8"}
+    finished = subprocess.run([sys.executable, str(script), str(project), "café.txt".encode().hex()], env=environment, capture_output=True, text=True)
+    assert finished.returncode == 0, finished.stderr
+    assert finished.stdout.startswith("True")
+
+
+def test_a_commit_problem_never_ends_the_session(project, monkeypatch):
+    repository(project)
+    monkeypatch.setattr(commits, "commit_changes", lambda *arguments: (_ for _ in ()).throw(UnicodeEncodeError(
+        "ascii", "\u00e9", 0, 1, "ordinal not in range")))
+    session = ask_once(project, edit_app())
+    assert (project / "app.py").read_text() == "x = 2\n"
+    assert "gave trouble" in session.terminal.err.getvalue()
+
+
+def test_an_interrupt_after_the_commit_went_through_says_committed_and_keeps_it(project, monkeypatch):
+    repository(project)
+    real = commits.run_git
+    state = {"after_commit": False}
+
+    def stop_after_commit(root, *words, **options):
+        found = real(root, *words, **options)
+        if words and words[0] == "commit":
+            state["after_commit"] = True
+        elif state["after_commit"] and words and words[0] == "rev-parse" and "--short" not in words:
+            raise KeyboardInterrupt
+        return found
+
+    monkeypatch.setattr(commits, "run_git", stop_after_commit)
+    (project / "app.py").write_text("x = 4\n")
+    outcome = commits.commit_files(project, ["app.py"])
+    assert outcome.committed and git(project, "log", "--format=%s", "-1").strip() == "Update app.py"
+
+
+def test_an_intent_to_add_entry_is_put_back_as_intent_to_add(project, isolated_git):
+    repository(project)
+    (project / "new.py").write_text("n = 1\n")
+    git(project, "add", "-N", "new.py")
+    isolated_git.write_text(isolated_git.read_text() + "[commit]\n\tgpgsign = true\n[user]\n\tsigningkey = nonexistent\n")
+    outcome = commits.commit_files(project, ["new.py"])
+    assert not outcome.committed
+    assert git(project, "status", "--porcelain").strip() == "A new.py"
+    assert git(project, "diff", "--cached", "--name-only").strip() == ""
+
+
+def test_a_failed_index_restore_says_so(project, monkeypatch, isolated_git):
+    repository(project)
+    isolated_git.write_text(isolated_git.read_text() + "[commit]\n\tgpgsign = true\n[user]\n\tsigningkey = nonexistent\n")
+    real = commits.run_git
+    monkeypatch.setattr(commits, "run_git", lambda root, *words, **options: commits.subprocess.CompletedProcess(
+        [], 1, "", "no") if words and words[0] == "update-index" else real(root, *words, **options))
+    (project / "app.py").write_text("x = 6\n")
+    assert commits.RESTORE_FAILED_NOTE in commits.commit_files(project, ["app.py"]).notes
+
+
+def test_a_file_with_unresolved_merge_entries_is_never_committed(project):
+    repository(project)
+    git(project, "checkout", "-q", "-b", "side")
+    (project / "app.py").write_text("side\n")
+    git(project, "commit", "-qam", "side")
+    git(project, "checkout", "-q", "main")
+    (project / "app.py").write_text("main\n")
+    git(project, "commit", "-qam", "main")
+    subprocess.run(["git", "-C", str(project), "merge", "side"], capture_output=True)
+    (project / ".git" / "MERGE_HEAD").unlink()
+    before = commits.snapshot_before(project)
+    change = commits.Change(project / "app.py", False, "resolved\n", False)
+    (project / "app.py").write_text("resolved\n")
+    outcome = commits.commit_changes(project, [change], before)
+    assert not outcome.committed and "unresolved merge" in outcome.notes[0]
+
+
+def test_a_name_starting_with_a_colon_is_checked_literally_and_a_failed_check_is_told(project, monkeypatch):
+    repository(project)
+    outcome, _ = turn_in(project, [(":(top)odd.txt", "z\n")])
+    assert outcome.committed
+    real = commits.run_git
+    monkeypatch.setattr(commits, "run_git", lambda root, *words, **options: commits.subprocess.CompletedProcess(
+        [], 128, "", "boom") if words and words[0] == "check-ignore" else real(root, *words, **options))
+    outcome, _ = turn_in(project, [("app.py", "x = 11\n")])
+    assert not outcome.committed and "could not say whether they are ignored" in outcome.notes[0]
+
+
+def test_a_path_that_became_a_folder_counts_as_changed(tmp_path):
+    folder = tmp_path / "f"
+    folder.mkdir()
+    assert commits.differs_from_written(commits.Change(folder, False, "x\n", False))
+
+
+def test_the_turn_boundary_is_found_by_identity_not_by_equal_values(project):
+    session = session_for(project, ScriptedBrain([]))
+    first = tools.Checkpoint(project / "a.py", "x", "y")
+    middle = tools.Checkpoint(project / "b.py", "x", "y")
+    last = tools.Checkpoint(project / "a.py", "x", "y")
+    session.workspace.checkpoints = [first, middle, last]
+    session.last_checkpoint = last
+    assert session.changes_this_request() == []
+    session.last_checkpoint = first
+    assert [kept.path.name for kept in session.changes_this_request()] == ["b.py", "a.py"]
