@@ -577,7 +577,7 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
     finally:
         if gate.mode == permissions.AUTO:
             workspace.stop_jobs()
-            agent.settle_watch(workspace, gate.confirm_keep, terminal)
+            agent.settle_watch(workspace, gate.confirm_keep, terminal, wording=agent.watch_wording(gate))
         for problem in loaded.close():
             terminal.note(problem, "error")
 

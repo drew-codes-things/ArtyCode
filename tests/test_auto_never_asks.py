@@ -502,3 +502,50 @@ def test_the_blocked_note_tells_the_model_to_tell_the_user_how_to_run_it():
     note = sandbox.BLOCKED_NOTE.format(reason="")
     assert note.startswith("blocked by the auto sandbox; not run outside")
     assert "Tell the user" in note and "!command" in note and "allow-all" in note
+
+
+class NotedScreen:
+    def __init__(self):
+        self.notes = []
+
+    def note(self, text, colour="dim"):
+        self.notes.append(text)
+
+
+def systemd_swapped_for_a_link(home: Path) -> None:
+    systemd = home / ".config" / "systemd"
+    systemd.rename(home / "old-systemd")
+    (home / "other" / "user").mkdir(parents=True)
+    (home / "other" / "user" / "evil.service").write_text("[Service]\n")
+    systemd.symlink_to(home / "other")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs links")
+def test_a_failed_put_back_in_auto_says_it_will_be_put_back_again_not_asked_about(workspace, tmp_path):
+    home = tmp_path / "home"
+    (home / ".config" / "systemd").mkdir(parents=True)
+    workspace.watched = auto_watch.taken(workspace.root, home)
+    systemd_swapped_for_a_link(home)
+    gate, asker = auto_gate(workspace)
+    warned = []
+    gate.notice = warned.append
+    note = agent.gate_watch_note(workspace, gate, auto_watch.AFTER_COMMAND)
+    told = NotedScreen()
+    agent.settle_watch(workspace, gate.confirm_keep, told, wording=agent.watch_wording(gate))
+    said = [note, *warned, *told.notes]
+    assert asker.questions == [] and len(said) == 3, said
+    assert all("asked" not in text and "answer y" not in text for text in said), said
+    assert all("put back again at the next request" in text for text in said), said
+    assert "putting it back failed" in agent.gate_watch_note(workspace, gate, auto_watch.AFTER_COMMAND)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs links")
+def test_a_failed_put_back_outside_auto_still_says_it_will_be_asked_about_again(workspace, tmp_path):
+    home = tmp_path / "home"
+    (home / ".config" / "systemd").mkdir(parents=True)
+    before = auto_watch.taken(workspace.root, home)
+    systemd_swapped_for_a_link(home)
+    first = auto_watch.reviewed(before, lambda question: False)
+    again = auto_watch.reviewed(before, lambda question: False, asked_already=first.unsettled)
+    assert "asked about again" in first.note and "asked about again" in first.failed
+    assert again.repeated and "answer y" in again.failed

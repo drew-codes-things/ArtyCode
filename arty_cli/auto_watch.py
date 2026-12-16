@@ -45,6 +45,11 @@ PROBLEM_NOTE = "\n[auto: {changes}; putting it back failed for {problems}, so it
 FAILED_NOTICE = "Putting a change back failed, so it will be asked about again: {problems}"
 STILL_THERE = ("Still not put back: {paths}. Move it away by hand to clear this, or answer y when it is asked about "
                "again at the next request to keep it.")
+AUTO_PROBLEM_NOTE = ("\n[auto: {changes}; putting it back failed for {problems}, so it will be put back again at the "
+                     "next request]")
+AUTO_FAILED_NOTICE = "Putting a change back failed, so it will be put back again at the next request: {problems}"
+AUTO_STILL_THERE = ("Still not put back: {paths}. Move it away by hand to clear this; otherwise it will be put back "
+                    "again at the next request.")
 PROTECTED = ("it holds the project, the home folder, the current folder or ArtyCode's settings, so it was left "
              "alone")
 PRUNED_NOTICE = "Removed {count} older put-back copies; only the last {kept} are kept."
@@ -81,6 +86,18 @@ class Snapshot:
     overflow: frozenset[str] = frozenset()
     folder_identities: dict = field(default_factory=dict)
     repositories: admin.RepositorySearch | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
+class Wording:
+    put_back: str
+    problem: str
+    failed: str
+    still_there: str
+
+
+ASKING = Wording(PUT_BACK_NOTE, PROBLEM_NOTE, FAILED_NOTICE, STILL_THERE)
+AUTO = Wording(BLOCKED_PUT_BACK_NOTE, AUTO_PROBLEM_NOTE, AUTO_FAILED_NOTICE, AUTO_STILL_THERE)
 
 
 @dataclass(frozen=True)
@@ -521,17 +538,18 @@ def pruned_notice(removed: int) -> str:
     return PRUNED_NOTICE.format(count=removed, kept=KEPT_STAMPS) if removed else ""
 
 
-def still_there(found: list[Change], earlier: Snapshot) -> str:
-    return STILL_THERE.format(paths=", ".join(shown(change.path, earlier.root, earlier.home) for change in found))
+def still_there(found: list[Change], earlier: Snapshot, wording: Wording = ASKING) -> str:
+    return wording.still_there.format(paths=", ".join(shown(change.path, earlier.root, earlier.home)
+                                                      for change in found))
 
 
 def reviewed(earlier: Snapshot, confirm, lead: str = AFTER_COMMAND, asked_already: frozenset = frozenset(),
-             put_back_note: str = PUT_BACK_NOTE) -> Review:
+             wording: Wording = ASKING) -> Review:
     found, now = changes_since(earlier)
     if not found:
         return Review("", earlier)
     if frozenset(found) <= asked_already:
-        return Review("", earlier, still_there(found, earlier), frozenset(asked_already), True)
+        return Review("", earlier, still_there(found, earlier, wording), frozenset(asked_already), True)
     said = summary(found, earlier.root, earlier.home)
     base = settings.config_dir() / PUT_BACK_FOLDER
     question = QUESTION.format(lead=lead, changes=listed(found, earlier.root, earlier.home),
@@ -541,10 +559,11 @@ def reviewed(earlier: Snapshot, confirm, lead: str = AFTER_COMMAND, asked_alread
     kept, removed = put_back_folder()
     failed = put_back(found, earlier, kept)
     if not failed:
-        return Review(put_back_note.format(changes=said, kept=kept), earlier, pruned=pruned_notice(removed))
+        return Review(wording.put_back.format(changes=said, kept=kept), earlier, pruned=pruned_notice(removed))
     problems = "; ".join(f"{shown(change.path, earlier.root, earlier.home)} ({change.what})" for change in failed)
     failed_paths = {change.path for change in failed}
     unsettled = frozenset(change for change in found if change.path in failed_paths or any(
         change.path.is_relative_to(path) for path in failed_paths))
-    return Review(PROBLEM_NOTE.format(changes=said, problems=problems), earlier, FAILED_NOTICE.format(problems=problems),
+    return Review(wording.problem.format(changes=said, problems=problems), earlier,
+                  wording.failed.format(problems=problems),
                   unsettled, pruned=pruned_notice(removed))

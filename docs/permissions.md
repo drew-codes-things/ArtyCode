@@ -190,7 +190,9 @@ to make it yourself with `!command` or in `allow-all`. A hook or git setting wri
 made after the session started are looked for again before each sandboxed command, so their hooks and settings are
 read-only from the next command on. If you leave auto while a job is still being watched, the question
 `Keep this change? (y/N)` is asked as in the other modes. No or Enter puts the change back (moving the new version into
-`put-back` in ArtyCode's config folder, the last 20 are kept).
+`put-back` in ArtyCode's config folder, the last 20 are kept). When a change can't be put back (a folder on the way
+was swapped for a link, say), the note and the notice name it; in auto they say it will be put back again at the next
+request, where it is tried again, and in the other modes that it will be asked about again.
 
 When a sandboxed command fails with a message that looks like a sandbox block (a read-only file system, a busy mount
 point, a hidden bus or socket, `no new privileges`), or fails and needs elevated rights, ArtyCode never runs it again
