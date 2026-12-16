@@ -25,6 +25,37 @@
 
 Every tool result the model sees is cut to about a quarter of the room the conversation has before it is summarised (about 16,000 characters on a 24,576-token window); `read_file` says where to read on, so a long file is read in windows. An `@file` attachment is read the same way.
 
+## When a model gets a tool call wrong
+
+Small models often send tool calls that are nearly right. ArtyCode repairs the ones it can read without guessing, and
+tells the model plainly about the rest, so it can try again.
+
+- **Repaired quietly:** arguments with a trailing comma, single quotes, a raw newline inside a text value, a code
+  fence around them, a missing closing brace or bracket at the very end, or JSON sent as text inside text; a tool name
+  in the wrong case or spelled slightly differently (`Read_File`, `readFile`, `read_fil`); a parameter name that is a
+  near miss of the tool's own (`pth` for `path`). A name or parameter is only changed when exactly one tool or
+  parameter matches; two close candidates, or none, are left alone. A text value cut off in the middle is never
+  completed.
+- **Never widened:** a repaired call is exactly the call the model meant, with the same tool and the same
+  arguments, and it meets the same permission checks, rules and hooks as any other call. The conversation keeps the
+  repaired form.
+- **Told back:** anything else comes back to the model as a tool error that says what was wrong and the shape the
+  tool expects (`Expected arguments for read_file: {"path": text (required), ...}`), or, for an unknown tool name, which
+  tools it has.
+- **Empty replies and replies cut by the length limit:** a reply with no text and no tool call is retried up to
+  twice with a short nudge, and a reply cut off by the length limit is thrown away (its half-written calls are never
+  run) and retried up to three times in smaller steps. After that ArtyCode stops and says so.
+- **Text format:** when a model's tool calls fail three times in a session (calls that cannot be read, unknown tool
+  names), or the server says the model takes no tools, ArtyCode switches that session to a simple text format and
+  says so once. The system prompt then lists the tools, and the model writes a call as a fenced block tagged `tool`
+  holding one JSON object, `{"name": "read_file", "arguments": {"path": "app.py"}}`, and gets the result in the next
+  message. These blocks go through the same repair and the same permission checks. A block that still cannot be read
+  is told back, and after three of those in a row ArtyCode stops. ArtyCode saves the choice for that model as
+  `tool_format: "text"` in its `model_overrides` entry (see [Configuration](configuration.md)), so the next session
+  starts in the text format.
+- **No false "done":** when a turn ends and the last step failed (a tool error, or a call that could not be read or
+  repaired), the final message ends with a line saying it did not finish and which step failed.
+
 ## Pictures, pages and live checks
 
 Three look-only tools let the model see what it built and check that a service answers. None of them changes the

@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import quote_plus, urlparse
 
-from arty_cli import __version__, capabilities, messages_api, origins, remote_model, retry, speed
+from arty_cli import __version__, capabilities, messages_api, origins, remote_model, repair, retry, speed
 from arty_cli import settings as settings_module
 
 CONNECT_SECONDS = 3
@@ -469,11 +469,10 @@ def written_call(entry, offered_names: set[str]) -> dict | None:
     if not isinstance(entry, dict) or entry.get("name") not in offered_names:
         return None
     arguments = entry.get("arguments", entry.get("parameters", {}))
-    if isinstance(arguments, str):
-        try:
-            arguments = json.loads(arguments)
-        except ValueError:
-            return None
+    try:
+        arguments = repair.loose_json(arguments) if isinstance(arguments, str) else arguments
+    except ValueError:
+        return None
     if not isinstance(arguments, dict):
         return None
     return {"name": entry["name"], "arguments": json.dumps(arguments)}
@@ -581,7 +580,7 @@ def merged_calls(calls: dict, delta: dict) -> None:
 
 
 def read_reply(lines, on_text, on_thinking=None, on_token=None) -> dict:
-    content, calls, finished, usage, held = [], {}, False, None, ""
+    content, calls, finished, usage, held, finish_reason = [], {}, False, None, "", None
     for line in lines:
         if not line.startswith(DATA_PREFIX):
             continue
@@ -603,6 +602,7 @@ def read_reply(lines, on_text, on_thinking=None, on_token=None) -> dict:
             held = ""
         usage = chunk.get("usage") if isinstance(chunk.get("usage"), dict) else usage
         finished = finished or bool(choice.get("finish_reason"))
+        finish_reason = choice.get("finish_reason") or finish_reason
         delta = checked_delta(choice)
         if on_token and (delta.get("content") or reasoning_in(delta) or delta.get("tool_calls")):
             on_token()
@@ -621,7 +621,8 @@ def read_reply(lines, on_text, on_thinking=None, on_token=None) -> dict:
     if is_brain_fault("".join(content)):
         raise BrainFault(f"{FAULT_REASON}; the details are in its log")
     reply = {"role": "assistant", "content": "".join(content), "tool_calls": [calls[i] for i in sorted(calls)]}
-    return {**reply, "usage": usage} if usage else reply
+    reply = {**reply, "usage": usage} if usage else reply
+    return {**reply, "finish_reason": repair.LENGTH} if finish_reason == repair.LENGTH else reply
 
 
 def brain_label(entry: dict) -> str:
@@ -1230,6 +1231,21 @@ class Brain:
         reply = messages_api.reply_from(message, calls)
         replay.remember(message, reply)
         return with_written_calls(reply, tools)
+
+    def tools_refused(self) -> bool:
+        target = self.known_target()
+        return target is not None and not self.facts_for(target).takes_tools()
+
+    def uses_text_tool_format(self) -> bool:
+        found = override_of(self.settings, self.model)
+        return found is not None and found.tool_format == remote_model.TEXT_TOOL_FORMAT
+
+    def remember_text_tool_format(self) -> None:
+        settings_module.remember_text_tool_format(self.model)
+        stored = {each.model: each for each in self.settings.model_overrides}
+        current = stored.get(self.model, remote_model.ModelOverride(self.model))
+        stored[self.model] = replace(current, tool_format=remote_model.TEXT_TOOL_FORMAT)
+        self.settings = replace(self.settings, model_overrides=tuple(stored.values()))
 
     def chat_body(self, messages, tools) -> dict:
         body = {"model": self.model, "messages": shared_messages(messages), "stream": True}

@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from arty_cli.origins import LOOPBACK_HOSTS
-from arty_cli.remote_model import THINKING_CHOICES, ModelOverride
+from arty_cli.remote_model import TEXT_TOOL_FORMAT, THINKING_CHOICES, TOOL_FORMAT_CHOICES, ModelOverride
 
 APP_FOLDER = "arty-cli"
 AUTO_CACHES_FOLDER = "auto-caches"
@@ -221,8 +221,13 @@ def stored_overrides_in(value, path: Path) -> tuple[ModelOverride, ...]:
         if thinking and thinking not in THINKING_CHOICES:
             raise SettingsError(f"thinking in model_overrides in {path} should be one of "
                                 f"{', '.join(THINKING_CHOICES)}, not {thinking!r}.")
+        tool_format = str(entry.get("tool_format") or "")
+        if tool_format and tool_format not in TOOL_FORMAT_CHOICES:
+            raise SettingsError(f"tool_format in model_overrides in {path} should be {' or '.join(TOOL_FORMAT_CHOICES)}"
+                                f", not {tool_format!r}.")
         found.append(ModelOverride(entry["model"], count_or_none(entry.get("context_tokens"), "context_tokens", path),
-                                   count_or_none(entry.get("output_tokens"), "output_tokens", path), thinking))
+                                   count_or_none(entry.get("output_tokens"), "output_tokens", path), thinking,
+                                   tool_format))
     return tuple(found)
 
 
@@ -313,6 +318,14 @@ def remember(path: Path | None = None, **changes) -> Path:
     target = path or config_path()
     stored = replace(Settings(**read_file(target)), **changes)
     return save(stored, target)
+
+
+def remember_text_tool_format(model: str, path: Path | None = None) -> Path:
+    target = path or config_path()
+    stored = Settings(**read_file(target)).model_overrides
+    current = next((override for override in stored if override.model == model), ModelOverride(model))
+    others = tuple(override for override in stored if override.model != model)
+    return remember(target, model_overrides=others + (replace(current, tool_format=TEXT_TOOL_FORMAT),))
 
 
 def remember_only(path: Path, **changes) -> Path:

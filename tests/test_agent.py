@@ -131,7 +131,7 @@ def test_a_path_the_system_rejects_is_an_error_for_the_model_not_a_crash(tmp_pat
                                    call("search", "c3", pattern="x", path="c\x00")]), ("Sorry.", []))
     answer = agent.run_turn([{"role": "user", "content": "read"}], scripted, workspace,
                             permissions.Gate(workspace, permissions.refuse), Screen())
-    assert answer == "Sorry."
+    assert answer.startswith("Sorry.")
     results = tool_results_sent(scripted, 1)
     assert len(results) == 3
     assert all(result.startswith("Error") and "null" in result for result in results)

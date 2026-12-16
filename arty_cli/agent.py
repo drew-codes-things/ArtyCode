@@ -7,7 +7,8 @@ import threading
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
 from arty_cli import (auto_watch, checks, claims, context, finish, hooks, offering, permissions, prune, receipts,
-                      remote, sandbox, tools, worktrees)
+                      remote, repair, sandbox, tools, worktrees)
+from arty_cli import settings as settings_module
 
 STUCK_REPEATS = 3
 BACKGROUNDING = re.compile(r"(?<![&>|<])&(?![&>])")
@@ -132,10 +133,7 @@ PLAN_DEFINITION = tools.function(
 def parsed_arguments(raw) -> dict:
     if isinstance(raw, dict):
         return raw
-    arguments = json.loads(raw or "{}")
-    if not isinstance(arguments, dict):
-        raise ValueError("the arguments should be a JSON object")
-    return arguments
+    return repair.loose_json(raw or "{}")
 
 
 def activity_line(name: str, arguments: dict) -> str:
@@ -318,6 +316,7 @@ class Helpers:
         self.stopped = threading.Event()
         self.asking_thread = threading.current_thread()
         self.waiting = queue.Queue()
+        self.offered = []
 
     def ask(self, question: str, preview: str = "", scope: str = "") -> str:
         if self.stopped.is_set():
@@ -608,17 +607,18 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
     return f"{checked}\n\n{worse}" if worse else checked
 
 
-def call_parts(call: dict) -> tuple[str, dict | None, str]:
+def call_parts(call: dict, definitions: list[dict] | None = None) -> tuple[str, dict | None, str]:
     function = call.get("function") or {}
     name = function.get("name", "")
+    shape = repair.shape_note(name, definitions or tools.DEFINITIONS)
     try:
         arguments = parsed_arguments(function.get("arguments"))
     except ValueError as error:
-        return name, None, f"Error: the arguments for {name} weren't valid JSON ({error}); send them again"
+        return name, None, f"Error: the arguments for {name} weren't valid JSON ({error}); send them again.{shape}"
     try:
         return name, tools.typed_arguments(name, arguments), ""
     except tools.ToolError as error:
-        return name, None, f"Error: {error}; send the call again"
+        return name, None, f"Error: {error}; send the call again.{shape}"
 
 
 def working(screen, line: str, on_main_thread: bool):
@@ -627,9 +627,11 @@ def working(screen, line: str, on_main_thread: bool):
 
 
 def result_of(call: dict, helpers: Helpers, can_explore: bool, done: list, extras) -> str:
-    name, arguments, problem = call_parts(call)
+    name, arguments, problem = call_parts(call, helpers.offered)
     if arguments is None:
         return problem
+    if not is_known_tool(name, helpers.offered, extras):
+        return f"{repair.UNKNOWN_TOOL_LEAD} {name}. {repair.unknown_tool_help(helpers.offered)}"
     show_step(helpers.screen, name, arguments)
     before = extras.hook("PreToolUse", {"tool_name": name, "tool_input": arguments}, name)
     show_problems(helpers.screen, before)
@@ -873,15 +875,20 @@ def still_too_long(error: Exception, brain) -> brain_module.WindowOverflow:
                                        model, window)
 
 
-def replied(brain, messages: list[dict], offered: list[dict], screen, squeeze) -> dict:
-    try:
+def replied(brain, messages: list[dict], offered: list[dict], screen, squeeze, as_text: bool = False) -> dict:
+    def ask() -> dict:
+        if as_text:
+            return brain.reply(repair.as_text_messages(messages), tools=[], on_text=screen.show_text)
         return brain.reply(messages, tools=offered, on_text=screen.show_text)
+
+    try:
+        return ask()
     except Exception as error:
         if squeeze is None or not is_window_overflow(error):
             raise
     squeeze(messages, True)
     try:
-        return brain.reply(messages, tools=offered, on_text=screen.show_text)
+        return ask()
     except Exception as error:
         if not is_window_overflow(error):
             raise
@@ -894,10 +901,58 @@ def with_undo_offered(offered: list[dict], workspace) -> list[dict]:
     return offered + [UNDO_DEFINITION]
 
 
+def stopped_with(messages: list[dict], screen, message: str) -> str:
+    messages.append({"role": "assistant", "content": message})
+    tell(screen, "note", message, "error")
+    return message
+
+
 def stopped_as_stuck(messages: list[dict], screen) -> str:
-    messages.append({"role": "assistant", "content": STUCK_STOPPED})
-    tell(screen, "note", STUCK_STOPPED, "error")
-    return STUCK_STOPPED
+    return stopped_with(messages, screen, STUCK_STOPPED)
+
+
+def asks_brain(brain, method: str) -> bool:
+    asked = getattr(brain, method, None)
+    return bool(asked()) if asked is not None else False
+
+
+def remember_text_format(brain, screen) -> None:
+    remembered = getattr(brain, "remember_text_tool_format", None)
+    if remembered is None:
+        return
+    try:
+        remembered()
+    except (OSError, settings_module.SettingsError) as error:
+        tell(screen, "show_activity", f"Couldn't save the text tool format for this model: {error}")
+
+
+def switch_to_text_format(state: repair.Reliability, brain, screen, notice: str, remember: bool = True) -> None:
+    state.text_mode = True
+    if not state.announced:
+        state.announced = True
+        tell(screen, "show_activity", notice)
+    if remember:
+        remember_text_format(brain, screen)
+
+
+def settle_tool_format(state: repair.Reliability, brain, screen) -> None:
+    if not state.text_mode and asks_brain(brain, "tools_refused"):
+        switch_to_text_format(state, brain, screen, repair.TEXT_UNSUPPORTED_NOTICE)
+
+
+def is_known_tool(name: str, offered: list[dict], extras) -> bool:
+    return (name in repair.tool_names(offered) or name in tools.HANDLERS or extras.handles(name)
+            or name in (EXPLORE_NAME, HELPER_TOOL, permissions.PLAN_TOOL, finish.UNDO_TOOL))
+
+
+def is_unusable(call: dict, offered: list[dict], extras) -> bool:
+    name, _arguments, problem = call_parts(call, offered)
+    return bool(problem) or not is_known_tool(name, offered, extras)
+
+
+def failed_calls(calls: list[dict], results: list[str]) -> list[tuple[str, str]]:
+    return [((call.get("function") or {}).get("name", ""), result) for call, result in zip(calls, results)
+            if result.startswith(ERROR_LEAD)]
 
 
 def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None, can_explore=True, done=None,
@@ -914,11 +969,20 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
     recent, continued, steered_from, nudges = [], 0, None, []
     approved_with, reminded = None, False
     failures, steered_failures, misses, warned_near_window = [], set(), {}, False
+    state, failed_last = repair.state_of(workspace), []
+    empty_replies = cut_replies = unreadable_blocks = 0
+    helpers.offered = offered
+    if not state.text_mode and asks_brain(brain, "uses_text_tool_format"):
+        switch_to_text_format(state, brain, screen, repair.TEXT_REMEMBERED_NOTICE, remember=False)
     while True:
         if stopped is not None and stopped.is_set():
             return HELPER_STOPPED
+        settle_tool_format(state, brain, screen)
+        if state.text_mode:
+            repair.with_text_prompt(messages, offered)
         with thinking(screen):
-            reply = replied(brain, messages, offered, screen, squeeze)
+            reply = replied(brain, messages, offered, screen, squeeze, state.text_mode)
+        settle_tool_format(state, brain, screen)
         tell(screen, "count_reply", reply)
         context.calibrate(brain, messages, offered, reply)
         if context.near_window(brain, reply) and not warned_near_window:
@@ -929,6 +993,33 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
             return HELPER_STOPPED
         content = reply.get("content") or ""
         calls = reply.get("tool_calls") or []
+        if reply.get("finish_reason") == repair.LENGTH:
+            cut_replies += 1
+            messages.append({"role": "assistant", "content": kept_reply(content, CUT_SHORT)})
+            if cut_replies > repair.MAX_LENGTH_RETRIES:
+                return stopped_with(messages, screen, repair.LENGTH_STOPPED.format(count=cut_replies))
+            messages.append({"role": "user", "content": CUT_SHORT_ANSWER})
+            continue
+        cut_replies = 0
+        problems = []
+        if state.text_mode and not calls:
+            calls, problems = repair.text_calls(content, offered)
+            content = "" if calls else content
+        if problems and not calls:
+            unreadable_blocks += 1
+            messages.append({"role": "assistant", "content": content})
+            if unreadable_blocks > repair.MAX_TEXT_FORMAT_RETRIES:
+                return stopped_with(messages, screen, repair.FORMAT_STOPPED.format(problem=problems[0]))
+            messages.append({"role": "user", "content": repair.TEXT_FORMAT_PROBLEM.format(problem=problems[0])})
+            continue
+        unreadable_blocks = 0
+        if not calls and not content.strip():
+            empty_replies += 1
+            if empty_replies > repair.MAX_EMPTY_RETRIES:
+                return stopped_with(messages, screen, repair.EMPTY_STOPPED.format(count=empty_replies))
+            messages.append({"role": "user", "content": repair.NUDGE_AFTER_EMPTY})
+            continue
+        empty_replies = 0
         if not calls:
             if approved_with is not None and not reminded and len(done) == approved_with:
                 messages.append({"role": "assistant", "content": content})
@@ -950,13 +1041,20 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
             if stop_hooks and asked_to_carry_on(messages, extras, screen, continued):
                 continued += 1
                 continue
-            return content
+            if not failed_last:
+                return content
+            honest = f"{content}\n\n{repair.not_finished_note(failed_last)}"
+            messages[-1] = {"role": "assistant", "content": honest}
+            return honest
         nudges = []
+        calls = repair.repaired_calls(calls, offered)
         messages.append({"role": "assistant", "content": content or None, "tool_calls": calls})
         for call in calls:
             tell(screen, "show_tool_call", call)
         raw_results = results_of(calls, helpers, can_explore, done, extras)
         results = advised_results(calls, raw_results, misses, workspace, gate)
+        failed_last = failed_calls(calls, raw_results)
+        state.failures += sum(is_unusable(call, offered, extras) for call in calls)
         for call, result in zip(calls, results):
             messages.append({"role": "tool", "tool_call_id": call.get("id") or "", "content": result})
             tell(screen, "show_tool_result", call, result)
@@ -965,6 +1063,9 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
                 warning = sandbox.auto_warning(workspace) if gate.mode == permissions.AUTO else ""
                 tell(screen, "tell_mode_entered", gate.mode, warning)
         offered = with_undo_offered(offered, workspace)
+        helpers.offered = offered
+        if not state.text_mode and state.failures >= repair.TEXT_FORMAT_AFTER_FAILURES:
+            switch_to_text_format(state, brain, screen, repair.TEXT_SWITCH_NOTICE)
         if squeeze:
             squeeze(messages)
         if on_round:

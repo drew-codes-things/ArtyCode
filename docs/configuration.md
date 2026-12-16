@@ -88,6 +88,8 @@ what was learned:
 ```
 
 `thinking` is `on`, `off` or an effort level (`low`, `medium`, `high`, `xhigh`, `max`). Every part is optional.
+`tool_format` is `text` for a model that needs its tools written as text; ArtyCode sets it itself after a model keeps failing
+tool calls (see [Tools](tools.md#when-a-model-gets-a-tool-call-wrong)), and you can set it by hand or remove it.
 
 ## Permission rules
 
