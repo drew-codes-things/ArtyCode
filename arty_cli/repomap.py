@@ -15,7 +15,7 @@ from pathlib import Path
 from arty_cli import switches, tools
 
 SWITCH = "repoMap"
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 BUILD_SECONDS = 10.0
 DEFAULT_MAX_CHARS = 3600
 MAX_FILES = 3000
@@ -170,7 +170,7 @@ def local_names(node) -> set[str]:
 class PythonFacts(ast.NodeVisitor):
     def __init__(self):
         self.scope, self.kinds, self.locals = [], [], [set()]
-        self.defs, self.calls, self.refs, self.imports = [], [], [], {}
+        self.defs, self.calls, self.refs, self.imports, self.bases = [], [], [], {}, {}
         self.dynamic = False
         self.seen_refs = set()
 
@@ -195,6 +195,8 @@ class PythonFacts(ast.NodeVisitor):
         self.scope.pop()
 
     def visit_ClassDef(self, node):
+        names = [dotted_chain(base).rpartition(".")[2] for base in node.bases]
+        self.bases[".".join([*self.scope, node.name])] = [name for name in names if name]
         self.enter(node, "c")
 
     def visit_FunctionDef(self, node):
@@ -257,22 +259,22 @@ class PythonFacts(ast.NodeVisitor):
 def python_facts(text: str) -> dict:
     tree = parsed_python(text)
     if tree is None:
-        return {"defs": broken_python_defs(text), "calls": [], "refs": [], "imports": {}, "dynamic": False}
+        return {"defs": broken_python_defs(text), "calls": [], "refs": [], "imports": {}, "bases": {}, "dynamic": False}
     facts = PythonFacts()
     try:
         for statement in tree.body:
             facts.visit(statement)
     except (RecursionError, MemoryError):
-        return {"defs": broken_python_defs(text), "calls": [], "refs": [], "imports": {}, "dynamic": False}
+        return {"defs": broken_python_defs(text), "calls": [], "refs": [], "imports": {}, "bases": {}, "dynamic": False}
     return {"defs": facts.defs, "calls": counted(facts.calls), "refs": facts.refs, "imports": facts.imports,
-            "dynamic": facts.dynamic}
+            "bases": facts.bases, "dynamic": facts.dynamic}
 
 
 def facts_in(path: Path, text: str, deadline: float | None = None) -> dict:
     if path.suffix.lower() in PYTHON_SUFFIXES:
         return python_facts(text)
     defs = regex_defs(path, text)
-    return {"defs": defs, "calls": listed_calls(text, defs, deadline), "refs": [], "imports": {}, "dynamic": False}
+    return {"defs": defs, "calls": listed_calls(text, defs, deadline), "refs": [], "imports": {}, "bases": {}, "dynamic": False}
 
 
 def symbols_in(path: Path, text: str) -> list[str]:
@@ -354,13 +356,18 @@ class RepoMap:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             descriptor, temporary = tempfile.mkstemp(dir=self.cache_path.parent, suffix=".tmp")
             try:
-                with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                try:
+                    handle = os.fdopen(descriptor, "w", encoding="utf-8")
+                except BaseException:
+                    os.close(descriptor)
+                    raise
+                with handle:
                     handle.write(json.dumps({"version": CACHE_VERSION, "files": entries}))
                 os.replace(temporary, self.cache_path)
-            except OSError:
+            except BaseException:
                 Path(temporary).unlink(missing_ok=True)
                 raise
-        except OSError as error:
+        except (OSError, ValueError, TypeError) as error:
             self.problem = f"Couldn't save the project map cache in {self.cache_path}: {error}"
 
     def fresh_entry(self, path: Path, stamp: list, deadline: float | None = None) -> dict:

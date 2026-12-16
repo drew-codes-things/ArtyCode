@@ -29,6 +29,10 @@ BM25_B = 0.75
 NAME_WEIGHT = 3
 ANY_FOLDERS = "**"
 MAX_RULE_SEGMENTS = 64
+MAX_ANCESTORS = 50
+MAX_RULE_DOUBLE_STARS = 8
+IGNORE_WORK_BUDGET = 200_000
+IGNORE_BUDGET_NOTE = ("The .gitignore rules were too costly to check fully; some ignored files may be listed.")
 MODULE_FILE = "<module>"
 FILE_AND_LINE = re.compile(r"^(.+):(\d+)$")
 IDENTIFIER_WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
@@ -109,11 +113,11 @@ class IgnoreRule:
     negated: bool
     folders_only: bool
 
-    def matches(self, inside: str) -> bool:
+    def matches(self, inside: str, spend) -> bool:
         parts = inside.split("/")
         if not self.anchored:
-            return segment_matches(parts[-1], self.segments[0])
-        return path_matches(self.segments, parts)
+            return spend(1) and segment_matches(parts[-1], self.segments[0])
+        return path_matches(self.segments, parts, spend)
 
 
 def segment_matches(name: str, pattern: str) -> bool:
@@ -123,13 +127,15 @@ def segment_matches(name: str, pattern: str) -> bool:
         return False
 
 
-def path_matches(pattern: tuple, parts: list[str]) -> bool:
+def path_matches(pattern: tuple, parts: list[str], spend) -> bool:
     memo = {}
 
     def at(slot: int, place: int) -> bool:
         key = (slot, place)
         if key not in memo:
-            if slot == len(pattern):
+            if not spend(1):
+                memo[key] = False
+            elif slot == len(pattern):
                 memo[key] = place == len(parts)
             elif pattern[slot] == ANY_FOLDERS:
                 last = slot == len(pattern) - 1
@@ -150,7 +156,7 @@ def ignore_rule(line: str) -> IgnoreRule | None:
     folders_only = text.endswith("/")
     text = text.rstrip("/").removeprefix("\\")
     segments = collapsed_segments(part for part in text.split("/") if part)
-    if not segments or len(segments) > MAX_RULE_SEGMENTS:
+    if not segments or len(segments) > MAX_RULE_SEGMENTS or segments.count(ANY_FOLDERS) > MAX_RULE_DOUBLE_STARS:
         return None
     return IgnoreRule(segments, "/" in text, negated, folders_only)
 
@@ -160,8 +166,27 @@ def collapsed_segments(parts) -> tuple:
     for part in parts:
         if part == ANY_FOLDERS and kept and kept[-1] == ANY_FOLDERS:
             continue
-        kept.append(part.replace("[^", "[!"))
+        kept.append(negated_classes(part))
     return tuple(kept)
+
+
+def negated_classes(segment: str) -> str:
+    out, position = [], 0
+    while position < len(segment):
+        if segment[position] != "[":
+            out.append(segment[position])
+            position += 1
+            continue
+        start = position + 1
+        negation = start < len(segment) and segment[start] in "!^"
+        inside = start + 1 if negation else start
+        close = segment.find("]", inside + 1)
+        if close == -1:
+            out.append(segment[position:])
+            break
+        out.append("[" + ("!" if negation else "") + segment[inside:close + 1])
+        position = close + 1
+    return "".join(out)
 
 
 def file_stamp(place: Path) -> tuple | None:
@@ -171,7 +196,7 @@ def file_stamp(place: Path) -> tuple | None:
         info = place.stat()
     except OSError:
         return None
-    return (info.st_mtime_ns, info.st_size)
+    return (info.st_mtime_ns, info.st_size, info.st_ino, info.st_ctime_ns)
 
 
 class Ignores:
@@ -180,12 +205,21 @@ class Ignores:
         self.rules = {}
         self.verdicts = {}
         self.store = store if store is not None else {}
+        self.work_left = IGNORE_WORK_BUDGET
+        self.exhausted = False
+
+    def spend(self, steps: int) -> bool:
+        if self.work_left < steps:
+            self.exhausted = True
+            return False
+        self.work_left -= steps
+        return True
 
     def gitignore_place(self, folder: str) -> Path:
         return self.root / folder / ".gitignore" if folder else self.root / ".gitignore"
 
-    def signature(self) -> tuple | None:
-        return file_stamp(self.gitignore_place(""))
+    def signature(self) -> tuple:
+        return tuple(sorted((place, file_stamp(Path(place))) for place in self.store))
 
     def rules_in(self, folder: str) -> list[IgnoreRule]:
         if folder not in self.rules:
@@ -208,11 +242,17 @@ class Ignores:
         if key in self.verdicts:
             return self.verdicts[key]
         parts, verdict = relative.split("/"), False
+        if self.exhausted:
+            return False
         for depth in range(len(parts)):
+            if self.exhausted:
+                break
             folder = "/".join(parts[:depth])
             inside = "/".join(parts[depth:])
             for rule in self.rules_in(folder):
-                if (is_folder or not rule.folders_only) and rule.matches(inside):
+                if self.exhausted:
+                    break
+                if (is_folder or not rule.folders_only) and rule.matches(inside, self.spend):
                     verdict = not rule.negated
         self.verdicts[key] = verdict
         return verdict
@@ -270,14 +310,17 @@ class Index:
     def __init__(self, entries: dict, unread: int, ignores: Ignores, truncated: bool = False):
         self.unread = unread
         self.truncated = truncated
+        self.ignores = ignores
         self.entries = {file: entry for file, entry in entries.items() if not is_hidden_from_search(file, ignores)}
-        self.defs, self.by_name, self.sites = {}, {}, {}
+        self.defs, self.by_name, self.sites, self.bases = {}, {}, {}, {}
         self.dynamic_files = []
         for file, entry in self.entries.items():
             for qual, line, end, doc, kind in entry.get("defs", []):
                 found = Definition(file, qual, line, end, doc, kind)
                 self.defs[(file, qual)] = found
                 self.by_name.setdefault(found.name, []).append(found)
+            for owner, names in entry.get("bases", {}).items():
+                self.bases[(file, owner)] = names
             self.add_sites(file, entry)
             if entry.get("dynamic"):
                 self.dynamic_files.append(file)
@@ -344,10 +387,25 @@ class Index:
             return (EXACT, 1) if (target.file, target.qual) == (site.file, wanted) else None
         return self.by_count(self.candidates(site.name, methods=True), target)
 
+    def ancestor_names(self, file: str, owner: str) -> set[str]:
+        found, waiting = set(), list(self.bases.get((file, owner), []))
+        while waiting and len(found) < MAX_ANCESTORS:
+            name = waiting.pop()
+            if name in found:
+                continue
+            found.add(name)
+            for parent in self.by_name.get(name, []):
+                waiting.extend(self.bases.get((parent.file, parent.qual), []))
+        return found
+
     def judge_own_reference(self, site: Site, target: Definition) -> tuple[str, int] | None:
         owner = self.class_around(site.file, site.scope)
         wanted = f"{owner}.{site.name}" if owner else ""
-        return (EXACT, 1) if (target.file, target.qual) == (site.file, wanted) else None
+        if self.defines_here(site.file, wanted):
+            return (EXACT, 1) if (target.file, target.qual) == (site.file, wanted) else None
+        inherited = owner and target.kind == METHOD_KIND and target.parent.rpartition(".")[2] in self.ancestor_names(
+            site.file, owner)
+        return (LIKELY, 1) if inherited else None
 
     def judge_other_method(self, site: Site, target: Definition) -> tuple[str, int] | None:
         imported = self.imports_of(site.file).get(site.receiver) if "." not in site.receiver else None
@@ -402,12 +460,16 @@ def code_index(workspace) -> Index:
         entries = mapper.entries()
         unread, truncated = mapper.unread, mapper.truncated
         remembered = mapper.index_of
-        if (remembered is not None and remembered[0] is entries and remembered[1].unread == unread
-                and remembered[2] == ignores.signature()):
-            return remembered[1]
-        index = Index(entries, unread, ignores, truncated)
-        mapper.index_of = (entries, index, ignores.signature())
-        return index
+    before = ignores.signature()
+    if (remembered is not None and remembered[0] is entries and remembered[1].unread == unread
+            and remembered[2] == before):
+        return remembered[1]
+    index = Index(entries, unread, ignores, truncated)
+    after = ignores.signature()
+    if all(dict(after).get(place) == stamp for place, stamp in before):
+        with mapper.lock:
+            mapper.index_of = (entries, index, after)
+    return index
 
 
 def tests_reaching(index: Index, starts: list[Definition]) -> tuple[list[str], bool]:
@@ -494,8 +556,8 @@ def notes_for(index: Index, tree_unsure: bool, targets: list[Definition], names_
     notes = list(names_clash)
     reasons = []
     if tree_unsure:
-        reasons.append("some callers are matched by name only ([likely] has one candidate, [ambiguous] several and is "
-                       "not followed further)")
+        reasons.append("some callers are matched by name only ([likely] has one candidate or is an inherited method "
+                       "matched by class name, [ambiguous] has several and is not followed further)")
     if any(not is_python(found.file) for found in targets):
         reasons.append("this language is read with patterns, not a full parser, so calls are matched by name")
     if index.has_dynamic_files():
@@ -507,7 +569,8 @@ def notes_for(index: Index, tree_unsure: bool, targets: list[Definition], names_
         notes.append("Approximate: " + "; ".join(reasons) + ".")
     else:
         notes.append("Followed every call and every self or plain-name reference the parser can see in the indexed Python "
-                     "files; a method handed over as some other object's attribute without being called is not seen.")
+                     "files (inherited methods are matched by class name and marked likely); a method handed over "
+                     "as some other object's attribute without being called is not seen.")
     notes.extend(index_notes(index))
     return notes
 
@@ -518,6 +581,8 @@ def index_notes(index: Index) -> list[str]:
         notes.append(NOT_BUILT_NOTE.format(unread=index.unread, seconds=repomap.BUILD_SECONDS))
     if index.truncated:
         notes.append(TRUNCATED_NOTE.format(limit=repomap.MAX_FILES))
+    if index.ignores.exhausted:
+        notes.append(IGNORE_BUDGET_NOTE)
     return notes
 
 
@@ -720,5 +785,7 @@ def search_code(workspace, query, path=".", glob="*"):
         out.append(f"  ... {note}")
     if meaning:
         out += ["Related by meaning (names, paths, docstrings):", *[f"  {definition_line(found)}" for found in meaning]]
-    out.extend(index_notes(index))
+    out.extend(note for note in index_notes(index))
+    if ignores.exhausted and IGNORE_BUDGET_NOTE not in out:
+        out.append(IGNORE_BUDGET_NOTE)
     return tools.clipped("\n".join(out), workspace.result_chars)

@@ -117,7 +117,7 @@ building between calls, but nothing is saved to disk.
   that reaches the symbol through calls (up to 6 levels; ambiguous callers are not followed, and the answer says when that
   may have hidden a test), or says that none does. For a file it lists each definition in
   it that other files use, with a few of the places. A function passed around as a value (a handler table, a callback)
-  is listed as `(referenced, not called)`; that includes `self.method` handed over inside its own class (a callback, a thread target), but not a method
+  is listed as `(referenced, not called)`; that includes `self.method` handed over inside its own class (a callback, a thread target), and a method inherited from a base class or mixin (matched by class name, so marked `[likely]`), but not a method
   handed over as some other object's attribute.
 - `search_code` takes words, an identifier or a regular expression, and optionally `path` (a folder inside the project)
   and `glob`. The answer has three parts: definitions named exactly that, exact matching lines (up to 25), and

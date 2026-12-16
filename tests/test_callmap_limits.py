@@ -271,3 +271,114 @@ def test_a_failed_save_leaves_no_temporary_file(tmp_path, monkeypatch):
     mapper.entries()
     assert "Couldn't save" in mapper.problem
     assert list(cache.glob("*.tmp")) == []
+
+
+def alternating_rule(stars, tail="n.py"):
+    return "/".join(["**", "x"] * stars) + "/" + tail
+
+
+def test_a_rule_with_more_than_eight_double_stars_is_dropped(tmp_path):
+    write(tmp_path, ".gitignore", alternating_rule(9, "z.py") + "\n" + alternating_rule(8, "y.py") + "\n")
+    ignores = codesearch.Ignores(tmp_path)
+    assert not ignores.is_ignored("/".join(["x"] * 9 + ["z.py"]))
+    assert ignores.is_ignored("/".join(["x"] * 8 + ["y.py"]))
+
+
+def test_a_thousand_costly_rules_in_a_deep_folder_stay_fast_and_say_so(tmp_path):
+    write(tmp_path, ".gitignore", "\n".join(alternating_rule(8, f"n{number}.py") for number in range(1000)) + "\n")
+    deep = "/".join(f"d{level}" for level in range(30))
+    for number in range(20):
+        write(tmp_path, f"{deep}/app{number}.py", f"def start{number}():\n    pass\n")
+    workspace = workspace_for(tmp_path)
+    for name, arguments in (("impact", {"target": "start3"}), ("search_code", {"query": "start3"})):
+        started = time.monotonic()
+        answer = ask(workspace, name, **arguments)
+        assert time.monotonic() - started < 3, name
+        assert not answer.startswith("Error") and "app3.py:1" in answer
+    assert "too costly to check fully" in ask(workspace, "impact", target="start3")
+
+
+def test_nested_gitignores_with_many_rules_stay_fast(tmp_path):
+    folder = ""
+    for level in range(31):
+        folder = f"{folder}/n{level}" if folder else "n0"
+        write(tmp_path, f"{folder}/.gitignore", "\n".join(alternating_rule(8, f"q{number}.py") for number in range(100)) + "\n")
+    write(tmp_path, f"{folder}/app.py", "def start():\n    pass\n")
+    workspace = workspace_for(tmp_path)
+    for name, arguments in (("impact", {"target": "start"}), ("search_code", {"query": "start"})):
+        started = time.monotonic()
+        assert "app.py:1" in ask(workspace, name, **arguments)
+        assert time.monotonic() - started < 3, name
+
+
+def test_the_index_is_built_without_holding_the_map_lock(tmp_path, monkeypatch):
+    write(tmp_path, "a.py", "def start():\n    pass\n")
+    workspace = workspace_for(tmp_path)
+    held = []
+    original = codesearch.Index
+
+    class Watching(original):
+        def __init__(self, *arguments, **options):
+            held.append(workspace.repo_map.lock._is_owned())
+            super().__init__(*arguments, **options)
+
+    monkeypatch.setattr(codesearch, "Index", Watching)
+    ask(workspace, "impact", target="start")
+    assert held == [False]
+
+
+INHERITED = ("class Base:\n    def on_base(self):\n        pass\n\n\nclass Mixin:\n    def on_mix(self):\n        pass\n\n\n"
+             "class Child(Base, Mixin):\n    def wire(self, bus):\n        bus.subscribe(self.on_base)\n        bus.subscribe(self.on_mix)\n")
+
+
+@pytest.mark.parametrize("target", ["Base.on_base", "Mixin.on_mix"])
+def test_a_method_inherited_and_handed_over_through_self_is_a_likely_reference(tmp_path, target):
+    write(tmp_path, "a.py", INHERITED)
+    answer = ask(workspace_for(tmp_path), "impact", target=target, depth=1)
+    assert "Child.wire" in answer and "referenced, not called" in answer and "[likely]" in answer
+    assert "inherited" in answer
+
+
+def test_self_data_in_an_unrelated_class_is_not_a_caller_of_a_method_of_the_same_name(tmp_path):
+    write(tmp_path, "a.py", "class Box:\n    def size(self):\n        return 1\n\n\nclass Unrelated:\n    def peek(self):\n        return self.size\n")
+    assert "Unrelated.peek" not in ask(workspace_for(tmp_path), "impact", target="Box.size", depth=1)
+
+
+def test_a_caret_only_means_negation_right_after_the_bracket_that_opens_a_class(tmp_path):
+    write(tmp_path, ".gitignore", "[a[^b]x.py\n")
+    ignores = codesearch.Ignores(tmp_path)
+    assert ignores.is_ignored("^x.py") and not ignores.is_ignored("!x.py") and ignores.is_ignored("ax.py")
+
+
+def test_the_rule_cache_key_includes_the_inode_and_change_time(tmp_path):
+    place = write(tmp_path, ".gitignore", "a\n")
+    stamp = codesearch.file_stamp(place)
+    assert place.stat().st_ino in stamp and place.stat().st_ctime_ns in stamp
+
+
+def test_a_changed_nested_gitignore_refreshes_the_index(tmp_path):
+    write(tmp_path, "sub/.gitignore", "\n")
+    write(tmp_path, "sub/a.py", "def start():\n    pass\n")
+    workspace = workspace_for(tmp_path)
+    assert "sub/a.py:1" in ask(workspace, "impact", target="start")
+    write(tmp_path, "sub/.gitignore", "a.py\nextra to change the size\n")
+    assert "No definition" in ask(workspace, "impact", target="start")
+
+
+def test_a_failed_save_of_any_kind_leaves_no_temporary_file_and_no_open_descriptor(tmp_path, monkeypatch):
+    import json
+    import os
+    write(tmp_path, "a.py", "def f():\n    pass\n")
+    for breaking, name in ((json, "dumps"), (os, "fdopen")):
+        cache = tmp_path.parent / f"cache-{name}"
+        before = len(os.listdir("/proc/self/fd"))
+
+        def refuse(*arguments, **options):
+            raise ValueError("cannot")
+
+        monkeypatch.setattr(breaking, name, refuse)
+        mapper = repomap.RepoMap(tmp_path, cache)
+        mapper.entries()
+        monkeypatch.undo()
+        assert mapper.problem and list(cache.glob("*.tmp")) == []
+        assert len(os.listdir("/proc/self/fd")) <= before
