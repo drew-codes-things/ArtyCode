@@ -443,15 +443,19 @@ def leave_on_signal(number, _frame) -> None:
     raise SystemExit(SIGNAL_EXIT_BASE + number)
 
 
+def is_chat_session(arguments) -> bool:
+    return screen.is_interactive() and not arguments.once and not arguments.words
+
+
 @contextlib.contextmanager
-def signals_end_cleanly():
+def signals_end_cleanly(takes_interrupt_back: bool = False):
     previous = {}
     if threading.current_thread() is threading.main_thread():
         for name in ENDING_SIGNALS:
             number = getattr(signal, name, None)
             if number is not None:
                 previous[number] = signal.signal(number, leave_on_signal)
-        if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        if takes_interrupt_back and signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
             previous[signal.SIGINT] = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
         yield
@@ -467,8 +471,9 @@ def main(argv=None) -> int:
         return upkeep.run(argv)
     if mcp_sign_in.handles(argv):
         return mcp_sign_in.run(argv)
-    with signals_end_cleanly():
-        return main_session(parse_arguments(argv))
+    arguments = parse_arguments(argv)
+    with signals_end_cleanly(takes_interrupt_back=is_chat_session(arguments)):
+        return main_session(arguments)
 
 
 def main_session(arguments) -> int:
