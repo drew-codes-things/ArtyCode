@@ -280,7 +280,8 @@ OWN_SETTINGS = "changes ArtyCode's own settings: {path}"
 NAMES_OWN_SETTINGS = "names ArtyCode's own settings ({name})"
 UNREADABLE = "ArtyCode can't tell which programs this runs"
 SCRIPT_READERS = re.compile(r"^(python[0-9.]*|pypy[0-9.]*|py|node|nodejs|deno|bun|ruby|perl|php|lua|sh|bash|zsh|dash|"
-                            r"ksh|fish|pwsh|powershell|cmd|busybox)$")
+                            r"ksh|fish|pwsh|powershell|cmd|busybox|rbash|ash|mksh|yash|posh|tcsh|csh|oksh|loksh|hush|"
+                            r"elvish|nu|xonsh)$")
 FROM_INPUT_MARKS = {"-", "-s"}
 STANDARD_INPUT_PATH = re.compile(r"^(/dev/stdin|/dev/fd/\d+|/proc/(self|thread-self|\d+)/fd/\d+)$")
 MAKE_PROGRAMS = {"make", "gmake", "bmake"}

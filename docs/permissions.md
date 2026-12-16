@@ -415,12 +415,15 @@ script: a shell or interpreter with no script named, also behind a program that 
 `| python3 -`, `| xargs sh -c`, `| timeout 5 sh`, `| flock ./l sh`, `| sudo -u x -- sh`), `sudo -s`, `sudo -i` and
 `su` without a command, a script read from `/dev/stdin`, `/dev/fd/0` or `/proc/self/fd/0` (`| source /dev/stdin`, `|
 awk -f /dev/stdin`, `| python3 /dev/stdin`), or interpreter code given with `-c` or `-e` that reads its input (`|
-python3 -c '...sys.stdin...'`). Behind such a program every word is tried as the program, so `| xargs grep -l bash` is
-also counted. So `git -c color.ui=always log`, `git -c user.name=x commit` and `git -C sub status` are still allowed
-by an allow rule such as `git *`, while `git -c core.pager=less log` asks under an ask rule and is refused under a
-deny rule. `git -c core.editor=vim commit` is refused under a deny rule on purpose: an editor is a program like any
-other, so set it in your own git settings instead. With no `run_command` deny or ask rule set, none of this applies
-and git runs as before.
+python3 -c '...sys.stdin...'`). Behind such a program every word is tried as the program, so while command rules are
+set a piped launcher whose arguments name a shell or interpreter (`| xargs grep -l bash`) and git fed by `xargs` are
+refused on purpose. The shells followed are `sh`, `bash`, `rbash`, `dash`, `ash`, `hush`, `zsh`, `ksh`, `mksh`,
+`oksh`, `loksh`, `yash`, `posh`, `csh`, `tcsh`, `fish`, `elvish`, `nu`, `xonsh`, `pwsh`, `powershell` and `cmd`, also
+as a `busybox` applet, and `run0` counts as a program that starts another like `sudo`. So `git -c color.ui=always
+log`, `git -c user.name=x commit` and `git -C sub status` are still allowed by an allow rule such as `git *`, while
+`git -c core.pager=less log` asks under an ask rule and is refused under a deny rule. `git -c core.editor=vim commit`
+is refused under a deny rule on purpose: an editor is a program like any other, so set it in your own git settings
+instead. With no `run_command` deny or ask rule set, none of this applies and git runs as before.
 
 **Limits of command rules.** A deny or ask rule for a program doesn't see that program run from inside a script file
 (`bash build.sh`, `python tool.py`) or by interpreter code on the line (an allow on `python *` covers `python -c` code
@@ -428,11 +431,12 @@ that runs any program, and code that reads its input in a way ArtyCode doesn't s
 program started by another program that runs its input or its arguments as commands, such as `sed e`, `awk
 '{system($0)}'`, `perl -ne 'system $_'`, `sqlite3` with `.shell`, `vim -es`, `ed`, `m4`, `parallel` with no command,
 or `crontab -` (which schedules it for later). It doesn't see what a variable makes a program load or run, such as
-`LD_PRELOAD` or `BASH_ENV`, or a program saved in one step and started by a later, plain-looking one: a pager, hook,
-alias or helper written into this project's git settings file directly (`tee -a .git/config`) and then used by `git`,
-or a script written to a file and run later. A rule is checked when the command is about to run, so a background job
-started earlier can change files between that check and the run. **s** saves an allow rule in the project's `allow`
-list, which an ask rule in `rules` still overrides.
+`LD_PRELOAD` or `BASH_ENV`, a repository brought in by `git submodule add` or `git clone` whose settings a later git
+run uses, or a program saved in one step and started by a later, plain-looking one: a pager, hook, alias or helper
+written into this project's git settings file directly (`tee -a .git/config`) and then used by `git`, or a script
+written to a file and run later. A rule is checked when the command is about to run, so a background job started
+earlier can change files between that check and the run. **s** saves an allow rule in the project's `allow` list,
+which an ask rule in `rules` still overrides.
 
 **Rules that can't be read.** A rule that can't be read never gives more access. A broken allow rule is skipped, with
 a message at the start naming the file and the entry. Anything that might hide a deny or an ask rule stops ArtyCode at

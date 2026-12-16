@@ -196,7 +196,7 @@ LAUNCHER_PROGRAMS = {"systemd-run", "systemd-inhibit", "stdbuf", "setsid", "floc
                      "unshare", "nsenter", "script", "gdb", "lldb", "valgrind", "xvfb-run", "busybox", "toybox",
                      "parallel", "chrt", "taskset", "runuser", "pkexec", "fakeroot", "unbuffer", "dbus-run-session",
                      "ssh-agent", "firejail", "bwrap", "proot", "torsocks", "proxychains", "proxychains4", "faketime",
-                     "sg", "newgrp", "start-stop-daemon", "daemonize", "catchsegv", "nocache"}
+                     "sg", "newgrp", "start-stop-daemon", "daemonize", "catchsegv", "nocache", "run0"}
 WRAPPER_PROGRAMS = {"sudo", "su", "doas", "env", "xargs", "eval", "exec", "source", ".", "nohup", "time", "timeout",
                     "nice", "ionice", "watch", "command", "builtin"} | LAUNCHER_PROGRAMS
 SHELL_KEYWORDS = {"if", "then", "else", "elif", "fi", "while", "until", "do", "done", "for", "case", "esac", "in",
@@ -239,7 +239,8 @@ SUBCOMMAND_PROGRAMS = {"git", "npm", "yarn", "pnpm", "cargo", "go", "docker", "p
                        "systemctl", "gh", "helm", "terraform", "composer", "bundle", "gem", "rustup", "flutter",
                        "dart", "swift"}
 ENVIRONMENT_SETTING = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd"}
+SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd", "rbash", "ash", "mksh",
+                  "yash", "posh", "tcsh", "csh", "oksh", "loksh", "hush", "elvish", "nu", "xonsh"}
 LAUNCHING_OTHERS = WRAPPER_PROGRAMS | SHELL_PROGRAMS
 UNREADABLE_COMMAND_STARTS = re.compile(r"\$\(|[;&|()`{}\n\r]")
 UNREADABLE_WORD_EDGES = "\"'\\$<>"

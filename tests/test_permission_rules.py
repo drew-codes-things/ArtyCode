@@ -793,3 +793,28 @@ def test_env_and_sudo_name_the_folder_they_run_in(words, moved):
     assert admin.directory_after("env", words) == moved
     sudo_words = ["-D" if word == "-C" else word for word in words]
     assert admin.directory_after("sudo", sudo_words) == moved
+
+
+MORE_SHELLS = ["rbash", "ash", "mksh", "yash", "posh", "tcsh", "csh", "oksh", "loksh", "hush", "elvish", "nu", "xonsh"]
+
+
+@pytest.mark.parametrize("shell", MORE_SHELLS)
+def test_every_listed_shell_is_followed_into_its_script_text(places, shell):
+    gate, asker = gate_with(places, [rule("run_command", "deny", "curl:*")], permissions.ALLOW_ALL)
+    assert gate.check("run_command", command(f"{shell} -c 'curl x'")) is not None
+    assert gate.check("run_command", command(f"echo 'curl x' | {shell}")) is not None
+    assert asker.questions == []
+
+
+RUN0_AND_BUSYBOX_SHELLS = [
+    "run0 curl x", "run0 --user=x curl x", "echo 'curl x' | run0 sh", "echo 'curl x' | run0 --user=x sh",
+    "busybox ash -c 'curl x'", "busybox hush -c 'curl x'", "echo 'curl x' | busybox ash",
+    "echo 'curl x' | busybox hush", "echo 'curl x' | sudo busybox sh",
+]
+
+
+@pytest.mark.parametrize("line", RUN0_AND_BUSYBOX_SHELLS)
+def test_run0_and_busybox_shell_applets_are_followed(places, line):
+    gate, asker = gate_with(places, [rule("run_command", "deny", "curl:*")], permissions.ALLOW_ALL)
+    assert gate.check("run_command", command(line)) is not None
+    assert asker.questions == []
