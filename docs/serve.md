@@ -45,7 +45,8 @@ new key, stop the server, remove the file and start it again.
   questions.
 - **Limits.** Bodies up to 256 KB, prompts up to 200,000 characters, `--max-sessions` sessions running at once
   (default 4, at most 32; `429` when full), 32 connections at once and 16 from one address (`503` beyond; every
-  program on this computer shares the address `127.0.0.1`), and about 2 requests a second per client with bursts up to
+  program on this computer counts as one address, whichever loopback address it uses, `127.0.0.2` or `::1`
+  included), and about 2 requests a second per client with bursts up to
   60 (`429` with `Retry-After`). Requests without the right key have an allowance of their own, where each costs ten,
   so wrong keys never slow down a client that has the right one. A request's headers and body must arrive within 15
   seconds (`408`, or the connection is closed).
@@ -62,10 +63,14 @@ new key, stop the server, remove the file and start it again.
   `localhost` still are not. The traffic isn't encrypted, so an SSH tunnel to `127.0.0.1` is the safer way to reach it
   from elsewhere.
 
-Each session runs as its own ArtyCode process with the project as its folder. Ctrl-C (or `SIGTERM` or `SIGHUP`) stops
+Each session runs as its own ArtyCode process with the project as its folder. That process never loads Python code
+from the project, from temporary folders, or from `PYTHONPATH` folders that don't exist yet, and the server warns when
+it starts if ArtyCode's own code is inside the project (run it from an installed copy then). Ctrl-C (or `SIGTERM` or `SIGHUP`) stops
 the server and ends every session at once; a session still working is told to stop first, given 5 seconds, then
 stopped. Ending a session drops the prompts still waiting in its queue and stops the commands it started, background
 ones too. On Linux the server also stops any command a session left behind when its process ended some other way.
+That last sweep is best effort: it finds the commands by a mark in their environment, so a command that starts a
+program in a new session without that mark (`env -u ARTY_API_SESSION setsid ...`) is not found and keeps running.
 
 ## Endpoints
 

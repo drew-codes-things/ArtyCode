@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -37,6 +38,7 @@ DEFAULT_MAX_SESSIONS = 4
 MAX_ALLOWED_SESSIONS = 32
 MAX_CONNECTIONS = 32
 MAX_CONNECTIONS_PER_CLIENT = 16
+LOOPBACK_CLIENT = "this computer"
 REQUEST_SECONDS = 15
 BODY_CHUNK_BYTES = 65536
 BUCKET_SIZE = 60
@@ -69,6 +71,8 @@ NOT_SET_UP = 2
 FAILED = 1
 WINDOWS_NEW_GROUP = 0x00000200
 PYTHON_PATH = "PYTHONPATH"
+SHARED_TEMP_FOLDERS = ("/tmp", "/var/tmp", "/dev/shm")
+TEMP_VARIABLES = ("TMPDIR", "TEMP", "TMP")
 
 
 class ServeError(Exception):
@@ -238,10 +242,12 @@ class ApiSession:
     events: list = field(default_factory=list)
     first_number: int = 1
     pending: set = field(default_factory=set)
+    pidfd: int | None = None
 
     def __post_init__(self):
         self.changed = threading.Condition()
         self.writing = threading.Lock()
+        self.signalling = threading.Lock()
 
     @property
     def ended(self) -> bool:
@@ -334,17 +340,42 @@ def own_group() -> dict:
     return {"start_new_session": True}
 
 
-def is_safe_import_folder(part: str, project: Path) -> bool:
-    if not part or not os.path.isabs(part):
+def is_inside(place: str, folder: str) -> bool:
+    try:
+        return os.path.commonpath([place, folder]) == folder
+    except ValueError:
         return False
-    found, inside = os.path.realpath(part), os.path.realpath(project)
-    return os.path.commonpath([found, inside]) != inside
+
+
+def temp_folders(environ) -> list[str]:
+    named = [environ.get(name, "") for name in TEMP_VARIABLES]
+    return [os.path.realpath(folder) for folder in (*SHARED_TEMP_FOLDERS, tempfile.gettempdir(), *named) if folder]
+
+
+def is_safe_import_folder(part: str, project: Path, unsafe: list[str]) -> bool:
+    if not part or not os.path.isabs(part) or not os.path.isdir(part):
+        return False
+    found = os.path.realpath(part)
+    return not any(is_inside(found, folder) for folder in (os.path.realpath(project), *unsafe))
+
+
+def own_code_folder() -> Path:
+    return Path(__file__).resolve().parent.parent
 
 
 def child_environment(project: Path, environ=os.environ) -> dict:
-    own = str(Path(__file__).resolve().parent.parent)
-    kept = [part for part in environ.get(PYTHON_PATH, "").split(os.pathsep) if is_safe_import_folder(part, project)]
-    return {**environ, PYTHON_PATH: os.pathsep.join([own, *kept])}
+    unsafe = temp_folders(environ)
+    kept = [part for part in environ.get(PYTHON_PATH, "").split(os.pathsep)
+            if is_safe_import_folder(part, project, unsafe)]
+    return {**environ, PYTHON_PATH: os.pathsep.join([str(own_code_folder()), *kept])}
+
+
+def own_code_warning(project: Path) -> str:
+    own = own_code_folder()
+    if not is_inside(str(own), os.path.realpath(project)):
+        return ""
+    return (f"ArtyCode's own code ({own}) is inside the project, so a session can change the code later sessions "
+            "start with. Run the server from an installed copy to keep them apart.")
 
 
 def started_process(command: list[str], project: Path) -> subprocess.Popen:
@@ -381,7 +412,7 @@ class Hub:
                 process = self.start_process(command, self.project)
             except OSError as error:
                 raise RequestError(500, f"The session couldn't start: {error}") from None
-            session = ApiSession(session_id, mode, process)
+            session = ApiSession(session_id, mode, process, pidfd=opened_pidfd(process.pid))
             self.sessions[session.id] = session
         watch(session)
         if prompt:
@@ -438,11 +469,61 @@ def stop_later(session: ApiSession) -> None:
     stop_left_behind(session.id)
 
 
+def opened_pidfd(pid: int) -> int | None:
+    if not hasattr(os, "pidfd_open"):
+        return None
+    try:
+        return os.pidfd_open(pid)
+    except OSError:
+        return None
+
+
+def is_still_running(session: ApiSession) -> bool:
+    if session.process.returncode is not None:
+        return False
+    with session.signalling:
+        if session.pidfd is None:
+            return session.process.poll() is None
+        try:
+            signal.pidfd_send_signal(session.pidfd, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+
+def kill_leader(session: ApiSession) -> None:
+    with session.signalling:
+        if session.pidfd is None:
+            session.process.kill()
+            return
+        try:
+            signal.pidfd_send_signal(session.pidfd, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+
+
+def closed_pidfd(session: ApiSession) -> None:
+    with session.signalling:
+        if session.pidfd is not None:
+            os.close(session.pidfd)
+            session.pidfd = None
+
+
 def stop_now(session: ApiSession) -> None:
-    session.process.kill()
-    if sys.platform != "win32":
-        signal_group(session.process.pid)
+    if is_still_running(session):
+        if sys.platform != "win32":
+            signal_group(session.process.pid)
+        kill_leader(session)
     stop_left_behind(session.id)
+
+
+def client_key(address: str) -> str:
+    try:
+        found = ipaddress.ip_address(address.partition("%")[0])
+    except ValueError:
+        return address
+    found = getattr(found, "ipv4_mapped", None) or found
+    return LOOPBACK_CLIENT if found.is_loopback else str(found)
 
 
 def signal_group(group: int) -> None:
@@ -515,6 +596,7 @@ def read_notes(session: ApiSession) -> None:
 
 def wait_for_end(session: ApiSession, readers: list[threading.Thread]) -> None:
     code = session.process.wait()
+    closed_pidfd(session)
     stop_left_behind(session.id)
     for reader in readers:
         reader.join()
@@ -645,7 +727,7 @@ def handler_for(state: "Served"):
                 raise RequestError(421, "This server only answers to its own address (Host header refused).")
             if any(self.headers.get(name) for name in BROWSER_HEADERS):
                 raise RequestError(403, "Requests from web pages are refused.")
-            client = self.client_address[0]
+            client = client_key(self.client_address[0])
             scheme, _, given = (self.headers.get("Authorization") or "").partition(" ")
             has_key = scheme.lower() == "bearer" and is_same_key(given.strip(), state.key)
             allowed, wait = state.limiter.allowed(client, 1.0 if has_key else FAILED_KEY_COST, failed=not has_key)
@@ -819,7 +901,7 @@ class ApiServer(ThreadingHTTPServer):
                 self.open_by_client.pop(client, None)
 
     def process_request(self, request, client_address):
-        client = client_address[0]
+        client = client_key(client_address[0])
         if not self.took_client_slot(client):
             self.turn_away(request)
             self.shutdown_request(request)
@@ -841,7 +923,7 @@ class ApiServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self.slots.release()
-            self.gave_back_client_slot(client_address[0])
+            self.gave_back_client_slot(client_key(client_address[0]))
 
     def turn_away(self, request) -> None:
         body = b'{"error": "Too many connections at once."}'
@@ -972,6 +1054,9 @@ def run(argv: list[str]) -> int:
             raise ServeError(f"The project folder {project} doesn't exist.")
         key, made = key_ready(path)
         tell_key(path, made)
+        warning = own_code_warning(project)
+        if warning:
+            sys.stderr.write(f"{warning}\n")
         if found.allow_remote and not listening_address(found.host).is_loopback:
             sys.stderr.write("Listening beyond this computer: anyone who can reach it and has the key can run "
                              "commands here, and the traffic isn't encrypted (an SSH tunnel is safer).\n")

@@ -172,10 +172,24 @@ def test_the_child_runs_without_the_current_folder_on_its_path(tmp_path):
     command = serve.child_command(tmp_path, "default", "default", "outside/m1", "abc")
     assert command[:4] == [sys.executable, "-P", "-m", "arty_cli.api_session"]
     assert "--model=outside/m1" in command and "--resume=abc" in command
-    elsewhere = str(tmp_path / "elsewhere")
+    elsewhere = os.path.dirname(os.__file__)
+    (tmp_path / "project" / "lib").mkdir(parents=True)
     given = os.pathsep.join([".", "src", "", elsewhere, str(tmp_path / "project" / "lib"), str(tmp_path / "project")])
     environment = serve.child_environment(tmp_path / "project", {"PYTHONPATH": given})
     assert environment["PYTHONPATH"].split(os.pathsep) == [str(Path(serve.__file__).resolve().parents[1]), elsewhere]
+
+
+def test_import_folders_that_do_not_exist_yet_or_sit_in_temp_folders_are_dropped(tmp_path):
+    kept = os.path.dirname(os.__file__)
+    (tmp_path / "made").mkdir()
+    given = os.pathsep.join([str(tmp_path / "later"), str(tmp_path / "made"), "/var/tmp", kept])
+    environment = serve.child_environment(tmp_path / "project", {"PYTHONPATH": given, "TMPDIR": str(tmp_path)})
+    assert environment["PYTHONPATH"].split(os.pathsep)[1:] == [kept]
+
+
+def test_the_server_warns_when_its_own_code_is_inside_the_project():
+    own = Path(serve.__file__).resolve().parents[1]
+    assert str(own) in serve.own_code_warning(own) and serve.own_code_warning(own / "arty_cli") == ""
 
 
 def test_modules_planted_in_the_project_are_never_imported_by_the_child(tmp_path, monkeypatch):
@@ -789,6 +803,67 @@ def test_one_client_cannot_take_every_connection(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def held_from(served, source: str):
+    sock = serve.socket.socket()
+    sock.bind((source, 0))
+    sock.connect(("127.0.0.1", served.port))
+    return sock
+
+
+def test_other_loopback_addresses_count_as_the_same_client(tmp_path, monkeypatch):
+    served, server = slow_server(tmp_path, monkeypatch, connections=4, per_client=1)
+    try:
+        holder = held_from(served, "127.0.0.2")
+        time.sleep(0.3)
+        second = held_from(served, "127.0.0.3")
+        second.settimeout(5)
+        assert second.recv(200).split(b"\r\n")[0] == b"HTTP/1.0 503 Service Unavailable"
+        second.close()
+        holder.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+THIS_COMPUTER_ADDRESSES = ("127.0.0.1", "127.4.5.6", "::1", "::ffff:127.0.0.9")
+OTHER_ADDRESSES = ("192.168.1.20", "not an address")
+
+
+@pytest.mark.parametrize("address", THIS_COMPUTER_ADDRESSES)
+def test_every_address_on_this_computer_is_one_client(address):
+    assert serve.client_key(address) == serve.client_key("127.0.0.1")
+
+
+@pytest.mark.parametrize("address", OTHER_ADDRESSES)
+def test_other_clients_are_told_apart_by_address(address):
+    assert serve.client_key(address) == address
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups and pidfds are POSIX")
+def test_stopping_an_ended_session_sends_no_signal_to_its_old_pid(tmp_path, monkeypatch):
+    hub = serve.Hub(tmp_path, permissions.DEFAULT, 1, fake_start(tmp_path))
+    session = hub.start(permissions.DEFAULT, "", "", "")
+    hub.end(session).join(15)
+    sent = []
+    monkeypatch.setattr(serve, "signal_group", sent.append)
+    monkeypatch.setattr(serve.os, "kill", lambda pid, number: sent.append(pid))
+    serve.stop_now(session)
+    assert session.process.returncode is not None and session.process.pid not in sent
+
+
+@pytest.mark.skipif(not hasattr(serve.os, "pidfd_open"), reason="pidfds are Linux only")
+def test_a_running_session_is_stopped_through_its_pidfd(tmp_path, monkeypatch):
+    hub = serve.Hub(tmp_path, permissions.DEFAULT, 1, stubborn_start(tmp_path))
+    session = hub.start(permissions.DEFAULT, "", "", "")
+    assert session.pidfd is not None
+    through = []
+    real = serve.signal.pidfd_send_signal
+    monkeypatch.setattr(serve.signal, "pidfd_send_signal",
+                        lambda fd, number: through.append(number) or real(fd, number))
+    serve.stop_now(session)
+    assert session.process.wait(10) is not None and serve.signal.SIGKILL in through
 
 
 def test_a_client_gone_before_its_refusal_is_written_is_only_logged(tmp_path, monkeypatch, capsys):
