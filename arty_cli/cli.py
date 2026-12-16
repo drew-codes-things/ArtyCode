@@ -22,7 +22,7 @@ from arty_cli import update, upkeep
 from arty_cli import look, notify, view
 from arty_cli.chat_session import SESSIONS_FOLDER, Session
 from arty_cli.conversation import HELP_MARK, NOTE_MARK, RESUME, SHELL_MARK, STARTUP
-from arty_cli.login_flow import FAILED, login, outside_server
+from arty_cli.login_flow import FAILED, list_outside_servers, login, outside_server, remove_outside_server
 from arty_cli.screen import NOTIFICATION_LEADS, PERMISSION_PROMPT, PLAN_APPROVAL, JsonLines, Terminal
 from arty_cli.welcome import say_how_to_resume, welcome, welcome_header
 
@@ -52,8 +52,8 @@ NOTICE_GRACE_SECONDS = 1.0
 def parse_arguments(argv):
     parser = argparse.ArgumentParser(prog="arty-cli", description="ArtyCode: reads, edits and runs code in the "
                                      "current folder, asking before it changes anything. Runs on your Arty.")
-    parser.add_argument("words", nargs="*", help="`login` to connect to Arty (`login outside` for another "
-                        "OpenAI-compatible server), `doctor` to check the setup, `update` to get the newest version, "
+    parser.add_argument("words", nargs="*", help="`login` to connect to Arty (`login outside` to add a server, "
+                        "`login outside list` and `login outside remove <name>` to see and remove them), `doctor` to check the setup, `update` to get the newest version, "
                         "or a question to ask once")
     parser.add_argument("-p", "--print", dest="once", help="ask once, print the answer and exit")
     parser.add_argument("--output-format", choices=OUTPUT_FORMATS, default=TEXT_OUTPUT,
@@ -476,6 +476,10 @@ def main_session(arguments) -> int:
             return login(terminal)
         if arguments.words == ["login", "outside"]:
             return outside_server(terminal)
+        if arguments.words == ["login", "outside", "list"]:
+            return list_outside_servers(terminal)
+        if arguments.words[:3] == ["login", "outside", "remove"] and len(arguments.words) == 4:
+            return remove_outside_server(terminal, arguments.words[3])
         config, tried_login = ready_settings(arguments, terminal)
         if not config.is_ready():
             if not tried_login:

@@ -108,9 +108,9 @@ def test_outside_models_are_remembered_like_arty_models():
     assert not brain.is_known_model("qwen3:14b")
 
 
-def logged_in_outside(monkeypatch, address, key, words=("login", "outside"), answers=()):
+def logged_in_outside(monkeypatch, address, key, words=("login", "outside"), answers=(), name="home"):
     asked = []
-    replies = [*answers, address]
+    replies = [*answers, name, address]
     monkeypatch.setattr("builtins.input", lambda prompt="": (asked.append(prompt), replies.pop(0))[1])
     monkeypatch.setattr(login_flow.getpass, "getpass", lambda prompt="": (asked.append(prompt), key)[1])
     return cli.main(list(words)), asked
@@ -121,8 +121,9 @@ def test_login_outside_checks_the_key_and_saves_it_privately(home, monkeypatch):
         result, asked = logged_in_outside(monkeypatch, url, GOOD_KEY)
     saved = settings.load()
     assert result == 0
-    assert asked == [login_flow.OUTSIDE_ADDRESS_PROMPT, login_flow.OUTSIDE_KEY_PROMPT]
-    assert (saved.outside_url, saved.outside_key, saved.model) == (url, GOOD_KEY, "outside/Qwen3-14B-Q4_K_M")
+    assert asked == [login_flow.OUTSIDE_NAME_PROMPT, login_flow.OUTSIDE_ADDRESS_PROMPT, login_flow.OUTSIDE_KEY_PROMPT]
+    assert saved.remote_servers == (settings.RemoteServer("home", url, GOOD_KEY, ""),)
+    assert saved.model == "outside/home/Qwen3-14B-Q4_K_M"
     assert server.requests[-1]["path"] == "/v1/models"
     if os.name != "nt":
         assert stat.S_IMODE(settings.config_path().stat().st_mode) == settings.PRIVATE_FILE_MODE
@@ -139,7 +140,7 @@ def test_a_refused_key_at_login_saves_nothing(home, monkeypatch, capsys):
 def test_a_public_plain_http_address_is_refused_before_the_key_is_asked(home, monkeypatch, capsys):
     monkeypatch.setattr(login_flow, "reaches_the_internet", lambda url: True)
     result, asked = logged_in_outside(monkeypatch, "http://models.example.com/v1", GOOD_KEY)
-    assert result == cli.FAILED and asked == [login_flow.OUTSIDE_ADDRESS_PROMPT]
+    assert result == cli.FAILED and asked == [login_flow.OUTSIDE_NAME_PROMPT, login_flow.OUTSIDE_ADDRESS_PROMPT]
     assert "plain http" in capsys.readouterr().err and not settings.config_path().exists()
 
 
@@ -150,7 +151,7 @@ def test_the_login_menu_offers_an_outside_server_and_keeps_the_arty_model(home, 
     saved = settings.load()
     assert result == 0 and asked[0] == "Choose 1-3: "
     assert "3. Another OpenAI-compatible server" in capsys.readouterr().err
-    assert (saved.api_key, saved.model, saved.outside_key) == (ARTY_KEY, settings.DEFAULT_MODEL, GOOD_KEY)
+    assert (saved.api_key, saved.model, saved.servers()[0].key) == (ARTY_KEY, settings.DEFAULT_MODEL, GOOD_KEY)
 
 
 def test_login_without_an_arty_address_points_to_login_outside(home, monkeypatch, capsys):

@@ -16,8 +16,12 @@ ANYWHERE_ADDRESS = "https://<your address>/v1"
 ACCESS_NOTE = "with ARTY_ACCESS_CLIENT_ID and ARTY_ACCESS_CLIENT_SECRET too if Cloudflare Access guards it"
 OUTSIDE_HINT = ("To use another OpenAI-compatible server instead (an address and a key, such as an app key), run "
                 "arty-cli login outside.")
-OUTSIDE_ADDRESS_PROMPT = "OpenAI-compatible address (such as https://models.example.com/v1): "
+OUTSIDE_NAME_PROMPT = "A short name for this server (letters, digits, - and _): "
+OUTSIDE_ADDRESS_PROMPT = "Server address (such as https://models.example.com/v1): "
 OUTSIDE_KEY_PROMPT = "Key for that server: "
+BAD_SERVER_NAME = "A server name is 1 to 32 letters, digits, - or _."
+NO_SERVERS = "No outside servers are saved. Run `arty-cli login outside` to add one."
+PROTOCOL_WORDS = {brain.MESSAGES_PROTOCOL: "Messages API", brain.OPENAI_PROTOCOL: "OpenAI-compatible"}
 WEB_SCHEMES = ("http", "https")
 
 
@@ -79,6 +83,10 @@ def outside_address_problem(address: str) -> str:
 
 def outside_server(terminal: Terminal) -> int:
     current = settings.load()
+    name = input(OUTSIDE_NAME_PROMPT).strip()
+    if not settings.SERVER_NAME.match(name):
+        terminal.note(f"{BAD_SERVER_NAME} Nothing was saved.", "error")
+        return FAILED
     address = input(OUTSIDE_ADDRESS_PROMPT).strip().rstrip("/")
     problem = outside_address_problem(address)
     if problem:
@@ -89,19 +97,43 @@ def outside_server(terminal: Terminal) -> int:
         terminal.note("No key was given. Nothing was saved.", "error")
         return FAILED
     try:
-        listed = brain.outside_model_ids(address, key)
+        protocol, listed = brain.detected_outside(address, key)
     except brain.BrainError as error:
         terminal.note(f"{error} Nothing was saved.", "error")
         return FAILED
     if not listed:
-        terminal.note(f"{brain.outside_label(address)} listed no models. Nothing was saved.", "error")
+        terminal.note(f"{brain.outside_label(address, protocol, name)} listed no models. Nothing was saved.", "error")
         return FAILED
-    changes = {"outside_url": address, "outside_key": key}
+    server = settings.RemoteServer(name, address, key, protocol)
+    kept = tuple(each for each in settings.stored_servers() if each.name != name)
+    changes = {}
     if not current.has_arty():
-        changes["model"] = f"{brain.OUTSIDE_PREFIX}{listed[0]}"
-    saved = settings.remember(**changes)
-    names = ", ".join(f"{brain.OUTSIDE_PREFIX}{model}" for model in listed)
-    terminal.note(f"Saved to {saved}. Its models: {names}. Pick one with /model.", "green")
+        changes["model"] = f"{brain.OUTSIDE_PREFIX}{name}/{listed[0]}"
+    saved = settings.remember_servers(kept + (server,), **changes)
+    names = ", ".join(f"{brain.OUTSIDE_PREFIX}{name}/{model}" for model in listed)
+    terminal.note(f"Saved {name} ({PROTOCOL_WORDS[protocol]}) to {saved}. Its models: {names}. Pick one with /model.",
+                  "green")
+    return 0
+
+
+def list_outside_servers(terminal: Terminal) -> int:
+    servers = settings.stored_servers()
+    if not servers:
+        terminal.note(NO_SERVERS, "error")
+        return FAILED
+    for server in servers:
+        terminal.note(f"{server.name}: {server.url} ({PROTOCOL_WORDS.get(server.protocol, 'OpenAI-compatible')})")
+    return 0
+
+
+def remove_outside_server(terminal: Terminal, name: str) -> int:
+    servers = settings.stored_servers()
+    if name not in {server.name for server in servers}:
+        known = ", ".join(server.name for server in servers) or "none"
+        terminal.note(f"No outside server is named {name}. Saved servers: {known}. Nothing was changed.", "error")
+        return FAILED
+    kept = tuple(server for server in servers if server.name != name)
+    terminal.note(f"Removed {name} from {settings.remember_servers(kept)}.", "green")
     return 0
 
 
