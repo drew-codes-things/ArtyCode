@@ -694,3 +694,12 @@ def test_without_a_context_size_set_by_hand_the_request_leaves_the_size_to_the_e
     brain.Brain(settings.Settings(remote_url=remote, api_key="key")).reply(
         [{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
     assert "options" not in FakeBrain.seen[0]["body"]
+
+
+def test_a_request_to_an_outside_model_never_carries_a_context_size(remote):
+    config = settings.Settings(remote_url=remote, api_key="key", context_tokens="16384", outside_url=remote,
+                               outside_key="outside-key")
+    client = brain.Brain(config)
+    client.model = "outside/some-model"
+    client.reply([{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
+    assert FakeBrain.seen and "options" not in FakeBrain.seen[-1]["body"]
