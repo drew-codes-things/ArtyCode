@@ -14,10 +14,15 @@ from pathlib import Path
 
 import pytest
 
-from arty_cli import __version__, settings, update
+from arty_cli import __version__, safe_git, settings, update
 from arty_cli.update import read_release as real_read_release
 
 OLD, NEW = "a" * 40, "b" * 40
+SAFETY_WORDS = {word for words in safe_git.ADDED_WORDS.values() for word in words}
+
+
+def without_safety_words(command):
+    return [word for word in command if word not in SAFETY_WORDS]
 
 
 class Git:
@@ -30,7 +35,8 @@ class Git:
         self.merged = False
 
     def __call__(self, command, **options):
-        self.ran.append(list(command))
+        command = without_safety_words(command)
+        self.ran.append(command)
         said = " ".join(command[3:]) if command[0] == "git" else " ".join(command)
         if command[0] == "git" and command[3] == "merge":
             self.merged = self.answers.get("merge", 0) == 0

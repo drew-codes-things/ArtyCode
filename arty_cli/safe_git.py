@@ -9,7 +9,11 @@ KEPT_IDENTITY = frozenset({"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DA
                            "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE"})
 QUIET_ENVIRONMENT = {"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GIT_EDITOR": ":", "GIT_SEQUENCE_EDITOR": ":",
                      "GIT_ASKPASS": "", "GIT_NO_LAZY_FETCH": "1"}
-ALWAYS_SET = {"core.hooksPath": os.devnull, "protocol.ext.allow": "never", "gc.auto": "0", "maintenance.auto": "false"}
+ALWAYS_SET = {"core.hooksPath": os.devnull, "protocol.ext.allow": "never", "gc.auto": "0", "maintenance.auto": "false",
+              "submodule.recurse": "false", "core.fsmonitor": "false", "core.sshCommand": "ssh", "core.askPass": "",
+              "core.pager": "cat", "core.editor": ":", "sequence.editor": ":", "diff.external": "",
+              "core.alternateRefsCommand": "", "gpg.program": "gpg", "gpg.openpgp.program": "gpg",
+              "gpg.x509.program": "gpgsm", "gpg.ssh.program": "ssh-keygen"}
 NO_PROGRAM, OFF = "", "false"
 NEUTRAL_VALUES = tuple((re.compile(pattern, re.IGNORECASE | re.DOTALL), value) for pattern, value in (
     (r"core\.fsmonitor", OFF),
@@ -46,8 +50,14 @@ REFUSED = ("ArtyCode did not run git {subcommand}: this project's git setting {n
            "would run and that ArtyCode cannot switch off.")
 SHOWING_DIFFS = frozenset({"diff", "log", "show", "whatchanged"})
 SHOWING_TEXT = frozenset({"blame", "annotate"})
-NO_DIFF_PROGRAMS = ("--no-ext-diff", "--no-textconv")
-NO_TEXT_PROGRAMS = ("--no-textconv",)
+RECURSING = frozenset({"fetch", "pull", "checkout", "switch", "reset"})
+NO_SUBMODULES = "--ignore-submodules=all"
+ADDED_WORDS = {
+    **{name: ("--no-ext-diff", "--no-textconv", NO_SUBMODULES) for name in SHOWING_DIFFS},
+    **{name: ("--no-textconv",) for name in SHOWING_TEXT},
+    **{name: ("--no-recurse-submodules",) for name in RECURSING},
+    "status": (NO_SUBMODULES,),
+}
 
 
 def environment(environ=os.environ) -> dict:
@@ -76,11 +86,7 @@ def without_programs(words) -> list[str]:
     if not words:
         return []
     subcommand, rest = words[0], list(words[1:])
-    if subcommand in SHOWING_DIFFS:
-        return [subcommand, *NO_DIFF_PROGRAMS, *rest]
-    if subcommand in SHOWING_TEXT:
-        return [subcommand, *NO_TEXT_PROGRAMS, *rest]
-    return [subcommand, *rest]
+    return [subcommand, *ADDED_WORDS.get(subcommand, ()), *rest]
 
 
 def setting_names(listed: str) -> list[str]:

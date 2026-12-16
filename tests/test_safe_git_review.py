@@ -135,3 +135,32 @@ def test_config_defined_hooks_of_a_future_git_are_switched_off():
     assert safe_git.neutral_value("hook.linter.command") == ""
     assert safe_git.neutral_value("hook.linter.event") == ""
     assert safe_git.unswitchable_setting(["gc.recentobjectshook"]) == "gc.recentobjectshook"
+
+
+def superproject(place: Path) -> Path:
+    sub, top = repository(place, "sub"), place / "top"
+    git(place, "init", "-q", "-b", "main", str(top))
+    git(top, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "sub")
+    git(top, "commit", "-q", "-m", "top")
+    modules = top / ".git" / "modules" / "sub"
+    git(modules, "config", "core.fsmonitor", trap(place, "submodule-fsmonitor"))
+    git(modules, "config", "filter.planted.clean", trap(place, "submodule-clean", "exec cat"))
+    (top / "sub" / ".gitattributes").write_text("*.txt filter=planted\n")
+    git(top, "config", "submodule.sub.ignore", "none")
+    os.utime(top / "sub" / "a.txt", (LONG_AGO, LONG_AGO))
+    return top
+
+
+@posix_only
+def test_a_submodule_config_runs_nothing_for_status(place):
+    top = superproject(place)
+    finished = update.Clone(top, update.World(run=subprocess.run)).git("status", "--porcelain")
+    assert finished.returncode == 0
+    assert fired(place) == set()
+
+
+@posix_only
+def test_a_submodule_config_runs_nothing_for_diff(place):
+    top = superproject(place)
+    assert commands.git_output(top, "diff", "HEAD") is not None
+    assert fired(place) == set()

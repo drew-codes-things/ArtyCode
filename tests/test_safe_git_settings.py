@@ -40,9 +40,12 @@ def test_inherited_git_variables_are_dropped_but_identity_is_kept():
 
 
 def test_diff_showing_commands_never_use_outside_diff_programs():
-    assert safe_git.without_programs(("show", "HEAD")) == ["show", "--no-ext-diff", "--no-textconv", "HEAD"]
+    assert safe_git.without_programs(("show", "HEAD")) == ["show", "--no-ext-diff", "--no-textconv",
+                                                           "--ignore-submodules=all", "HEAD"]
+    assert safe_git.without_programs(("status", "-s")) == ["status", "--ignore-submodules=all", "-s"]
+    assert safe_git.without_programs(("fetch", "o")) == ["fetch", "--no-recurse-submodules", "o"]
     assert safe_git.without_programs(("blame", "a.txt")) == ["blame", "--no-textconv", "a.txt"]
-    assert safe_git.without_programs(("status",)) == ["status"]
+    assert safe_git.without_programs(("rev-parse", "HEAD")) == ["rev-parse", "HEAD"]
     assert safe_git.without_programs(()) == []
 
 
