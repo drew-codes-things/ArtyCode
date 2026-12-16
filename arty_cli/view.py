@@ -13,6 +13,10 @@ EXIT_LINE = re.compile(r"^\[exit code (-?\d+)\]$")
 CONTROL_SEQUENCE = re.compile(r"(?:\033[P\]X^_]|[\x90\x98\x9d\x9e\x9f])[^\x07\x1b\x9c]*(?:\x07|\033\\|\x9c)?"
                               r"|(?:\033\[|\x9b)[0-?]*[ -/]*[@-~]|\033[@-_]|[\x00-\x08\x0b-\x1f\x7f-\x9f]"
                               r"|[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+ESCAPE_MARK = "\u241b"
+HIDDEN_MARK = "\ufffd"
+ESCAPE_STARTS = ("\033", "\x90", "\x98", "\x9b", "\x9d", "\x9e", "\x9f")
+WINDOWS_LINE_END = "\r"
 TEXT_MARK = "● "
 NO_STEP_YET = "No step has run yet, so there's nothing to show."
 LONG_TURN_SECONDS = 30
@@ -42,7 +46,7 @@ JSON_SECRET_NUMBER = re.compile(r"(\"[\w.-]{0,40}"
                                 r"(?P<after_secret>[\w.-]{0,40})\"[ \t\r\n]{0,200}:[ \t\r\n]{0,200})"
                                 r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\w.])", re.I)
 PASSWORD_FILE_HASH = re.compile(r"(?m)^([ \t]*[^\s:]+:)(?:\$(?:apr1|1|5|6|y|2[abxy])\$\S+|\{SHA\}\S+)")
-WIFI_PRE_SHARED_KEY = re.compile(r"(?mi)^([ \t]*(?:wpa_)?psk[ \t]*=[ \t]*)\S.*$")
+WIFI_PRE_SHARED_KEY = re.compile(r"(?mi)^([ \t]*(?:wpa_)?psk[ \t]*=[ \t]*)(?:\"[^\"\n]*\"|[^\s()\"]+)[ \t]*$")
 KEY_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 READABLE_NUMBER_WORDS = frozenset({"length", "lengths", "len", "count", "counts", "limit", "limits", "size", "sizes",
                                    "age", "ttl", "usage"})
@@ -73,6 +77,15 @@ class Step:
 
 def readable(text: str) -> str:
     return CONTROL_SEQUENCE.sub("", text)
+
+
+def control_mark(found) -> str:
+    return ESCAPE_MARK if found.group(0).startswith(ESCAPE_STARTS) else HIDDEN_MARK
+
+
+def marked(text: str) -> str:
+    lines = text.split("\n")
+    return "\n".join(CONTROL_SEQUENCE.sub(control_mark, line.removesuffix(WINDOWS_LINE_END)) for line in lines)
 
 
 def concealed(text: str) -> str:
@@ -310,7 +323,7 @@ class View:
         with self.lock:
             self.settle()
             self.asked_previews.add(preview)
-            self.write(look.numbered_diff(readable(preview), self.theme))
+            self.write(look.numbered_diff(marked(preview), self.theme))
 
     def full_step(self, step: Step) -> None:
         with self.lock:
