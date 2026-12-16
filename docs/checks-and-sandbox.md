@@ -126,8 +126,10 @@ them before you say yes.
   (`core.hooksPath`, `include.path`, `includeIf`, from the system, your own, the repository's and the worktree's
   settings) and anything that would replace a folder on their way, and the git parts (`HEAD`, `config`, `commondir`,
   `gitdir`, `packed-refs`, `objects`, `refs`, `hooks`, `info`, `worktrees` and the like, with everything under them)
-  of any folder that holds an entry named `HEAD`, in the copy or in your folder. Names are matched in any case
-  (`head`, `CONFIG`, `.GITATTRIBUTES`), since git finds them that way on case-insensitive drives such as exFAT. If
+  of any folder that holds an entry named `HEAD`, in the copy or in your folder. Names are matched the way the
+  most forgiving file systems compare them: in any case, ignoring invisible format characters and trailing dots or
+  spaces (`head`, `CONFIG`, `HEAD.`, `.git `), since git finds them that way on exFAT drives and case-insensitive
+  folders. When `core.hooksPath` names the project folder itself, files there named like git hooks are held too. If
   git can't read your git settings, nothing is applied until it can.
 - `/apply` refuses, changing nothing, when a file it would touch has unsaved changes in your folder (in a git
   repository: it differs from the commit the copy started from; elsewhere: it changed since the copy was made), or

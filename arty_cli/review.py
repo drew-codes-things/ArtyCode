@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -75,8 +76,12 @@ GIT_PARTS = frozenset({"HEAD", "config", "config.worktree", "commondir", "gitdir
                        "worktrees", "modules", "packed-refs", "index", "logs", "reftable", "shallow", "FETCH_HEAD",
                        "ORIG_HEAD", "description", "branches"})
 GIT_HEAD = "HEAD"
-FOLDED_GIT_PARTS = frozenset(part.casefold() for part in GIT_PARTS)
-FOLDED_HEAD = GIT_HEAD.casefold()
+IGNORED_RANGES = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5),
+                  (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164),
+                  (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3),
+                  (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
+FORMAT_CATEGORY = "Cf"
+TRAILING_STRIPPED = ". "
 SETTING_PATHS = re.compile(r"core\.hookspath|include\.path|includeif\..*\.path", re.IGNORECASE | re.DOTALL)
 HOOKS_SETTING = "core.hookspath"
 COMMAND_SCOPE = "command"
@@ -580,20 +585,41 @@ def blocked_on_the_way(root: Path, path: str) -> bool:
     return False
 
 
+def is_ignored_character(character: str) -> bool:
+    point = ord(character)
+    return (unicodedata.category(character) == FORMAT_CATEGORY
+            or any(low <= point <= high for low, high in IGNORED_RANGES))
+
+
+def matching_name(name: str) -> str:
+    kept = "".join(character for character in unicodedata.normalize("NFKC", name)
+                   if not is_ignored_character(character))
+    return kept.rstrip(TRAILING_STRIPPED).casefold()
+
+
+def matching_path(path: str) -> str:
+    return "/".join(matching_name(part) for part in path.split("/")) if path else ""
+
+
+FOLDED_GIT_PARTS = frozenset(matching_name(part) for part in GIT_PARTS)
+FOLDED_HEAD = matching_name(GIT_HEAD)
+FOLDED_PACKAGE = matching_name(PACKAGE_FILE)
+
+
 def held_root(path: str, named: list[str], git_like: set[str]) -> str:
     parts = path.split("/")
-    for at, part in enumerate(parts):
-        if part.casefold() in HELD_NAMES or HELD_NAME_PATTERN.fullmatch(part):
+    names = [matching_name(part) for part in parts]
+    for at, name in enumerate(names):
+        if name in HELD_NAMES or HELD_NAME_PATTERN.fullmatch(name):
             return "/".join(parts[:at + 1])
-    folded = path.casefold()
-    for prefix in (name.casefold() for name in named):
+    folded = "/".join(names)
+    for prefix in (matching_path(place) for place in named):
         if folded == prefix or folded.startswith(f"{prefix}/"):
             return "/".join(parts[:prefix.count("/") + 1])
         if prefix.startswith(f"{folded}/"):
             return path
     for at in range(len(parts) - 1, -1, -1):
-        folder = "/".join(parts[:at]).casefold()
-        if folder in git_like and parts[at].casefold() in FOLDED_GIT_PARTS:
+        if "/".join(names[:at]) in git_like and names[at] in FOLDED_GIT_PARTS:
             return "/".join(parts[:at + 1])
     return ""
 
@@ -604,11 +630,12 @@ def folders_above(path: str) -> list[str]:
 
 
 def git_like_folders(job: Job, current: dict, changes: list) -> set[str]:
-    found = {"/".join(split(path)[0]).casefold() for path in current if split(path)[1].casefold() == FOLDED_HEAD}
+    found = {matching_path("/".join(split(path)[0])) for path in current
+             if matching_name(split(path)[1]) == FOLDED_HEAD}
     asked = {folder for change in changes for folder in folders_above(change.path)}
     for folder in asked:
-        if folder.casefold() not in found and real_holds_head(job, folder):
-            found.add(folder.casefold())
+        if matching_path(folder) not in found and real_holds_head(job, folder):
+            found.add(matching_path(folder))
     return found
 
 
@@ -618,7 +645,7 @@ def real_holds_head(job: Job, folder: str) -> bool:
     except OSError:
         return False
     try:
-        return any(name.casefold() == FOLDED_HEAD for name in os.listdir(descriptor))
+        return any(matching_name(name) == FOLDED_HEAD for name in os.listdir(descriptor))
     finally:
         os.close(descriptor)
 
@@ -677,7 +704,9 @@ def setting_named_paths(job: Job) -> list[str]:
         if place is None:
             continue
         for seen in (place, Path(os.path.realpath(place))):
-            if seen.is_relative_to(job.real) and seen != job.real:
+            if seen == job.real and name.lower() == HOOKS_SETTING:
+                found.extend(GIT_HOOK_NAMES)
+            elif seen.is_relative_to(job.real) and seen != job.real:
                 found.append(seen.relative_to(job.real).as_posix())
     return list(dict.fromkeys(found))
 
@@ -699,7 +728,7 @@ def package_hooks(root: Path, path: str, entry) -> object:
 
 
 def hooks_in_package_changed(job: Job, change: Change) -> bool:
-    if split(change.path)[1].casefold() != PACKAGE_FILE or change.after is None:
+    if matching_name(split(change.path)[1]) != FOLDED_PACKAGE or change.after is None:
         return False
     before = package_hooks(job.real, change.path, state_at(job.real, change.path))
     return package_hooks(job.copy, change.path, change.after) != before

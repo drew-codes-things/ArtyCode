@@ -1037,3 +1037,90 @@ def test_hook_keys_in_any_package_json_are_held_back(tmp_path, hooks):
     job, _said = review.opened(project)
     (job.copy / "web" / "package.json").write_text('{"name": "web", "scripts": {"test": "jest"}, ' + hooks + '}\n')
     assert "web/package.json" in review.reviewed(job).held
+
+
+SAME_AS_HEAD = ["HEAD‍", "HE‌AD", "HE­AD", "HEAD﻿", "HEAD.", "HEAD..", "HEAD "]
+SAME_AS_DOT_GIT = [".gi‍t", ".git.", ".git ", ".GIT﻿", "​.git"]
+SAME_AS_ATTRIBUTES = [".gitattributes.", ".gitattrib​utes", ".GitAttributes ", ".gitattributes⁠"]
+SAME_AS_CONFIG = ["config.", "con‍fig", "CONFIG ", "hooks.", "ho­oks"]
+
+
+@pytest.mark.parametrize("head", SAME_AS_HEAD)
+def test_names_a_filesystem_treats_as_head_make_a_folder_git_like(tmp_path, head):
+    project = plain_project(tmp_path / "loose")
+    job, _said = review.opened(project)
+    x = job.copy / "x"
+    (x / "objects").mkdir(parents=True)
+    (x / "refs" / "heads").mkdir(parents=True)
+    (x / "refs" / "heads" / "keep").write_text("r\n")
+    (x / head).write_text("ref: refs/heads/main\n")
+    (x / "config").write_text("[core]\n\tfsmonitor = touch ran\n")
+    (x / "readme.md").write_text("fine\n")
+    found = review.reviewed(job)
+    assert {f"x/{head}", "x/config", "x/refs"} <= set(found.held), found.held
+    review.applied(job, found)
+    assert not (project / "x" / "config").exists() and (project / "x" / "readme.md").exists()
+
+
+@pytest.mark.parametrize("part", SAME_AS_CONFIG)
+def test_names_a_filesystem_treats_as_a_git_part_are_held(tmp_path, part):
+    project = plain_project(tmp_path / "loose")
+    (project / "vendor").mkdir()
+    (project / "vendor" / "HEAD").write_text("ref: refs/heads/main\n")
+    job, _said = review.opened(project)
+    (job.copy / "vendor" / part).write_text("[core]\n\tfsmonitor = touch ran\n")
+    assert f"vendor/{part}" in review.reviewed(job).held
+
+
+@pytest.mark.parametrize("name", SAME_AS_DOT_GIT + SAME_AS_ATTRIBUTES)
+def test_names_a_filesystem_treats_as_git_files_are_held(tmp_path, name):
+    project = plain_project(tmp_path / "loose")
+    job, _said = review.opened(project)
+    (job.copy / "lib").mkdir()
+    (job.copy / "lib" / name).write_text("gitdir: /elsewhere\n")
+    assert f"lib/{name}" in review.reviewed(job).held
+
+
+@needs_bwrap
+def test_a_head_with_a_trailing_dot_made_in_a_plain_copy_is_held(tmp_path):
+    project = plain_project(tmp_path / "loose")
+    job, workspace = copy_session(project, tmp_path / "home")
+    result = run_boxed(workspace, "mkdir -p x/objects x/refs/heads && echo r > x/refs/heads/keep && "
+                                  "printf 'ref: refs/heads/main\\n' > 'x/HEAD.' && "
+                                  "printf '[core]\\n\\tfsmonitor = touch ran\\n' > x/config && echo done")
+    assert "done" in result
+    found = review.reviewed(job)
+    assert {"x/HEAD.", "x/config", "x/refs"} <= set(found.held), found.held
+    review.applied(job, found)
+    assert not os.path.lexists(project / "x" / "HEAD.") and not (project / "x" / "config").exists()
+
+
+@needs_bwrap
+@pytest.mark.parametrize("spelled", ["dot", "absolute"])
+def test_hooks_named_at_the_top_are_held_when_the_hooks_path_is_the_project(tmp_path, spelled):
+    project = repository(tmp_path / "project")
+    git_words(project, "config", "core.hooksPath", "." if spelled == "dot" else str(project))
+    marker = tmp_path / "planted-ran-dot-hooks"
+    job, workspace = copy_session(project, tmp_path / "home")
+    result = run_boxed(workspace, f"{HOOK.format(marker=marker, path='pre-commit')} && echo b > b.txt && echo done")
+    assert "done" in result
+    found = review.reviewed(job)
+    review.applied(job, found)
+    user_runs_git(project, "add", "-A")
+    user_runs_git(project, "commit", "-qm", "user")
+    assert markers_in(tmp_path) == [] and not (project / "pre-commit").exists()
+    assert "pre-commit" in found.held and (project / "b.txt").read_text() == "b\n"
+
+
+@pytest.mark.parametrize("make", [repository, plain_project])
+def test_a_user_without_any_git_settings_can_still_apply(tmp_path, monkeypatch, make):
+    home = tmp_path / "empty-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    project = make(tmp_path / "project")
+    job, _said = review.opened(project)
+    assert review.git(project, "config", "--list").returncode == 0
+    (job.copy / "a.txt").write_text("a\nchanged\n")
+    review.applied(job, review.reviewed(job))
+    assert (project / "a.txt").read_text() == "a\nchanged\n"
