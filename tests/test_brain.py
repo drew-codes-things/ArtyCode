@@ -710,3 +710,19 @@ def test_a_saved_context_size_above_the_reported_window_is_capped_when_sent(remo
     client.reported_size = lambda mark: 32768 if mark == brain.CONTEXT_MARK else None
     client.reply([{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
     assert FakeBrain.seen[-1]["body"]["options"] == {"num_ctx": 32768}
+
+
+def test_a_brain_without_a_model_list_is_asked_for_it_once_a_minute_not_on_every_reply(remote):
+    client = brain.Brain(settings.Settings(remote_url=remote, api_key="key", context_tokens="16384"))
+    now, asked = [0.0], []
+    client.clock = lambda: now[0]
+    real = client.model_entries
+    client.model_entries = lambda path, *more: (asked.append(path), real(path, *more))[1]
+    for _ in range(3):
+        client.reply([{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
+    assert asked == [brain.DOWNLOADED_MODELS]
+    now[0] = brain.SIZE_REFRESH_SECONDS + 1
+    client.reply([{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
+    assert asked == [brain.DOWNLOADED_MODELS] * 2
+    assert FakeBrain.seen[-1]["body"]["options"] == {"num_ctx": 16384}
+

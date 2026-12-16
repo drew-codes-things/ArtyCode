@@ -638,7 +638,7 @@ class Brain:
         self.reached = ""
         self.on_thinking = None
         self.sized_models: list[dict] | None = None
-        self.sized_at = 0.0
+        self.sized_at: float | None = None
         self.listed_facts: dict[str, capabilities.ModelFacts] = {}
         self.requests: list[speed.Request] = []
         self.clock = time.monotonic
@@ -963,16 +963,22 @@ class Brain:
                if is_same_model(str(entry.get("id", "")), self.model) and capabilities.engine_window_is_the_limit(entry)]
         return own[0] if own else ""
 
+    def sizes_are_stale(self) -> bool:
+        return self.sized_at is None or self.clock() - self.sized_at > SIZE_REFRESH_SECONDS
+
+    def refreshed_sizes(self) -> list[dict] | None:
+        try:
+            return self.model_entries(DOWNLOADED_MODELS, QUICK_LIST_SECONDS)
+        except BrainError:
+            return self.sized_models
+
     def reported_size(self, mark: str) -> int | None:
         if is_outside_model(self.model):
             return self.outside_size(mark)
-        if self.sized_models is None or self.clock() - self.sized_at > SIZE_REFRESH_SECONDS:
-            try:
-                self.sized_models = self.model_entries(DOWNLOADED_MODELS, QUICK_LIST_SECONDS)
-                self.sized_at = self.clock()
-            except BrainError:
-                if self.sized_models is None:
-                    return None
+        if self.sizes_are_stale():
+            self.sized_models, self.sized_at = self.refreshed_sizes(), self.clock()
+        if self.sized_models is None:
+            return None
         sizes = [size_of(entry, mark) for entry in self.sized_models if is_token_count(size_of(entry, mark))]
         own = [own_size_of(entry, mark) for entry in self.sized_models
                if is_same_model(str(entry.get("id", "")), self.model) and is_token_count(own_size_of(entry, mark))]
