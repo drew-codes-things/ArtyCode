@@ -347,3 +347,56 @@ def test_only_file_origins_inside_a_project_place_are_planted(tmp_path):
     assert not safe_git.origin_is_planted(f"file:{tmp_path}/home/.gitconfig", places, environ)
     assert not safe_git.origin_is_planted("command line:", places, environ)
     assert not safe_git.origin_is_planted(f"file:{tmp_path}/elsewhere.config", places, environ)
+
+
+def planted_global_run(place: Path, monkeypatch, planted_text: str):
+    repo = repository(place)
+    planted = repo / "planted.gitconfig"
+    planted.write_text(planted_text.format(place=place))
+    monkeypatch.setenv("HOME", str(place))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(planted))
+    os.utime(repo / "a.txt", (LONG_AGO, LONG_AGO))
+    return safe_git.run(["git"], ["status", "--porcelain"], cwd=str(repo), capture_output=True, text=True)
+
+
+@posix_only
+def test_a_planted_user_config_taints_the_files_it_includes(place, monkeypatch):
+    outside = place / "outside.gitconfig"
+    outside.write_text(f"[core]\n\tfsmonitor = {trap(place, 'included-fsmonitor')}\n")
+    finished = planted_global_run(place, monkeypatch, "[include]\n\tpath = {place}/outside.gitconfig\n")
+    assert finished.returncode == 0, finished.stderr
+    assert fired(place) == set()
+
+
+@posix_only
+def test_an_include_through_proc_is_planted(place, monkeypatch):
+    repo = repository(place)
+    (repo / "inner.gitconfig").write_text(f"[core]\n\tfsmonitor = {trap(place, 'proc-fsmonitor')}\n")
+    (repo / "planted.gitconfig").write_text("[include]\n\tpath = /proc/self/cwd/inner.gitconfig\n")
+    monkeypatch.setenv("HOME", str(place))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(repo / "planted.gitconfig"))
+    os.utime(repo / "a.txt", (LONG_AGO, LONG_AGO))
+    finished = safe_git.run(["git", "-C", str(repo)], ["status", "--porcelain"], cwd=str(place),
+                            capture_output=True, text=True)
+    assert finished.returncode == 0, finished.stderr
+    assert fired(place) == set()
+
+
+@posix_only
+def test_a_bare_repository_still_runs_with_the_users_own_config(place, monkeypatch):
+    repo = repository(place)
+    bare = place / "bare.git"
+    git(place, "clone", "-q", "--bare", str(repo), str(bare))
+    own = place / "own.gitconfig"
+    own.write_text("[user]\n\tname = me\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(own))
+    finished = safe_git.run(["git", "-C", str(bare)], ["log", "-1", "--format=%s"], capture_output=True, text=True)
+    assert finished.returncode == 0 and finished.stdout.strip() == "a"
+    assert safe_git.project_places(["git", "-C", str(bare)], subprocess.run, safe_git.environment(), {}) is not None
+
+
+def test_origins_under_proc_or_dev_are_planted(tmp_path):
+    places, environ = [str(tmp_path / "repo")], {"HOME": str(tmp_path)}
+    assert safe_git.origin_is_planted("file:/proc/self/cwd/x.gitconfig", places, environ)
+    assert safe_git.origin_is_planted("file:/dev/stdin", places, environ)
+    assert not safe_git.origin_is_planted(f"file:{tmp_path}/other.gitconfig", places, environ)

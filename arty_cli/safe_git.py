@@ -9,6 +9,7 @@ PLACE_LISTING = ("rev-parse", "--path-format=absolute", "--git-common-dir", "--s
 FILE_ORIGIN = "file:"
 PLANTED_SCOPE = "planted"
 OWN_HOME_CONFIG = ".gitconfig"
+PSEUDO_FOLDERS = ("/proc", "/dev")
 INHERITED_PREFIX = "GIT_"
 KEPT_FROM_USER = frozenset({"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME",
                             "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "GIT_SSH_COMMAND", "GIT_SSH",
@@ -91,18 +92,21 @@ def neutral_value(name: str) -> str | None:
 
 def setting_entries(listed: str, is_planted=lambda origin: False) -> list[tuple[str, str, str]]:
     fields = listed.split("\0")
-    entries = []
-    for scope, origin, record in zip(fields[0::3], fields[1::3], fields[2::3]):
-        name, has_value, value = record.partition("\n")
-        if name:
-            seen_scope = PLANTED_SCOPE if is_planted(origin) else scope
-            entries.append((seen_scope, canonical(name), value if has_value else IMPLIED_VALUE))
-    return entries
+    records = [(scope, origin, *record.partition("\n"))
+               for scope, origin, record in zip(fields[0::3], fields[1::3], fields[2::3])]
+    tainted = {scope for scope, origin, *_ in records if scope in TRUSTED_SCOPES and is_planted(origin)}
+    return [(PLANTED_SCOPE if scope in tainted else scope, canonical(name), value if has_value else IMPLIED_VALUE)
+            for scope, _, name, has_value, value in records if name]
 
 
 def is_inside(path: str, folder: str) -> bool:
     found, place = os.path.realpath(path), os.path.realpath(folder)
     return os.path.commonpath([found, place]) == place
+
+
+def is_pseudo_file(named: str) -> bool:
+    written = os.path.normpath(named)
+    return os.path.isabs(written) and any(os.path.commonpath([written, folder]) == folder for folder in PSEUDO_FOLDERS)
 
 
 def own_home_config(environ) -> str:
@@ -114,6 +118,8 @@ def origin_is_planted(origin: str, places: list[str], environ) -> bool:
     if not origin.startswith(FILE_ORIGIN):
         return False
     named = origin[len(FILE_ORIGIN):]
+    if is_pseudo_file(named):
+        return True
     found = {os.path.realpath(os.path.join(place, named)) for place in places}
     if own_home_config(environ) in found:
         return False
