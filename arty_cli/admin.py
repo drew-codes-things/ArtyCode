@@ -446,6 +446,7 @@ GIT_OWN_SETTINGS_ONLY = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM":
 MAX_GIT_SEARCH_FOLDERS = 20000
 MAX_SEARCHED_FOLDERS = 200000
 MAX_SEARCHED_ENTRIES = 2000
+MAX_TRACKED_NAMES = 200000
 UNSURE_CHANGE_NANOSECONDS = 2_000_000_000
 BARE_OBJECTS = "objects"
 BARE_REFS = "refs"
@@ -1382,6 +1383,7 @@ class RepositorySearch:
     enclosing: list = field(default_factory=list)
     marker_files: set = field(default_factory=set)
     links: set = field(default_factory=set)
+    names: dict = field(default_factory=dict)
 
     def git_folders(self) -> list[Path]:
         return list(dict.fromkeys(folder for found in self.markers.values() for folder in found))
@@ -1485,8 +1487,12 @@ def is_unwatched_link(search: RepositorySearch, link: str) -> bool:
             or any(is_within(Path(folder), target) for folder in search.unsearched))
 
 
-def unwatched_links(search: RepositorySearch) -> frozenset[str]:
-    return frozenset(link for link in search.links if os.path.islink(link) and is_unwatched_link(search, link))
+def linked_pairs(search: RepositorySearch) -> frozenset[tuple[str, str]]:
+    return frozenset((link, str(real_place(link))) for link in search.links if os.path.islink(link))
+
+
+def unwatched_links(search: RepositorySearch) -> frozenset[tuple[str, str]]:
+    return frozenset(pair for pair in linked_pairs(search) if is_unwatched_link(search, pair[0]))
 
 
 def linked_folder_to_search(search: RepositorySearch, link: str) -> str | None:
@@ -1502,18 +1508,52 @@ def followed_links(search: RepositorySearch, entries: list[os.DirEntry]) -> list
     return [found for found in (linked_folder_to_search(search, link) for link in links) if found]
 
 
+def all_entries(folder: str) -> list[os.DirEntry] | None:
+    try:
+        with os.scandir(folder) as found:
+            return list(itertools.islice(found, MAX_TRACKED_NAMES + 1))
+    except OSError:
+        return None
+
+
+def known_names(search: RepositorySearch, folder: str, had_marker: bool) -> frozenset[str]:
+    children = {os.path.basename(place) for place in search.folders if os.path.dirname(place) == folder}
+    return frozenset(children | ({GIT_FOLDER} if had_marker else set()))
+
+
+def newly_named(search: RepositorySearch, folder: str, seen_before: bool, had_marker: bool) -> list[str]:
+    entries = None if is_within(Path(folder), search.root) else all_entries(folder)
+    if entries is None or len(entries) > MAX_TRACKED_NAMES:
+        search.names.pop(folder, None)
+        return []
+    names = frozenset(entry.name for entry in entries)
+    known = search.names.get(folder)
+    if known is None:
+        known = known_names(search, folder, had_marker) if seen_before else names
+    search.names[folder] = names
+    fresh = [entry for entry in entries if entry.name not in known or (had_marker and entry.name == GIT_FOLDER)]
+    marker = next((git_marker_folder(entry) for entry in fresh if entry.name == GIT_FOLDER), None)
+    if marker is not None:
+        search.markers[folder] = (marker,)
+    return [*(entry.path for entry in fresh if is_searched_folder(entry) and entry.path not in search.folders),
+            *followed_links(search, fresh)]
+
+
 def scanned_into(search: RepositorySearch, folder: str) -> list[str]:
-    search.markers.pop(folder, None)
+    seen_before = folder in search.folders
+    had_marker = search.markers.pop(folder, None) is not None
     search.unsearched.discard(folder)
     changed = folder_time(folder)
     entries = listed_entries(folder) if changed is not None else None
     if entries is None:
         search.folders.pop(folder, None)
+        search.names.pop(folder, None)
         return []
     search.folders[folder] = (changed, time.time_ns())
     if len(entries) > MAX_SEARCHED_ENTRIES:
         search.unsearched.add(folder)
-        return []
+        return newly_named(search, folder, seen_before, had_marker)
+    search.names.pop(folder, None)
     marker = next((git_marker_folder(entry) for entry in entries if entry.name == GIT_FOLDER), None)
     search.marker_files.update(entry.path for entry in entries if entry.name == GIT_FOLDER and is_plain_file(entry))
     bare = is_bare_repository(Path(folder))
