@@ -282,12 +282,17 @@ def write_private_json(target: Path, data, indent: int | None = None) -> None:
         raise
 
 
+def linked_target(path: Path) -> Path:
+    return Path(os.path.realpath(path))
+
+
 def save(settings: Settings, path: Path | None = None) -> Path:
-    target = path or config_path()
+    asked = path or config_path()
+    target = linked_target(asked)
     target.parent.mkdir(parents=True, exist_ok=True)
     kept = {name: value for name, value in asdict(settings).items() if value or name not in OPTIONAL_SETTINGS}
     write_private_json(target, kept, indent=2)
-    return target
+    return asked
 
 
 def stored_servers(path: Path | None = None) -> tuple[RemoteServer, ...]:
@@ -308,8 +313,9 @@ def remember_only(path: Path, **changes) -> Path:
     unknown = set(changes) - {field.name for field in fields(Settings)}
     if unknown:
         raise TypeError(f"unknown settings: {', '.join(sorted(unknown))}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_private_json(path, {**read_file(path), **changes}, indent=2)
+    target = linked_target(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    write_private_json(target, {**read_file(target), **changes}, indent=2)
     return path
 
 
@@ -326,7 +332,7 @@ def is_saved_legacy_unchecked(stored: dict, server: RemoteServer) -> bool:
 
 
 def remember_protocol(server: RemoteServer, path: Path | None = None) -> bool:
-    target = path or config_path()
+    target = linked_target(path or config_path())
     stored = stored_object(target)
     entries = stored.get("remote_servers")
     entries = entries if isinstance(entries, list) else []

@@ -367,3 +367,24 @@ def test_a_server_that_echoes_the_key_in_its_errors_never_shows_it(home):
                 call()
             said.append(str(caught.value))
     assert all(ECHOED_KEY not in text and "***" in text for text in said), said
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs links")
+@pytest.mark.parametrize("change", ["detected", "remembered", "remembered_only"])
+def test_a_linked_settings_file_stays_a_link_and_its_target_gets_the_change(home, tmp_path, change):
+    real = tmp_path / "dotfiles" / "arty.json"
+    real.parent.mkdir()
+    with messages_server() as (url, _):
+        real.write_text(json.dumps({"outside_url": url, "outside_key": GOOD_KEY, "model": f"outside/{MODEL}"}))
+        link = settings.config_path()
+        link.parent.mkdir(parents=True)
+        link.symlink_to(real)
+        if change == "detected":
+            brain.Brain(settings.load()).available_models()
+        elif change == "remembered":
+            settings.remember(notify="off")
+        else:
+            settings.remember_only(link, notify="off")
+    assert link.is_symlink()
+    written_now = stored(real)
+    assert written_now.get("outside_protocol") == "messages" or written_now.get("notify") == "off"
