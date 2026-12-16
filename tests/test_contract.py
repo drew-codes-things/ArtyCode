@@ -649,3 +649,55 @@ def test_a_check_followed_by_an_edit_in_one_command_makes_an_earlier_build_unrun
     answer, _messages, _brain = turn_in(workspace, run(BUILD_COMMAND), check_then_edit, ("Done.", []), ("Done.", []),
                                         ("Done.", []))
     assert "-m build" in not_done_line(answer) and contract.NOT_RUN in not_done_line(answer)
+
+
+REWRITES_SNAP_A = "open('snap_a.txt', 'w').write('A\\n')\nprint('=== 1 passed ===')\n"
+REWRITES_SNAP_B = "open('snap_b.txt', 'w').write('B\\n')\n"
+
+
+def committed_outputs_project(tmp_path):
+    (tmp_path / "snap_a.txt").write_text("A\n")
+    (tmp_path / "snap_b.txt").write_text("B\n")
+    return git_project(tmp_path, pytest=REWRITES_SNAP_A, build=REWRITES_SNAP_B)
+
+
+def alternating_runs(rounds):
+    replies = []
+    for number in range(rounds):
+        replies += [run(TEST_COMMAND, f"t{number}"), run(BUILD_COMMAND, f"b{number}")]
+    return replies
+
+
+@NEEDS_GIT
+def test_two_checks_rewriting_committed_files_with_the_same_content_stay_green_after_an_edit(tmp_path):
+    workspace = committed_outputs_project(tmp_path)
+    answer, _messages, _brain = turn_in(workspace, NEW_FILE, *alternating_runs(3), ("All good.", []))
+    assert finished_green(workspace, answer, "All good.")
+
+
+@NEEDS_GIT
+def test_two_checks_rewriting_committed_files_with_the_same_content_stay_green_without_an_edit(tmp_path):
+    workspace = committed_outputs_project(tmp_path)
+    answer, _messages, _brain = turn_in(workspace, *alternating_runs(3), ("All good.", []))
+    assert finished_green(workspace, answer, "All good.")
+    assert checks.current_turn(workspace).changed_at == 0
+
+
+@NEEDS_GIT
+def test_a_check_that_changes_the_content_of_a_committed_file_still_counts(tmp_path):
+    workspace = committed_outputs_project(tmp_path)
+    (tmp_path / "pytest.py").write_text("open('snap_a.txt', 'w').write('changed\\n')\nprint('=== 1 passed ===')\n")
+    in_git(tmp_path, "commit", "-qam", "pytest changes the file")
+    answer, _messages, _brain = turn_in(workspace, run(BUILD_COMMAND), run(TEST_COMMAND), ("Done.", []),
+                                        ("Done.", []), ("Done.", []), ("Done.", []))
+    assert checks.current_turn(workspace).changed_at > 0 and answer.startswith("Not done:")
+
+
+@NEEDS_GIT
+def test_when_there_are_too_many_files_the_untracked_ones_are_dropped_first(tmp_path, monkeypatch):
+    git_project(tmp_path)
+    for name in ("u1.txt", "u2.txt", "u3.txt"):
+        (tmp_path / name).write_text("x")
+    monkeypatch.setattr(checks, "MAX_GIT_FILES", 3)
+    kept = checks.all_git_files(tmp_path)
+    assert {"app.py", ".github/workflows/ci.yml"} <= set(kept) and len(kept) == 3

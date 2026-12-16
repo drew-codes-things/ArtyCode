@@ -1,5 +1,6 @@
 import ast
 import difflib
+import hashlib
 import io
 import os
 import re
@@ -45,8 +46,11 @@ COMMENT, DOCSTRING, EM_DASH_KIND = "comment", "docstring", "em dash"
 MAX_SHOWN_CHARS = 120
 MAX_COMMENT_SEND_BACKS = 3
 GIT_LISTING_SECONDS = 5
-GIT_LISTING_WORDS = ("--no-optional-locks", "ls-files", "-z", "--cached")
-GIT_UNTRACKED_WORDS = ("--others", "--exclude-standard")
+GIT_ALL_WORDS = ("--no-optional-locks", "ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard")
+GIT_INDEX_WORDS = ("--no-optional-locks", "ls-files", "-z", "-s")
+GIT_DIRTY_WORDS = ("--no-optional-locks", "diff", "--name-only", "-z", "--relative")
+UNTRACKED_TAG = "?"
+MAX_HASHED_BYTES = 5_000_000
 GIT_RECORDS = ".arty/"
 MAX_GIT_FILES = 50000
 MAX_TREE_FILES = 5000
@@ -118,7 +122,8 @@ class Watched:
     path: Path | None
     before: str | None
     cwd: str = ""
-    tree: dict | None = None
+    tree: tuple | None = None
+    blobs: dict | None = None
     background: bool = False
     job: str = ""
 
@@ -306,27 +311,67 @@ def stat_of(path: Path) -> tuple | None:
     return info.st_mtime_ns, info.st_size
 
 
-def git_files(root: Path, tracked_only: bool) -> dict | None:
+def git_output(root: Path, words: tuple) -> str | None:
     git = admin.system_program(admin.GIT_PROGRAM, Path(root))
     if not git:
         return None
-    words = GIT_LISTING_WORDS + (() if tracked_only else GIT_UNTRACKED_WORDS)
     try:
         finished = safe_git.run([git], words, cwd=str(root), capture_output=True, text=True, errors="replace",
                                 timeout=GIT_LISTING_SECONDS)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if finished.returncode != 0:
+    return finished.stdout if finished.returncode == 0 else None
+
+
+def is_kept(name: str) -> bool:
+    return bool(name) and not name.startswith(GIT_RECORDS)
+
+
+def blob_id(path: Path) -> str | None:
+    try:
+        if path.stat().st_size > MAX_HASHED_BYTES:
+            return None
+        data = path.read_bytes()
+    except OSError:
         return None
-    names = [name for name in finished.stdout.split("\0") if name and not name.startswith(GIT_RECORDS)]
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def all_git_files(root: Path) -> dict | None:
+    listed = git_output(root, GIT_ALL_WORDS)
+    if listed is None:
+        return None
+    entries = [(entry[0] != UNTRACKED_TAG, entry[2:]) for entry in listed.split("\0") if len(entry) > 2]
+    names = [name for _tracked, name in sorted(entries, key=lambda entry: not entry[0]) if is_kept(name)]
     return {name: stat_of(Path(root) / name) for name in names[:MAX_GIT_FILES]}
 
 
-def workspace_snapshot(root: Path, is_check: bool) -> tuple | None:
-    listed = git_files(root, is_check)
-    if listed is not None:
-        return "git", listed
-    return None if is_check else ("files", tree_of(root))
+def tracked_git_files(root: Path) -> tuple[dict, dict] | None:
+    listed, dirty = git_output(root, GIT_INDEX_WORDS), git_output(root, GIT_DIRTY_WORDS)
+    if listed is None or dirty is None:
+        return None
+    index = {entry.partition("\t")[2]: entry.split()[1] for entry in listed.split("\0") if "\t" in entry}
+    index = {name: sha for name, sha in index.items() if is_kept(name)}
+    blobs = {**index, **{name: blob_id(Path(root) / name) for name in dirty.split("\0") if name in index}}
+    return {name: stat_of(Path(root) / name) for name in list(index)[:MAX_GIT_FILES]}, blobs
+
+
+def content_changed(root: Path, before: dict, after: dict, blobs: dict) -> bool:
+    for name in before.keys() | after.keys():
+        if before.get(name) == after.get(name):
+            continue
+        earlier, now = blobs.get(name), blob_id(Path(root) / name)
+        if earlier is None or now is None or earlier != now:
+            return True
+    return False
+
+
+def workspace_snapshot(root: Path, is_check: bool) -> tuple[tuple | None, dict | None]:
+    if is_check:
+        found = tracked_git_files(root)
+        return (("git", found[0]), found[1]) if found is not None else (None, None)
+    listed = all_git_files(root)
+    return (("git", listed) if listed is not None else ("files", tree_of(root))), None
 
 
 def project_folder(workspace, cwd) -> str:
@@ -345,13 +390,13 @@ def watch(workspace, name: str, arguments: dict) -> Watched | None:
     if name == "run_command":
         background = bool(arguments.get("background"))
         command = str(arguments.get("command") or "")
-        return Watched(name, command, None, None, project_folder(workspace, arguments.get("cwd")),
-                       None if background else snapshot_for(workspace, command),
+        tree, blobs = (None, None) if background else snapshot_for(workspace, command)
+        return Watched(name, command, None, None, project_folder(workspace, arguments.get("cwd")), tree, blobs,
                        background)
     if name == "command_output":
         job = workspace.jobs.get(str(arguments.get("job")))
-        return Watched(name, job.command if job is not None else "", None, None, getattr(job, "cwd", ""), None, False,
-                       str(arguments.get("job")))
+        return Watched(name, job.command if job is not None else "", None, None, getattr(job, "cwd", ""),
+                       job=str(arguments.get("job")))
     if name not in tools.CHANGING_TOOLS:
         return None
     try:
@@ -409,12 +454,21 @@ def started_job(turn: Turn, result: str) -> None:
             turn.jobs[started.group(1)] = turn.next_step()
 
 
-def snapshot_for(workspace, command: str) -> tuple | None:
+def snapshot_for(workspace, command: str) -> tuple[tuple | None, dict | None]:
     return workspace_snapshot(workspace.root, bool(contract.kind_of(command)))
 
 
+def command_changed_files(workspace, watched: Watched) -> bool:
+    after, _blobs = snapshot_for(workspace, watched.command)
+    if watched.tree is None or after is None or after == watched.tree:
+        return False
+    if watched.blobs is None:
+        return True
+    return content_changed(workspace.root, watched.tree[1], after[1], watched.blobs)
+
+
 def changed_by_command(turn: Turn, watched: Watched, workspace) -> None:
-    if watched.tree is None or snapshot_for(workspace, watched.command) == watched.tree:
+    if not command_changed_files(workspace, watched):
         return
     with turn.lock:
         turn.changed_at = turn.next_step()
