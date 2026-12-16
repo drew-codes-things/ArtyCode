@@ -12,7 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from arty_cli import acp_server, acp_sessions, acp_wire, agent, auto_watch, extras, permissions, remote, settings, view
+from arty_cli import (acp_mcp, acp_server, acp_sessions, acp_wire, agent, auto_watch, extras, mcp, permissions, remote,
+                       settings, view)
 from tests.acp_client import FakeClient, StreamingBrain, hang_forever
 from tests import fake_http_mcp
 from tests.scripted import project
@@ -1601,3 +1602,13 @@ def test_an_editor_http_server_answering_401_is_not_told_to_log_in(recorded_clie
         assert "login" not in message and "sign in" not in message.lower()
     finally:
         server.shutdown()
+
+
+def test_an_editor_http_server_refusing_with_a_token_error_is_not_told_to_log_in():
+    config = mcp.ServerConfig("web", "", [], {}, acp_mcp.EDITOR_SOURCE, url="http://127.0.0.1:9/mcp", plain=True)
+    server = mcp.WebServer(config)
+    for error in ({"code": 401, "message": "bad token"}, {"code": -32000, "message": "denied", "data": {"error": "invalid_token"}}):
+        with pytest.raises(mcp.McpError) as raised:
+            server.result_of({"id": 1, "error": error}, "initialize")
+        assert not isinstance(raised.value, mcp.AuthRequired)
+        assert "login" not in str(raised.value) and not server.needs_sign_in

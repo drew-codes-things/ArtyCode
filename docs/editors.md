@@ -133,8 +133,10 @@ Checks, all answered with an invalid params error (and nothing is opened) when t
 - `type` is `stdio` (the default when it is missing), `http` or `sse`; `http` needs an `http://` or `https://` url.
 - Two entries with the same name, or names that become the same tool names once symbols other than letters, digits,
   dashes and underscores are replaced (`a b` and `a_b`), are refused.
-- Header names must be valid HTTP names, and header and `env` values must be printable text; header values must also
-  fit latin-1. Values are never repeated in an error or a note.
+- Header names must be valid HTTP names, and header values must be printable latin-1 text. A refused header, `env`
+  or `args` value is not repeated in the error. Other notes can still show what a server was given: a server that
+  can't be reached is named with its url, and a server that stops shows the last line it wrote, so keep secrets in
+  headers or `env` rather than in the url, and use servers that don't print them.
 
 Names: a server from the editor wins over a server of the same name in your settings or in the project's
 `.arty/mcp.json`, for that thread only. The one from your settings is not started for the thread, a note says so, and

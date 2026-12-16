@@ -428,7 +428,7 @@ class WebServer:
             detail = str(error.get("message", "no details"))
             refused = f"{self.config.name} refused {method}: {detail}"
             if self.credentials is None and is_auth_error(error):
-                if self.config.plain:
+                if self.config.plain and self.config.source == YOURS:
                     self.needs_sign_in = True
                     raise AuthRequired(f"{self.config.name} now asks for a sign-in: run arty mcp login "
                                        f"{self.config.name} ({detail})", UNAUTHORISED)
