@@ -260,7 +260,7 @@ def test_a_tool_call_cut_off_by_the_token_limit_is_not_run():
     stream = message_stream([{"type": "tool_use", "id": "toolu_1", "name": "read_file",
                               "partial_json": '{"path": "a.py"'}], "max_tokens")
     with messages_server(posts=[(200, stream)]) as (url, _):
-        with pytest.raises(brain.BrainError, match="cut its reply off"):
+        with pytest.raises(brain.BrainError, match="did not finish properly, so it was not run"):
             talk(speaking(url), tools=[READ_FILE])
 
 
