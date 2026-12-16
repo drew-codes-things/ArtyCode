@@ -103,7 +103,9 @@ same `bwrap`.
   running git: every `.git` folder or file from the project up to `/` (not just the nearest, so a `.git` file
   planted in the project can't hide the enclosing repository), the ones found when the session started (kept for the
   whole session), and every repository found inside the project, nested repositories, submodules and bare ones
-  included. A linked worktree's `config.worktree` outside the project is read-only with the rest of your home folder.
+  included. A link in the project that leads into a temp folder or ArtyCode's private cache (places the sandbox can
+  write outside the project) is followed, so a repository made there and linked in counts as one inside the project,
+  even when the link was made first and the repository later. A linked worktree's `config.worktree` outside the project is read-only with the rest of your home folder.
   Every folder between the project or a temp folder and one of these places is mounted onto itself, so it can't be
   renamed or replaced (`mv .git .old` fails with "Device or resource busy"). Because the project's git settings are
   read-only, `git config core.autocrlf false` and `git remote add` fail in the sandbox and are reported as blocked

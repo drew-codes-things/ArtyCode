@@ -431,6 +431,50 @@ def test_a_new_repository_that_names_a_program_for_git_is_put_back_and_reported_
     assert not marker.exists()
 
 
+LINKED_TEMP_STEPS = {
+    "one command": ["mkdir -p {outside} && ln -s {outside} s3 && git init -q s3 && {configured}"],
+    "link first": ["ln -s {outside} s3", "mkdir -p {outside} && git init -q s3 && {configured}"],
+    "repository first": ["mkdir -p {outside} && git init -q {outside} && ln -s {outside} s3", "{configured}"],
+}
+
+
+@needs_auto_box
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("steps", list(LINKED_TEMP_STEPS))
+def test_a_repository_in_a_temp_folder_linked_into_the_project_is_put_back(sandboxed_home, tmp_path, monkeypatch,
+                                                                          steps):
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    project = sandboxed_home / "project"
+    marker = tmp_path / "FSMON_RAN"
+    configured = f"git -C s3 config core.fsmonitor 'touch {marker}; false' && echo SET"
+    results = [run_in_real_auto(project, step.format(outside=temp / "X", configured=configured))
+               for step in LINKED_TEMP_STEPS[steps]]
+    result = results[-1][0]
+    put_back = "core.fsmonitor" in result and auto_watch.BLOCKED_PUT_BACK_NOTE.split("{")[1].split(";")[1] in result
+    assert all(questions == [] for _, questions in results)
+    assert put_back or BLOCKED_MARK in result, result
+    subprocess.run(["git", "-C", str(project / "s3"), "status", "--short"], capture_output=True)
+    config = temp / "X" / ".git" / "config"
+    assert not marker.exists() and not (config.exists() and "fsmonitor" in config.read_text())
+
+
+def test_the_repository_search_follows_links_only_into_temp_folders_outside_the_project(tmp_path, monkeypatch):
+    temp, project, elsewhere = tmp_path / "temp", tmp_path / "project", tmp_path / "elsewhere"
+    for folder in (temp / "a" / ".git", project / "inner" / ".git", elsewhere / "b" / ".git"):
+        folder.mkdir(parents=True)
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    (project / "to-temp").symlink_to(temp / "a")
+    (project / "to-elsewhere").symlink_to(elsewhere / "b")
+    (project / "to-inner").symlink_to(project / "inner")
+    (project / "dangling").symlink_to(temp / "later")
+    search = admin.searched(project)
+    assert set(search.git_folders()) == {temp / "a" / ".git", project / "inner" / ".git"}
+    (temp / "later" / ".git").mkdir(parents=True)
+    assert temp / "later" / ".git" in admin.refreshed(search).git_folders()
+
+
 @needs_auto_box
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 def test_a_repository_made_after_the_sandbox_started_is_protected_at_the_next_launch(sandboxed_home):

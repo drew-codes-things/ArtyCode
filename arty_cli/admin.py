@@ -13,6 +13,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
+from arty_cli import settings
+
 ESCALATING_PROGRAMS = {"sudo", "su", "doas", "pkexec", "run0", "sudoedit", "gksudo", "gksu", "kdesu", "kdesudo",
                        "gsudo", "runas", "runuser", "sg", "newgrp", "calife"}
 NAMED_ESCALATIONS = ("sudo", "su", "doas", "pkexec", "run0", "sudoedit", "gksudo", "gksu", "kdesu", "kdesudo", "gsudo",
@@ -1376,6 +1378,7 @@ class RepositorySearch:
     unsearched: set = field(default_factory=set)
     enclosing: list = field(default_factory=list)
     marker_files: set = field(default_factory=set)
+    links: set = field(default_factory=set)
 
     def git_folders(self) -> list[Path]:
         return list(dict.fromkeys(folder for found in self.markers.values() for folder in found))
@@ -1450,6 +1453,36 @@ def is_searched_folder(entry: os.DirEntry) -> bool:
         return False
 
 
+def is_link(entry: os.DirEntry) -> bool:
+    try:
+        return entry.is_symlink()
+    except OSError:
+        return False
+
+
+def writable_places_outside(root: Path) -> list[Path]:
+    return [*temporary_folders(), real_place(str(settings.auto_cache_dir(root)))]
+
+
+def leads_outside_into_writable(link: str, root: Path) -> bool:
+    target = real_place(link)
+    return (not is_within(target, real_place(str(root)))
+            and any(is_within(target, place) for place in writable_places_outside(root)))
+
+
+def linked_folder_to_search(search: RepositorySearch, link: str) -> str | None:
+    if not os.path.islink(link) or not leads_outside_into_writable(link, search.root):
+        return None
+    target = str(real_place(link))
+    return target if os.path.isdir(target) and target not in search.folders else None
+
+
+def followed_links(search: RepositorySearch, entries: list[os.DirEntry]) -> list[str]:
+    links = [entry.path for entry in entries if is_link(entry) and leads_outside_into_writable(entry.path, search.root)]
+    search.links.update(links)
+    return [found for found in (linked_folder_to_search(search, link) for link in links) if found]
+
+
 def scanned_into(search: RepositorySearch, folder: str) -> list[str]:
     search.markers.pop(folder, None)
     search.unsearched.discard(folder)
@@ -1469,8 +1502,9 @@ def scanned_into(search: RepositorySearch, folder: str) -> list[str]:
     if found:
         search.markers[folder] = tuple(found)
     skipped = {BARE_OBJECTS} if bare else set()
-    return [entry.path for entry in entries
-            if is_searched_folder(entry) and entry.name not in skipped and entry.path not in search.folders]
+    return [*(entry.path for entry in entries
+              if is_searched_folder(entry) and entry.name not in skipped and entry.path not in search.folders),
+            *followed_links(search, entries)]
 
 
 def searched_from(search: RepositorySearch, starts: list[str]) -> RepositorySearch:
@@ -1497,7 +1531,9 @@ def refreshed(search: RepositorySearch) -> RepositorySearch:
     changed = [folder for folder, seen in list(search.folders.items()) if may_have_changed(folder, seen)]
     for folder in changed:
         searched_from(search, scanned_into(search, folder))
-    return search
+    search.links = {link for link in search.links if os.path.islink(link)}
+    newly_reached = [found for found in (linked_folder_to_search(search, link) for link in sorted(search.links)) if found]
+    return searched_from(search, newly_reached)
 
 
 def nested_git_folders(root: Path) -> list[Path]:
