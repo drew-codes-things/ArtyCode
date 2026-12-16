@@ -27,6 +27,10 @@ lines get a cross and the checks of this computer still run. The web search line
   on its default branch; otherwise it changes nothing and says why;
 - any other install (the installer, pipx, pip): it prints the one command to run.
 
+Its git keeps your own git setup (your global and system git config, such as `core.sshCommand`, credential helpers
+and proxies, and your `GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_SSL_*` and `GIT_PROXY_*` variables) but never runs a
+program named in the clone's own `.git/config`, its hooks or its submodules.
+
 `arty update --check` only reports whether a newer version is out. Neither ever uses sudo.
 
 When the chat starts, ArtyCode asks GitHub for the latest ArtyCode release

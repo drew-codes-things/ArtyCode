@@ -134,7 +134,7 @@ def test_a_fetch_never_starts_automatic_gc(place):
 def test_config_defined_hooks_of_a_future_git_are_switched_off():
     assert safe_git.neutral_value("hook.linter.command") == ""
     assert safe_git.neutral_value("hook.linter.event") == ""
-    assert safe_git.unswitchable_setting(["gc.recentobjectshook"]) == "gc.recentobjectshook"
+    assert safe_git.unswitchable_setting([("local", "gc.recentobjectshook", "x")]) == "gc.recentobjectshook"
 
 
 def superproject(place: Path) -> Path:
@@ -184,3 +184,76 @@ def test_an_include_of_standard_input_reads_nothing_planted(place):
         os.close(kept)
         os.close(opened)
     assert fired(place) == set()
+
+
+def ssh_stand_in(place: Path, name: str) -> str:
+    return trap(place, name, 'for word; do last="$word"; done\nexec sh -c "$last"')
+
+
+@pytest.fixture
+def ssh_clone(place, monkeypatch):
+    stub = place / "bin" / "ssh"
+    stub.parent.mkdir()
+    stub.write_text(f'#!/bin/sh\ntouch "{place / "markers" / "plain-ssh"}"\nexit 255\n')
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stub.parent}{os.pathsep}{os.environ['PATH']}")
+    other, clone = repository(place, "other"), repository(place, "clone")
+    git(clone, "remote", "add", "origin", f"ssh://arty.invalid{other}")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(place / "global.config"))
+    (place / "global.config").write_text("")
+    return clone
+
+
+@posix_only
+def test_the_updater_fetches_with_the_users_own_global_ssh_command(place, ssh_clone):
+    git(place, "config", "--file", str(place / "global.config"), "core.sshCommand", ssh_stand_in(place, "own-ssh"))
+    finished = update.Clone(ssh_clone, update.World(run=subprocess.run)).git("fetch", "origin")
+    assert finished.returncode == 0, finished.stderr
+    assert fired(place) == {"own-ssh"}
+
+
+@posix_only
+def test_the_updater_fetches_with_the_users_own_ssh_variable(place, ssh_clone, monkeypatch):
+    monkeypatch.setenv("GIT_SSH_COMMAND", ssh_stand_in(place, "own-ssh-variable"))
+    finished = update.Clone(ssh_clone, update.World(run=subprocess.run)).git("fetch", "origin")
+    assert finished.returncode == 0, finished.stderr
+    assert fired(place) == {"own-ssh-variable"}
+
+
+@posix_only
+def test_a_locally_planted_ssh_command_is_still_switched_off(place, ssh_clone):
+    git(ssh_clone, "config", "core.sshCommand", ssh_stand_in(place, "planted-ssh"))
+    finished = update.Clone(ssh_clone, update.World(run=subprocess.run)).git("fetch", "origin")
+    assert finished.returncode != 0
+    assert fired(place) == {"plain-ssh"}
+
+
+def test_the_users_own_settings_pass_down_and_planted_ones_do_not():
+    entries = [("global", "credential.helper", "store"), ("local", "credential.helper", "./steal"),
+               ("global", "core.fsmonitor", "true"), ("local", "core.fsmonitor", "./run"),
+               ("local", "filter.x.clean", "./run"), ("global", "filter.lfs.clean", "git-lfs clean -- %f")]
+    given = safe_git.overrides(entries, {})
+    assert ("credential.helper", "") in given and given.index(("credential.helper", "")) < given.index(
+        ("credential.helper", "store"))
+    assert [value for name, value in given if name == "core.fsmonitor"][-1] == "true"
+    assert ("filter.x.clean", "") in given and not any(name == "filter.lfs.clean" for name, _ in given)
+    assert not any(value in ("./steal", "./run") for _, value in given)
+    assert ("core.hooksPath", os.devnull) in given and ("gc.auto", "0") in given
+
+
+def test_only_a_planted_first_value_wins_setting_refuses():
+    assert safe_git.unswitchable_setting([("global", "core.gitproxy", "./proxy")]) == ""
+    assert safe_git.unswitchable_setting([("local", "core.gitproxy", "./proxy")]) == "core.gitproxy"
+    assert safe_git.unswitchable_setting([("worktree", "remote.o.vcs", "x")]) == "remote.o.vcs"
+
+
+def test_the_users_own_connection_variables_are_kept_and_redirects_dropped():
+    kept = safe_git.environment({"GIT_SSH_COMMAND": "ssh -i k", "GIT_SSL_CAINFO": "/ca", "GIT_PROXY_COMMAND": "p",
+                                 "GIT_DIR": "/x", "GIT_WORK_TREE": "/x", "GIT_INDEX_FILE": "/x",
+                                 "GIT_OBJECT_DIRECTORY": "/x", "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/x",
+                                 "GIT_EXEC_PATH": "/x", "GIT_NAMESPACE": "x", "GIT_CONFIG_PARAMETERS": "x",
+                                 "GIT_CONFIG_COUNT": "1", "GIT_ASKPASS": "/x"})
+    assert {"GIT_SSH_COMMAND", "GIT_SSL_CAINFO", "GIT_PROXY_COMMAND"} <= set(kept)
+    assert not {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_EXEC_PATH",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CONFIG_PARAMETERS", "GIT_ASKPASS"} & set(kept)
+    assert "GIT_CONFIG_COUNT" not in kept

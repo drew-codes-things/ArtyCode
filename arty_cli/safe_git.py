@@ -1,20 +1,27 @@
 import os
 import re
+import shlex
 import subprocess
 
 LIST_SECONDS = 10
-SETTING_NAMES = ("config", "--list", "--name-only", "--includes", "--null")
+SETTING_LISTING = ("config", "--list", "--show-scope", "--includes", "--null")
 INHERITED_PREFIX = "GIT_"
-KEPT_IDENTITY = frozenset({"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME",
-                           "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE"})
+KEPT_FROM_USER = frozenset({"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME",
+                            "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "GIT_SSH_COMMAND", "GIT_SSH",
+                            "GIT_SSH_VARIANT", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "GIT_SSL_NO_VERIFY",
+                            "GIT_PROXY_COMMAND", "GIT_PROXY_SSL_CERT", "GIT_PROXY_SSL_KEY",
+                            "GIT_PROXY_SSL_CERT_PASSWORD_PROTECTED", "GIT_PROXY_SSL_CAINFO", "GIT_CONFIG_GLOBAL",
+                            "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"})
 QUIET_ENVIRONMENT = {"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GIT_EDITOR": ":", "GIT_SEQUENCE_EDITOR": ":",
-                     "GIT_ASKPASS": "", "GIT_NO_LAZY_FETCH": "1"}
-ALWAYS_SET = {"core.hooksPath": os.devnull, "protocol.ext.allow": "never", "gc.auto": "0", "maintenance.auto": "false",
-              "submodule.recurse": "false", "core.fsmonitor": "false", "core.sshCommand": "ssh", "core.askPass": "",
-              "core.pager": "cat", "core.editor": ":", "sequence.editor": ":", "diff.external": "",
-              "core.alternateRefsCommand": "", "gpg.program": "gpg", "gpg.openpgp.program": "gpg",
-              "gpg.x509.program": "gpgsm", "gpg.ssh.program": "ssh-keygen"}
+                     "GIT_NO_LAZY_FETCH": "1"}
+TRUSTED_SCOPES = frozenset({"system", "global"})
+IMPLIED_VALUE = "true"
 NO_PROGRAM, OFF = "", "false"
+ALWAYS_SET = {"core.hooksPath": os.devnull, "gc.auto": "0", "maintenance.auto": OFF, "submodule.recurse": OFF}
+FIXED_PROGRAMS = {"core.fsmonitor": OFF, "core.sshcommand": "ssh", "core.askpass": NO_PROGRAM, "core.pager": "cat",
+                  "core.editor": ":", "sequence.editor": ":", "diff.external": NO_PROGRAM,
+                  "core.alternaterefscommand": NO_PROGRAM, "gpg.program": "gpg", "gpg.openpgp.program": "gpg",
+                  "gpg.x509.program": "gpgsm", "gpg.ssh.program": "ssh-keygen", "protocol.ext.allow": "never"}
 NEUTRAL_VALUES = tuple((re.compile(pattern, re.IGNORECASE | re.DOTALL), value) for pattern, value in (
     (r"core\.fsmonitor", OFF),
     (r"core\.sshcommand", "ssh"),
@@ -41,6 +48,7 @@ NEUTRAL_VALUES = tuple((re.compile(pattern, re.IGNORECASE | re.DOTALL), value) f
     (r"trailer\..+\.(command|cmd)", NO_PROGRAM),
     (r"tar\..+\.command", NO_PROGRAM),
     (r"(sendemail\.sendmailcmd|imap\.tunnel|browser\..+\.cmd)", NO_PROGRAM),
+    (r"protocol\.ext\.allow", "never"),
 ))
 UNSWITCHABLE = re.compile(r"remote\..+\.(uploadpack|receivepack|vcs)|core\.gitproxy|gc\.recentobjectshook",
                           re.IGNORECASE | re.DOTALL)
@@ -62,21 +70,54 @@ ADDED_WORDS = {
 
 def environment(environ=os.environ) -> dict:
     kept = {name: value for name, value in environ.items()
-            if not name.upper().startswith(INHERITED_PREFIX) or name.upper() in KEPT_IDENTITY}
+            if not name.upper().startswith(INHERITED_PREFIX) or name.upper() in KEPT_FROM_USER}
     return {**kept, **QUIET_ENVIRONMENT}
+
+
+def canonical(name: str) -> str:
+    section, _, rest = name.partition(".")
+    middle, _, variable = rest.rpartition(".")
+    return ".".join(part for part in (section.lower(), middle, variable.lower()) if part) if variable else name.lower()
 
 
 def neutral_value(name: str) -> str | None:
     return next((value for pattern, value in NEUTRAL_VALUES if pattern.fullmatch(name)), None)
 
 
-def neutral_settings(names) -> dict:
-    found = {name: neutral_value(name) for name in names}
-    return {**{name: value for name, value in found.items() if value is not None}, **ALWAYS_SET}
+def setting_entries(listed: str) -> list[tuple[str, str, str]]:
+    fields = listed.split("\0")
+    records = zip(fields[0::2], fields[1::2])
+    entries = []
+    for scope, record in records:
+        name, has_value, value = record.partition("\n")
+        if name:
+            entries.append((scope, canonical(name), value if has_value else IMPLIED_VALUE))
+    return entries
 
 
-def settings_environment(settings: dict) -> dict:
-    pairs = list(settings.items())
+def is_hostile(scope: str) -> bool:
+    return scope not in TRUSTED_SCOPES
+
+
+def harmless_programs(environ) -> dict:
+    own_ssh = environ.get("GIT_SSH")
+    return {**FIXED_PROGRAMS, "core.sshcommand": shlex.quote(own_ssh)} if own_ssh else dict(FIXED_PROGRAMS)
+
+
+def overrides(entries, environ=os.environ) -> list[tuple[str, str]]:
+    trusted, harmless = {}, {}
+    for scope, name, value in entries:
+        if not is_hostile(scope):
+            trusted.setdefault(name, []).append(value)
+        elif neutral_value(name) is not None:
+            harmless[name] = neutral_value(name)
+    harmless.update(harmless_programs(environ))
+    pairs = [(name, value) for name, neutral in harmless.items() for value in (neutral, *trusted.get(name, ()))]
+    return pairs + list(ALWAYS_SET.items())
+
+
+def settings_environment(pairs) -> dict:
+    pairs = list(pairs)
     named = {f"GIT_CONFIG_KEY_{index}": name for index, (name, _) in enumerate(pairs)}
     valued = {f"GIT_CONFIG_VALUE_{index}": value for index, (_, value) in enumerate(pairs)}
     return {"GIT_CONFIG_COUNT": str(len(pairs)), **named, **valued}
@@ -89,31 +130,27 @@ def without_programs(words) -> list[str]:
     return [subcommand, *ADDED_WORDS.get(subcommand, ()), *rest]
 
 
-def setting_names(listed: str) -> list[str]:
-    return [name for name in listed.split("\0") if name]
+def unswitchable_setting(entries) -> str:
+    return next((name for scope, name, _ in entries if is_hostile(scope) and UNSWITCHABLE.fullmatch(name)), "")
 
 
-def unswitchable_setting(names) -> str:
-    return next((name for name in names if UNSWITCHABLE.fullmatch(name)), "")
-
-
-def is_partial_clone(names) -> bool:
-    return any(PARTIAL_CLONE.fullmatch(name) for name in names)
+def is_partial_clone(entries) -> bool:
+    return any(PARTIAL_CLONE.fullmatch(name) for _, name, _ in entries)
 
 
 def run(start: list[str], words, run=subprocess.run, environ=os.environ, **options) -> subprocess.CompletedProcess:
     quiet = environment(environ)
-    listed = run([*start, *SETTING_NAMES], cwd=options.get("cwd"), env=quiet, capture_output=True, text=True,
+    listed = run([*start, *SETTING_LISTING], cwd=options.get("cwd"), env=quiet, capture_output=True, text=True,
                  errors="surrogateescape", timeout=LIST_SECONDS, stdin=subprocess.DEVNULL)
     if listed.returncode != 0:
         return listed
-    names = setting_names(listed.stdout or "")
-    blocked = unswitchable_setting(names)
+    entries = setting_entries(listed.stdout or "")
+    blocked = unswitchable_setting(entries)
     if blocked:
         subcommand = words[0] if words else ""
         return subprocess.CompletedProcess([*start, *words], 1, "", REFUSED.format(subcommand=subcommand, name=blocked))
-    lazy = [NO_LAZY_FETCH] if is_partial_clone(names) else []
-    overrides = settings_environment(neutral_settings(names))
+    lazy = [NO_LAZY_FETCH] if is_partial_clone(entries) else []
     if "input" not in options:
         options.setdefault("stdin", subprocess.DEVNULL)
-    return run([*start, *lazy, *without_programs(words)], env={**quiet, **overrides}, **options)
+    safe = {**quiet, **settings_environment(overrides(entries, quiet))}
+    return run([*start, *lazy, *without_programs(words)], env=safe, **options)
