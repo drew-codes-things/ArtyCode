@@ -1,13 +1,17 @@
 import configparser
 import json
+import os
 import shutil
+import signal
 import subprocess
+import sys
 from pathlib import Path
 
 from arty_cli import admin, switches
 
 SWITCH = "lintAfterEdits"
 DIAGNOSTICS_SWITCH = "diagnosticsAfterEdits"
+GO_VET_SWITCH = "goVetAfterEdits"
 DEFAULT_TIMEOUT_SECONDS = 15
 DIAGNOSTICS_TIMEOUT_SECONDS = 5
 MAX_DIAGNOSTIC_LINES = 10
@@ -24,6 +28,11 @@ RUFF_FILES = ("ruff.toml", ".ruff.toml")
 FLAKE8_FILES = (".flake8",)
 FLAKE8_SECTION_FILES = ("setup.cfg", "tox.ini")
 FLAKE8_LOCAL_PLUGINS = "flake8:local-plugins"
+FILE_NAME_ENDS = ("(", ":")
+OFFLINE_GO = {"GOTOOLCHAIN": "local", "GOPROXY": "off", "GOFLAGS": "-mod=readonly", "GOWORK": "off",
+              "CGO_ENABLED": "0"}
+OFFLINE_GO_NOISE = ("module lookup disabled",)
+CURRENT_FOLDER_LEAD = "./"
 
 
 def wanted(personal_folder: Path, project_root: Path, include_project: bool) -> bool:
@@ -34,6 +43,44 @@ def diagnostics_wanted(personal_folder: Path, project_root: Path, include_projec
     return switches.is_on(personal_folder, project_root, include_project, DIAGNOSTICS_SWITCH)
 
 
+def go_vet_wanted(personal_folder: Path) -> bool:
+    return switches.value_in(Path(personal_folder) / switches.SETTINGS_FILE, GO_VET_SWITCH) is True
+
+
+def is_about(line: str, shown: str) -> bool:
+    posix = shown.replace("\\", "/")
+    names = {shown, posix, CURRENT_FOLDER_LEAD + posix}
+    return any(line.startswith(name + end) for name in names for end in FILE_NAME_ENDS)
+
+
+def with_overrides(environment: dict | None, overrides: dict | None) -> dict | None:
+    if not overrides:
+        return environment
+    return {**(os.environ if environment is None else environment), **overrides}
+
+
+def finished_run(run: list[str], folder: Path, timeout_seconds: float, environment) -> subprocess.CompletedProcess:
+    if sys.platform == "win32":
+        return subprocess.run(run, cwd=folder, capture_output=True, text=True, timeout=timeout_seconds,
+                              errors="replace", env=environment)
+    with subprocess.Popen(run, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          errors="replace", env=environment, start_new_session=True) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            stop_group(process)
+            raise
+    return subprocess.CompletedProcess(run, process.returncode, stdout, stderr)
+
+
+def stop_group(process: subprocess.Popen) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
 def clipped(text: str) -> str:
     text = text.strip()
     return text if len(text) <= MAX_NOTE_CHARS else text[:MAX_NOTE_CHARS] + "\n... more lint output cut ..."
@@ -41,11 +88,12 @@ def clipped(text: str) -> str:
 
 class Checker:
     def __init__(self, project_root, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS, confine=None,
-                 diagnostics: bool = False):
+                 diagnostics: bool = False, go_vet: bool = False):
         self.root = Path(project_root).resolve()
         self.timeout_seconds = timeout_seconds
         self.confine = confine
         self.diagnostics = diagnostics
+        self.go_vet = go_vet
 
     def problems(self, path: Path, text: str) -> str:
         path = Path(path)
@@ -67,9 +115,10 @@ class Checker:
             return [self.go_diagnostics(path, shown)]
         return []
 
-    def quick_program(self, name: str, arguments: list[str], shown: str, only_about_the_file: bool = False) -> str:
+    def quick_program(self, name: str, arguments: list[str], shown: str, only_about_the_file: bool = False,
+                      overrides: dict | None = None, noise: tuple[str, ...] = ()) -> str:
         return self.outside_program(name, arguments, shown, DIAGNOSTICS_TIMEOUT_SECONDS, MAX_DIAGNOSTIC_LINES,
-                                    shown if only_about_the_file else "")
+                                    shown if only_about_the_file else "", overrides, noise)
 
     def python_diagnostics(self, path: Path, shown: str) -> str:
         if self.uses_ruff() or self.uses_flake8():
@@ -80,20 +129,21 @@ class Checker:
 
     def typescript_diagnostics(self, shown: str) -> str:
         config = self.root / TSCONFIG_FILE
-        if not config.is_file():
+        if not config.is_file() or not self.can_confine("tsc"):
             return ""
         return self.quick_program("tsc", ["--noEmit", "-p", str(config)], shown, only_about_the_file=True)
 
     def go_diagnostics(self, path: Path, shown: str) -> str:
-        found = self.quick_program("gofmt", ["-e", str(path)], shown)
-        if found or not (self.root / GO_MODULE_FILE).is_file():
+        found = self.quick_program("gofmt", ["-e", str(path)], shown, overrides=OFFLINE_GO)
+        if found or not self.go_vet or not (self.root / GO_MODULE_FILE).is_file():
             return found
         resolved = path.resolve()
         if not resolved.is_relative_to(self.root):
             return ""
         folder = resolved.parent.relative_to(self.root).as_posix()
         package = "." if folder == "." else f"./{folder}"
-        return self.quick_program("go", ["vet", package], shown, only_about_the_file=True)
+        return self.quick_program("go", ["vet", package], shown, only_about_the_file=True, overrides=OFFLINE_GO,
+                                  noise=OFFLINE_GO_NOISE)
 
     def syntax_notes_for(self, path: Path, shown: str, text: str) -> list[str]:
         suffix = path.suffix.lower()
@@ -148,6 +198,9 @@ class Checker:
     def confined(self, arguments: list[str]) -> tuple[list[str], dict | None] | None:
         return self.confine(arguments) if self.confine is not None else None
 
+    def can_confine(self, name: str) -> bool:
+        return self.confined([name]) is not None
+
     def program_outside_project(self, name: str, confined: bool) -> str:
         found = shutil.which(name) if confined else admin.system_program(name, self.root)
         if not found:
@@ -156,17 +209,17 @@ class Checker:
         return "" if resolved.is_relative_to(self.root) else str(resolved)
 
     def outside_program(self, name: str, arguments: list[str], shown: str, timeout_seconds: float | None = None,
-                        max_lines: int | None = None, only_lines_with: str = "") -> str:
+                        max_lines: int | None = None, only_about: str = "", overrides: dict | None = None,
+                        noise: tuple[str, ...] = ()) -> str:
         timeout_seconds = timeout_seconds or self.timeout_seconds
-        sandboxed = self.confined([name]) is not None
+        sandboxed = self.can_confine(name)
         program = self.program_outside_project(name, sandboxed)
         if not program:
             return ""
         run, environment = (self.confined([program, *arguments]) if sandboxed else None) or ([program, *arguments],
                                                                                              None)
         try:
-            finished = subprocess.run(run, cwd=self.root, capture_output=True, text=True,
-                                      timeout=timeout_seconds, errors="replace", env=environment)
+            finished = finished_run(run, self.root, timeout_seconds, with_overrides(environment, overrides))
         except subprocess.TimeoutExpired:
             return f"Lint ({name}) on {shown} took longer than {timeout_seconds:g} s and was stopped."
         except OSError as error:
@@ -174,7 +227,8 @@ class Checker:
         if finished.returncode == 0:
             return ""
         output = (finished.stdout + finished.stderr).strip() or f"exit code {finished.returncode}"
-        lines = [line for line in output.splitlines() if only_lines_with in line]
+        lines = [line for line in output.splitlines()
+                 if (not only_about or is_about(line, only_about)) and not any(mark in line for mark in noise)]
         if not lines:
             return ""
         if max_lines is not None and len(lines) > max_lines:

@@ -15,12 +15,20 @@ your machine, and puts a short list (ten lines at most) in the tool result so th
 - Python: `pyflakes`, or `ruff` limited to its pyflakes rules, unless the project configures `ruff` or `flake8`
   (those run as above).
 - TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`): `tsc --noEmit` with the project's `tsconfig.json`, and only if that file
-  exists; only the lines about the changed file are kept.
-- Go: `gofmt -e` for syntax, then `go vet` on the file's package when the project has a `go.mod`.
+  exists; only the lines that start with the changed file's name are kept. tsc runs only inside the sandbox (Linux
+  with bubblewrap, as for auto mode) and is skipped everywhere else, because a project's `tsconfig.json` can tell tsc
+  to write files anywhere it may write (`tsBuildInfoFile`, `generateTrace`), whatever is given on the command line.
+- Go: `gofmt -e` for syntax. `go vet` on the file's package, when the project has a `go.mod`, only if you set
+  `"goVetAfterEdits": true` in your own `settings.json` (a project's settings can't turn it on): on a cold build
+  cache it rarely finishes in 5 seconds. Both run offline and with the Go you installed: `GOTOOLCHAIN=local`,
+  `GOPROXY=off`, `GOFLAGS=-mod=readonly` (in place of your own `GOFLAGS`), `GOWORK=off` and `CGO_ENABLED=0`, so they
+  never download modules or toolchains and never run a `go1.X` program found on your `PATH`. A module that is not in
+  your module cache gives a "module lookup disabled" line, which is left out.
 
 These checkers follow the same rules as the linter: only programs found outside the project, run in the sandbox when
-there is one, and never in a way that asks anything. Each gets 5 seconds and is stopped after that, so an edit never
-waits long. Turn them off with `"diagnosticsAfterEdits": false` in `settings.json` (the linter above stays on).
+there is one, and never in a way that asks anything. Each gets 5 seconds and is stopped after that, together with any
+programs it started, so an edit never waits long. Turn them off with `"diagnosticsAfterEdits": false` in
+`settings.json` (the linter above stays on).
 
 At the start (and after `/clear` or a summary) the model gets a short map of the project: the files with their main
 classes and functions, the most used first, tests last, about 3,600 characters at most. It is built with the standard

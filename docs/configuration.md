@@ -12,7 +12,8 @@ longest one command may run (1800 seconds unless set). Anything but a whole numb
 with a message saying where to fix it. `/context` sets `context_tokens` for you with a slider (or `/context 16k`, `/context auto` to clear it), never above the window the model reports; `ARTY_CLI_CONTEXT_TOKENS` still wins when it is set. `notify` (or `ARTY_CLI_NOTIFY`) set to `off` stops the bell and desktop notice
 of the terminal interface; they are on unless set. `update_notice` (or `ARTY_CLI_UPDATE_NOTICE`) set to `off` stops
 the [check for a newer release](checking-and-updating.md) at the start of a chat; it is on unless set. `lintAfterEdits` and `diagnosticsAfterEdits` in `settings.json` (both on unless set to `false`)
-control the [checks after edits](checks-and-sandbox.md).
+control the [checks after edits](checks-and-sandbox.md); `goVetAfterEdits` (off unless set to `true` in your own
+`settings.json`) adds `go vet`, run offline with the Go you installed. tsc runs only inside the sandbox.
 
 When something goes wrong the message says what to do next. A refused key says to run `arty-cli login` again; a
 model the brain doesn't have says so and points at `/model` (or `--model` for one run); neither suggests waiting.

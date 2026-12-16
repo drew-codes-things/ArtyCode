@@ -539,7 +539,8 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
     workspace.sandbox = sandbox.Sandbox(workspace.root, choice, secret_paths=(settings.config_dir(),))
     if lint.wanted(settings.config_dir(), workspace.root, trusted):
         workspace.lint = lint.Checker(workspace.root, confine=workspace.sandbox.confined_program,
-                                      diagnostics=lint.diagnostics_wanted(settings.config_dir(), workspace.root, trusted))
+                                      diagnostics=lint.diagnostics_wanted(settings.config_dir(), workspace.root, trusted),
+                                      go_vet=lint.go_vet_wanted(settings.config_dir()))
     if repomap.wanted(settings.config_dir(), workspace.root, trusted):
         workspace.repo_map = repomap.RepoMap(workspace.root, settings.config_dir() / REPO_MAP_FOLDER)
     workspace.rules = rules.Rules(rules.chosen(settings.config_dir(), workspace.root, trusted, arguments.rules))
