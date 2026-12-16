@@ -2332,7 +2332,7 @@ def test_nothing_a_quiet_command_starts_outlives_it_even_in_a_new_session(worksp
 def test_a_project_holding_home_turns_the_auto_sandbox_off_with_the_reason(tmp_path, monkeypatch, project):
     home_folder = tmp_path / "home"
     home_folder.mkdir()
-    monkeypatch.setattr(sandbox.shutil, "which", lambda name: "/usr/bin/bwrap")
+    monkeypatch.setattr(sandbox, "trusted_bwrap", lambda root, environ=None: "/usr/bin/bwrap")
     monkeypatch.setattr(sandbox, "linked_own_place", lambda root, home, environ: None)
     assert sandbox.auto_problem(tmp_path / project, home_folder, {}) == sandbox.HOME_PROJECT
 

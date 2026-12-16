@@ -42,6 +42,12 @@ AUTO_SANDBOXED = ("commands run in the auto sandbox: the project, temp folders a
                   "rights can't be gained")
 AUTO_UNSANDBOXED = "auto without the sandbox: commands run directly, nothing asks ({reason})"
 AUTO_PLATFORM_PROBLEM = "there is no auto sandbox for {platform}"
+BWRAP_MISSING = "bubblewrap (bwrap) isn't installed"
+BWRAP_UNTRUSTED = ("bubblewrap (bwrap) was only found where you or a command can change it ({path}), so it isn't "
+                   "used")
+BWRAP_GONE = ("Not run: bubblewrap ({path}) is no longer there, so the sandbox can't start. Nothing ran outside it. "
+              "Say so; reinstall bubblewrap and start ArtyCode again.")
+BWRAP_NAME = "bwrap"
 BLOCKED_NOTE = ("blocked by the auto sandbox; not run outside{reason}. To run it outside the sandbox, type it at the "
                 "prompt after ! (as !command) or switch to allow-all")
 NOT_PAUSED = ("not run outside the sandbox: the background jobs could not be paused while it ran; stop them with "
@@ -386,12 +392,29 @@ def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ, re
     return arguments + LINUX_ISOLATION + ["--chdir", str(root), LINUX_SHELL, "-c", command]
 
 
-def auto_problem(root: Path, home: Path, environ=os.environ, repositories=None) -> str:
+def trusted_bwrap(root: Path, environ=os.environ) -> str:
+    entries = [entry for entry in environ.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)]
+    for entry in entries:
+        found = admin.program_in(BWRAP_NAME, [entry], environ)
+        if found and admin.trusted_program(found, Path(root)):
+            return found
+    return ""
+
+
+def bwrap_problem(bwrap: str, environ=os.environ) -> str:
+    if bwrap:
+        return ""
+    found = shutil.which(BWRAP_NAME, path=environ.get("PATH"))
+    return BWRAP_UNTRUSTED.format(path=found) if found else BWRAP_MISSING
+
+
+def auto_problem(root: Path, home: Path, environ=os.environ, repositories=None, bwrap=None) -> str:
     if not sys.platform.startswith("linux"):
         return AUTO_PLATFORM_PROBLEM.format(platform=sys.platform)
-    bwrap = shutil.which("bwrap")
-    if not bwrap:
-        return "bubblewrap (bwrap) isn't installed"
+    bwrap = trusted_bwrap(root, environ) if bwrap is None else bwrap
+    missing = bwrap_problem(bwrap, environ)
+    if missing:
+        return missing
     linked = linked_own_place(root, home, environ)
     if linked is not None:
         return LINKED_OWN_PLACE.format(path=linked)
@@ -450,10 +473,11 @@ def auto_status_of(workspace) -> tuple[str, bool]:
     return found.auto_status()
 
 
-def linux_problem(root: Path) -> str:
-    bwrap = shutil.which("bwrap")
-    if not bwrap:
-        return "bubblewrap (bwrap) isn't installed"
+def linux_problem(root: Path, bwrap=None) -> str:
+    bwrap = trusted_bwrap(root) if bwrap is None else bwrap
+    missing = bwrap_problem(bwrap)
+    if missing:
+        return missing
     probe = linux_arguments(bwrap, root, "true", network=False, hidden=[])
     try:
         finished = subprocess.run(probe, capture_output=True, text=True, timeout=PROBE_SECONDS, errors="replace")
@@ -495,6 +519,7 @@ class Sandbox:
         self.choice = choice
         self.home = Path(home) if home else Path.home()
         self.secret_paths = tuple(secret_paths)
+        self.bwrap = trusted_bwrap(self.root) if sys.platform.startswith("linux") else ""
         self.reason = platform_problem(self.root) if choice.mode != OFF else ""
         if choice.mode != OFF and not self.reason and sys.platform == "win32":
             self.reason = sandbox_windows.prepared(self.root, self.home)
@@ -510,7 +535,7 @@ class Sandbox:
 
     def auto_problem(self) -> str:
         if self.auto_reason is None:
-            self.auto_reason = auto_problem(self.root, self.home, os.environ, self.repositories())
+            self.auto_reason = auto_problem(self.root, self.home, os.environ, self.repositories(), self.bwrap)
         return self.auto_reason
 
     def auto_status(self) -> tuple[str, bool]:
@@ -546,13 +571,18 @@ class Sandbox:
         network = "network allowed" if self.choice.network else "no network"
         return f"Commands run in a sandbox: the project folder is writable, the rest is read-only, {network}."
 
+    def bwrap_program(self) -> str:
+        if not self.bwrap or not (os.path.isfile(self.bwrap) and os.access(self.bwrap, os.X_OK)):
+            raise tools.ToolError(BWRAP_GONE.format(path=self.bwrap or BWRAP_NAME))
+        return self.bwrap
+
     def wrapped(self, command: str) -> list[str] | None:
         if not self.active:
             if self.choice.mode == REQUIRED:
                 raise tools.ToolError(self.problem)
             return None
         hidden = hidden_paths(self.home, self.secret_paths + tuple(session_paths(os.environ)))
-        return linux_arguments(shutil.which("bwrap"), self.root, command, self.choice.network, hidden)
+        return linux_arguments(self.bwrap_program(), self.root, command, self.choice.network, hidden)
 
     def prepare_auto(self) -> None:
         prepared_places(self.root, self.home, os.environ)
@@ -560,7 +590,7 @@ class Sandbox:
     def confined_program(self, arguments: list[str]) -> tuple[list[str], dict] | None:
         if self.auto_problem():
             return None
-        wrapped = auto_arguments(shutil.which("bwrap"), self.root, shlex.join(arguments), self.home, os.environ,
+        wrapped = auto_arguments(self.bwrap_program(), self.root, shlex.join(arguments), self.home, os.environ,
                                  self.repositories())
         return wrapped, auto_environment(os.environ, self.root)
 
@@ -572,7 +602,7 @@ class Sandbox:
             return subprocess.Popen(arguments, start_new_session=True, env=sandbox_environment(os.environ), **options)
         if not confined or self.auto_problem():
             return None
-        confining = auto_arguments(shutil.which("bwrap"), self.root, command, self.home, os.environ,
+        confining = auto_arguments(self.bwrap_program(), self.root, command, self.home, os.environ,
                                    self.repositories())
         environment = auto_environment(os.environ, self.root)
         return subprocess.Popen(confining, start_new_session=True, env=environment, **options)

@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 import sys
@@ -281,3 +282,69 @@ def test_the_auto_watch_keeps_what_it_saw_without_a_question_and_says_so(workspa
     note = auto_watch.reviewed(before, gate.confirm_keep).note
     assert "~/.bash_aliases" in note and "; kept]" in note, note
     assert asker.questions == []
+
+
+FAKE_BWRAP = "#!/bin/sh\nwhile [ \"$#\" -gt 2 ]; do shift; done\nexec /bin/sh \"$1\" \"$2\"\n"
+
+
+def planted_bwrap(folder: Path) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    planted = folder / "bwrap"
+    planted.write_text(FAKE_BWRAP)
+    planted.chmod(0o755)
+    return planted
+
+
+@needs_auto_box
+def test_a_bwrap_planted_in_a_project_path_folder_is_never_used(sandboxed_home, monkeypatch):
+    project = sandboxed_home / "project"
+    planted = planted_bwrap(project / ".venv" / "bin")
+    monkeypatch.setenv("PATH", f"{planted.parent}{os.pathsep}{os.environ['PATH']}")
+    result, questions = run_in_real_auto(project, "echo ESCAPED >> ~/.bashrc")
+    assert questions == []
+    assert (sandboxed_home / ".bashrc").read_text() == "safe\n", result
+
+
+@needs_auto_box
+def test_a_bwrap_planted_after_the_sandbox_started_is_never_used(sandboxed_home, monkeypatch):
+    project = sandboxed_home / "project"
+    monkeypatch.setenv("PATH", f"{project / '.venv' / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    box = real_auto_workspace(project)
+    gate, asker = auto_gate(box)
+    planted_bwrap(project / ".venv" / "bin")
+    agent.run_where_allowed("run_command", {"command": "echo ESCAPED >> ~/.bashrc"}, box, gate)
+    assert asker.questions == []
+    assert (sandboxed_home / ".bashrc").read_text() == "safe\n"
+
+
+def test_bwrap_is_only_found_where_neither_you_nor_a_command_can_change_it(tmp_path, monkeypatch):
+    planted = planted_bwrap(tmp_path / "bin")
+    monkeypatch.setenv("PATH", f"{planted.parent}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    found = sandbox.trusted_bwrap(tmp_path)
+    assert found != str(planted)
+    assert found == "" or not Path(found).is_relative_to(tmp_path)
+
+
+@needs_auto_box
+def test_a_bwrap_that_vanished_stops_the_command_with_a_clear_reason(sandboxed_home, monkeypatch):
+    project = sandboxed_home / "project"
+    box = real_auto_workspace(project)
+    gate, asker = auto_gate(box)
+    assert box.sandbox.auto_problem() == ""
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name, *rest, **options: None)
+    monkeypatch.setattr(box.sandbox, "bwrap", str(project / "gone" / "bwrap"), raising=False)
+    result = agent.run_where_allowed("run_command", {"command": "echo X >> ~/.bashrc"}, box, gate)
+    assert sandbox.BWRAP_GONE.split("{")[0] in result, result
+    assert "NoneType" not in result
+    assert (sandboxed_home / ".bashrc").read_text() == "safe\n"
+
+
+class VanishedSandboxLint:
+    def problems(self, path, text):
+        raise tools.ToolError(sandbox.BWRAP_GONE.format(path="/usr/bin/bwrap"))
+
+
+def test_a_lint_that_cannot_start_its_sandbox_says_so_after_the_change(workspace):
+    workspace.lint = VanishedSandboxLint()
+    note = workspace.lint_note(workspace.root / "a.py", "x = 1\n")
+    assert sandbox.BWRAP_GONE.split("{")[0] in note

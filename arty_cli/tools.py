@@ -195,7 +195,10 @@ class Workspace:
     def lint_note(self, path: Path, text: str) -> str:
         if self.lint is None:
             return ""
-        found = self.lint.problems(path, text)
+        try:
+            found = self.lint.problems(path, text)
+        except ToolError as error:
+            return f"\n{error}"
         return f"\n{found}" if found else ""
 
     def note_seen(self, path: Path, text: str) -> None:
