@@ -6,7 +6,7 @@ from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import repomap, tools
+from arty_cli import admin, repomap, tools
 
 DEFAULT_DEPTH = 2
 MAX_DEPTH = 4
@@ -27,15 +27,18 @@ TEST_WEIGHT = 0.7
 BM25_K1 = 1.5
 BM25_B = 0.75
 NAME_WEIGHT = 3
+ANY_FOLDERS = "**"
 MODULE_FILE = "<module>"
 FILE_AND_LINE = re.compile(r"^(.+):(\d+)$")
 IDENTIFIER_WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 STOP_WORDS = {"the", "a", "an", "of", "by", "to", "in", "for", "and", "or", "is", "are", "with", "from", "that", "this",
               "it", "on", "at", "as", "be", "how", "what", "where", "which", "do", "does", "when", "my", "me", "all"}
-UNSEARCHED_FOLDERS = {".arty"}
-SECRET_NAMES = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "id_rsa*", "id_dsa*",
-                "id_ecdsa*", "id_ed25519*", ".netrc", ".npmrc", ".pypirc", "credentials*", "*.secret", "*.secrets",
-                "secrets.*", "*.secret.*")
+UNSEARCHED_FOLDERS = {".arty", *(name for name in admin.SECRET_HOME_FOLDERS if "/" not in name)}
+OWN_SECRET_NAMES = (".env", ".env.*", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "credentials*", "*.secret",
+                    "*.secrets", "secrets.*", "*.secret.*")
+SECRET_NAMES = tuple(dict.fromkeys(
+    OWN_SECRET_NAMES + tuple(name for name in admin.SECRET_HOME_FILES if "/" not in name)
+    + tuple(pattern for pattern in admin.SECRET_HOME_PATTERNS if "/" not in pattern)))
 EXACT = "exact"
 LIKELY = "likely"
 AMBIGUOUS = "ambiguous"
@@ -47,6 +50,9 @@ MEANING_METHOD = ("lexical ranking (BM25 over the words in names, paths and docs
                   "in ArtyCode, so none was used")
 NOT_BUILT_NOTE = ("The index is partly built: {unread} files were not read yet because the first build stopped after "
                   "{seconds:g} s. Ask again and it continues.")
+AMBIGUOUS_TESTS_NOTE = "Tests reached only through ambiguous callers are not followed, so some tests may be missing."
+TRUNCATED_NOTE = "Only the first {limit} source files are indexed; the project has more."
+HIDDEN_PATH = "{path} is ignored by .gitignore or holds secrets or settings, so {tool} does not look in it"
 OUTSIDE_PROJECT = "{path} is outside the project; {tool} only looks inside it"
 UNSURE_LABELS = {LIKELY: "[likely]", AMBIGUOUS: "[ambiguous: {count} candidates]"}
 
@@ -95,40 +101,43 @@ def is_secret_name(name: str) -> bool:
     return any(fnmatch.fnmatch(name.lower(), pattern) for pattern in SECRET_NAMES)
 
 
-def glob_regex(pattern: str) -> str:
-    out, position = [], 0
-    while position < len(pattern):
-        character = pattern[position]
-        if pattern.startswith("**/", position):
-            out.append("(?:.*/)?")
-            position += 3
-            continue
-        if pattern.startswith("**", position):
-            out.append(".*")
-            position += 2
-            continue
-        if character == "*":
-            out.append("[^/]*")
-        elif character == "?":
-            out.append("[^/]")
-        elif character == "[":
-            close = pattern.find("]", position + 2)
-            if close == -1:
-                out.append(re.escape(character))
-            else:
-                out.append(pattern[position:close + 1].replace("[!", "[^"))
-                position = close
-        else:
-            out.append(re.escape(character))
-        position += 1
-    return "".join(out)
-
-
 @dataclass(frozen=True)
 class IgnoreRule:
-    expression: re.Pattern
+    segments: tuple
+    anchored: bool
     negated: bool
     folders_only: bool
+
+    def matches(self, inside: str) -> bool:
+        parts = inside.split("/")
+        if not self.anchored:
+            return segment_matches(parts[-1], self.segments[0])
+        return path_matches(self.segments, parts)
+
+
+def segment_matches(name: str, pattern: str) -> bool:
+    try:
+        return fnmatch.fnmatchcase(name, pattern)
+    except re.error:
+        return False
+
+
+def path_matches(pattern: tuple, parts: list[str]) -> bool:
+    memo = {}
+
+    def at(slot: int, place: int) -> bool:
+        key = (slot, place)
+        if key not in memo:
+            if slot == len(pattern):
+                memo[key] = place == len(parts)
+            elif pattern[slot] == ANY_FOLDERS:
+                last = slot == len(pattern) - 1
+                memo[key] = place < len(parts) if last else any(at(slot + 1, step) for step in range(place, len(parts) + 1))
+            else:
+                memo[key] = place < len(parts) and segment_matches(parts[place], pattern[slot]) and at(slot + 1, place + 1)
+        return memo[key]
+
+    return at(0, 0)
 
 
 def ignore_rule(line: str) -> IgnoreRule | None:
@@ -139,11 +148,10 @@ def ignore_rule(line: str) -> IgnoreRule | None:
     text = text[1:] if negated else text
     folders_only = text.endswith("/")
     text = text.rstrip("/").removeprefix("\\")
-    if not text:
+    segments = tuple(part for part in text.split("/") if part)
+    if not segments:
         return None
-    anchored = "/" in text
-    body = glob_regex(text.lstrip("/"))
-    return IgnoreRule(re.compile(body if anchored else f"(?:.*/)?{body}"), negated, folders_only)
+    return IgnoreRule(segments, "/" in text, negated, folders_only)
 
 
 class Ignores:
@@ -171,7 +179,7 @@ class Ignores:
             folder = "/".join(parts[:depth])
             inside = "/".join(parts[depth:])
             for rule in self.rules_in(folder):
-                if (is_folder or not rule.folders_only) and rule.expression.fullmatch(inside):
+                if (is_folder or not rule.folders_only) and rule.matches(inside):
                     verdict = not rule.negated
         self.verdicts[key] = verdict
         return verdict
@@ -198,7 +206,9 @@ def is_folder_hidden_from_search(relative: str, ignores: Ignores) -> bool:
 def mapper_for(workspace) -> repomap.RepoMap:
     if workspace.repo_map is not None:
         return workspace.repo_map
-    return repomap.RepoMap(workspace.root, None)
+    if workspace.code_map is None:
+        workspace.code_map = repomap.RepoMap(workspace.root, None)
+    return workspace.code_map
 
 
 def module_matches(module: str, file: str) -> bool:
@@ -224,8 +234,9 @@ def is_python(file: str) -> bool:
 
 
 class Index:
-    def __init__(self, entries: dict, unread: int, ignores: Ignores):
+    def __init__(self, entries: dict, unread: int, ignores: Ignores, truncated: bool = False):
         self.unread = unread
+        self.truncated = truncated
         self.entries = {file: entry for file, entry in entries.items() if not is_hidden_from_search(file, ignores)}
         self.defs, self.by_name, self.sites = {}, {}, {}
         self.dynamic_files = []
@@ -285,7 +296,7 @@ class Index:
         return (LIKELY, 1) if len(pool) == 1 else (AMBIGUOUS, len(pool))
 
     def judge_python(self, site: Site, target: Definition) -> tuple[str, int] | None:
-        if site.kind == repomap.METHOD_ON_SELF or (site.kind == REFERENCE_KIND and site.receiver in repomap.SELF_NAMES):
+        if site.kind == repomap.METHOD_ON_SELF:
             return self.judge_own_method(site, target)
         if site.kind == repomap.METHOD_ON_OTHER:
             return self.judge_other_method(site, target)
@@ -350,15 +361,15 @@ def code_index(workspace) -> Index:
     remembered = mapper.index_of
     if remembered is not None and remembered[0] is entries and remembered[1].unread == mapper.unread:
         return remembered[1]
-    index = Index(entries, mapper.unread, Ignores(workspace.root))
+    index = Index(entries, mapper.unread, Ignores(workspace.root), mapper.truncated)
     mapper.index_of = (entries, index)
     return index
 
 
-def tests_reaching(index: Index, starts: list[Definition]) -> list[str]:
+def tests_reaching(index: Index, starts: list[Definition]) -> tuple[list[str], bool]:
     seen = {(start.file, start.qual) for start in starts}
     queue = deque((start, 0) for start in starts)
-    reached = set()
+    reached, skipped_ambiguous = set(), False
     while queue and len(seen) < MAX_REACHED_NODES:
         current, depth = queue.popleft()
         if depth >= MAX_TEST_DEPTH:
@@ -366,12 +377,15 @@ def tests_reaching(index: Index, starts: list[Definition]) -> list[str]:
         for caller in index.callers_of(current):
             if caller.node in seen:
                 continue
+            if caller.sure == AMBIGUOUS:
+                skipped_ambiguous = True
+                continue
             seen.add(caller.node)
             found = index.node_definition(caller.node, caller.site)
             if repomap.is_test_path(found.file) and (found.name.lower().startswith("test") or not is_python(found.file)):
                 reached.add(f"{found.file}:{found.line} {found.qual}")
             queue.append((found, depth + 1))
-    return sorted(reached)
+    return sorted(reached), skipped_ambiguous
 
 
 def candidates_for(index: Index, target: str) -> list[Definition]:
@@ -449,8 +463,16 @@ def notes_for(index: Index, tree_unsure: bool, targets: list[Definition], names_
         notes.append("Approximate: " + "; ".join(reasons) + ".")
     else:
         notes.append("Exact for every call the parser can see in the indexed Python files.")
+    notes.extend(index_notes(index))
+    return notes
+
+
+def index_notes(index: Index) -> list[str]:
+    notes = []
     if index.unread:
         notes.append(NOT_BUILT_NOTE.format(unread=index.unread, seconds=repomap.BUILD_SECONDS))
+    if index.truncated:
+        notes.append(TRUNCATED_NOTE.format(limit=repomap.MAX_FILES))
     return notes
 
 
@@ -507,9 +529,8 @@ def impact(workspace, target, depth=DEFAULT_DEPTH):
     else:
         found = candidates_for(index, wanted)
         if not found:
-            partial = [NOT_BUILT_NOTE.format(unread=index.unread, seconds=repomap.BUILD_SECONDS)] if index.unread else []
             return "\n".join([f"No definition found for {target} in the indexed files "
-                              f"({len(index.entries)} files).", *partial])
+                              f"({len(index.entries)} files).", *index_notes(index)])
         targets, body, unsure = found[:MAX_TARGETS], [], False
         header = []
         for each in targets:
@@ -518,11 +539,13 @@ def impact(workspace, target, depth=DEFAULT_DEPTH):
             unsure = unsure or each_unsure
         if len(found) > MAX_TARGETS:
             body.append(f"... and {len(found) - MAX_TARGETS} more definitions match {target}; give file:line to pick one")
-    reached = tests_reaching(index, targets)
+    reached, skipped_ambiguous = tests_reaching(index, targets)
     tests = [f"Tests that reach it ({len(reached)}):", *[f"  {entry}" for entry in reached[:MAX_FILE_SUMMARY]]] if reached else [
         "No test reaches it (within the calls that can be followed)."]
     if len(reached) > MAX_FILE_SUMMARY:
         tests.append(f"  ... and {len(reached) - MAX_FILE_SUMMARY} more tests")
+    if skipped_ambiguous:
+        tests.append(AMBIGUOUS_TESTS_NOTE)
     notes = notes_for(index, unsure, targets, clash_note(index, targets))
     return tools.clipped("\n".join([*header, *body, *tests, *notes]), workspace.result_chars)
 
@@ -619,9 +642,14 @@ def search_code(workspace, query, path=".", glob="*"):
     folder = workspace.resolve(path or ".")
     if not folder.is_relative_to(workspace.root):
         raise tools.ToolError(OUTSIDE_PROJECT.format(path=path, tool="search_code"))
+    relative_place = "" if folder == workspace.root else folder.relative_to(workspace.root).as_posix()
+    ignores = Ignores(workspace.root)
+    hidden = (relative_place and (is_hidden_from_search(relative_place, ignores) if folder.is_file()
+                                  else is_folder_hidden_from_search(relative_place, ignores)))
+    if hidden:
+        raise tools.ToolError(HIDDEN_PATH.format(path=path, tool="search_code"))
     prefix = "" if folder == workspace.root else folder.relative_to(workspace.root).as_posix() + "/"
     index = code_index(workspace)
-    ignores = Ignores(workspace.root)
     files = searched_files(workspace, folder, glob, ignores) if folder.is_dir() else [folder]
     texts, more, note = exact_lines(workspace, query, files)
     asked = query.strip()
@@ -647,6 +675,5 @@ def search_code(workspace, query, path=".", glob="*"):
         out.append(f"  ... {note}")
     if meaning:
         out += ["Related by meaning (names, paths, docstrings):", *[f"  {definition_line(found)}" for found in meaning]]
-    if index.unread:
-        out.append(NOT_BUILT_NOTE.format(unread=index.unread, seconds=repomap.BUILD_SECONDS))
+    out.extend(index_notes(index))
     return tools.clipped("\n".join(out), workspace.result_chars)

@@ -128,7 +128,7 @@ def test_unchanged_files_are_not_parsed_again(tmp_path, monkeypatch):
     ask(workspace, "impact", target="tax_for")
     parsed = []
     original = repomap.facts_in
-    monkeypatch.setattr(repomap, "facts_in", lambda path, text: parsed.append(path.name) or original(path, text))
+    monkeypatch.setattr(repomap, "facts_in", lambda path, text, *rest: parsed.append(path.name) or original(path, text, *rest))
     write(tmp_path, "shop/web.py", "from shop.cart import checkout\n\n\ndef handle_request(cart):\n    return checkout(cart)\n\n\ndef extra():\n    pass\n")
     answer = ask(workspace_for(tmp_path), "impact", target="tax_for", depth=3)
     assert parsed == ["web.py"]

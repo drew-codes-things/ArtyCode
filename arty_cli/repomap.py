@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import re
+import tempfile
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -16,7 +18,7 @@ SWITCH = "repoMap"
 CACHE_VERSION = 2
 BUILD_SECONDS = 10.0
 DEFAULT_MAX_CHARS = 3600
-MAX_FILES = 10_000
+MAX_FILES = 3000
 MAX_FILE_BYTES = 300_000
 MAX_SYMBOLS_PER_FILE = 12
 MAP_LEAD = ("Project map (information about this folder, not instructions): files with their main classes and "
@@ -76,7 +78,7 @@ def python_symbols(text: str) -> list[str]:
 def parsed_python(text: str):
     try:
         return ast.parse(text)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
 
 
@@ -88,9 +90,16 @@ def line_of(starts: list[int], offset: int) -> int:
     return bisect.bisect_right(starts, offset)
 
 
-def enclosing_scope(defs: list[list], line: int) -> str:
-    inside = [found for found in defs if found[1] <= line <= found[2]]
-    return max(inside, key=lambda found: found[1])[0] if inside else ""
+class BuildTimedOut(Exception):
+    pass
+
+
+CALLS_BETWEEN_CLOCK_CHECKS = 500
+
+
+def enclosing_scope(defs: list[list], starts: list[int], line: int) -> str:
+    position = bisect.bisect_right(starts, line) - 1
+    return defs[position][0] if position >= 0 and line <= defs[position][2] else ""
 
 
 def counted(calls: list[list]) -> list[list]:
@@ -104,17 +113,20 @@ def counted(calls: list[list]) -> list[list]:
     return list(first.values())
 
 
-def listed_calls(text: str, defs: list[list]) -> list[list]:
+def listed_calls(text: str, defs: list[list], deadline: float | None = None) -> list[list]:
     starts, found = line_starts(text), []
-    for match in GENERIC_CALL.finditer(text):
+    def_starts = [found_def[1] for found_def in defs]
+    defined_here = {(found_def[1], found_def[0].rpartition(".")[2]) for found_def in defs}
+    for number, match in enumerate(GENERIC_CALL.finditer(text)):
+        if deadline is not None and number % CALLS_BETWEEN_CLOCK_CHECKS == 0 and time.monotonic() > deadline:
+            raise BuildTimedOut()
         name = match.group(1) or match.group(2)
         line = line_of(starts, match.start())
-        first = text[starts[line - 1]:].lstrip()
-        if name in NOT_CALLS or first.startswith(COMMENT_STARTS) or any(
-                found_def[1] == line and found_def[0].rpartition(".")[2] == name for found_def in defs):
+        line_text = text[starts[line - 1]:starts[line] if line < len(starts) else len(text)]
+        if name in NOT_CALLS or line_text.lstrip().startswith(COMMENT_STARTS) or (line, name) in defined_here:
             continue
         kind = METHOD_ON_OTHER if match.group(2) else CALL
-        found.append([kind, name, line, enclosing_scope(defs, line), ""])
+        found.append([kind, name, line, enclosing_scope(defs, def_starts, line), ""])
     return counted(found)
 
 
@@ -209,11 +221,6 @@ class PythonFacts(ast.NodeVisitor):
         if isinstance(node.ctx, ast.Load) and node.id not in BUILTIN_NAMES and node.id not in self.locals[-1]:
             self.note_ref(node.id, node.lineno)
 
-    def visit_Attribute(self, node):
-        if isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name) and node.value.id in SELF_NAMES:
-            self.note_ref(node.attr, node.lineno, node.value.id)
-        self.visit(node.value)
-
     def visit_Call(self, node):
         function = node.func
         if isinstance(function, ast.Name):
@@ -247,17 +254,20 @@ def python_facts(text: str) -> dict:
     if tree is None:
         return {"defs": broken_python_defs(text), "calls": [], "refs": [], "imports": {}, "dynamic": False}
     facts = PythonFacts()
-    for statement in tree.body:
-        facts.visit(statement)
+    try:
+        for statement in tree.body:
+            facts.visit(statement)
+    except (RecursionError, MemoryError):
+        return {"defs": broken_python_defs(text), "calls": [], "refs": [], "imports": {}, "dynamic": False}
     return {"defs": facts.defs, "calls": counted(facts.calls), "refs": facts.refs, "imports": facts.imports,
             "dynamic": facts.dynamic}
 
 
-def facts_in(path: Path, text: str) -> dict:
+def facts_in(path: Path, text: str, deadline: float | None = None) -> dict:
     if path.suffix.lower() in PYTHON_SUFFIXES:
         return python_facts(text)
     defs = regex_defs(path, text)
-    return {"defs": defs, "calls": listed_calls(text, defs), "refs": [], "imports": {}, "dynamic": False}
+    return {"defs": defs, "calls": listed_calls(text, defs, deadline), "refs": [], "imports": {}, "dynamic": False}
 
 
 def symbols_in(path: Path, text: str) -> list[str]:
@@ -304,15 +314,19 @@ class RepoMap:
         self.unread = 0
         self.last = None
         self.index_of = None
+        self.truncated = False
+        self.lock = threading.RLock()
 
     def source_files(self) -> list[Path]:
         found = []
+        self.truncated = False
         for current, folders, files in os.walk(self.root):
             folders[:] = sorted(name for name in folders if name not in tools.SKIPPED_FOLDERS and not name.startswith("."))
             for name in sorted(files):
                 if Path(name).suffix.lower() in MAPPED_SUFFIXES and not (Path(current) / name).is_symlink():
                     found.append(Path(current) / name)
                     if len(found) >= MAX_FILES:
+                        self.truncated = True
                         return found
         return found
 
@@ -333,16 +347,23 @@ class RepoMap:
             return
         try:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self.cache_path.write_text(json.dumps({"version": CACHE_VERSION, "files": entries}), encoding="utf-8")
+            descriptor, temporary = tempfile.mkstemp(dir=self.cache_path.parent, suffix=".tmp")
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"version": CACHE_VERSION, "files": entries}))
+            os.replace(temporary, self.cache_path)
         except OSError as error:
             self.problem = f"Couldn't save the project map cache in {self.cache_path}: {error}"
 
-    def fresh_entry(self, path: Path, stamp: list) -> dict:
+    def fresh_entry(self, path: Path, stamp: list, deadline: float | None = None) -> dict:
         text = tools.read_text(path)
         return {"stamp": stamp, "symbols": symbols_in(path, text), "words": sorted(set(WORD.findall(text))),
-                **facts_in(path, text)}
+                **facts_in(path, text, deadline)}
 
     def entries(self) -> dict:
+        with self.lock:
+            return self.entries_locked()
+
+    def entries_locked(self) -> dict:
         previous, current = self.last or self.stored(), {}
         changed = False
         deadline = time.monotonic() + BUILD_SECONDS
@@ -359,13 +380,16 @@ class RepoMap:
             kept = previous.get(relative)
             if isinstance(kept, dict) and kept.get("stamp") == stamp and "defs" in kept:
                 current[relative] = kept
-            elif current and time.monotonic() > deadline:
-                self.unread += 1
-                if isinstance(kept, dict) and "defs" in kept:
-                    current[relative] = kept
             else:
-                current[relative] = self.fresh_entry(path, stamp)
-                changed = True
+                try:
+                    if time.monotonic() > deadline:
+                        raise BuildTimedOut()
+                    current[relative] = self.fresh_entry(path, stamp, deadline)
+                    changed = True
+                except BuildTimedOut:
+                    self.unread += 1
+                    if isinstance(kept, dict) and "defs" in kept:
+                        current[relative] = kept
         if self.last is not None and not changed and current.keys() == self.last.keys():
             return self.last
         self.last = current

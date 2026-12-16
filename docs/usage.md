@@ -107,15 +107,17 @@ work from the same cached project map as the map at the start of a conversation 
 now also keeps, for every function, class and method, where it is defined and who calls it. Only files whose size or
 modification time changed are read again, so after the first build an answer takes well under a second on a project like
 ArtyCode itself. The first build reads at most 10 seconds' worth of files; if the project is bigger the answer says the
-index is partly built and the next call carries on. With `"repoMap": false` the tools still work but rebuild in memory
-for each call and save nothing.
+index is partly built and the next call carries on. Only the first 3,000 source files are indexed, and the answer says so when the project has more. With `"repoMap": false`
+(or in a helper's folder with no map) the tools still work from a map kept in memory for the session, which carries on
+building between calls, but nothing is saved to disk.
 
 - `impact` takes a function or method name (`Class.method` works), a `file:line`, or a file. For a name or `file:line`
   it lists who calls it with `file:line` and the calling function, then who calls those, up to `depth` levels (2 by
   default, 4 at most), about 60 lines at most. Tests are marked `[test]`, and the end of the answer lists every test
-  that reaches the symbol through calls (up to 6 levels), or says that none does. For a file it lists each definition in
+  that reaches the symbol through calls (up to 6 levels; ambiguous callers are not followed, and the answer says when that
+  may have hidden a test), or says that none does. For a file it lists each definition in
   it that other files use, with a few of the places. A function passed around as a value (a handler table, a callback)
-  is listed as `(referenced, not called)`.
+  is listed as `(referenced, not called)`; reading `self.name` without calling it is not counted.
 - `search_code` takes words, an identifier or a regular expression, and optionally `path` (a folder inside the project)
   and `glob`. The answer has three parts: definitions named exactly that, exact matching lines (up to 25), and
   definitions related by meaning (up to 12). The first line says how meaning was matched. ArtyCode has no embedding
@@ -133,6 +135,7 @@ name) that cannot be followed, which it names.
 
 Neither tool reads files that `.gitignore` files in the project exclude (read in a simplified way: patterns, `!`
 exceptions and folder rules, but not `.git/info/exclude` or your global ignore file), the `.arty` folder, or files with
-secret-looking names (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `credentials*`, `secrets.*` and similar). `search_code`
-refuses a folder outside the project. Neither asks first in any permission mode, and a deny rule on `search_code`'s
+secret-looking names (the sandbox's list of secret files and folders, such as `.netrc`, `.git-credentials`, `.vault-token`,
+`token.txt`, `service-account.json`, `*.pem`, `*.key`, plus `.env*`, `id_rsa*`, `credentials*` and `secrets.*`). `search_code`
+refuses a folder outside the project and a `path` that is itself ignored or secret. Neither asks first in any permission mode, and a deny rule on `search_code`'s
 `path` applies as it does for `search`.
