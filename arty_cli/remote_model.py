@@ -7,6 +7,8 @@ MAX_OUTPUT_TOKENS = 64_000
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 THINKING_ON, THINKING_OFF = "on", "off"
 THINKING_CHOICES = (THINKING_ON, THINKING_OFF) + EFFORT_LEVELS
+TEXT_TOOL_FORMAT = "text"
+TOOL_FORMAT_CHOICES = (TEXT_TOOL_FORMAT,)
 WINDOW_FIELDS = ("context_length", "context_window", "max_context_length", "max_model_len", "max_context_tokens",
                  "context_size", "n_ctx")
 OUTPUT_FIELDS = ("max_completion_tokens", "max_output_tokens", "max_tokens")
@@ -90,6 +92,7 @@ class ModelOverride:
     context_tokens: int | None = None
     output_tokens: int | None = None
     thinking: str = ""
+    tool_format: str = ""
 
 
 @dataclass(frozen=True)

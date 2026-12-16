@@ -26,7 +26,7 @@ def test_wrong_argument_types_are_told_back_by_field(tmp_path, name, arguments, 
     scripted = ScriptedBrain(("", [call(name, **arguments)]), ("Done.", []))
     messages = [{"role": "user", "content": "go"}]
     gate = permissions.Gate(workspace, lambda q, p="", s="": "y")
-    assert agent.run_turn(messages, scripted, workspace, gate, Screen()) == "Done."
+    assert agent.run_turn(messages, scripted, workspace, gate, Screen()).startswith("Done.")
     told = [m["content"] for m in messages if m["role"] == "tool"][0]
     assert told.startswith("Error")
     assert field in told

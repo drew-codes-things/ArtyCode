@@ -11,7 +11,7 @@ from anthropic import AnthropicError as ClientError
 from anthropic import (APIConnectionError, APIStatusError, APITimeoutError, AuthenticationError, DefaultHttpxClient,
                        NotFoundError, PermissionDeniedError, RateLimitError)
 
-from arty_cli import __version__, origins, retry
+from arty_cli import __version__, origins, repair, retry
 from arty_cli.remote_model import (CACHE_FIELD, EAGER_FIELD, NO_IMAGE_NOTE, RemoteModel, from_messages_info,
                                    refused_field)
 
@@ -20,6 +20,7 @@ ENVIRONMENT_HEADERS = f"{MessagesClient.__module__.split('.')[0].upper()}_CUSTOM
 CREDENTIAL_HEADERS = ("authorization", "x-api-key")
 NO_KEY_PLACEHOLDER = "none"
 MESSAGES_PROTOCOL = "messages"
+MAX_TOKENS = "max_tokens"
 UNREPORTED_OUTPUT_TOKENS = 16_000
 LISTED_AT_ONCE = 100
 CACHE_CONTROL = {"type": "ephemeral"}
@@ -377,7 +378,8 @@ def reply_from(message, calls: list[dict]) -> dict:
     text = "".join(block.text for block in message.content if getattr(block, "type", "") == "text")
     reply = {"role": "assistant", "content": text, "tool_calls": calls}
     usage = usage_of(message)
-    return {**reply, "usage": usage} if usage else reply
+    reply = {**reply, "usage": usage} if usage else reply
+    return {**reply, "finish_reason": repair.LENGTH} if message.stop_reason == MAX_TOKENS else reply
 
 
 def streamed_message(client: MessagesClient, body: dict, on_text, on_thinking=None, on_token=None):
