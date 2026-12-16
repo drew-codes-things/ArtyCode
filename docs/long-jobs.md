@@ -151,8 +151,8 @@ record. That list covers what the file tools changed; a command can change other
   to 12% of the room, and the instructions, the note, the pointer and what is kept word for word together land under 70%
   of the room.
 - An automatic handoff before a request is skipped, with one line saying why (said once per session, again after
-  /clear or a resume), when the instructions and pinned notes plus the smallest note would not land under 70% of the room or the last handoff has not been outgrown by 15% of
-  the room; `/compact` still works. When the model refuses a request as too long, the conversation is always handed off
+  /clear or a resume), when the instructions and pinned notes plus the smallest note would not land under 70% of the
+  room or the last handoff has not been outgrown by 15% of the room; `/compact` still works. When the model refuses a request as too long, the conversation is always handed off
   (the note and what is kept shrink as far as needed), never skipped. While it runs
   before a request it says so and Esc stops it. Tool results the pruner shortened are saved in full in the transcript.
 - If that call fails or comes back empty, a plain note is made from the records instead: the goal (your first
