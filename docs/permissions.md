@@ -45,8 +45,10 @@ project and the temp folders), and even there leave alone files that need admini
 later (start files, git hooks and settings, autostart entries, the `PATH` folders in your home) and ArtyCode's own
 settings: the call is refused with a message saying so, not asked about. The other things that stop a
 call are the ones that were never questions: deny rules, hooks, folder trust and the files ArtyCode keeps
-append-only. To run a blocked command yourself, type it at the prompt after `!`; to let the model run commands outside
-the sandbox without questions, use `allow-all`, not `auto`. In `default`, `auto-edit`, `plan` and `allow-all` nothing
+append-only. An [ask rule](#permission-rules) can't ask in auto, so a call it covers is refused and the model is told
+why; an allow rule never lets auto change what it leaves alone, and never lets a command out of the sandbox. To run a
+blocked command yourself, type it at the prompt after `!`; to let the model run commands outside the sandbox without
+questions, use `allow-all`, not `auto`. In `default`, `auto-edit`, `plan` and `allow-all` nothing
 changed. Use `auto` only in a project you would let the model work in unattended.
 
 ArtyCode still reads each command for elevation, but no longer to decide where it runs: every command runs inside the
@@ -287,6 +289,10 @@ Every path is read the way the shell would: `~`, `~+` and `~-`, wildcards (each 
 Windows backslash, drive and network paths. A wildcard that starts with a dot (`.*`, `.?`) asks, since some shells
 match it to `..`, the folder above the project. Anything that reaches outside the project, or can't be read, asks first,
 in plan mode and in helpers too; so does a file with more than one hard link, since another of its names may be outside.
+A value glued to a short option counts as a path as well, read from each letter after the first, so `grep -fFILE`,
+`file -bfFILE`, `rg -fFILE`, `du -XFILE` and `git blame -SFILE` ask when `FILE` (or a link of that name) reaches
+outside the project. A word that starts with a dash is also checked as a path in its own right, so `cat -- -link` asks
+when `-link` is a link that leads outside.
 Program names are matched letter for letter (`CAT` is not `cat`), except on Windows and for PowerShell commands. A command also asks when it uses an option that writes, runs a program or follows
 links out of the project (`rg --pre`, `find -fprint`, `find -L`, `grep -R`, `ls -L`, `du -L`, `tree -l`, `tree -o`,
 `file -C`, `diff -r`, `git log --output`, `git branch -D`), and look-only git asks when the git settings of the
@@ -319,32 +325,147 @@ settings name a program, and deny rules still stop them.
 
 ## Permission rules
 
-Saved rules skip or forbid questions. Put them in `settings.json` in the config folder (every project) or in
-`.arty/settings.json` in a trusted project:
+Saved rules allow, ask about or forbid tools and commands. Put them in `settings.json` in the config folder (every
+project) or in `.arty/settings.json` in a trusted project. `rules` is a list read from top to bottom:
 
 ```json
 {
   "permissions": {
-    "allow": ["run_command(npm test*)", "edit_file(src/*)", "web_fetch(https://docs.python.org/*)", "mcp__notes__find"],
-    "deny": ["run_command(rm *)", "read_file(*.env)", "mcp__billing__*"]
+    "rules": [
+      {"tool": "run_command", "match": "npm *", "do": "allow"},
+      {"tool": "run_command", "match": "npm publish:*", "do": "ask"},
+      {"tool": "write_file", "path": "secrets/*", "do": "deny"},
+      {"tool": "web_fetch", "match": "https://docs.python.org/*", "do": "allow"},
+      {"tool": "mcp__billing__*", "do": "deny"}
+    ]
   }
 }
 ```
 
-A rule is a tool name, or a tool name with a wildcard pattern in brackets that is matched against the path (relative
-to the project), the command, the address or the list pattern. A command pattern ending in `:*`, such as
-`run_command(npm test:*)`, is a prefix: it matches any command whose first words are those words. Deny wins over
-everything, including `allow-all` and hooks, and is checked against each part of a chained command and against the
-program each part runs, also behind a path (`/bin/rm`), a setting (`X=1 rm`), a shell keyword or a program that starts
-another (`sudo`, `xargs`, `bash -c`). On Windows the program is matched in any letters, behind a module name, and
-through PowerShell's built-in aliases, so `run_command(Remove-Item:*)` also stops `remove-item`, `ri`, `del`, `rm`,
-`erase`, `rd` and `rmdir` (and `run_command(rm:*)` stops `Remove-Item`). It is still a match on the command's words, not on what a program does:
-`find -delete` or a script that removes files is not caught by `run_command(rm *)`, so a command deny rule stops the usual
+Each rule has `tool` (a tool name; `*`, `?` and `[...]` work as wildcards, so `*_file` covers `read_file`,
+`write_file` and `edit_file`), `do` (`allow`, `ask` or `deny`) and, if it should not cover every call of that tool, a
+pattern: `match`, which is matched against the path (relative to the project), the command, the address, the list
+pattern or the search words, or `path`, the same thing for the file tools (`read_file`, `write_file`, `edit_file`,
+`multi_edit`, `notebook_edit`, `search`, `view_image`). `*` in a pattern also covers `/`, so `secrets/*` covers
+everything under `secrets`. A pattern given with `path` (whatever the tool name, so `{"tool": "*", "path":
+"~/.ssh/*"}` works), or an old-style rule for the file tools, is written the way paths are compared when it is read:
+`~` becomes your home folder, `./`, doubled `/` and `name/..` are worked out (so `.//secrets/*` and
+`secrets/../secrets/*` are `secrets/*`), a trailing `/` becomes `/*` (so `secrets/` covers what is in it), and an
+absolute path inside the project becomes relative to it; a path outside the project, including a relative one that
+climbs out with `..`, is compared as an absolute path, so `~/.ssh/*` covers your ssh keys (on Windows it is written
+with `\`, the way Windows paths are compared). A path that names nothing once worked out (`.`, `./`, `secrets/..`)
+stops start-up naming the file. A command pattern ending in `:*`, such as `npm test:*`, is a prefix: it matches any
+command whose first words are those words. The older lists still work and mean the same as rules written in that file
+before its `rules`:
+
+```json
+{"permissions": {"allow": ["run_command(npm test*)", "edit_file(src/*)"], "deny": ["run_command(rm *)", "read_file(*.env)"]}}
+```
+
+**Which rule decides.** A deny rule wins over everything, in every mode, including `allow-all`, auto and hooks, wherever
+it sits in the list; the call is refused and the model is told a rule forbids it. Otherwise the last allow or ask rule
+that matches decides, so in the example `npm test` runs without a question and `npm publish` asks. A trusted project's
+rules are read first and your own `settings.json` after them, so your own rules have the last word. A trusted
+project's allow rules do skip questions for you in that project (it is your choice to trust it); its rules can't lift
+your deny and ask rules, written after them, nor the auto sandbox. What a rule does in each mode:
+
+- `allow` skips the question in `default`, `auto-edit` and `plan` (plan mode still only looks). It never lifts
+  anything that was not a question: the protected `.arty` and `.git` folders still ask, the files ArtyCode keeps
+  append-only are still refused, and in auto every command stays in the sandbox and the file tools still leave alone
+  what auto leaves alone (above).
+- `ask` asks before the call even where the mode would not (a look-only command, a read inside the project, an edit
+  in `auto-edit`, anything in `allow-all`, and also after a hook has allowed it). The question names the rule's call,
+  `A permission rule in the settings asks before this: run_command(npm publish). Allow it?`; **a** covers that exact
+  call until you quit. In plan mode a change is refused as usual instead. **Auto mode never asks**, so there an ask rule
+  refuses the call and tells the model a rule asks first and auto doesn't ask; you can do it yourself or switch mode.
+  The same holds for helpers working for an auto session.
+- `deny` refuses the call.
+
+**Commands.** Deny and ask rules are checked against each part of a chained command and against the program each part
+runs, also behind a path (`/bin/rm`), a setting (`X=1 rm`), a shell keyword or a program that starts another (`sudo`,
+`xargs`, `bash -c`), the program `find -exec`, `-execdir`, `-ok` and `-okdir` run, and the program `xargs` and
+`parallel` start (matched as if it had an argument, so `curl *` covers `echo x | xargs curl`). On Windows the program
+is matched in any letters, behind a module name, and through PowerShell's built-in aliases, so
+`run_command(Remove-Item:*)` also stops `remove-item`, `ri`, `del`, `rm`, `erase`, `rd` and `rmdir` (and
+`run_command(rm:*)` stops `Remove-Item`). It is still a match on the command's words, not on what a program does:
+`find -delete` or a script that removes files is not caught by `run_command(rm *)`, so a command rule covers the usual
 ways of running that program, not every way of doing what it does. While any `run_command` deny rule is set, a command
-ArtyCode can't read through (a `$` or backtick expansion, brackets or braces, `<`, `>` into a file, a `#` comment, or a
-wildcard where a program's name goes) is refused, because `rm$IFS-rf` or `r$@m` would hide the denied program. A chained command
-or pipeline (`|`, `&&`, `||`, `;`, a new line) is allowed only when every part is: a part matches an allow rule or a
-prefix allowed with **a**, or, after a `|`, is only a look-only filter (`tail`, `head`, `grep`, `wc`, `sort`, `uniq`,
-or `cat` with nothing after it) that reads nothing outside the project. Nothing is allowed this way with `$`,
-backticks, `(`, `<`, or output sent to a file (`2>&1` and `>/dev/null` are fine). An allow rule never lets plan mode
-change anything.
+ArtyCode can't read through (a `$` or backtick expansion, brackets or braces, `<`, `>` into a file, a `#` comment, a
+wildcard where a program's name goes, or one of the git runs and piped scripts below) is refused, because `rm$IFS-rf`
+or `r$@m` would hide the denied program; while any `run_command` ask rule is set, such a command asks (and in auto is
+refused). An allow rule is matched against the parsed words of each simple command, never the raw line: a chained
+command or pipeline (`|`, `&&`, `||`, `;`, a new line) is allowed only when every part is, so `npm test; rm -rf ~` is
+not allowed by `npm test*`. A part counts as allowed when the last rule that matches it is an allow rule, when it
+matches a prefix allowed with **a**, or, after a `|`, when it is only a look-only filter (`tail`, `head`, `grep`,
+`wc`, `sort`, `uniq`, or `cat` with nothing after it) that reads nothing outside the project. Nothing is allowed this
+way with `$`, backticks, `(`, `<`, or output sent to a file (`2>&1` and `>/dev/null` are fine). If any part's last
+matching rule is an ask rule, the whole line asks. An allow rule with a wildcard on a program that starts another
+(`nice *`, `timeout *`, `env *`, `sudo *`, `xargs *`, `bash *` and the like) is not followed, like a `:*` prefix for
+such a program, since it would cover any program behind it and override an ask rule for that program; a wildcard in
+the program's own name that could be such a program (`n?ce *`, `[n]ice *`) counts the same. An exact allow such as
+`nice -n5 npm test` still is followed, but one that ends in a wildcard, such as `timeout 60 npm test*`, now asks.
+
+**Git and piped scripts under command rules.** While any `run_command` deny or ask rule is set, a git run counts as
+one ArtyCode can't read through unless everything it is told on its own line is on a short safe list, because git can
+be told there to start any program (a pager, an editor, an ssh or credential helper, a hook, an alias, a transport). A
+`-c` or `--config-env` setting passes only for `color.*`, `user.name`, `user.email`, `advice.*`, `core.quotepath`,
+`init.defaultBranch`, `safe.directory`, `log.date`, `log.decorate`, `log.abbrevCommit`, `log.follow` and
+`format.pretty`, which only change what is shown or recorded, and for switches set off (`core.fsmonitor`,
+`log.showSignature`, the signing and verifying switches and `filter.*.required` set to `false`, `no`, `off` or `0`,
+and `protocol.*.allow` set to `never`). Any other setting hides programs, even a plain-looking value, since
+`core.pager=less` reads `LESSOPEN` and `core.hooksPath=true` names a folder. A variable set for the run (in front of
+it, behind `env` or `sudo`, or earlier on the line with `export`, `declare -x`, `typeset -x`, `set -a` or a plain
+`NAME=value`) hides programs when it is git's own (`GIT_*`) or one git reads (`PAGER`, `EDITOR`, `VISUAL`, `LESS`,
+`LESSOPEN`, `LESSCLOSE`, `HOME`, `XDG_CONFIG_HOME`, `SSH_ASKPASS`, `PATH`), except `GIT_TRACE*`, `GIT_INDEX_FILE`,
+`GIT_DIFF_OPTS`, the `GIT_AUTHOR_*` and `GIT_COMMITTER_*` names, emails and dates, and `GIT_TERMINAL_PROMPT`; so
+`GIT_DIR`, `GIT_WORK_TREE` and `GIT_ALLOW_PROTOCOL` hide programs too. So do `--exec-path`, a program given to the
+subcommand (`--upload-pack`, `--receive-pack`, `--exec`, `clone -u`, `ls-remote -u`, `rebase -x`, `difftool -x`, `grep
+-O`, `bisect run`, `submodule foreach`, `filter-branch`) and git started by `xargs` or `parallel`, whose options come
+from the input. Writing a setting that is not on the list with `git config` (`git config alias.x '!curl x'`, `set`,
+`--add`, `--replace-all`, `--global`, `--system`, `--local`, `--worktree` or `-f`) or opening the settings in an
+editor (`git config --edit`) hides programs too, so a setting written and then used on the same line is caught. A run
+in another repository (`-C`, `--git-dir`, `--work-tree`, after `cd`, behind `env -C` or `sudo -D`, or from `find
+-execdir` in a folder that isn't known in advance) hides programs only when that repository's own settings, with the
+files they include, name a program; a run in this project's repository, such as `git -C sub status`, is read like any
+other, and `-C`, `--git-dir` or `--work-tree` aimed at a folder that is not a repository counts as hiding. The text
+given to `bash -c`, `sh -c` or `env -S` is read the same way, and so is a part after `|` that runs its input as a
+script: a shell or interpreter with no script named, also behind a program that starts another (`| sh`, `| bash -s`,
+`| python3 -`, `| xargs sh -c`, `| timeout 5 sh`, `| flock ./l sh`, `| sudo -u x -- sh`), `sudo -s`, `sudo -i` and
+`su` without a command, a script read from `/dev/stdin`, `/dev/fd/0` or `/proc/self/fd/0` (`| source /dev/stdin`, `|
+awk -f /dev/stdin`, `| python3 /dev/stdin`), or interpreter code given with `-c` or `-e` that reads its input (`|
+python3 -c '...sys.stdin...'`). Behind such a program every word is tried as the program, so while command rules are
+set a piped launcher whose arguments name a shell or interpreter (`| xargs grep -l bash`) and git fed by `xargs` are
+refused on purpose. The shells followed are `sh`, `bash`, `rbash`, `dash`, `ash`, `hush`, `zsh`, `ksh`, `mksh`,
+`oksh`, `loksh`, `yash`, `posh`, `csh`, `tcsh`, `fish`, `elvish`, `nu`, `xonsh`, `pwsh`, `powershell` and `cmd`, also
+as a `busybox` applet, and `run0` counts as a program that starts another like `sudo`. So `git -c color.ui=always
+log`, `git -c user.name=x commit` and `git -C sub status` are still allowed by an allow rule such as `git *`, while
+`git -c core.pager=less log` asks under an ask rule and is refused under a deny rule. `git -c core.editor=vim commit`
+is refused under a deny rule on purpose: an editor is a program like any other, so set it in your own git settings
+instead. With no `run_command` deny or ask rule set, none of this applies and git runs as before.
+
+**Limits of command rules.** A deny or ask rule for a program doesn't see that program run from inside a script file
+(`bash build.sh`, `python tool.py`) or by interpreter code on the line (an allow on `python *` covers `python -c` code
+that runs any program, and code that reads its input in a way ArtyCode doesn't spot is not counted). It doesn't see a
+program started by another program that runs its input or its arguments as commands, such as `sed e`, `awk
+'{system($0)}'`, `perl -ne 'system $_'`, `sqlite3` with `.shell`, `vim -es`, `ed`, `m4`, `parallel` with no command,
+or `crontab -` (which schedules it for later). It doesn't see what a variable makes a program load or run, such as
+`LD_PRELOAD` or `BASH_ENV`, a repository brought in by `git submodule add` or `git clone` whose settings a later git
+run uses, or a program saved in one step and started by a later, plain-looking one: a pager, hook, alias or helper
+written into this project's git settings file directly (`tee -a .git/config`) and then used by `git`, or a script
+written to a file and run later. A rule is checked when the command is about to run, so a background job started
+earlier can change files between that check and the run. **s** saves an allow rule in the project's `allow` list,
+which an ask rule in `rules` still overrides.
+
+**Rules that can't be read.** A rule that can't be read never gives more access. A broken allow rule is skipped, with
+a message at the start naming the file and the entry. Anything that might hide a deny or an ask rule stops ArtyCode at
+the start with a message saying what is wrong and where, until it is fixed (this holds for your own `settings.json`
+too, and is new: files that used to start with a message now stop): a `settings.json` that isn't valid JSON, a
+`permissions` that isn't an object or holds a key other than `allow`, `deny` and `rules` (such as `ask`: write ask
+rules in `rules`, and keys meant for other programs such as `defaultMode`), `deny` or `rules` that isn't a list
+(`"deny": null` included), and a deny or ask rule (or one whose `do` can't be read) with
+a missing or unknown key, an empty pattern, both `match` and `path`, or `path` on a tool that isn't a file tool. A
+project's file is read only once the project is trusted.
+
+**Seeing the rules.** `/permissions` lists the rules in use: the deny rules first, then the allow and ask rules in the
+order they apply, each with the file it came from (or `saved this session`), and in auto, when there are ask rules, a
+reminder that they refuse there.

@@ -193,8 +193,8 @@ Every command is in [Use](docs/usage.md#in-the-chat), and every key in
   command yourself with `!command`, or use `allow-all` to run commands outside the sandbox without questions; without
   that sandbox (Windows, macOS) every command and edit simply runs; see [Auto mode](docs/permissions.md#auto-mode)), `plan` (look and plan
   only) and `allow-all` (only for a folder you can throw away).
-- Saved rules in `settings.json` or a trusted project's `.arty/settings.json` allow or forbid tools and commands. Deny
-  wins over everything.
+- Saved rules in `settings.json` or a trusted project's `.arty/settings.json` allow, ask about or forbid tools and
+  commands. Deny wins over everything; otherwise the last rule that matches decides. `/permissions` lists them.
 - A folder's own `ARTY.md`, `AGENTS.md` (also the ones in subfolders) and `.arty` files are left out until you say you trust that folder.
 - `--sandbox` also runs every command in a sandbox (bubblewrap on Linux, an AppContainer on Windows) where secrets in
   your home folder are hidden and there is no network unless you allow it. The welcome and `/status` say whether it is
@@ -234,8 +234,8 @@ The details live in [`docs/`](docs):
   plus a chat in the full-screen interface over SSH (questions answered with a letter, refused with Esc). Not run
   yet: Windows 11, Windows on ARM, a physical Windows PC, PowerShell 7 as the shell, and Windows Terminal or the
   classic console window opened directly on the machine.
-- `web_fetch` checks that an address is public before connecting; a name whose address changes in between could
-  still reach a local one.
+- `web_fetch` does not use the `http_proxy` and `https_proxy` settings: a proxy would look the name up itself, so the
+  check that the address is public could not hold.
 - `screenshot` talks to the browser through its debugging port on 127.0.0.1 for the few seconds a shot takes, and a
   page opened from a file can show other files on this computer the way any local page can.
 - A request sent from afar while you are typing at the prompt here clears the line you were typing.

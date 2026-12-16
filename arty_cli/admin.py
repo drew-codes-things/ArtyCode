@@ -282,7 +282,8 @@ OWN_SETTINGS = "changes ArtyCode's own settings: {path}"
 NAMES_OWN_SETTINGS = "names ArtyCode's own settings ({name})"
 UNREADABLE = "ArtyCode can't tell which programs this runs"
 SCRIPT_READERS = re.compile(r"^(python[0-9.]*|pypy[0-9.]*|py|node|nodejs|deno|bun|ruby|perl|php|lua|sh|bash|zsh|dash|"
-                            r"ksh|fish|pwsh|powershell|cmd|busybox)$")
+                            r"ksh|fish|pwsh|powershell|cmd|busybox|rbash|ash|mksh|yash|posh|tcsh|csh|oksh|loksh|hush|"
+                            r"elvish|nu|xonsh)$")
 FROM_INPUT_MARKS = {"-", "-s"}
 STANDARD_INPUT_PATH = re.compile(r"^(/dev/stdin|/dev/fd/\d+|/proc/(self|thread-self|\d+)/fd/\d+)$")
 MAKE_PROGRAMS = {"make", "gmake", "bmake"}
@@ -358,6 +359,7 @@ TAR_CREATING_OPTIONS = {"--create", "--append", "--update"}
 CHANGE_DIRECTORY = {"cd", "chdir", "pushd", "set-location", "sl"}
 UNKNOWN_DIRECTORY_WORDS = {"-"}
 POPD, PUSHD, HOME_MARK = "popd", "pushd", "~"
+CHANGING_FOLDER_FIRST = {ENV_PROGRAM: INTO_FOLDER_OPTIONS[ENV_PROGRAM], "sudo": ("-D", "--chdir")}
 OWN_PROJECT_FOLDER = ".arty"
 SECRET_HOME_FOLDERS = (".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config/arty-cli", ".config/Arty",
                        ".config/gh", ".password-store", ".local/share/keyrings", ".config/gcloud", ".config/rclone",
@@ -1174,8 +1176,8 @@ def content_written_paths(program: str, arguments: list[str]) -> list[str]:
 def directory_after(program: str, arguments: list[str]) -> str | None:
     if program == POPD:
         return None
-    if program == ENV_PROGRAM:
-        moved = option_values(arguments, INTO_FOLDER_OPTIONS[ENV_PROGRAM])
+    if program in CHANGING_FOLDER_FIRST:
+        moved = option_values(arguments, CHANGING_FOLDER_FIRST[program])
         return moved[0] if moved else ""
     if program not in CHANGE_DIRECTORY:
         return ""

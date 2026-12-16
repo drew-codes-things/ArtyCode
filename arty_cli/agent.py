@@ -409,6 +409,8 @@ def gate_refusal(name: str, arguments: dict, gate, extras, decision: str = "", r
     denied = gate.rule_refusal(name, arguments)
     if denied:
         return denied
+    if decision == hooks.ALLOW and gate.mode != permissions.PLAN and gate.rule_asks(name, arguments):
+        return gate.confirm_rule_ask(name, arguments)
     if decision == hooks.ALLOW and gate.mode != permissions.PLAN:
         return gate.check_auto_change(name, arguments) if hook_allow_stays_checked(name, gate) else None
     if decision == hooks.ASK and not gate.runs_like_auto():

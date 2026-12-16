@@ -5,7 +5,9 @@ import glob
 import importlib
 import itertools
 import json
+import ntpath
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -73,7 +75,6 @@ POWERSHELL_DRIVES = {"alias", "cert", "env", "function", "hkcu", "hklm", "variab
 PROVIDER_QUALIFIER = "::"
 POWERSHELL_LIST_MARK = ","
 FLAG_VALUE_MARKS = ":="
-PATH_MARKS = set("/\\~")
 GLOB_CHARACTERS = set("*?[")
 SHELL_EXPANDING_CHARACTERS = GLOB_CHARACTERS | {"~"}
 PARENT_FOLDER = ".."
@@ -132,6 +133,34 @@ UNCHECKABLE_COMMAND = ("A permission rule in the settings forbids some commands,
                        "is allowed, write it again as plain words without those; don't try another way round the rule.")
 UNCHECKABLE_QUESTION = "Run: {command}? (allow-all still asks: ArtyCode can't tell which programs this runs)"
 RULE_SHAPE = re.compile(r"^([A-Za-z0-9_*?\[\]-]+)(?:\((.*)\))?$", re.DOTALL)
+TOOL_PATTERN = re.compile(r"^[A-Za-z0-9_*?\[\]-]+$")
+ALLOW_WORD, ASK_WORD, DENY_WORD = "allow", "ask", "deny"
+RULE_WORDS = (ALLOW_WORD, ASK_WORD, DENY_WORD)
+RULE_LIST_KEYS = (ALLOW_WORD, DENY_WORD)
+RULES_KEY = "rules"
+PERMISSION_KEYS = (*RULE_LIST_KEYS, RULES_KEY)
+RULE_KEYS = ("tool", "match", "path", "do")
+PATTERN_KEYS = ("match", "path")
+PATH_KEY = "path"
+EVERYTHING_INSIDE = "*"
+EMPTY_PATH = "the path names nothing once ~, ./ and .. are worked out (write the folder or file it should cover)"
+RULE_ASK_MARK = "\0rule-ask:"
+RULE_ASK_QUESTION = "A permission rule in the settings asks before this: {call}. Allow it?"
+RULE_ASKED_IN_AUTO = ("A permission rule in the settings says to ask before this, and auto mode never asks, so it "
+                      "wasn't done. Don't try another way round it; tell the user, who can do it themselves or switch "
+                      "to another mode.")
+UNCHECKABLE_ASKED = ("A permission rule in the settings asks before some commands, and this command hides which "
+                     "programs it runs from that rule (a $ or backtick expansion, brackets or braces, a < or a > into "
+                     "a file, a # comment, or a wildcard where a program's name goes), so auto mode didn't run it. "
+                     "If it isn't one of them, write it again as plain words without those; don't try another way "
+                     "round the rule.")
+RULES_STOP = ("{problem}. ArtyCode doesn't start while a permission rule it can't read might forbid or ask about "
+              "something; fix it in that file.")
+RULE_LINES_LEAD = ("Deny rules win in every mode; otherwise the last allow or ask rule that matches decides "
+                   "(project rules first, then your own).")
+RULE_LINES_AUTO = "In auto mode an ask rule refuses the call and tells Arty why, instead of asking."
+RULE_LINE = "{word:<5} {rule}  ({source})"
+SAVED_THIS_SESSION = "saved this session"
 COMMAND_PARTS = re.compile(r"[;&|\n]+")
 SETTINGS_FILE = "settings.json"
 PROJECT_SETTINGS = Path(".arty") / SETTINGS_FILE
@@ -167,7 +196,7 @@ LAUNCHER_PROGRAMS = {"systemd-run", "systemd-inhibit", "stdbuf", "setsid", "floc
                      "unshare", "nsenter", "script", "gdb", "lldb", "valgrind", "xvfb-run", "busybox", "toybox",
                      "parallel", "chrt", "taskset", "runuser", "pkexec", "fakeroot", "unbuffer", "dbus-run-session",
                      "ssh-agent", "firejail", "bwrap", "proot", "torsocks", "proxychains", "proxychains4", "faketime",
-                     "sg", "newgrp", "start-stop-daemon", "daemonize", "catchsegv", "nocache"}
+                     "sg", "newgrp", "start-stop-daemon", "daemonize", "catchsegv", "nocache", "run0"}
 WRAPPER_PROGRAMS = {"sudo", "su", "doas", "env", "xargs", "eval", "exec", "source", ".", "nohup", "time", "timeout",
                     "nice", "ionice", "watch", "command", "builtin"} | LAUNCHER_PROGRAMS
 SHELL_KEYWORDS = {"if", "then", "else", "elif", "fi", "while", "until", "do", "done", "for", "case", "esac", "in",
@@ -210,7 +239,9 @@ SUBCOMMAND_PROGRAMS = {"git", "npm", "yarn", "pnpm", "cargo", "go", "docker", "p
                        "systemctl", "gh", "helm", "terraform", "composer", "bundle", "gem", "rustup", "flutter",
                        "dart", "swift"}
 ENVIRONMENT_SETTING = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd"}
+SHELL_PROGRAMS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd", "rbash", "ash", "mksh",
+                  "yash", "posh", "tcsh", "csh", "oksh", "loksh", "hush", "elvish", "nu", "xonsh"}
+LAUNCHING_OTHERS = WRAPPER_PROGRAMS | SHELL_PROGRAMS
 UNREADABLE_COMMAND_STARTS = re.compile(r"\$\(|[;&|()`{}\n\r]")
 UNREADABLE_WORD_EDGES = "\"'\\$<>"
 MAX_INNER_RUN_WORDS = 64
@@ -271,6 +302,50 @@ FIND_RUNNING = {"-exec", "-execdir", "-ok", "-okdir"}
 FIND_RUN_ENDS = {";", "+"}
 ENV_SPLITTING = ("-S", "--split-string")
 GIT_SETTING_OPTION = ("-c",)
+GIT_ENVIRONMENT_SETTING = ("--config-env",)
+GIT_ALIAS_SETTING = "alias."
+GIT_MORE_PROGRAM_SETTINGS = re.compile(r"^(credential(\..+)?\.helper|core\.hookspath|protocol\..+\.allow)=",
+                                       re.IGNORECASE)
+GIT_SAFE_SETTINGS = re.compile(r"^(color\..+|user\.(name|email)|advice\..+|core\.quotepath|init\.defaultbranch|"
+                               r"safe\.directory|log\.(date|decorate|abbrevcommit|follow)|format\.pretty)$",
+                               re.IGNORECASE)
+GIT_SWITCH_SETTINGS = re.compile(r"^(core\.fsmonitor|log\.showsignature|merge\.verifysignatures|"
+                                 r"(commit|tag|push)\.gpgsign|filter\..+\.required|protocol(\..+)?\.allow)$",
+                                 re.IGNORECASE)
+GIT_OFF_VALUES = {"false", "no", "off", "0", "never"}
+GIT_SAFE_VARIABLES = re.compile(r"^(GIT_TRACE[A-Z0-9_]*|GIT_INDEX_FILE|GIT_DIFF_OPTS|"
+                                r"GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL|DATE)|GIT_TERMINAL_PROMPT)$")
+GIT_VARIABLE_PREFIX = "GIT_"
+GIT_RELATED_VARIABLES = {"PAGER", "EDITOR", "VISUAL", "LESS", "LESSOPEN", "LESSCLOSE", "HOME", "XDG_CONFIG_HOME",
+                         "SSH_ASKPASS", "PATH"}
+GIT_LOCATION_OPTIONS = ("-C", "--git-dir", "--work-tree")
+GIT_VALUE_OPTIONS = (*GIT_SETTING_OPTION, *GIT_ENVIRONMENT_SETTING, *GIT_LOCATION_OPTIONS, "--namespace",
+                     "--super-prefix", "--attr-source")
+GIT_PROGRAM_PATH_OPTION = "--exec-path="
+GIT_GIVEN_PROGRAM_OPTIONS = ("--upload-pack", "--receive-pack", "--exec", "--extcmd", "--open-files-in-pager")
+GIT_GIVEN_PROGRAM_LETTERS = {"clone": "u", "ls-remote": "u", "rebase": "x", "difftool": "x", "grep": "O"}
+GIT_COMMAND_RUNNERS = {"bisect": "run", "submodule": "foreach"}
+GIT_FILTERING = "filter-branch"
+GIT_SETTING_LISTING = ("config", "--list", "--show-scope", "--includes")
+GIT_DIR_LISTING = ("rev-parse", "--absolute-git-dir")
+VARIABLE_SETTERS = {"export", "declare", "typeset", "readonly", "local"}
+INPUT_READING_CODE = re.compile(r"stdin|<>|\bgets\b|\bARGF\b|readFileSync\(\s*0|\binput\s*\(|\bopen\s*\(\s*0\b|"
+                                r"fileinput", re.IGNORECASE)
+STANDARD_INPUT_MARK = "-"
+FOUND_FOLDER_RUNNING = {"-execdir", "-okdir"}
+SOURCING_PROGRAMS = {"source", "."}
+SHELL_ON_INPUT_LETTERS = {"sudo": "si"}
+SHELL_ON_INPUT_OPTIONS = {"sudo": ("--shell", "--login")}
+COMMAND_OPTIONS = {"su": ("-c", "--command", "--session-command")}
+GIT_CONFIG_SUBCOMMAND = "config"
+GIT_CONFIG_EDITING = {"edit", "-e", "--edit", "rename-section", "--rename-section"}
+GIT_CONFIG_NOT_WRITING = {"get", "list", "unset", "remove-section", "--get", "--get-all", "--get-regexp",
+                          "--get-urlmatch", "--get-color", "--get-colorbool", "--unset", "--unset-all",
+                          "--remove-section", "-l", "--list"}
+GIT_CONFIG_SETTING = "set"
+EVERY_PROGRAM = "*"
+INPUT_PLACEHOLDER = "{}"
+ESCAPED_WILDCARD = re.compile(r"\[[*?\[]\]")
 HASH_PATH_OPTION = ("-p",)
 MAX_EXPANSION_DEPTH = 4
 MAX_SCRIPT_BYTES = 256 * 1024
@@ -419,9 +494,28 @@ def launches_anything(prefix: str) -> bool:
     return bool(words) and program_name(words[0]) in NEVER_PREFIXED
 
 
+def has_unescaped_wildcard(pattern: str) -> bool:
+    return bool(GLOB_CHARACTERS & set(ESCAPED_WILDCARD.sub("", pattern)))
+
+
+def may_name_a_launcher(program: str) -> bool:
+    if program in LAUNCHING_OTHERS:
+        return True
+    if program == EVERY_PROGRAM or not has_unescaped_wildcard(program):
+        return False
+    return any(fnmatch.fnmatchcase(launcher, program) for launcher in LAUNCHING_OTHERS)
+
+
+def wildcard_on_a_launcher(name: str, pattern: str | None) -> bool:
+    if name != "run_command" or pattern is None or not has_unescaped_wildcard(pattern):
+        return False
+    words = pattern.split()
+    return bool(words) and may_name_a_launcher(program_name(words[0]))
+
+
 def is_honoured_allow(rule: str) -> bool:
     parts = rule_parts(rule)
-    return parts is None or not launches_anything(command_prefix_of(*parts))
+    return parts is None or not (launches_anything(command_prefix_of(*parts)) or wildcard_on_a_launcher(*parts))
 
 
 def starts_with_words(words: list[str], prefix: str) -> bool:
@@ -668,7 +762,7 @@ def is_read_only_piece(command: str) -> bool:
 
 def flag_values(word: str) -> list[str]:
     values = [word[index + 1:] for index, character in enumerate(word) if character in FLAG_VALUE_MARKS]
-    if not word.startswith("--") and PATH_MARKS & set(word):
+    if not word.startswith("--"):
         values += [word[index:] for index in range(2, len(word))]
     return values
 
@@ -684,7 +778,7 @@ def list_items(path: str) -> list[str]:
 def paths_among(words: list[str]) -> list[str]:
     found = []
     for word in words[1:]:
-        found += flag_values(word) if word.startswith(parameter_dashes()) else [word]
+        found += [*flag_values(word), word] if word.startswith(parameter_dashes()) else [word]
     items = [item for path in found for item in list_items(path)]
     return [path for path in dict.fromkeys(items) if path]
 
@@ -861,8 +955,12 @@ def piece_runs(words: list[str]) -> list[str]:
     if not words:
         return []
     program = program_name(words[0].lstrip("\\"))
-    launches_others = program in WRAPPER_PROGRAMS or program in SHELL_PROGRAMS
-    return [run_from(words)] + (inner_runs(words[1:]) if launches_others else [])
+    runs = [run_from(words)] + (inner_runs(words[1:]) if program in LAUNCHING_OTHERS else [])
+    if program in ARGUMENTS_FROM_INPUT:
+        runs += [f"{run} {INPUT_PLACEHOLDER}" for run in inner_runs(words[1:])]
+    if program == FIND_PROGRAM:
+        runs += [run for text in find_runs(words[1:]) for run in program_runs(text)]
+    return runs
 
 
 def program_runs(command: str) -> list[str]:
@@ -874,6 +972,278 @@ def program_runs(command: str) -> list[str]:
 
 def rough_words(part: str) -> list[str]:
     return [word.strip(UNREADABLE_WORD_EDGES) for word in part.split() if word.strip(UNREADABLE_WORD_EDGES)]
+
+
+def git_setting_is_safe(setting: str) -> bool:
+    name, has_value, value = setting.partition("=")
+    if GIT_SAFE_SETTINGS.match(name):
+        return True
+    return bool(has_value) and bool(GIT_SWITCH_SETTINGS.match(name)) and value.strip().lower() in GIT_OFF_VALUES
+
+
+def names_git_variable(name: str) -> bool:
+    written = name.upper()
+    if GIT_SAFE_VARIABLES.match(written):
+        return False
+    return written.startswith(GIT_VARIABLE_PREFIX) or written in GIT_RELATED_VARIABLES
+
+
+def assignment_names_git_variable(setting: str) -> bool:
+    return names_git_variable(setting.split("=", 1)[0])
+
+
+@dataclass
+class GitRun:
+    settings: list[str]
+    arguments: list[str]
+    fed_from_input: bool
+    in_found_folder: bool = False
+
+
+@dataclass
+class GitOptions:
+    location: list[str] = field(default_factory=list)
+    settings: list[str] = field(default_factory=list)
+    program_path: bool = False
+    rest: list[str] = field(default_factory=list)
+
+
+def git_option_given(options: GitOptions, option: str, value: str) -> None:
+    if option in GIT_LOCATION_OPTIONS:
+        options.location += [option, os.path.expanduser(value)]
+    elif option in GIT_SETTING_OPTION + GIT_ENVIRONMENT_SETTING:
+        options.settings.append(value if option in GIT_SETTING_OPTION else value.split("=", 1)[0])
+
+
+def git_global_options(arguments: list[str]) -> GitOptions:
+    options, index = GitOptions(), 0
+    while index < len(arguments) and arguments[index].startswith("-"):
+        word = arguments[index]
+        name, glued, value = word.partition("=")
+        if word in GIT_VALUE_OPTIONS:
+            git_option_given(options, word, (arguments[index + 1:index + 2] or [""])[0])
+            index += 2
+            continue
+        if glued and name in GIT_VALUE_OPTIONS:
+            git_option_given(options, name, value)
+        elif word.startswith(GIT_SETTING_OPTION[0]) and not word.startswith("--"):
+            git_option_given(options, GIT_SETTING_OPTION[0], word[len(GIT_SETTING_OPTION[0]):])
+        options.program_path = options.program_path or word.startswith(GIT_PROGRAM_PATH_OPTION)
+        index += 1
+    options.rest = arguments[index:]
+    return options
+
+
+def names_option(arguments: list[str], options: tuple[str, ...]) -> bool:
+    return any(admin.abbreviates(word, option) or word == option or word.startswith(option + "=")
+               for word in arguments for option in options)
+
+
+def git_subcommand_runs_given_program(rest: list[str]) -> bool:
+    if not rest:
+        return False
+    subcommand, arguments = rest[0], rest[1:]
+    if subcommand == GIT_FILTERING or names_option(arguments, GIT_GIVEN_PROGRAM_OPTIONS):
+        return True
+    if GIT_COMMAND_RUNNERS.get(subcommand) in arguments:
+        return True
+    letter = GIT_GIVEN_PROGRAM_LETTERS.get(subcommand)
+    return bool(letter) and any(letter in admin.short_letters(word) for word in arguments)
+
+
+def git_runs_in(words: list[str]) -> list[GitRun]:
+    leading = list(itertools.takewhile(ENVIRONMENT_SETTING.match, words))
+    stripped = without_settings_and_keywords(words)
+    if not stripped:
+        return []
+    program = program_name(stripped[0].lstrip("\\"))
+    if program == admin.GIT_PROGRAM:
+        return [GitRun(leading, stripped[1:], False)]
+    if program not in LAUNCHING_OTHERS and program != FIND_PROGRAM:
+        return []
+    found = []
+    for index, word in enumerate(stripped[1:], start=1):
+        if program_name(word.lstrip("\\")) != admin.GIT_PROGRAM:
+            continue
+        given = list(itertools.takewhile(ENVIRONMENT_SETTING.match, reversed(stripped[:index])))
+        fed = any(program_name(each) in ARGUMENTS_FROM_INPUT for each in [program, *stripped[1:index]])
+        in_found_folder = program == FIND_PROGRAM and bool(FOUND_FOLDER_RUNNING & set(stripped[1:index]))
+        found.append(GitRun(leading + given, stripped[index + 1:], fed, in_found_folder))
+    return found
+
+
+def git_listing(location: list[str], folder: Path, listing: tuple[str, ...]) -> list[str] | None:
+    git = admin.system_program(admin.GIT_PROGRAM, Path(folder))
+    if not git:
+        return None
+    try:
+        listed = subprocess.run([git, *location, *listing], cwd=folder, text=True, capture_output=True,
+                                timeout=GIT_CONFIG_SECONDS, stdin=subprocess.DEVNULL, env=safe_git.environment())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return listed.stdout.splitlines() if listed.returncode == 0 else None
+
+
+def local_setting_names_a_program(line: str) -> bool:
+    scope, _, setting = line.partition("\t")
+    name = setting.partition("=")[0]
+    if scope not in GIT_LOCAL_SCOPES or git_setting_is_safe(setting):
+        return False
+    return bool(name.lower().startswith(GIT_ALIAS_SETTING) or GIT_PROGRAM_SETTINGS.match(setting)
+                or GIT_MORE_PROGRAM_SETTINGS.match(setting) or safe_git.neutral_value(name) is not None
+                or safe_git.UNSWITCHABLE.fullmatch(name))
+
+
+def git_place_names_programs(location: list[str], place: Path | None, folder: Path) -> bool:
+    if place is None:
+        return True
+    reached = git_listing(location, place, GIT_DIR_LISTING)
+    if reached is None and location:
+        return True
+    if reached is not None and reached == git_listing([], folder, GIT_DIR_LISTING):
+        return False
+    listed = git_listing(location, place, GIT_SETTING_LISTING)
+    return listed is None or any(local_setting_names_a_program(line) for line in listed)
+
+
+def git_config_operands(arguments: list[str]) -> tuple[list[str], list[str]]:
+    operands, flags, index = [], [], 0
+    while index < len(arguments):
+        word = arguments[index]
+        if word in admin.GIT_CONFIG_VALUE_OPTIONS:
+            index += 2
+            continue
+        if word.startswith("-"):
+            flags.append(word.split("=", 1)[0])
+        else:
+            operands.append(word)
+        index += 1
+    return operands, flags
+
+
+def git_config_writes_a_program(arguments: list[str]) -> bool:
+    operands, flags = git_config_operands(arguments)
+    if GIT_CONFIG_EDITING & {*flags, *operands[:1]}:
+        return True
+    if GIT_CONFIG_NOT_WRITING & {*flags, *operands[:1]}:
+        return False
+    written = operands[1:] if operands[:1] == [GIT_CONFIG_SETTING] else operands
+    return len(written) >= 2 and not git_setting_is_safe(f"{written[0]}={written[1]}")
+
+
+def git_run_hides_programs(run: GitRun, places: list[Path | None], folder: Path) -> bool:
+    if run.fed_from_input or any(assignment_names_git_variable(setting) for setting in run.settings):
+        return True
+    options = git_global_options(run.arguments)
+    if options.program_path or not all(git_setting_is_safe(setting) for setting in options.settings):
+        return True
+    if git_subcommand_runs_given_program(options.rest):
+        return True
+    if options.rest[:1] == [GIT_CONFIG_SUBCOMMAND] and git_config_writes_a_program(options.rest[1:]):
+        return True
+    places = [*places, None] if run.in_found_folder else places
+    elsewhere = [place for place in places if options.location or place != folder]
+    return any(git_place_names_programs(options.location, place, folder) for place in elsewhere)
+
+
+def sets_git_variable(words: list[str]) -> bool:
+    words = [word for word in words if word not in SHELL_KEYWORDS]
+    if not words:
+        return False
+    if not without_settings_and_keywords(words):
+        return any(assignment_names_git_variable(word) for word in words)
+    if program_name(words[0]) not in VARIABLE_SETTERS:
+        return False
+    return any(assignment_names_git_variable(word) for word in words[1:] if not word.startswith("-"))
+
+
+def names_standard_input(arguments: list[str]) -> bool:
+    return any(admin.STANDARD_INPUT_PATH.match(word) for word in arguments)
+
+
+def starts_a_shell_on_input(program: str, arguments: list[str]) -> bool:
+    letters = SHELL_ON_INPUT_LETTERS.get(program, "")
+    if any(set(letters) & set(admin.short_letters(word)) for word in arguments):
+        return True
+    if names_option(arguments, SHELL_ON_INPUT_OPTIONS.get(program, ())):
+        return True
+    return program in COMMAND_OPTIONS and not names_option(arguments, COMMAND_OPTIONS[program])
+
+
+def reads_script_from_input(program: str, arguments: list[str]) -> bool:
+    if program in STDIN_RUNNERS or admin.hides_a_script(program, arguments, True):
+        return True
+    if starts_a_shell_on_input(program, arguments):
+        return True
+    if program in SOURCING_PROGRAMS and names_standard_input(arguments[:1]):
+        return True
+    if program in INLINE_SCRIPT_PROGRAMS:
+        scripts = admin.option_values(arguments, (SCRIPT_FILE_OPTION,))
+        return STANDARD_INPUT_MARK in scripts or names_standard_input(scripts)
+    if not admin.INLINE_CODE_READERS.match(program):
+        return False
+    return any(INPUT_READING_CODE.search(code) for code in admin.option_values(arguments, admin.INLINE_CODE_OPTIONS))
+
+
+def piped_runs(words: list[str]) -> list[list[str]]:
+    stripped = without_settings_and_keywords(words)
+    if not stripped or program_name(stripped[0].lstrip("\\")) not in LAUNCHING_OTHERS:
+        return [stripped] if stripped else []
+    runs = []
+    for index, word in enumerate(stripped):
+        if word.startswith("-") or (index and ENVIRONMENT_SETTING.match(word)):
+            continue
+        runs.append(stripped[index:])
+        if index and stripped[index - 1].startswith("-"):
+            runs.append(words_of(word) or word.split())
+    return runs
+
+
+def piped_program(word: str) -> str:
+    return program_name(word.lstrip("\\")) or word
+
+
+def script_text_reads_input(text: str) -> bool:
+    return any(pipe_feeds_a_script(piece) for _joiner, piece in command_pieces(text))
+
+
+def pipe_feeds_a_script(text: str) -> bool:
+    words = words_of(text) or text.split()
+    runs = [run for run in piped_runs(words) if run]
+    if any(reads_script_from_input(piped_program(run[0]), run[1:]) for run in runs):
+        return True
+    launches = bool(words) and program_name(words[0].lstrip("\\")) in LAUNCHING_OTHERS
+    return launches and any(script_text_reads_input(word) for word in words[1:]
+                            if any(character.isspace() for character in word))
+
+
+def script_words_hide_programs(words: list[str], folder: Path) -> bool:
+    stripped = without_settings_and_keywords(words)
+    if not stripped or (program_name(stripped[0].lstrip("\\")) not in LAUNCHING_OTHERS
+                        and program_name(stripped[0]) != FIND_PROGRAM):
+        return False
+    return any(hides_programs_from_rules(word, folder) for word in stripped[1:]
+               if any(character.isspace() for character in word))
+
+
+def hides_programs_from_rules(command: str, folder: Path) -> bool:
+    if hides_its_programs(command):
+        return True
+    places, variable_set = [folder], False
+    for joiner, text in command_pieces(command):
+        words = words_of(text) or text.split()
+        if joiner in PIPES and pipe_feeds_a_script(text):
+            return True
+        if script_words_hide_programs(words, folder):
+            return True
+        stripped = without_settings_and_keywords(words)
+        if stripped:
+            places = folders_after(places, admin.directory_after(program_name(stripped[0]), stripped[1:]))
+        runs = git_runs_in(words)
+        if runs and (variable_set or any(git_run_hides_programs(run, places, folder) for run in runs)):
+            return True
+        variable_set = variable_set or sets_git_variable(words)
+    return False
 
 
 def hides_its_programs(command: str) -> bool:
@@ -1383,70 +1753,299 @@ def prefix_covers_an_option(rule: str, name: str, target: str) -> bool:
     return bool(parts and command_prefix_of(name, parts[1]) and words and option_runs_or_writes(words))
 
 
-@dataclass
+def command_targets(target: str) -> list[str]:
+    return [target, *[part.strip() for part in COMMAND_PARTS.split(target) if part.strip()], *program_runs(target)]
+
+
+def matches_any(rule: str, name: str, targets: list[str]) -> bool:
+    if rule_matches(rule, name, targets):
+        return True
+    if name != "run_command" or sys.platform != "win32":
+        return False
+    return rule_matches(powershell_rule(rule), name, [powershell_spelling(each) for each in targets])
+
+
+def allow_fits(rule: str, name: str, target: str) -> bool:
+    return (is_honoured_allow(rule) and rule_matches(rule, name, [target])
+            and not prefix_covers_an_option(rule, name, target))
+
+
+def names_commands(rule: str) -> bool:
+    parts = rule_parts(rule)
+    return parts is not None and parts[1] is not None and fnmatch.fnmatchcase("run_command", parts[0])
+
+
+@dataclass(frozen=True)
+class SaidRule:
+    word: str
+    rule: str
+
+
 class Rules:
-    allow: list[str] = field(default_factory=list)
-    deny: list[str] = field(default_factory=list)
+    def __init__(self, allow=(), deny=(), ask=()):
+        self.deny = list(deny)
+        self.said = [SaidRule(ALLOW_WORD, rule) for rule in allow] + [SaidRule(ASK_WORD, rule) for rule in ask]
+        self.sources = {}
 
     @classmethod
     def from_lists(cls, allow: list[str], deny: list[str]) -> "Rules":
-        return cls(list(allow), list(deny))
+        return cls(allow, deny)
+
+    @property
+    def allow(self) -> list[str]:
+        return [said.rule for said in self.said if said.word == ALLOW_WORD]
+
+    @property
+    def ask(self) -> list[str]:
+        return [said.rule for said in self.said if said.word == ASK_WORD]
+
+    def add(self, word: str, rule: str, source: str) -> None:
+        if word == DENY_WORD:
+            self.deny.append(rule)
+        else:
+            self.said.append(SaidRule(word, rule))
+        self.sources.setdefault((word, rule), source)
+
+    def add_saved_allow(self, rule: str) -> None:
+        self.said.insert(0, SaidRule(ALLOW_WORD, rule))
+        self.sources.setdefault((ALLOW_WORD, rule), SAVED_THIS_SESSION)
 
     def denies(self, name: str, target: str) -> bool:
-        targets = [target] + ([part.strip() for part in COMMAND_PARTS.split(target) if part.strip()]
-                              + program_runs(target) if name == "run_command" else [])
-        if any(rule_matches(rule, name, targets) for rule in self.deny):
-            return True
-        if name != "run_command" or sys.platform != "win32":
-            return False
-        spelled = [powershell_spelling(each) for each in targets]
-        return any(rule_matches(powershell_rule(rule), name, spelled) for rule in self.deny)
+        targets = command_targets(target) if name == "run_command" else [target]
+        return any(matches_any(rule, name, targets) for rule in self.deny)
 
     def denies_commands(self) -> bool:
-        return any(parts is not None and parts[1] is not None and fnmatch.fnmatchcase("run_command", parts[0])
-                   for parts in map(rule_parts, self.deny))
+        return any(names_commands(rule) for rule in self.deny)
 
-    def cannot_check(self, name: str, target: str) -> bool:
-        return name == "run_command" and self.denies_commands() and hides_its_programs(target)
+    def cannot_check(self, name: str, target: str, folder: Path) -> bool:
+        return name == "run_command" and self.denies_commands() and hides_programs_from_rules(target, folder)
+
+    def last_said(self, name: str, target: str, asked_targets: list[str]) -> str:
+        for said in reversed(self.said):
+            if said.word == ASK_WORD and matches_any(said.rule, name, asked_targets):
+                return ASK_WORD
+            if said.word == ALLOW_WORD and allow_fits(said.rule, name, target):
+                return ALLOW_WORD
+        return ""
 
     def allows(self, name: str, target: str) -> bool:
-        if name == "run_command" and (SHELL_CONTROL.search(target) or has_bare_grouping(target)
-                                      or not command_pieces(target)):
+        if name != "run_command":
+            return self.last_said(name, target, [target]) == ALLOW_WORD
+        if SHELL_CONTROL.search(target) or has_bare_grouping(target) or not command_pieces(target):
             return False
-        return any(rule_matches(rule, name, [target]) and not prefix_covers_an_option(rule, name, target)
-                   for rule in self.allow if is_honoured_allow(rule))
+        return self.last_said(name, target, [target, *program_runs(target)]) == ALLOW_WORD
+
+    def asks(self, name: str, target: str) -> bool:
+        if not self.ask:
+            return False
+        if name != "run_command":
+            return self.last_said(name, target, [target]) == ASK_WORD
+        pieces = [text for _joiner, text in command_pieces(target)]
+        if not pieces:
+            return any(matches_any(rule, name, command_targets(target)) for rule in self.ask)
+        return any(self.last_said(name, piece, [piece, *program_runs(piece)]) == ASK_WORD for piece in pieces)
+
+    def asks_commands(self) -> bool:
+        return any(names_commands(rule) for rule in self.ask)
+
+    def cannot_check_asks(self, name: str, target: str, folder: Path) -> bool:
+        return name == "run_command" and self.asks_commands() and hides_programs_from_rules(target, folder)
 
     def command_prefixes(self) -> list[str]:
         found = [command_prefix_of(*parts) for parts in map(rule_parts, self.allow) if parts]
         return [prefix for prefix in found if prefix and not launches_anything(prefix)]
 
 
-def rules_in(path: Path) -> tuple[dict, list[str]]:
-    if not path.is_file():
-        return {"allow": [], "deny": []}, []
+@dataclass
+class RuleProblems:
+    path: Path
+    skipped: list[str] = field(default_factory=list)
+    stopping: list[str] = field(default_factory=list)
+
+    def note(self, word: object, problem: str) -> None:
+        message = f"The permission rules in {self.path}: {problem}"
+        if word == ALLOW_WORD:
+            self.skipped.append(f"{message}; that allow rule is skipped")
+        else:
+            self.stopping.append(RULES_STOP.format(problem=message))
+
+
+def pattern_problem(entry: dict) -> str:
+    given = [key for key in PATTERN_KEYS if key in entry]
+    if len(given) > 1:
+        return "give match or path, not both"
+    if not given:
+        return ""
+    key = given[0]
+    pattern = entry[key]
+    if not isinstance(pattern, str) or not pattern.strip():
+        return f"{key} should be a pattern written as text, not {pattern!r}"
+    tool = entry["tool"]
+    if key == "path" and not any(fnmatch.fnmatchcase(name, tool) for name in PATH_TOOLS):
+        return f"path only fits the file tools ({', '.join(PATH_TOOLS)}); use match for {tool}"
+    return ""
+
+
+def entry_problem(entry: object) -> str:
+    if not isinstance(entry, dict):
+        return 'it should be an object such as {"tool": "run_command", "match": "npm test*", "do": "allow"}'
+    unknown = [str(key) for key in entry if key not in RULE_KEYS]
+    if unknown:
+        return f"it has {', '.join(unknown)}, which a rule doesn't take (only {', '.join(RULE_KEYS)})"
+    if entry.get("do") not in RULE_WORDS:
+        return f"do should be allow, ask or deny, not {entry.get('do')!r}"
+    tool = entry.get("tool")
+    if not isinstance(tool, str) or not TOOL_PATTERN.match(tool):
+        return f"tool should be a tool name (letters, digits, _ and -, with * ? [ ] as wildcards), not {tool!r}"
+    return pattern_problem(entry)
+
+
+def names_path_tools(tool: str) -> bool:
+    return any(fnmatch.fnmatchcase(name, tool) for name in PATH_TOOLS) and not fnmatch.fnmatchcase("run_command", tool)
+
+
+def native_paths():
+    return ntpath if sys.platform == "win32" else posixpath
+
+
+def is_absolute_pattern(pattern: str) -> bool:
+    return native_paths().isabs(pattern) or posixpath.isabs(pattern)
+
+
+def absolute_pattern(pattern: str, root: Path) -> str:
+    written = native_paths().normpath(pattern)
+    if Path(written).is_relative_to(root):
+        inside = Path(written).relative_to(root).as_posix()
+        return "" if inside == posixpath.curdir else inside
+    return written
+
+
+def written_as_compared(pattern: str, root: Path) -> str:
+    expanded = os.path.expanduser(pattern.strip())
+    folder = expanded.endswith("/")
+    if is_absolute_pattern(expanded):
+        written = absolute_pattern(expanded, root)
+    else:
+        written = posixpath.normpath(expanded)
+        if written == posixpath.curdir:
+            return ""
+        if written.split("/", 1)[0] == posixpath.pardir:
+            written = absolute_pattern(os.path.join(root, written), root)
+    if not written or not folder:
+        return written
+    separator = native_paths().sep if is_absolute_pattern(written) else "/"
+    return f"{written.rstrip(separator)}{separator}{EVERYTHING_INSIDE}"
+
+
+def normalised_rule(rule: str, root: Path) -> str:
+    parts = rule_parts(rule)
+    if parts is None or parts[1] is None or not names_path_tools(parts[0]):
+        return rule
+    written = written_as_compared(parts[1], root)
+    return f"{parts[0]}({written})" if written else ""
+
+
+def rule_of_entry(entry: dict, root: Path) -> str:
+    key = next((key for key in PATTERN_KEYS if key in entry), None)
+    if key is None:
+        return entry["tool"]
+    pattern = written_as_compared(entry[key], root) if key == PATH_KEY else entry[key].strip()
+    return f"{entry['tool']}({pattern})" if pattern else ""
+
+
+def read_rule_entries(listed: object, problems: RuleProblems, root: Path) -> list[tuple[str, str]]:
+    if not isinstance(listed, list):
+        problems.note(None, f"{RULES_KEY} should be a list of rules, not {type(listed).__name__}")
+        return []
+    found = []
+    for number, entry in enumerate(listed, start=1):
+        problem = entry_problem(entry)
+        word = entry.get("do") if isinstance(entry, dict) else None
+        rule = "" if problem else rule_of_entry(entry, root)
+        if problem:
+            problems.note(word, f"{RULES_KEY} entry {number} ({json.dumps(entry)}): {problem}")
+        elif not rule:
+            problems.note(None, f"{RULES_KEY} entry {number} ({json.dumps(entry)}): {EMPTY_PATH}")
+        else:
+            found.append((word, rule))
+    return found
+
+
+def read_rule_list(kind: str, listed: object, problems: RuleProblems, root: Path) -> list[tuple[str, str]]:
+    if not isinstance(listed, list):
+        problems.note(kind, f"{kind} should be a list of rules, not {type(listed).__name__}")
+        return []
+    found = []
+    for rule in listed:
+        if not (isinstance(rule, str) and rule_parts(rule)):
+            problems.note(kind, f"the {kind} rule {rule!r} should be written as tool or tool(pattern)")
+            continue
+        written = normalised_rule(rule.strip(), root)
+        if written:
+            found.append((kind, written))
+        else:
+            problems.note(None, f"the {kind} rule {rule!r}: {EMPTY_PATH}")
+    return found
+
+
+def permission_table(path: Path, problems: RuleProblems) -> dict:
     try:
-        table = json.loads(path.read_text(encoding="utf-8")).get("permissions") or {}
-    except (OSError, ValueError, AttributeError) as error:
-        return {"allow": [], "deny": []}, [f"Couldn't read the permission rules in {path}: {error}"]
-    found, problems = {"allow": [], "deny": []}, []
-    for kind in found:
-        for rule in table.get(kind) or [] if isinstance(table, dict) else []:
-            if isinstance(rule, str) and rule_parts(rule):
-                found[kind].append(rule.strip())
-            else:
-                problems.append(f"Skipped the {kind} rule {rule!r} in {path}: write it as tool or tool(pattern)")
+        whole = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        problems.note(None, f"couldn't read the file ({error})")
+        return {}
+    if not isinstance(whole, dict):
+        problems.note(None, "the file should be a JSON object")
+        return {}
+    table = whole.get("permissions")
+    if table is None:
+        return {}
+    if not isinstance(table, dict):
+        problems.note(None, "permissions should be an object with allow, deny and rules")
+        return {}
+    for key in table:
+        if key not in PERMISSION_KEYS:
+            problems.note(None, f"permissions has {key!r}, which ArtyCode doesn't read (it reads "
+                                f"{', '.join(PERMISSION_KEYS)}; write ask rules in rules)")
+    return table
+
+
+def rules_in(path: Path, root: Path) -> tuple[list[tuple[str, str]], RuleProblems]:
+    problems = RuleProblems(path)
+    if not path.is_file():
+        return [], problems
+    table = permission_table(path, problems)
+    found = []
+    for kind in RULE_LIST_KEYS:
+        if kind in table:
+            found += read_rule_list(kind, table[kind], problems, root)
+    if RULES_KEY in table:
+        found += read_rule_entries(table[RULES_KEY], problems, root)
     return found, problems
 
 
 def load_rules(personal_folder: Path, workspace, include_project: bool) -> tuple[Rules, list[str]]:
-    places = [Path(personal_folder) / SETTINGS_FILE] + ([workspace.root / PROJECT_SETTINGS] if include_project else [])
-    rules, problems = Rules(), []
+    personal = Path(personal_folder) / SETTINGS_FILE
+    places = ([workspace.root / PROJECT_SETTINGS] if include_project else []) + [personal]
+    rules, skipped, stopping = Rules(), [], []
     for path in places:
-        found, trouble = rules_in(path)
-        rules.allow += found["allow"]
-        rules.deny += found["deny"]
-        problems += trouble
-    return rules, problems
+        found, problems = rules_in(path, workspace.root)
+        for word, rule in found:
+            rules.add(word, rule, str(path))
+        skipped += problems.skipped
+        stopping += problems.stopping
+    if stopping:
+        raise settings.SettingsError("\n".join(stopping))
+    return rules, skipped
+
+
+def rule_lines(rules: Rules, mode: str) -> list[str]:
+    listed = [(DENY_WORD, rule) for rule in rules.deny] + [(said.word, said.rule) for said in rules.said]
+    if not listed:
+        return []
+    lines = [RULE_LINE.format(word=word, rule=rule, source=rules.sources.get((word, rule), SAVED_THIS_SESSION))
+             for word, rule in listed]
+    return [RULE_LINES_LEAD, *lines] + ([RULE_LINES_AUTO] if mode == AUTO and rules.ask else [])
 
 
 def literal_pattern(text: str) -> str:
@@ -1537,7 +2136,30 @@ class Gate:
         target = call_target(self.workspace, name, arguments)
         if self.rules.denies(name, target):
             return RULE_DENIED
-        return UNCHECKABLE_COMMAND if self.rules.cannot_check(name, target) else None
+        folder = self.command_folder(arguments)
+        if self.rules.cannot_check(name, target, folder):
+            return UNCHECKABLE_COMMAND
+        if not self.runs_like_auto():
+            return None
+        if self.rules.cannot_check_asks(name, target, folder):
+            return UNCHECKABLE_ASKED
+        return RULE_ASKED_IN_AUTO if self.rules.asks(name, target) else None
+
+    def rule_asks(self, name: str, arguments: dict) -> bool:
+        target = call_target(self.workspace, name, arguments)
+        return self.rules.asks(name, target) or self.rules.cannot_check_asks(name, target,
+                                                                              self.command_folder(arguments))
+
+    def confirm_rule_ask(self, name: str, arguments: dict) -> str | None:
+        target = call_target(self.workspace, name, arguments)
+        remembered = f"{RULE_ASK_MARK}{name}:{target}"
+        if remembered in self.always:
+            return None
+        changes = name in tools.CHANGING_TOOLS
+        preview = diff_preview(self.workspace, name, arguments) if changes else ""
+        protected = f" ({PROTECTED_NOTE})" if changes and self.protects(arguments) else ""
+        call = f"{name}({target})" if target else name
+        return self.confirm(RULE_ASK_QUESTION.format(call=call) + protected, preview, remember=remembered)
 
     def rule_allows(self, name: str, arguments: dict) -> bool:
         return self.rules.allows(name, call_target(self.workspace, name, arguments))
@@ -1581,6 +2203,8 @@ class Gate:
         arguments = {"path": path}
         if self.rule_refusal("read_file", arguments):
             return False
+        if self.rule_asks("read_file", arguments):
+            return self.has_read(path)
         if self.mode in QUIET_MODES or not self.reads_outside(arguments) or self.rule_allows("read_file", arguments):
             return True
         return self.has_read(path)
@@ -1641,7 +2265,7 @@ class Gate:
             return False
         if not self.rule_file.add_allow(rule):
             return False
-        self.rules.allow.append(rule)
+        self.rules.add_saved_allow(rule)
         return True
 
     def saved_as_rules(self, rules_to_save: list[str]) -> bool:
@@ -1718,6 +2342,8 @@ class Gate:
             return denied
         if self.mode != PLAN and rules.is_record_change(self.workspace, name, arguments):
             return rules.append_only_refusal(self.workspace, name, arguments)
+        if self.rule_asks(name, arguments) and not (self.mode == PLAN and self.changes_things(name, arguments)):
+            return self.confirm_rule_ask(name, arguments)
         if self.mode == ALLOW_ALL and name == "run_command":
             return self.confirm_unreadable(str(arguments.get("command") or ""))
         if self.mode == AUTO:
@@ -1768,8 +2394,12 @@ class Gate:
 
     def check_server(self, server: str, name: str, read_only: bool, preview: str, arguments: dict) -> str | None:
         denied = self.rule_refusal(name, arguments)
-        if denied or self.mode in QUIET_MODES:
+        if denied:
             return denied
+        if self.rule_asks(name, arguments) and not (self.mode == PLAN and not read_only):
+            return self.confirm_rule_ask(name, arguments)
+        if self.mode in QUIET_MODES:
+            return None
         if self.mode == PLAN and not read_only:
             return PLAN_REFUSAL
         if server in self.approved_servers and read_only:

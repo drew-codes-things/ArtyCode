@@ -75,3 +75,24 @@ what was learned:
 ```
 
 `thinking` is `on`, `off` or an effort level (`low`, `medium`, `high`, `xhigh`, `max`). Every part is optional.
+
+## Permission rules
+
+Rules that allow, ask about or forbid tools and commands go under `permissions` in `settings.json` in the same config
+folder (every project) or in a trusted project's `.arty/settings.json`, as an ordered list:
+
+```json
+"permissions": {
+  "rules": [
+    {"tool": "run_command", "match": "npm *", "do": "allow"},
+    {"tool": "run_command", "match": "npm publish:*", "do": "ask"},
+    {"tool": "write_file", "path": "secrets/*", "do": "deny"}
+  ]
+}
+```
+
+Deny always wins; otherwise the last matching rule decides, and in auto mode an ask rule refuses instead of asking. A
+deny or ask rule that can't be read stops ArtyCode at the start with a message saying where to fix it, and a broken
+allow rule is skipped. `/permissions` lists the rules in use. The full description is in
+[Permission rules](permissions.md#permission-rules).
+
