@@ -8,10 +8,11 @@ LISTED = ["Qwen3-14B-Q4_K_M", "remote/model"]
 
 
 class OutsideServer:
-    def __init__(self, models=None, status=200, offline=()):
+    def __init__(self, models=None, status=200, offline=(), windows=None):
         self.models = list(LISTED if models is None else models)
         self.status = status
         self.offline = set(offline)
+        self.windows = dict(windows or {})
         self.requests: list[dict] = []
 
 
@@ -38,7 +39,8 @@ def handler_for(server: OutsideServer):
             server.requests.append({"path": self.path, "headers": dict(self.headers), "body": None})
             if self.refused():
                 return
-            listed = [{"id": name, "available": name not in server.offline} for name in server.models]
+            listed = [{"id": name, "available": name not in server.offline, **server.windows.get(name, {})}
+                      for name in server.models]
             self.send(200, json.dumps({"object": "list", "data": listed}).encode())
 
         def do_POST(self):
