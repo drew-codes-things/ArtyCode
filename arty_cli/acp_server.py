@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from arty_cli import __version__, cli, permissions, remote, rules
+from arty_cli.acp_mcp import editor_servers
 from arty_cli.acp_sessions import Factory, SetupFailed, mode_state, modes_up_to
 from arty_cli.acp_terminal import AcpTerminal
 from arty_cli.acp_wire import (AUTH_REQUIRED, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, MAX_FRAME_BYTES,
@@ -456,7 +457,7 @@ class Server:
         return {"protocolVersion": min(asked, PROTOCOL_VERSION) or PROTOCOL_VERSION,
                 "agentCapabilities": {"loadSession": True,
                                       "promptCapabilities": {"image": False, "audio": False, "embeddedContext": True},
-                                      "mcpCapabilities": {"http": False, "sse": False},
+                                      "mcpCapabilities": {"http": True, "sse": False},
                                       "sessionCapabilities": {"close": {}}},
                 "agentInfo": {"name": AGENT_NAME, "title": AGENT_TITLE, "version": __version__},
                 "authMethods": []}
@@ -513,11 +514,11 @@ class Server:
         if len(self.open) >= MAX_OPEN_SESSIONS and all(self.is_busy(found) for found in self.open.values()):
             raise RpcError(INTERNAL_ERROR, f"{MAX_OPEN_SESSIONS} sessions are busy; close one first")
 
-    def opened(self, saved, folder: Path) -> Open:
+    def opened(self, saved, folder: Path, servers: list) -> Open:
         self.require_room()
         terminal = AcpTerminal(saved.id, self.send_update, self.ask_client, err=self.log)
         try:
-            session, closer = self.factory.assemble(folder, saved, terminal)
+            session, closer = self.factory.assemble(folder, saved, terminal, servers)
         except SetupFailed as error:
             raise RpcError(AUTH_REQUIRED, str(error)) from None
         flags = Flags()
@@ -535,12 +536,14 @@ class Server:
 
     def new_session(self, params: dict) -> dict:
         folder = folder_from(params)
-        found = self.opened(self.factory.saved_for(folder, None), folder)
+        servers = editor_servers(params)
+        found = self.opened(self.factory.saved_for(folder, None), folder, servers)
         return {"sessionId": found.session.saved.id, "modes": self.modes_of(found)}
 
     def load_session(self, params: dict) -> dict:
         wanted = session_id_from(params)
         folder = folder_from(params)
+        servers = editor_servers(params)
         found = self.open.get(wanted)
         if found is not None and found.session.workspace.root != folder.resolve():
             raise RpcError(INVALID_PARAMS, f"session {wanted} belongs to {found.session.workspace.root}, not {folder}")
@@ -548,7 +551,7 @@ class Server:
             saved = self.factory.saved_for(folder, wanted)
             if saved is None:
                 raise RpcError(SESSION_NOT_FOUND, f"no saved conversation {wanted} in {folder}")
-            found = self.opened(saved, folder)
+            found = self.opened(saved, folder, servers)
         self.used(wanted)
         self.replay(found)
         return {"modes": self.modes_of(found)}

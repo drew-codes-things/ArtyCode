@@ -12,8 +12,9 @@ from pathlib import Path
 
 import pytest
 
-from arty_cli import acp_server, acp_sessions, acp_wire, agent, auto_watch, extras, permissions, remote, view
+from arty_cli import acp_server, acp_sessions, acp_wire, agent, auto_watch, extras, permissions, remote, settings, view
 from tests.acp_client import FakeClient, StreamingBrain, hang_forever
+from tests import fake_http_mcp
 from tests.scripted import project
 
 __all__ = ["project"]
@@ -121,7 +122,6 @@ def test_a_session_asks_for_a_folder_that_exists(made, project):
 
 
 def test_not_being_logged_in_is_an_auth_error_that_says_what_to_do(made, project):
-    from arty_cli import settings
     client = made([], load_settings=lambda: settings.Settings())
     client.initialize()
     answer = client.call("session/new", {"cwd": str(project), "mcpServers": []})
@@ -1285,3 +1285,284 @@ def test_marking_the_largest_diff_stays_fast():
         started = time.perf_counter()
         view.marked_exactly(text)
         assert time.perf_counter() - started < 3.0
+
+
+FAKE_MCP_SERVER = str(Path(__file__).with_name("fake_mcp_server.py"))
+EDITOR_MCP_NAME = "ed"
+
+
+class ToolRecordingBrain(StreamingBrain):
+    def __init__(self, steps):
+        super().__init__(steps)
+        self.offered = []
+
+    def reply(self, messages, tools, on_text):
+        self.offered.append([tool["function"]["name"] for tool in tools])
+        return super().reply(messages, tools, on_text)
+
+
+@pytest.fixture
+def recorded_client(project):
+    clients = []
+
+    def make(steps, **options) -> FakeClient:
+        found = FakeClient(ToolRecordingBrain(steps), **options)
+        clients.append(found)
+        return found
+
+    yield make
+    for found in clients:
+        found.close()
+
+
+def editor_stdio(name=EDITOR_MCP_NAME, **env) -> dict:
+    return {"name": name, "command": sys.executable, "args": [FAKE_MCP_SERVER],
+            "env": [{"name": key, "value": str(value)} for key, value in env.items()]}
+
+
+def open_with(client: FakeClient, project, servers: list) -> dict:
+    return client.call("session/new", {"cwd": str(project), "mcpServers": servers})
+
+
+def hub_of(client: FakeClient, session_id: str):
+    return client.server.open[session_id].session.extras.hub
+
+
+def process_of(client: FakeClient, session_id: str, name: str = EDITOR_MCP_NAME):
+    return hub_of(client, session_id).servers[name].process
+
+
+def tool_names_offered(client: FakeClient) -> list[str]:
+    return client.brain.offered[-1]
+
+
+def test_a_stdio_server_from_the_editor_has_its_tools_offered_to_the_model(recorded_client, project):
+    client = recorded_client(["ok"])
+    client.initialize()
+    answer = open_with(client, project, [editor_stdio()])
+    assert "result" in answer
+    client.prompt(answer["result"]["sessionId"], "hi")
+    assert {"mcp__ed__echo", "mcp__ed__fail", "mcp__ed__slow", "mcp__ed__crash"} <= set(tool_names_offered(client))
+
+
+def test_the_environment_the_editor_gives_reaches_the_server(recorded_client, project, tmp_path):
+    log = tmp_path / "mcp.log"
+    client = recorded_client([])
+    client.initialize()
+    open_with(client, project, [editor_stdio(FAKE_MCP_LOG=log)])
+    client.wait_until(lambda: log.exists() and "notification notifications/initialized" in log.read_text())
+
+
+def test_a_tool_of_an_editor_server_asks_the_editor_in_default_mode(recorded_client, project):
+    client = recorded_client([[("mcp__ed__fail", {})], "done"], answers={"session/request_permission": allow})
+    client.initialize()
+    session_id = open_with(client, project, [editor_stdio()])["result"]["sessionId"]
+    client.prompt(session_id, "go")
+    asked = [seen for seen in client.requests_seen if seen["method"] == "session/request_permission"]
+    assert len(asked) == 1 and "ed" in asked[0]["params"]["toolCall"]["title"]
+    assert "it broke" in str(client.brain.prompts[-1])
+
+
+def test_a_refused_permission_keeps_an_editor_server_tool_from_running(recorded_client, project):
+    client = recorded_client([[("mcp__ed__fail", {})], "done"], answers={"session/request_permission": reject})
+    client.initialize()
+    session_id = open_with(client, project, [editor_stdio()])["result"]["sessionId"]
+    client.prompt(session_id, "go")
+    assert "it broke" not in str(client.brain.prompts[-1])
+
+
+def test_auto_mode_never_asks_before_running_an_editor_server_tool(recorded_client, project):
+    client = recorded_client([[("mcp__ed__fail", {})], "done"], mode="auto")
+    client.initialize()
+    session_id = open_with(client, project, [editor_stdio()])["result"]["sessionId"]
+    client.prompt(session_id, "go")
+    assert [seen for seen in client.requests_seen if seen["method"] == "session/request_permission"] == []
+    assert "it broke" in str(client.brain.prompts[-1])
+
+
+def test_a_loaded_session_starts_the_servers_the_editor_lists(recorded_client, project):
+    client = recorded_client(["first", "second"])
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "hello")
+    client.call("session/close", {"sessionId": session_id})
+    answer = client.call("session/load", {"sessionId": session_id, "cwd": str(project), "mcpServers": [editor_stdio()]})
+    assert "result" in answer
+    assert EDITOR_MCP_NAME in hub_of(client, session_id).servers
+    client.prompt(session_id, "again")
+    assert "mcp__ed__echo" in tool_names_offered(client)
+
+
+def test_closing_a_session_stops_the_servers_the_editor_gave(recorded_client, project):
+    client = recorded_client([])
+    client.initialize()
+    session_id = open_with(client, project, [editor_stdio()])["result"]["sessionId"]
+    process = process_of(client, session_id)
+    assert process.poll() is None
+    client.call("session/close", {"sessionId": session_id})
+    assert process.poll() is not None
+
+
+def test_evicting_a_session_stops_the_servers_the_editor_gave(recorded_client, project):
+    client = recorded_client([])
+    client.initialize()
+    first = open_with(client, project, [editor_stdio()])["result"]["sessionId"]
+    process = process_of(client, first)
+    for _ in range(acp_server.MAX_OPEN_SESSIONS):
+        client.new_session(project)
+    assert first not in client.server.open
+    assert process.poll() is not None
+
+
+def test_ending_the_connection_stops_the_servers_the_editor_gave(recorded_client, project):
+    client = recorded_client([])
+    client.initialize()
+    session_id = open_with(client, project, [editor_stdio()])["result"]["sessionId"]
+    process = process_of(client, session_id)
+    client.close()
+    assert process.poll() is not None
+
+
+def test_a_terminate_signal_stops_the_servers_the_editor_gave(tmp_path):
+    pidfile = tmp_path / "pid"
+    body = FULL_CHILD_HEAD + f"""
+import sys
+client = FakeClient(StreamingBrain([]), interrupt=remote.interrupt_main_thread)
+def drive():
+    client.initialize()
+    answer = client.call("session/new", {{"cwd": str(project), "mcpServers": [
+        {{"name": "ed", "command": sys.executable, "args": [{FAKE_MCP_SERVER!r}], "env": []}}]}})
+    sid = answer["result"]["sessionId"]
+    Path("{pidfile}").write_text(str(client.server.open[sid].session.extras.hub.servers["ed"].process.pid))
+    time.sleep(0.2)
+    os.kill(os.getpid(), signal.SIGTERM)
+threading.Thread(target=drive, daemon=True).start()
+try:
+    client.server.run_ending_on_signals()
+except SystemExit as stop:
+    print("EXIT", stop.code, flush=True)
+"""
+    _code, out, _err = run_child(body, tmp_path, 30)
+    pid = int(pidfile.read_text())
+    still = is_running(pid)
+    if still:
+        os.kill(pid, signal.SIGKILL)
+    assert f"EXIT {128 + signal.SIGTERM}" in out
+    assert not still
+
+
+BAD_SERVER_LISTS = [
+    ("not a list", "mcpServers must be a list"),
+    ([5], "must be an object"),
+    ([{"command": "x"}], "needs a name"),
+    ([{"name": "", "command": "x"}], "needs a name"),
+    ([{"name": 7, "command": "x"}], "needs a name"),
+    ([{"name": "a"}], "command"),
+    ([{"name": "a", "command": ""}], "command"),
+    ([{"name": "a", "command": 5}], "command"),
+    ([{"name": "a", "command": "x", "args": "-v"}], "args"),
+    ([{"name": "a", "command": "x", "args": [1]}], "args"),
+    ([{"name": "a", "command": "x", "env": {"A": "b"}}], "env"),
+    ([{"name": "a", "command": "x", "env": [{"name": "A", "value": 1}]}], "env"),
+    ([{"name": "a", "command": "x", "env": [{"value": "1"}]}], "env"),
+    ([{"name": "a", "command": "x", "env": [{"name": "A=B", "value": "1"}]}], "env"),
+    ([{"name": "a", "command": "x\x00y"}], "command"),
+    ([{"name": "a", "type": "sse", "url": "http://127.0.0.1:1/sse", "headers": []}], "sse"),
+    ([{"name": "a", "type": "carrier-pigeon"}], "type"),
+    ([{"name": "a", "type": "http", "url": "ftp://x", "headers": []}], "url"),
+    ([{"name": "a", "type": "http", "url": "http://127.0.0.1:1/", "headers": {"A": "b"}}], "headers"),
+    ([{"name": "a", "type": "http", "url": "http://127.0.0.1:1/", "headers": [{"name": "A", "value": 2}]}], "headers"),
+    ([{"name": "a", "command": "x"}, {"name": "a", "command": "y"}], "both called a"),
+]
+
+
+@pytest.mark.parametrize("servers,wording", BAD_SERVER_LISTS)
+def test_a_bad_server_list_is_refused_as_invalid_params_and_opens_nothing(made, project, servers, wording):
+    client = made([])
+    client.initialize()
+    answer = open_with(client, project, servers)
+    assert answer["error"]["code"] == acp_wire.INVALID_PARAMS
+    assert wording in answer["error"]["message"]
+    assert client.server.open == {} and client.server.flags == {}
+
+
+def test_a_bad_server_list_in_session_load_is_refused(made, project):
+    client = made(["first"])
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "hello")
+    answer = client.call("session/load", {"sessionId": session_id, "cwd": str(project), "mcpServers": [{"name": "a"}]})
+    assert answer["error"]["code"] == acp_wire.INVALID_PARAMS
+
+
+def test_a_missing_server_list_means_no_servers(made, project):
+    client = made([])
+    client.initialize()
+    answer = client.call("session/new", {"cwd": str(project)})
+    assert "result" in answer
+
+
+def test_a_server_that_cannot_start_is_reported_in_the_session_and_the_session_works(recorded_client, project):
+    broken = {"name": "broken", "command": str(project / "no-such-program"), "args": [], "env": []}
+    client = recorded_client(["fine"])
+    client.initialize()
+    answer = open_with(client, project, [broken, editor_stdio()])
+    session_id = answer["result"]["sessionId"]
+    assert "MCP server broken didn't start" in text_of(client)
+    assert client.prompt(session_id, "hi")["result"] == {"stopReason": "end_turn"}
+    names = tool_names_offered(client)
+    assert "mcp__ed__echo" in names and not any(name.startswith("mcp__broken__") for name in names)
+
+
+def write_configured_server(name: str, **env) -> None:
+    folder = settings.config_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    entry = {"command": sys.executable, "args": [FAKE_MCP_SERVER], "env": env}
+    (folder / "settings.json").write_text(json.dumps({"mcpServers": {name: entry}}))
+
+
+def test_an_editor_server_replaces_a_configured_one_of_the_same_name_in_that_session_only(recorded_client, project, tmp_path):
+    configured_log, editor_log = tmp_path / "configured.log", tmp_path / "editor.log"
+    write_configured_server(EDITOR_MCP_NAME, FAKE_MCP_LOG=str(configured_log))
+    client = recorded_client([])
+    client.initialize()
+    with_editor = open_with(client, project, [editor_stdio(FAKE_MCP_LOG=editor_log)])["result"]["sessionId"]
+    without = client.new_session(project)
+    assert hub_of(client, with_editor).servers[EDITOR_MCP_NAME].config.source == "the editor"
+    assert hub_of(client, without).servers[EDITOR_MCP_NAME].config.source == "yours"
+    assert "replaces" in text_of(client)
+    assert len([name for name in hub_of(client, with_editor).servers]) == 1
+
+
+def test_an_editor_server_beside_a_configured_one_with_another_name_keeps_both(recorded_client, project):
+    write_configured_server("mine")
+    client = recorded_client(["ok"])
+    client.initialize()
+    session_id = open_with(client, project, [editor_stdio()])["result"]["sessionId"]
+    client.prompt(session_id, "hi")
+    assert {"mcp__mine__echo", "mcp__ed__echo"} <= set(tool_names_offered(client))
+
+
+def test_the_agent_advertises_only_the_server_kinds_it_supports(made):
+    capabilities = made([]).initialize()["result"]["agentCapabilities"]["mcpCapabilities"]
+    assert capabilities == {"http": True, "sse": False}
+
+
+@pytest.fixture
+def http_notes():
+    recorded = fake_http_mcp.Recorded()
+    server, url = fake_http_mcp.serving(recorded)
+    yield recorded, url
+    server.shutdown()
+
+
+def test_an_http_server_from_the_editor_is_started_with_its_headers_and_stopped_with_the_session(recorded_client, project, http_notes):
+    recorded, url = http_notes
+    entry = {"name": "notes", "type": "http", "url": url, "headers": [{"name": "Authorization", "value": "Bearer secret-token"}]}
+    client = recorded_client(["ok"])
+    client.initialize()
+    session_id = open_with(client, project, [entry])["result"]["sessionId"]
+    client.prompt(session_id, "hi")
+    assert {"mcp__notes__lookup", "mcp__notes__save"} <= set(tool_names_offered(client))
+    client.call("session/close", {"sessionId": session_id})
+    assert recorded.deleted == [fake_http_mcp.SESSION]
