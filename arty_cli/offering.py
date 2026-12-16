@@ -7,6 +7,7 @@ from arty_cli import eyes, tools
 NOTEBOOK_TOOL = "notebook_edit"
 PICTURE_TOOLS = (eyes.VIEW_IMAGE, eyes.SCREENSHOT)
 SITUATIONAL_TOOLS = (NOTEBOOK_TOOL, *PICTURE_TOOLS, tools.TRANSCRIPT_TOOL)
+DROPPABLE_TOOLS = (NOTEBOOK_TOOL, *PICTURE_TOOLS)
 MAX_SCANNED_FILES = 5000
 NOTEBOOK_SUFFIXES = {tools.NOTEBOOK_SUFFIX}
 PICTURE_SUFFIXES = {".html", ".htm", ".css", ".jsx", ".tsx", ".vue", ".svelte", ".png", ".jpg", ".jpeg", ".gif",
@@ -28,12 +29,12 @@ def suffixes_in(root: Path) -> set[str]:
     return found
 
 
-def wanted_tools(root: Path, request: str = "") -> set[str]:
+def wanted_tools(root: Path, request: str = "", dropped=frozenset()) -> set[str]:
     suffixes = suffixes_in(root)
     wanted = set()
-    if suffixes & NOTEBOOK_SUFFIXES or NOTEBOOK_WORDS.search(request):
+    if (suffixes & NOTEBOOK_SUFFIXES and NOTEBOOK_TOOL not in dropped) or NOTEBOOK_WORDS.search(request):
         wanted.add(NOTEBOOK_TOOL)
-    if suffixes & PICTURE_SUFFIXES or PICTURE_WORDS.search(request):
+    if (suffixes & PICTURE_SUFFIXES and not set(PICTURE_TOOLS) <= dropped) or PICTURE_WORDS.search(request):
         wanted.update(PICTURE_TOOLS)
     return wanted
 

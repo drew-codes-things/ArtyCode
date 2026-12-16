@@ -17,7 +17,7 @@ from arty_cli import eyes
 from arty_cli import checks, claims, finish
 from arty_cli import rules
 
-from arty_cli import (__version__, agent, auto_watch, brain, commands, context, helpers, hooks, lint, mcp, mcp_sign_in,
+from arty_cli import (__version__, agent, auto_watch, brain, commands, context, helpers, hooks, learned, lint, mcp, mcp_sign_in,
                       memory, permissions, prompt_line, providers, remote, repomap, review, sandbox, screen, sessions,
                       settings, sign_ins, skills, speed, tools, websearch, worktrees, wrap)
 from arty_cli import serve, update, upkeep
@@ -664,6 +664,9 @@ def equipped(workspace, gate, client, config, terminal: Terminal, trusted: bool,
                                       go_vet=lint.go_vet_wanted(settings.config_dir()))
     if repomap.wanted(settings.config_dir(), workspace.root, trusted):
         workspace.repo_map = repomap.RepoMap(workspace.root, settings.config_dir() / REPO_MAP_FOLDER)
+    if learned.wanted(settings.config_dir(), workspace.root, trusted):
+        workspace.learner = learned.Learner(settings.config_dir() / learned.FOLDER, workspace.root,
+                                            tell=lambda text: terminal.note(text, "error"))
     workspace.rules = rules.Rules(rules.chosen(settings.config_dir(), workspace.root, trusted, arguments.rules))
     loaded = session_extras(workspace, trusted, terminal, chosen_search(client, config, terminal),
                             eyes.Eyes(workspace, client), replaced_servers)

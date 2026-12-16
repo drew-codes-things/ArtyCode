@@ -14,6 +14,9 @@ of the terminal interface; they are on unless set. `update_notice` (or `ARTY_CLI
 the [check for a newer release](checking-and-updating.md) at the start of a chat; it is on unless set. `lintAfterEdits` and `diagnosticsAfterEdits` in `settings.json` (both on unless set to `false`)
 control the [checks after edits](checks-and-sandbox.md); `goVetAfterEdits` (off unless set to `true` in your own
 `settings.json`) adds `go vet`, run offline with the Go you installed. tsc runs only inside the sandbox.
+`"learnRepos": false` in `settings.json` (your own, or a trusted project's `.arty/settings.json`; either one turns it
+off) stops ArtyCode learning each repo: nothing is recorded, stated or dropped, and `/learned` says it is off. It is on
+unless set. See [Learned facts](usage.md#learned-facts-about-each-repo).
 
 When something goes wrong the message says what to do next. A refused key says to run `arty-cli login` again; a
 model the brain doesn't have says so and points at `/model` (or `--model` for one run); neither suggests waiting.

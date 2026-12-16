@@ -6,7 +6,7 @@ import threading
 
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
-from arty_cli import (auto_watch, checks, claims, context, finish, hooks, offering, permissions, prune, receipts,
+from arty_cli import (auto_watch, checks, claims, context, finish, hooks, learned, offering, permissions, prune, receipts,
                       remote, repair, review, sandbox, tools, worktrees)
 from arty_cli import settings as settings_module
 
@@ -587,6 +587,7 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
         result = receipts.around(workspace, extras.may_change_things(name), name, arguments,
                                  lambda: extras.run(name, arguments))
         claims.record(workspace, name, arguments, result)
+        learned.record_tool(workspace, name, arguments, result)
         if extras.may_change_things(name):
             done.append(activity_line(name, arguments))
         return result
@@ -606,6 +607,7 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
             done.append(f"{activity_line(name, arguments)} ({STOPPED_PART_WAY})")
         raise
     claims.record(workspace, name, arguments, result)
+    learned.record_tool(workspace, name, arguments, result)
     worse = finish.record(workspace, name, arguments, result)
     if recorded and (name == "run_command" or not result.startswith("Error")):
         done.append(done_line(name, arguments, result))

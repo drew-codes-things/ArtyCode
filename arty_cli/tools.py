@@ -200,6 +200,7 @@ class Workspace:
         self.undone = []
         self.lint = None
         self.repo_map = None
+        self.learner = None
         self.sandbox = None
         self.rules = None
         self.receipts = None

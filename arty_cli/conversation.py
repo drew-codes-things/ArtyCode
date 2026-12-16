@@ -7,7 +7,7 @@ from pathlib import Path
 from arty_cli import extras as extras_module
 from arty_cli import rules
 
-from arty_cli import (agent, brain, checks, claims, context, handoff, memory, mentions, models, offering, permissions, prompts,
+from arty_cli import (agent, brain, checks, claims, context, handoff, learned, memory, mentions, models, offering, permissions, prompts,
                       providers, prune, receipts, remote, sandbox, settings, skills, speed, tools)
 from arty_cli.screen import ERROR_MARK
 
@@ -300,7 +300,8 @@ class Conversation:
         listed = skills.listing(self.extras.skills)
         mapped = self.workspace.repo_map.render() if self.workspace.repo_map else ""
         built_in = rules.instructions(self.workspace)
-        notes = "\n\n".join(part for part in (built_in, notes, listed, mapped) if part)
+        notes = "\n\n".join(part for part in (built_in, notes, learned.statement_for(self.workspace), listed, mapped)
+                           if part)
         return [{"role": "system", "content": prompts.system_prompt(self.workspace, notes)}]
 
     def prompt_hook(self, text: str) -> str | None:
@@ -327,7 +328,7 @@ class Conversation:
     def notice_situational_tools(self, request: str) -> None:
         if set(offering.SITUATIONAL_TOOLS) <= self.situational:
             return
-        self.situational |= offering.wanted_tools(self.workspace.root, request)
+        self.situational |= offering.wanted_tools(self.workspace.root, request, learned.dropped_for(self.workspace))
 
     def compact_limit(self) -> int:
         return context.handoff_limit(self.client, self.sent_definitions())
