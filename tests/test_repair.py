@@ -494,3 +494,50 @@ def test_a_local_model_is_not_asked_whether_the_outside_server_takes_tools(monke
 
     monkeypatch.setattr(client, "known_target", fail)
     assert client.tools_refused() is False
+
+
+SYMBOL_NEGATIONS = ["!overwrite", "~overwrite", "не_overwrite", "ñ_overwrite", "-overwrite", "overwrite!",
+                    "overwrite?", "_overwrite"]
+
+
+@pytest.mark.parametrize("flag", SYMBOL_NEGATIONS)
+def test_a_flag_written_with_symbols_or_other_letters_is_never_repaired(flag):
+    assert repair.repaired_keys({flag: True}, tools.PROPERTIES["write_file"]) == {flag: True}
+
+
+def test_a_write_with_a_symbol_negated_overwrite_flag_does_not_overwrite(tmp_path):
+    (tmp_path / "keep.txt").write_text("original")
+    scripted = ScriptedBrain(("", [call("write_file", path="keep.txt", content="replacement", **{"!overwrite": True})]),
+                             ("Done.", []))
+    run(tmp_path, scripted)
+    assert (tmp_path / "keep.txt").read_text() == "original"
+
+
+@pytest.mark.parametrize("answer", ["Here is the setup:\n```toolchain\nstable\n```\nAll done.",
+                                    "Some tools:\n```tools\na\n```\nEnd.", "Tip:\n```tooltip\nx\n```\nOk."])
+def test_a_fence_whose_tag_only_starts_with_tool_is_shown_in_full(answer):
+    for size in (1, 3, 1000):
+        shown = []
+        hider = repair.TextCallHider(shown.append)
+        for start in range(0, len(answer), size):
+            hider.write(answer[start:start + size])
+        hider.finish()
+        assert "".join(shown) == answer
+
+
+@pytest.mark.parametrize("opening", ["```TOOL\n", "``` tool\n", "```Tool \n", "```tool"])
+def test_every_way_a_tool_block_is_opened_is_hidden(opening):
+    for size in (1, 3, 1000):
+        shown = []
+        hider = repair.TextCallHider(shown.append)
+        text = "Reading.\n" + opening + "{\"name\": \"read_file\"}\n```"
+        for start in range(0, len(text), size):
+            hider.write(text[start:start + size])
+        hider.finish()
+        assert "".join(shown) == "Reading.\n"
+
+
+@pytest.mark.parametrize("written", ["functions.read_file", "default_api.read_file", "functions.read_file:0",
+                                     "read_file:0"])
+def test_the_name_forms_models_really_send_are_repaired(written):
+    assert repair.matched_name(written, ["read_file", "write_file"]) == "read_file"

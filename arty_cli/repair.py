@@ -16,6 +16,13 @@ OPENING_FENCE = re.compile(r"^```[A-Za-z0-9_-]*[ \t]*\n?")
 OPENING = re.compile(r"```[ \t]*(?P<tag>[A-Za-z0-9_-]*)[ \t]*\n?")
 CLOSING = "```"
 TOOL_TAG = "tool"
+TOOL_OPENING = re.compile(r"```[ \t]*tool(?=[^A-Za-z0-9_-])", re.IGNORECASE)
+TOOL_OPENING_AT_END = re.compile(r"```[ \t]*tool$", re.IGNORECASE)
+MAX_HELD_OPENING = 64
+PARAMETER_KEY = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_\-. ]*[A-Za-z0-9])?")
+PARAMETER_SEPARATORS = re.compile(r"[_\-. ]")
+CALL_NAME_PREFIX = re.compile(r"^(?:functions|default_api)\.")
+CALL_INDEX_SUFFIX = re.compile(r":\d+$")
 TEXT_CALL_ID = "text_call_{}"
 CLOSERS = {"{": "}", "[": "]"}
 QUOTES = "\"'"
@@ -189,10 +196,16 @@ def squashed(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
+def bare_call_name(name: str) -> str:
+    return CALL_INDEX_SUFFIX.sub("", CALL_NAME_PREFIX.sub("", name))
+
+
 def matched_name(name, known) -> str | None:
     known = list(known)
     if name in known:
         return name
+    if isinstance(name, str) and bare_call_name(name) in known:
+        return bare_call_name(name)
     if not isinstance(name, str) or not squashed(name):
         return None
     same = [each for each in known if squashed(each) == squashed(name)]
@@ -209,9 +222,15 @@ def wraps_name(name: str, known: str) -> bool:
     return squashed(known) in squashed(name) and squashed(known) != squashed(name)
 
 
+def separator_folded(name: str) -> str:
+    return PARAMETER_SEPARATORS.sub("", name).lower()
+
+
 def folded_match(name: str, candidates) -> str | None:
-    same = [each for each in candidates if squashed(each) == squashed(name)]
-    return same[0] if len(same) == 1 and squashed(name) else None
+    if not PARAMETER_KEY.fullmatch(name):
+        return None
+    same = [each for each in candidates if separator_folded(each) == separator_folded(name)]
+    return same[0] if len(same) == 1 else None
 
 
 def definition_named(name: str, definitions: list[dict]) -> dict | None:
@@ -391,6 +410,14 @@ def text_blocks(content: str) -> list[tuple[str, str]]:
     return blocks
 
 
+def could_open_a_tool_block(tail: str) -> bool:
+    if len(tail) < len(CLOSING):
+        return CLOSING.startswith(tail)
+    if not tail.startswith(CLOSING):
+        return False
+    return TOOL_TAG.startswith(tail[len(CLOSING):].lstrip(" \t").lower())
+
+
 class TextCallHider:
     def __init__(self, show):
         self.show = show
@@ -401,20 +428,21 @@ class TextCallHider:
         if self.hiding:
             return
         self.held += text
-        marker = self.held.find(CLOSING + TOOL_TAG)
-        if marker >= 0:
+        opening = TOOL_OPENING.search(self.held)
+        if opening:
             self.hiding = True
-            visible, self.held = self.held[:marker], ""
+            visible, self.held = self.held[:opening.start()], ""
         else:
-            keep = next((size for size in range(len(CLOSING + TOOL_TAG) - 1, 0, -1)
-                         if self.held.endswith((CLOSING + TOOL_TAG)[:size])), 0)
-            visible, self.held = self.held[:len(self.held) - keep], self.held[len(self.held) - keep:]
+            start = next((place for place in range(max(0, len(self.held) - MAX_HELD_OPENING), len(self.held))
+                          if could_open_a_tool_block(self.held[place:])), len(self.held))
+            visible, self.held = self.held[:start], self.held[start:]
         if visible:
             self.show(visible)
 
     def finish(self) -> None:
         if self.held and not self.hiding:
-            self.show(self.held)
+            opening = TOOL_OPENING_AT_END.search(self.held)
+            self.show(self.held[:opening.start()] if opening else self.held)
         self.held = ""
 
 
