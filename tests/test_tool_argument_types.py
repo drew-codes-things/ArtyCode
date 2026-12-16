@@ -54,3 +54,34 @@ def test_interrupts_still_propagate(tmp_path, monkeypatch):
     monkeypatch.setitem(tools.HANDLERS, "list_files", interrupt)
     with pytest.raises(KeyboardInterrupt):
         tools.run("list_files", {}, tools.Workspace(tmp_path))
+
+
+ACCEPTED_NUMBERS = [
+    ("run_command", "timeout_seconds", 10.5, 10),
+    ("run_command", "timeout_seconds", "10.0", 10),
+    ("command_output", "wait_seconds", 0.5, 0.5),
+    ("command_output", "wait_seconds", "2.5", 2.5),
+    ("command_output", "wait_seconds", "1e3", 1000.0),
+    ("read_file", "offset", "+2", 2),
+    ("read_file", "offset", " 3 ", 3),
+    ("read_file", "offset", 1.0, 1),
+    ("read_file", "limit", 2.9, 2),
+]
+
+
+@pytest.mark.parametrize("name,field,given,wanted", ACCEPTED_NUMBERS,
+                         ids=[f"{n}-{f}-{g!r}" for n, f, g, _w in ACCEPTED_NUMBERS])
+def test_numbers_the_tools_always_took_are_still_taken(name, field, given, wanted):
+    arguments = {"command": "true"} if name == "run_command" else {"job": "1"} if name == "command_output" else {}
+    typed = tools.typed_arguments(name, {**arguments, field: given})
+    assert typed[field] == wanted and type(typed[field]) is type(wanted)
+
+
+REFUSED_NUMBERS = ["many", float("nan"), float("inf"), "nan", "inf", "Infinity", "1e400", "0x10", True, [1], {"a": 1}]
+
+
+@pytest.mark.parametrize("given", REFUSED_NUMBERS, ids=[repr(given) for given in REFUSED_NUMBERS])
+def test_numbers_that_are_not_finite_or_not_numbers_are_refused(given):
+    for name, field in (("read_file", "offset"), ("command_output", "wait_seconds"), ("run_command", "timeout_seconds")):
+        with pytest.raises(tools.ToolError, match=field):
+            tools.typed_arguments(name, {field: given})

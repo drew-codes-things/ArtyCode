@@ -6,6 +6,7 @@ import errno
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -52,7 +53,8 @@ SKIPPED_FOLDERS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv"
                    ".pytest_cache", ".gradle", "build", "dist"}
 NOT_TEXT_COMMAND = "command must be text"
 WRONG_TYPE_ECHO_CHARS = 80
-WHOLE_NUMBER_TEXT = re.compile(r"-?\d{1,12}")
+NUMBER_TEXT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+FRACTIONAL_NUMBERS = ("wait_seconds",)
 CHANGING_TOOLS = ("write_file", "edit_file", "multi_edit", "notebook_edit")
 NOTEBOOK_SUFFIX = ".ipynb"
 CELL_TYPES = ("code", "markdown", "raw")
@@ -1559,7 +1561,7 @@ def checked_value(key: str, schema: dict, value):
     if kind == "string":
         return text_value(key, value)
     if kind == "integer":
-        return whole_number(key, value)
+        return number_value(key, value)
     if kind == "array":
         return checked_list(key, schema, value)
     if kind == "object":
@@ -1579,16 +1581,31 @@ def text_value(key: str, value) -> str:
     raise wrong_type(key, "text", value)
 
 
-def whole_number(key: str, value) -> int:
+def number_value(key: str, value) -> int | float:
+    found = finite_number(value)
+    if found is None:
+        raise wrong_type(key, "a number", value)
+    return found if key in FRACTIONAL_NUMBERS else int(found)
+
+
+def finite_number(value) -> int | float | None:
     if isinstance(value, bool):
-        raise wrong_type(key, "a whole number", value)
+        return None
     if isinstance(value, int):
         return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    if isinstance(value, str) and WHOLE_NUMBER_TEXT.fullmatch(value.strip()):
-        return int(value)
-    raise wrong_type(key, "a whole number", value)
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str) and NUMBER_TEXT.fullmatch(value.strip()):
+        return number_from_text(value.strip())
+    return None
+
+
+def number_from_text(text: str) -> int | float | None:
+    try:
+        return int(text)
+    except ValueError:
+        found = float(text)
+    return found if math.isfinite(found) else None
 
 
 def checked_list(key: str, schema: dict, value) -> list:
