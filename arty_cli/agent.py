@@ -85,11 +85,11 @@ STEP_TARGETS = ("path", "pattern", "command", "url", "query", "task", "job", "na
 STEP_LABELS = {"read_file": "Read", "write_file": "Write", "edit_file": "Edit", "multi_edit": "Edit",
                "notebook_edit": "Edit the notebook", "list_files": "List", "search": "Search for", "run_command": "Run",
                "command_output": "Read the output of job", "stop_command": "Stop job",
-               "todo_write": "Update the checklist", "web_fetch": "Fetch", "web_search": "Search the web for",
+               "todo_write": "Update the checklist", "web_fetch": "Fetch", "search_transcripts": "Search the transcripts for", "web_search": "Search the web for",
                "explore": "Explore", HELPER_TOOL: "Hand to the helper", "skill": "Load the skill",
                permissions.PLAN_TOOL: "Present the plan"}
 STEP_JOINS = {"explore": ": "}
-ACTIVE_LEADS = (("Read the output of job", "Reading the output of job"), ("Search the web for", "Searching the web for"),
+ACTIVE_LEADS = (("Read the output of job", "Reading the output of job"), ("Search the web for", "Searching the web for"), ("Search the transcripts for", "Searching the transcripts for"),
                 ("Update the checklist", "Updating the checklist"), ("Present the plan", "Presenting the plan"),
                 ("Hand to the helper", "Handing to the helper"), ("Edit the notebook", "Editing the notebook"),
                 ("Load the skill", "Loading the skill"), ("Search for", "Searching for"), ("Stop job", "Stopping job"),

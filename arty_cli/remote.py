@@ -144,8 +144,8 @@ def shown_content(content) -> str:
     return content if isinstance(content, str) else ""
 
 
-def compacted_event(content: str, summary_leads: tuple[str, ...]) -> dict:
-    text = content.strip()
+def compacted_event(content: str, summary_leads: tuple[str, ...], trailer: str = "") -> dict:
+    text = content.split(trailer, 1)[0].strip() if trailer else content.strip()
     for lead in summary_leads[:-1]:
         text = text.removeprefix(lead).strip()
     return {"type": "compacted", "text": text}
@@ -161,13 +161,14 @@ def events_of_reply(message: dict, tool_names: dict) -> list[dict]:
     return events
 
 
-def history_events(messages: list[dict], summary_leads: tuple[str, ...], summary_reply: str = "") -> list[dict]:
+def history_events(messages: list[dict], summary_leads: tuple[str, ...], summary_reply: str = "",
+                   trailer: str = "") -> list[dict]:
     events, tool_names, after_summary = [], {}, False
     for message in messages:
         role, text = message.get("role"), shown_content(message.get("content"))
         was_summary, after_summary = after_summary, False
         if role == "user" and text.startswith(summary_leads):
-            events.append(compacted_event(text, summary_leads))
+            events.append(compacted_event(text, summary_leads, trailer))
             after_summary = True
         elif role == "user" and text:
             events.append({"type": "user", "text": text})

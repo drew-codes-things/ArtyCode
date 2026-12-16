@@ -7,7 +7,7 @@ from pathlib import Path
 from arty_cli import extras as extras_module
 from arty_cli import rules
 
-from arty_cli import (agent, brain, claims, context, memory, mentions, models, offering, permissions, prompts,
+from arty_cli import (agent, brain, claims, context, handoff, memory, mentions, models, offering, permissions, prompts,
                       providers, prune, receipts, remote, sandbox, settings, skills, speed, tools)
 from arty_cli.screen import ERROR_MARK
 
@@ -22,6 +22,7 @@ LAST_OUTPUT_LEAD = "The end of the last command's output ({command}):"
 LAST_FILE_LEAD = "The file you changed last, {path}, as it is now (it counts as read):"
 CARRIED_OUTPUT_SHARE = 4
 CARRIED_FILE_SHARE = 2
+CARRIED_STATE_SHARE = 1 / CARRIED_OUTPUT_SHARE + 1 / CARRIED_FILE_SHARE
 PRUNED_NOTE = "The conversation is long, so older results were dropped to make room."
 COMMAND_STEP = "run_command "
 STEER_LEAD = "(I sent this while you were working; take it into account from here:)"
@@ -40,10 +41,8 @@ MANUAL, AUTOMATIC = "manual", "auto"
 STARTUP, RESUME, CLEAR = "startup", "resume", "clear"
 MAX_TURN_CHARS = 80
 NOTE_ACK = "Noted."
-NO_SUMMARY = "The model didn't send a summary, so the conversation was kept as it was."
-SUMMARY_REQUEST = ("Summarise this conversation for yourself so the work can carry on with only the summary: what "
-                   "the user wants, decisions made, files changed and how, commands run and their results, and "
-                   "what is left to do. Be specific with file paths. Plain text, no tools.")
+NO_SUMMARY = "The model didn't send a note."
+SUMMARY_REQUEST = handoff.REQUEST
 SCOPED_LEAD = "(You are now working in a folder with its own notes; follow them for files under it:)"
 NEW_NOTE_NOTICE = ("New rules file found at {path}; it was not loaded. It will be shown for approval next time "
                    "ArtyCode starts here.")
@@ -55,6 +54,7 @@ UNUSABLE_SAVED_PATH = "Ignored a saved rules file that can't be used: {path!r}."
 FOLLOWING_NOTE = "Following {path} for files under {folder}/"
 TODO_MARKS = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}
 SUMMARY_LEADS = (COMPACTED_LEAD, SUMMARY_LEAD, SUMMARY_HEADING, NO_SUMMARY_LEAD)
+PROGRAM_LEADS = SUMMARY_LEADS + (SCOPED_LEAD, START_CONTEXT_LEAD, STEER_LEAD)
 
 
 def saved_calls_in(messages: list) -> int:
@@ -145,6 +145,11 @@ class Conversation:
         self.project_trusted = project_trusted
         self.turn_start = 0
         self.compacted_in_turn = False
+        self.goal = ""
+        self.originals = {}
+        self.handoff_floor = None
+        self.declined_told = False
+        self.cleared_changes = []
         self.listing = models.Listing(lambda: models.listed_for(self.client, self.client.model))
         self.turns = []
         self.request, self.done = "", []
@@ -162,6 +167,9 @@ class Conversation:
         self.search_was_cut = search_was_cut
         self.known_notes = {Path(path): digest for path, digest in (approved_notes or {}).items()}
         self.notice_situational_tools("")
+        self.transcripts = self.workspace.transcripts = handoff.Transcripts.beside(saved)
+        if self.transcripts and self.transcripts.has_any():
+            self.situational.add(handoff.TRANSCRIPT_TOOL)
         self.messages = self.restored(saved)
         self.settle_unfinished_actions()
 
@@ -200,6 +208,8 @@ class Conversation:
     def restored(self, saved) -> list[dict]:
         self.workspace.todos = list(getattr(saved, "todos", None) or [])
         self.workspace.checkpoints = list(getattr(saved, "checkpoints", None) or [])
+        self.cleared_changes = list(getattr(saved, "cleared_changes", None) or [])
+        self.workspace.evicted = {}
         self.workspace.undone = []
         kept = list(saved.messages or [])
         self.scoped_loads = scoped_loads_from(list(getattr(saved, "scoped_loads", None) or []))
@@ -304,7 +314,8 @@ class Conversation:
     def remember(self) -> None:
         self.saved.save(self.messages, self.client.model, todos=self.workspace.todos,
                         checkpoints=self.workspace.checkpoints,
-                        scoped_loads=[load.stored() for load in self.scoped_loads], boundaries=self.boundaries)
+                        scoped_loads=[load.stored() for load in self.scoped_loads], boundaries=self.boundaries,
+                        cleared_changes=self.cleared_changes)
 
     def offered(self) -> list[dict]:
         return agent.offered_definitions(self.extras, self.situational)
@@ -318,19 +329,47 @@ class Conversation:
         self.situational |= offering.wanted_tools(self.workspace.root, request)
 
     def compact_limit(self) -> int:
-        return context.compact_limit(self.client, self.sent_definitions())
+        return context.handoff_limit(self.client, self.sent_definitions())
 
     def refresh_budget(self) -> None:
-        self.workspace.result_chars = context.result_chars(self.compact_limit(), self.client)
+        self.workspace.result_chars = context.result_chars(
+            context.compact_limit(self.client, self.sent_definitions()), self.client)
 
     def is_too_long(self, messages: list[dict]) -> bool:
         return context.estimated_tokens(messages, self.client) > self.compact_limit()
 
     def pruned_enough(self, messages: list[dict], limit: int | None = None) -> bool:
         limit = self.compact_limit() if limit is None else limit
-        prune.prune(messages, limit, self.client)
+        self.keeping_originals(messages, lambda: prune.prune(messages, limit, self.client))
         self.forget_unseen(messages)
         return context.estimated_tokens(messages, self.client) <= limit
+
+    def keeping_originals(self, messages: list[dict], change) -> None:
+        before = list(messages)
+        change()
+        for old, new in zip(before, messages):
+            if new is not old:
+                self.originals[id(new)] = (new, old)
+
+    def original_of(self, message: dict) -> dict:
+        while id(message) in self.originals and self.originals[id(message)][0] is message:
+            message = self.originals[id(message)][1]
+        return message
+
+    def fixed_tokens(self, messages: list[dict]) -> int:
+        return context.estimated_tokens(self.fresh() + self.pinned_in(messages), self.client)
+
+    def worth_handing_off(self, messages: list[dict]) -> bool:
+        limit = self.compact_limit()
+        grown = self.handoff_floor is None or context.estimated_tokens(messages, self.client) >= (
+            self.handoff_floor + limit * handoff.MIN_GROWTH_SHARE)
+        smallest = self.fixed_tokens(messages) + handoff.MIN_NOTE_TOKENS + handoff.OVERHEAD_TOKENS
+        if grown and smallest <= limit * handoff.LAND_SHARE:
+            return True
+        if not self.declined_told:
+            self.declined_told = True
+            self.terminal.note(handoff.DECLINED_NOTE)
+        return False
 
     def forget_unseen(self, messages: list[dict]) -> None:
         for path in prune.paths_out_of_view(messages):
@@ -342,11 +381,16 @@ class Conversation:
     def compact_before_asking(self) -> None:
         if not self.is_too_long(self.messages) or self.pruned_enough(self.messages):
             return
-        self.terminal.note("The conversation is long, so it's being summarised first.")
+        if not self.worth_handing_off(self.messages):
+            return
+        self.terminal.note(handoff.WORKING_NOTE)
         try:
-            self.compact(AUTOMATIC)
-        except providers.ERRORS as error:
-            self.terminal.note(f"{error} The conversation wasn't summarised; carrying on as it is.", "error")
+            with agent.thinking(self.terminal), self.terminal.interruptible():
+                self.compact(AUTOMATIC)
+        except KeyboardInterrupt:
+            self.terminal.note(handoff.STOPPED_NOTE, "error")
+        finally:
+            self.terminal.stopped_listening()
 
     def ask(self, text: str) -> bool:
         self.notice_situational_tools(text)
@@ -363,6 +407,7 @@ class Conversation:
         self.turns.append(Turn(self.turn_start, len(self.workspace.checkpoints), text, content,
                                  claims.steps_so_far(self.workspace)))
         self.request, self.done = text, []
+        self.goal = self.goal or text
         self.last_checkpoint = self.workspace.checkpoints[-1] if self.workspace.checkpoints else None
         self.terminal.start_turn()
         try:
@@ -518,6 +563,9 @@ class Conversation:
     def clear(self) -> None:
         self.mark_history_boundary()
         self.messages = self.fresh()
+        self.goal, self.handoff_floor, self.declined_told = "", None, False
+        self.cleared_changes = list(self.workspace.checkpoints)
+        self.workspace.evicted, self.originals = {}, {}
         self.turns = []
         self.touched = set()
         claims.forget(self.workspace)
@@ -535,9 +583,10 @@ class Conversation:
             return None
         return outcome.context
 
-    def summary_of(self, messages: list[dict], instructions: str = "") -> str:
+    def summary_of(self, messages: list[dict], instructions: str = "", facts: handoff.Facts | None = None) -> str:
         asked = f"{SUMMARY_REQUEST}\n\n{instructions}" if instructions else SUMMARY_REQUEST
-        request = self.fitted_for_summary(messages) + [{"role": "user", "content": asked}]
+        recorded = [{"role": "user", "content": handoff.facts_message(facts)}] if facts else []
+        request = self.fitted_for_summary(messages) + recorded + [{"role": "user", "content": asked}]
         offered = self.offered()
         summary = (self.client.reply(request, tools=offered, on_text=lambda text: None).get("content") or "").strip()
         if not summary:
@@ -551,6 +600,96 @@ class Conversation:
                 break
             fitted[index] = shortened(message)
         return fitted
+
+    def changed_files(self, messages: list[dict]) -> list[str]:
+        cleared = {tools.change_key(kept) for kept in self.cleared_changes}
+        stale = [key[0] for key in self.workspace.evicted if key not in cleared]
+        live = [kept.path for kept in self.workspace.checkpoints if kept not in self.cleared_changes]
+        return list(dict.fromkeys(self.workspace.shown(path) for path in [*stale, *live]
+                                  if not rules.is_record_path(self.workspace, path)))
+
+    def goal_of(self, messages: list[dict]) -> str:
+        if self.goal:
+            return self.goal
+        for message in messages:
+            content = message.get("content")
+            if message.get("role") == "user" and isinstance(content, str) and not content.startswith(PROGRAM_LEADS):
+                return content
+        return self.request
+
+    def handoff_note(self, messages: list[dict], instructions: str, room: int) -> str:
+        facts = handoff.facts_from(messages, self.changed_files(messages))
+        try:
+            return handoff.note_with_facts(self.summary_of(messages, instructions, facts), facts, room)
+        except providers.ERRORS as error:
+            self.terminal.note(f"{error} {handoff.MECHANICAL_NOTICE}", "error")
+            return handoff.mechanical_note(self.goal_of(messages), facts, room)
+
+    def archive(self, messages: list[dict]) -> tuple[Path | None, str]:
+        if self.transcripts is None:
+            return None, handoff.NO_STORE
+        try:
+            return self.transcripts.save([self.original_of(message) for message in messages]), ""
+        except OSError as error:
+            return None, str(error)
+
+    def pinned_in(self, dropped: list[dict]) -> list[dict]:
+        pinned = []
+        for index, message in enumerate(dropped):
+            starts_session = message.get("role") == "user" and str(message.get("content") or "").startswith(
+                START_CONTEXT_LEAD)
+            if starts_session or is_scoped_message(message):
+                pinned.append(message)
+            if starts_session and index + 1 < len(dropped) and dropped[index + 1].get("content") == NOTE_ACK:
+                pinned.append(dropped[index + 1])
+        return pinned
+
+    def install_handoff(self, messages: list[dict], lead: str, acknowledged: bool) -> int:
+        before = context.estimated_tokens(messages, self.client)
+        saved, why_not = self.archive(messages)
+        self.originals = {}
+        pointer = handoff.TRANSCRIPT_POINTER if saved else ""
+        head = {"role": "user", "content": f"{lead}\n\n{pointer}" if pointer else lead}
+        ack = {"role": "assistant", "content": SUMMARY_ACK}
+        limit = self.compact_limit()
+        used = context.estimated_tokens(self.fresh() + self.pinned_in(messages) + [head, ack], self.client)
+        start = handoff.tail_start(messages, handoff.tail_budget(limit, used), self.client)
+        tail = messages[start:]
+        opening = self.fresh() + self.pinned_in(messages[:start])
+        rebuilt = opening + [head]
+        if tail and tail[0].get("role") == "user" or not tail and acknowledged:
+            rebuilt.append(ack)
+        self.mark_history_boundary(tail)
+        messages[:] = rebuilt + tail
+        self.scoped_from(messages)
+        self.turns = []
+        if saved:
+            self.situational.add(handoff.TRANSCRIPT_TOOL)
+        self.handoff_floor = context.estimated_tokens(messages, self.client)
+        self.remember()
+        self.terminal.note(handoff.compacted_line(before - self.handoff_floor, self.handoff_floor, limit, saved,
+                                                  why_not))
+        return len(opening)
+
+    def hand_off(self, messages: list[dict], instructions: str, squeezing: bool) -> int:
+        limit = self.compact_limit()
+        room = max(int(limit * handoff.LAND_SHARE) - self.fixed_tokens(messages) - handoff.OVERHEAD_TOKENS,
+                   handoff.MIN_NOTE_TOKENS)
+        cap = max(min(int(limit * handoff.NOTE_SHARE), room // 2 if squeezing else room), handoff.MIN_NOTE_TOKENS)
+        note = self.handoff_note(messages, instructions, int(cap * context.CHARS_PER_TOKEN))
+        self.goal = self.goal_of(messages)
+        if not squeezing:
+            index = self.install_handoff(messages, f"{SUMMARY_LEAD}\n{note}", acknowledged=True)
+            self.tell_remote(remote.compacted_event(note, SUMMARY_LEADS, handoff.POINTER_LEAD))
+            return index
+        work = self.work_so_far()
+        spare = max(room - context.text_tokens(note) - context.text_tokens(work), 0)
+        state = tools.clipped(self.carried_state(messages), int(spare * context.CHARS_PER_TOKEN))
+        parts = (COMPACTED_LEAD, f"{SUMMARY_HEADING}\n{note}", work, state)
+        carry_on = "\n\n".join(part for part in parts if part)
+        index = self.install_handoff(messages, carry_on, acknowledged=False)
+        self.tell_remote(remote.compacted_event(carry_on, SUMMARY_LEADS, handoff.POINTER_LEAD))
+        return index
 
     def work_so_far(self) -> str:
         parts = [f"{REQUEST_LEAD}\n{self.request}"] if self.request else []
@@ -610,7 +749,8 @@ class Conversation:
             return
         view = self.last_changed_file()
         if view:
-            messages[-1] = {**messages[-1], "content": f"{messages[-1].get('content') or ''}\n\n{view}"}
+            self.keeping_originals(messages, lambda: messages.__setitem__(
+                -1, {**messages[-1], "content": f"{messages[-1].get('content') or ''}\n\n{view}"}))
 
     def carried_state(self, messages: list[dict]) -> str:
         output = self.last_command_output(messages)
@@ -624,31 +764,19 @@ class Conversation:
             return
         pruned = self.pruned_enough(messages, limit)
         if not pruned:
-            prune.cut_newest(messages, limit, self.client)
+            self.keeping_originals(messages, lambda: prune.cut_newest(messages, limit, self.client))
         if pruned or context.estimated_tokens(messages, self.client) <= limit:
             self.keep_edited_file_in_view(messages)
             self.terminal.note(PRUNED_NOTE)
             self.measure_room()
             return
+        if not overflowed and not self.worth_handing_off(messages):
+            return
         instructions = self.compact_instructions(AUTOMATIC)
         if instructions is None:
             return
-        self.terminal.note("The conversation is long, so it's being summarised before the next step.")
-        try:
-            summary = f"{SUMMARY_HEADING}\n{self.summary_of(messages, instructions)}"
-        except providers.ERRORS as error:
-            self.terminal.note(f"{error} Carrying on from the request, the checklist and what was done instead.",
-                               "error")
-            summary = NO_SUMMARY_LEAD
-        parts = (COMPACTED_LEAD, summary, self.work_so_far(), self.carried_state(messages))
-        carry_on = "\n\n".join(part for part in parts if part)
-        self.mark_history_boundary()
-        messages[:] = self.fresh() + [{"role": "user", "content": carry_on}]
-        self.forget_scoped()
-        self.turns = []
-        self.turn_start, self.compacted_in_turn = len(messages) - 1, True
-        self.remember()
-        self.tell_remote(remote.compacted_event(carry_on, SUMMARY_LEADS))
+        self.turn_start = self.hand_off(messages, instructions, squeezing=True)
+        self.compacted_in_turn = True
 
     def measure_room(self) -> None:
         if self.terminal.measure:
@@ -658,14 +786,7 @@ class Conversation:
         instructions = self.compact_instructions(trigger)
         if instructions is None:
             return False
-        summary = self.summary_of(self.messages, instructions)
-        self.mark_history_boundary()
-        self.messages = self.fresh() + [{"role": "user", "content": f"{SUMMARY_LEAD}\n{summary}"},
-                                        {"role": "assistant", "content": SUMMARY_ACK}]
-        self.forget_scoped()
-        self.turns = []
-        self.remember()
-        self.tell_remote(remote.compacted_event(summary, SUMMARY_LEADS))
+        self.hand_off(self.messages, instructions, squeezing=False)
         return True
 
     def running(self, state: str):

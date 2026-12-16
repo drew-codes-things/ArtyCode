@@ -6,7 +6,7 @@ from arty_cli import eyes, tools
 
 NOTEBOOK_TOOL = "notebook_edit"
 PICTURE_TOOLS = (eyes.VIEW_IMAGE, eyes.SCREENSHOT)
-SITUATIONAL_TOOLS = (NOTEBOOK_TOOL, *PICTURE_TOOLS)
+SITUATIONAL_TOOLS = (NOTEBOOK_TOOL, *PICTURE_TOOLS, tools.TRANSCRIPT_TOOL)
 MAX_SCANNED_FILES = 5000
 NOTEBOOK_SUFFIXES = {tools.NOTEBOOK_SUFFIX}
 PICTURE_SUFFIXES = {".html", ".htm", ".css", ".jsx", ".tsx", ".vue", ".svelte", ".png", ".jpg", ".jpeg", ".gif",

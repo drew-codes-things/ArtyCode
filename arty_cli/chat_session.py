@@ -2,7 +2,7 @@ import socket
 import sys
 from pathlib import Path
 
-from arty_cli import (commands, context, context_slider, context_view, helpers, hooks, mcp, mcp_sign_in, memory, models, oauth, permissions,
+from arty_cli import (commands, context, context_slider, context_view, handoff, helpers, hooks, mcp, mcp_sign_in, memory, models, oauth, permissions,
                       providers, remote, replay, rules, sandbox, screen, sessions, settings, sign_ins, skills, slider_prompt, suggest,
                       tools, view, worktrees)
 from arty_cli.conversation import NOTE_ACK, RESUME, SUMMARY_ACK, SUMMARY_LEADS, TODO_MARKS, Conversation
@@ -33,7 +33,8 @@ HELP_GROUPS = (
         "/rewind [number]": "list your requests, or go back to before one and its file changes",
         "/clear": "start a fresh conversation",
         "/resume [id]": "pick an earlier conversation in this project and carry on with it",
-        "/compact": "swap the conversation for a summary to free up room",
+        "/compact": "swap the older conversation for a handoff note to free up room; the whole of it is saved",
+        "/transcripts <text>": "search the saved transcripts of earlier, compacted conversations in this project",
         "/replay [number|export]": "list the turns, open one to see what broke, or save them with secrets hidden",
     }),
     ("Settings", {
@@ -144,6 +145,14 @@ class Session(Conversation):
                            f"{context.estimated_tokens(self.messages, self.client)} tokens (summarised past "
                            f"{self.compact_limit()} of {context.window_tokens(self.client)}), saved as {self.saved.id}")
 
+    def search_transcripts(self, query: str) -> None:
+        if not query:
+            self.terminal.note("Give some text to look for: /transcripts <text>", "error")
+            return
+        found = tools.run(handoff.TRANSCRIPT_TOOL, {"query": query}, self.workspace)
+        for line in found.splitlines():
+            self.terminal.note(line, "error" if found.startswith("Error") else "reset")
+
     def show_todos(self) -> None:
         if not self.workspace.todos:
             self.terminal.note("No checklist yet.")
@@ -225,6 +234,8 @@ class Session(Conversation):
             self.terminal.note(f"No conversation {wanted} in this project; /resume lists them.", "error")
             return
         self.saved = found
+        self.transcripts = self.workspace.transcripts = handoff.Transcripts.beside(found)
+        self.goal, self.handoff_floor, self.declined_told = "", None, False
         self.messages = self.restored(found)
         self.settle_unfinished_actions()
         self.turns = []
@@ -483,7 +494,7 @@ class Session(Conversation):
             bridge.write_prompt = nothing_written
         self.remote = self.terminal.remote = self.terminal.events = bridge
         self.remote_name = bridge.title or details["name"]
-        bridge.send_history(remote.history_events(self.messages, SUMMARY_LEADS, SUMMARY_ACK))
+        bridge.send_history(remote.history_events(self.messages, SUMMARY_LEADS, SUMMARY_ACK, handoff.POINTER_LEAD))
         computer = "" if self.remote_name == details["name"] else f" from {details['name']}"
         self.terminal.note(f'{REMOTE_ON_LEAD}: this chat is shared as "{self.remote_name}"{computer}.', "accent")
         self.terminal.note(REMOTE_OPEN_IN)
@@ -563,7 +574,8 @@ class Session(Conversation):
             "/todos": self.show_todos,
             "/memory": self.show_memory,
             "/context": lambda: self.context_command(rest.strip()),
-            "/compact": lambda: self.compact() and self.terminal.note("Summarised."),
+            "/compact": self.compact,
+            "/transcripts": lambda: self.search_transcripts(rest.strip()),
             "/undo": self.undo,
             "/redo": self.redo,
             "/rewind": lambda: self.rewind(rest.strip()),

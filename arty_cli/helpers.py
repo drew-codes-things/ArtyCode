@@ -8,7 +8,7 @@ HELPERS_FOLDER = "helpers"
 PROJECT_HELPERS = Path(".arty") / HELPERS_FOLDER
 HELPER_FILE_SUFFIX = ".md"
 LOOKING_TOOLS = ("read_file", "list_files", "search", "web_fetch", "run_command")
-ALLOWED_TOOLS = tuple(tools.HANDLERS) + (permissions.WEB_SEARCH,)
+ALLOWED_TOOLS = tuple(name for name in tools.HANDLERS if name != tools.TRANSCRIPT_TOOL) + (permissions.WEB_SEARCH,)
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 MAX_DESCRIPTION_CHARS = 300
 

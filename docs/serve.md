@@ -107,7 +107,7 @@ makes are the same as `--output-format stream-json` ([Use](usage.md#output-for-s
 | `result` | a request is over | `is_error`, `result`, `session_id`, `model` |
 | `status` | the mode changed, or something to know | `text`, sometimes `mode` |
 | `error` | a request stopped early | `text` (for example `Stopped by the API.`) |
-| `compacted` | the conversation was summarised | `text` |
+| `compacted` | the older conversation was handed off | `text` (the handoff note; the transcript location is in the `note` event) |
 | `note` | a line ArtyCode would have shown in the terminal | `text` |
 | `ended` | the session's process ended | `exit_code` |
 

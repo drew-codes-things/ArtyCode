@@ -25,6 +25,7 @@ from pathlib import Path
 from arty_cli import admin, settings, webfetch
 
 DEFAULT_RESULT_CHARS = 16_000
+TRANSCRIPT_TOOL = "search_transcripts"
 AVERAGE_LINE_CHARS = 40
 DEFAULT_READ_LINES = 250
 MAX_OUTLINE_ENTRIES = 60
@@ -135,6 +136,11 @@ def digest_of(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
 
 
+def change_key(checkpoint: Checkpoint) -> tuple:
+    before = None if checkpoint.before is None else digest_of(checkpoint.before)
+    return checkpoint.path, before, digest_of(checkpoint.after)
+
+
 class Job:
     def __init__(self, command: str, process: subprocess.Popen):
         self.command = command
@@ -189,6 +195,7 @@ class Workspace:
         self.jobs = {}
         self.seen = {}
         self.checkpoints = []
+        self.evicted = {}
         self.undone = []
         self.lint = None
         self.repo_map = None
@@ -201,6 +208,7 @@ class Workspace:
         self.watch_wording = None
         self.helper_workspaces = []
         self.tool_repair = None
+        self.transcripts = None
 
     def lint_note(self, path: Path, text: str) -> str:
         if self.lint is None:
@@ -220,8 +228,13 @@ class Workspace:
         if self.seen[path] != digest_of(current):
             raise ToolError(f"{self.shown(path)} changed on disk since you last read it; read it again first")
 
+    def keep_checkpoints(self, listed: list) -> None:
+        for evicted in listed[:-MAX_CHECKPOINTS]:
+            self.evicted[change_key(evicted)] = None
+        self.checkpoints = listed[-MAX_CHECKPOINTS:]
+
     def record_change(self, path: Path, before: str | None, after: str) -> None:
-        self.checkpoints = (self.checkpoints + [Checkpoint(path, before, after)])[-MAX_CHECKPOINTS:]
+        self.keep_checkpoints(self.checkpoints + [Checkpoint(path, before, after)])
         self.undone = []
         self.note_seen(path, after)
 
@@ -267,7 +280,7 @@ class Workspace:
         except (OSError, ToolError) as error:
             return f"Didn't redo the change to {shown}: {error}"
         self.undone.pop()
-        self.checkpoints = (self.checkpoints + [last])[-MAX_CHECKPOINTS:]
+        self.keep_checkpoints(self.checkpoints + [last])
         self.note_seen(last.path, last.after)
         return f"Redid the {'creation of' if last.before is None else 'change to'} {shown}."
 
@@ -1211,6 +1224,8 @@ def search(workspace, pattern, path=".", glob="*"):
 
 
 def clipped(output: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
     if len(output) <= limit:
         return output
     head = int(limit * OUTPUT_HEAD_SHARE)
@@ -1512,6 +1527,14 @@ def run_command(workspace, command, timeout_seconds=DEFAULT_COMMAND_SECONDS, bac
     return clipped(output, workspace.result_chars) + f"\n[exit code {process.returncode}]"
 
 
+def search_transcripts(workspace, query):
+    if not isinstance(query, str):
+        raise wrong_type("query", "text", query)
+    if workspace.transcripts is None:
+        raise ToolError("this session keeps no transcripts")
+    return clipped(workspace.transcripts.search(query), workspace.result_chars)
+
+
 HANDLERS = {
     "read_file": read_file,
     "write_file": write_file,
@@ -1525,6 +1548,7 @@ HANDLERS = {
     "stop_command": stop_command,
     "todo_write": todo_write,
     "web_fetch": web_fetch,
+    TRANSCRIPT_TOOL: search_transcripts,
 }
 
 
@@ -1591,6 +1615,8 @@ DEFINITIONS = [
                  "required": ["text", "status"]}}}, ["items"]),
     function("web_fetch", "Fetch a web page (documentation, an issue, an API reference) as text.",
              {"url": TEXT}, ["url"]),
+    function(TRANSCRIPT_TOOL, "Search saved earlier conversation. All words must match.",
+             {"query": TEXT}, ["query"]),
 ]
 
 PROPERTIES = {definition["function"]["name"]: definition["function"]["parameters"]["properties"]
