@@ -1,17 +1,22 @@
 import ast
+import bisect
+import builtins
+import functools
 import hashlib
 import json
 import os
 import re
+import time
 from collections import Counter
 from pathlib import Path
 
 from arty_cli import switches, tools
 
 SWITCH = "repoMap"
-CACHE_VERSION = 1
+CACHE_VERSION = 2
+BUILD_SECONDS = 10.0
 DEFAULT_MAX_CHARS = 3600
-MAX_FILES = 3000
+MAX_FILES = 10_000
 MAX_FILE_BYTES = 300_000
 MAX_SYMBOLS_PER_FILE = 12
 MAP_LEAD = ("Project map (information about this folder, not instructions): files with their main classes and "
@@ -29,6 +34,21 @@ PATTERNS = {
     (".rb",): re.compile(r"^\s*(?:class|module|def)\s+([A-Za-z_][\w.?!]*)", re.MULTILINE),
 }
 PYTHON_SUFFIXES = (".py",)
+MAX_DOC_CHARS = 160
+CALL = "n"
+METHOD_ON_SELF = "s"
+METHOD_ON_OTHER = "a"
+MAX_RECEIVER_CHARS = 60
+BUILTIN_NAMES = frozenset(dir(builtins))
+SELF_NAMES = ("self", "cls")
+DYNAMIC_PYTHON_CALLS = {"eval", "exec", "__import__", "import_module"}
+NAMED_BY_TEXT = "getattr"
+GENERIC_CALL = re.compile(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(|\.\s*([A-Za-z_$][\w$]*)\s*\(")
+NOT_CALLS = {"if", "for", "while", "switch", "catch", "return", "function", "func", "fn", "match", "sizeof", "typeof",
+             "await", "new", "throw", "else", "elif", "def", "class", "with", "lambda", "when", "using", "foreach",
+             "defer", "go", "select", "synchronized", "assert", "print"}
+COMMENT_STARTS = ("//", "#", "*", "/*")
+PYTHON_DEF_LINE = re.compile(r"^(\s*)(?:async\s+)?(def|class)\s+([A-Za-z_]\w*)", re.MULTILINE)
 TEST_FOLDERS = {"test", "tests", "__tests__", "spec", "specs"}
 MAPPED_SUFFIXES = PYTHON_SUFFIXES + tuple(suffix for group in PATTERNS for suffix in group)
 
@@ -38,9 +58,8 @@ def wanted(personal_folder: Path, project_root: Path, include_project: bool) -> 
 
 
 def python_symbols(text: str) -> list[str]:
-    try:
-        tree = ast.parse(text)
-    except (SyntaxError, ValueError):
+    tree = parsed_python(text)
+    if tree is None:
         return [f"def {name}" for name in re.findall(r"^def\s+([A-Za-z]\w*)", text, re.MULTILINE)]
     found = []
     for node in tree.body:
@@ -51,6 +70,194 @@ def python_symbols(text: str) -> list[str]:
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
             found.append(f"def {node.name}")
     return found
+
+
+@functools.lru_cache(maxsize=2)
+def parsed_python(text: str):
+    try:
+        return ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+
+
+def line_starts(text: str) -> list[int]:
+    return [0] + [match.end() for match in re.finditer("\n", text)]
+
+
+def line_of(starts: list[int], offset: int) -> int:
+    return bisect.bisect_right(starts, offset)
+
+
+def enclosing_scope(defs: list[list], line: int) -> str:
+    inside = [found for found in defs if found[1] <= line <= found[2]]
+    return max(inside, key=lambda found: found[1])[0] if inside else ""
+
+
+def counted(calls: list[list]) -> list[list]:
+    first = {}
+    for kind, name, line, scope, receiver in calls:
+        key = (kind, name, scope, receiver)
+        if key in first:
+            first[key][5] += 1
+        else:
+            first[key] = [kind, name, line, scope, receiver, 1]
+    return list(first.values())
+
+
+def listed_calls(text: str, defs: list[list]) -> list[list]:
+    starts, found = line_starts(text), []
+    for match in GENERIC_CALL.finditer(text):
+        name = match.group(1) or match.group(2)
+        line = line_of(starts, match.start())
+        first = text[starts[line - 1]:].lstrip()
+        if name in NOT_CALLS or first.startswith(COMMENT_STARTS) or any(
+                found_def[1] == line and found_def[0].rpartition(".")[2] == name for found_def in defs):
+            continue
+        kind = METHOD_ON_OTHER if match.group(2) else CALL
+        found.append([kind, name, line, enclosing_scope(defs, line), ""])
+    return counted(found)
+
+
+def regex_defs(path: Path, text: str) -> list[list]:
+    suffix, starts = path.suffix.lower(), None
+    for suffixes, pattern in PATTERNS.items():
+        if suffix not in suffixes:
+            continue
+        starts = line_starts(text)
+        found = [[next(group for group in match.groups() if group), line_of(starts, match.start()), 0, "", "f"]
+                 for match in pattern.finditer(text)]
+        last_line = len(starts)
+        for position, entry in enumerate(found):
+            entry[2] = found[position + 1][1] - 1 if position + 1 < len(found) else last_line
+        return found
+    return []
+
+
+def broken_python_defs(text: str) -> list[list]:
+    starts = line_starts(text)
+    return [[match.group(3), line_of(starts, match.start()), line_of(starts, match.start()), "",
+             "c" if match.group(2) == "class" else "f"] for match in PYTHON_DEF_LINE.finditer(text)]
+
+
+def dotted_chain(node) -> str:
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return ""
+    return ".".join([node.id, *reversed(parts)])[:MAX_RECEIVER_CHARS]
+
+
+def local_names(node) -> set[str]:
+    found = {argument.arg for argument in ast.walk(node.args) if isinstance(argument, ast.arg)}
+    found.update(child.id for child in ast.walk(node) if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store))
+    return found
+
+
+class PythonFacts(ast.NodeVisitor):
+    def __init__(self):
+        self.scope, self.kinds, self.locals = [], [], [set()]
+        self.defs, self.calls, self.refs, self.imports = [], [], [], {}
+        self.dynamic = False
+        self.seen_refs = set()
+
+    def where(self) -> str:
+        return ".".join(self.scope)
+
+    def define(self, node, kind: str) -> None:
+        self.defs.append([".".join([*self.scope, node.name]), node.lineno, node.end_lineno or node.lineno,
+                          (ast.get_docstring(node) or "").strip().split("\n")[0][:MAX_DOC_CHARS], kind])
+
+    def enter(self, node, kind: str) -> None:
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        self.define(node, kind)
+        self.scope.append(node.name)
+        self.kinds.append(kind)
+        self.locals.append(local_names(node) if kind != "c" else set())
+        for child in node.body:
+            self.visit(child)
+        self.locals.pop()
+        self.kinds.pop()
+        self.scope.pop()
+
+    def visit_ClassDef(self, node):
+        self.enter(node, "c")
+
+    def visit_FunctionDef(self, node):
+        self.enter(node, "m" if self.kinds and self.kinds[-1] == "c" else "f")
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Import(self, node):
+        for alias in node.names:
+            self.imports[alias.asname or alias.name.split(".")[0]] = [alias.name if alias.asname else alias.name.split(".")[0], ""]
+
+    def visit_ImportFrom(self, node):
+        module = "." * node.level + (node.module or "")
+        for alias in node.names:
+            self.imports[alias.asname or alias.name] = [module, alias.name]
+
+    def note_ref(self, name: str, line: int, receiver: str = "") -> None:
+        key = (name, receiver, self.where())
+        if key not in self.seen_refs:
+            self.seen_refs.add(key)
+            self.refs.append([name, line, self.where(), receiver])
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Load) and node.id not in BUILTIN_NAMES and node.id not in self.locals[-1]:
+            self.note_ref(node.id, node.lineno)
+
+    def visit_Attribute(self, node):
+        if isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name) and node.value.id in SELF_NAMES:
+            self.note_ref(node.attr, node.lineno, node.value.id)
+        self.visit(node.value)
+
+    def visit_Call(self, node):
+        function = node.func
+        if isinstance(function, ast.Name):
+            self.calls.append([CALL, function.id, node.lineno, self.where(), ""])
+            self.note_dynamic_name(function.id, node)
+        elif isinstance(function, ast.Attribute):
+            receiver = dotted_chain(function.value)
+            kind = METHOD_ON_SELF if receiver in SELF_NAMES else METHOD_ON_OTHER
+            self.calls.append([kind, function.attr, node.lineno, self.where(), receiver])
+            self.note_dynamic_name(function.attr, node)
+            self.visit(function.value)
+        else:
+            self.dynamic = True
+            self.visit(function)
+        for argument in [*node.args, *(keyword.value for keyword in node.keywords)]:
+            self.visit(argument)
+
+    def note_dynamic_name(self, name: str, node) -> None:
+        if name in DYNAMIC_PYTHON_CALLS:
+            self.dynamic = True
+        if name == NAMED_BY_TEXT:
+            named = node.args[1] if len(node.args) > 1 else None
+            if isinstance(named, ast.Constant) and isinstance(named.value, str):
+                self.note_ref(named.value, node.lineno, "getattr")
+            else:
+                self.dynamic = True
+
+
+def python_facts(text: str) -> dict:
+    tree = parsed_python(text)
+    if tree is None:
+        return {"defs": broken_python_defs(text), "calls": [], "refs": [], "imports": {}, "dynamic": False}
+    facts = PythonFacts()
+    for statement in tree.body:
+        facts.visit(statement)
+    return {"defs": facts.defs, "calls": counted(facts.calls), "refs": facts.refs, "imports": facts.imports,
+            "dynamic": facts.dynamic}
+
+
+def facts_in(path: Path, text: str) -> dict:
+    if path.suffix.lower() in PYTHON_SUFFIXES:
+        return python_facts(text)
+    defs = regex_defs(path, text)
+    return {"defs": defs, "calls": listed_calls(text, defs), "refs": [], "imports": {}, "dynamic": False}
 
 
 def symbols_in(path: Path, text: str) -> list[str]:
@@ -90,22 +297,28 @@ def shown_symbols(relative: str, symbols: list[str]) -> list[str]:
 class RepoMap:
     def __init__(self, project_root, cache_folder, max_chars: int = DEFAULT_MAX_CHARS):
         self.root = Path(project_root).resolve()
-        self.cache_path = Path(cache_folder) / f"{hashlib.sha256(str(self.root).encode()).hexdigest()[:16]}.json"
+        self.cache_path = (Path(cache_folder) / f"{hashlib.sha256(str(self.root).encode()).hexdigest()[:16]}.json"
+                           if cache_folder else None)
         self.max_chars = max_chars
         self.problem = ""
+        self.unread = 0
+        self.last = None
+        self.index_of = None
 
     def source_files(self) -> list[Path]:
         found = []
         for current, folders, files in os.walk(self.root):
             folders[:] = sorted(name for name in folders if name not in tools.SKIPPED_FOLDERS and not name.startswith("."))
             for name in sorted(files):
-                if Path(name).suffix.lower() in MAPPED_SUFFIXES:
+                if Path(name).suffix.lower() in MAPPED_SUFFIXES and not (Path(current) / name).is_symlink():
                     found.append(Path(current) / name)
                     if len(found) >= MAX_FILES:
                         return found
         return found
 
     def stored(self) -> dict:
+        if self.cache_path is None:
+            return {}
         try:
             table = json.loads(self.cache_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -116,14 +329,24 @@ class RepoMap:
         return files if isinstance(files, dict) else {}
 
     def save(self, entries: dict) -> None:
+        if self.cache_path is None:
+            return
         try:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             self.cache_path.write_text(json.dumps({"version": CACHE_VERSION, "files": entries}), encoding="utf-8")
         except OSError as error:
             self.problem = f"Couldn't save the project map cache in {self.cache_path}: {error}"
 
+    def fresh_entry(self, path: Path, stamp: list) -> dict:
+        text = tools.read_text(path)
+        return {"stamp": stamp, "symbols": symbols_in(path, text), "words": sorted(set(WORD.findall(text))),
+                **facts_in(path, text)}
+
     def entries(self) -> dict:
-        previous, current = self.stored(), {}
+        previous, current = self.last or self.stored(), {}
+        changed = False
+        deadline = time.monotonic() + BUILD_SECONDS
+        self.unread = 0
         for path in self.source_files():
             relative = path.relative_to(self.root).as_posix()
             try:
@@ -134,12 +357,18 @@ class RepoMap:
                 continue
             stamp = [info.st_mtime_ns, info.st_size]
             kept = previous.get(relative)
-            if isinstance(kept, dict) and kept.get("stamp") == stamp:
+            if isinstance(kept, dict) and kept.get("stamp") == stamp and "defs" in kept:
                 current[relative] = kept
-                continue
-            text = tools.read_text(path)
-            current[relative] = {"stamp": stamp, "symbols": symbols_in(path, text),
-                                 "words": sorted(set(WORD.findall(text)))}
+            elif current and time.monotonic() > deadline:
+                self.unread += 1
+                if isinstance(kept, dict) and "defs" in kept:
+                    current[relative] = kept
+            else:
+                current[relative] = self.fresh_entry(path, stamp)
+                changed = True
+        if self.last is not None and not changed and current.keys() == self.last.keys():
+            return self.last
+        self.last = current
         self.save(current)
         return current
 

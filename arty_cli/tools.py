@@ -1536,6 +1536,16 @@ def search_transcripts(workspace, query):
     return clipped(workspace.transcripts.search(query), workspace.result_chars)
 
 
+def impact(workspace, target, depth=2):
+    from arty_cli import codesearch
+    return codesearch.impact(workspace, target, depth)
+
+
+def search_code(workspace, query, path=".", glob="*"):
+    from arty_cli import codesearch
+    return codesearch.search_code(workspace, query, path, glob)
+
+
 HANDLERS = {
     "read_file": read_file,
     "write_file": write_file,
@@ -1544,6 +1554,8 @@ HANDLERS = {
     "notebook_edit": notebook_edit,
     "list_files": list_files,
     "search": search,
+    "search_code": search_code,
+    "impact": impact,
     "run_command": run_command,
     "command_output": command_output,
     "stop_command": stop_command,
@@ -1594,6 +1606,17 @@ DEFINITIONS = [
     function("search", "Search file contents with a regular expression. Returns file:line:text.",
              {"pattern": TEXT, "path": TEXT, "glob": {**TEXT, "description": "file name filter, e.g. *.py"}},
              ["pattern"]),
+    function("search_code", "Find code by exact identifier or regular expression and by meaning in one search: "
+                            "exact lines first, then definitions whose names, paths or docstrings are related to the "
+                            "words (the result says how meaning was matched). Respects .gitignore and skips secret "
+                            "files. Use search when you need every raw line.",
+             {"query": TEXT, "path": {**TEXT, "description": "folder in the project, default all of it"},
+              "glob": {**TEXT, "description": "file name filter, e.g. *.py"}}, ["query"]),
+    function("impact", "What could break if this changes: who calls a function or method, up to depth levels out "
+                       "(default 2, most 4), with file:line, the tests that reach it, and a note when the answer is "
+                       "approximate. target is a name (Class.method works), file:line, or a file for everything in it "
+                       "used elsewhere.",
+             {"target": TEXT, "depth": NUMBER}, ["target"]),
     function("run_command", "Run a shell command in the project folder (bash on Linux, PowerShell on Windows), "
                             "e.g. tests, builds, git. Returns the output with stderr included, and the exit code; "
                             "long output is trimmed to its start and end, so there is no need for 2>&1 or tail. "
