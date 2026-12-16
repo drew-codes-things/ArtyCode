@@ -217,6 +217,11 @@ class PythonFacts(ast.NodeVisitor):
             self.seen_refs.add(key)
             self.refs.append([name, line, self.where(), receiver])
 
+    def visit_Attribute(self, node):
+        if isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name) and node.value.id in SELF_NAMES:
+            self.note_ref(node.attr, node.lineno, node.value.id)
+        self.visit(node.value)
+
     def visit_Name(self, node):
         if isinstance(node.ctx, ast.Load) and node.id not in BUILTIN_NAMES and node.id not in self.locals[-1]:
             self.note_ref(node.id, node.lineno)
@@ -348,9 +353,13 @@ class RepoMap:
         try:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             descriptor, temporary = tempfile.mkstemp(dir=self.cache_path.parent, suffix=".tmp")
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps({"version": CACHE_VERSION, "files": entries}))
-            os.replace(temporary, self.cache_path)
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps({"version": CACHE_VERSION, "files": entries}))
+                os.replace(temporary, self.cache_path)
+            except OSError:
+                Path(temporary).unlink(missing_ok=True)
+                raise
         except OSError as error:
             self.problem = f"Couldn't save the project map cache in {self.cache_path}: {error}"
 

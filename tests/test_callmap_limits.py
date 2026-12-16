@@ -144,11 +144,11 @@ def test_the_shared_secret_list_hides_these_names(name):
     assert codesearch.is_secret_name(name)
 
 
-def test_reading_an_attribute_is_not_a_call(tmp_path):
+def test_a_method_read_without_a_call_is_a_reference_not_a_call(tmp_path):
     write(tmp_path, "a.py", "class Box:\n    def size(self):\n        return 1\n\n    def peek(self):\n        return self.size\n\n\n"
                             "def use(box):\n    return box.size()\n")
     answer = ask(workspace_for(tmp_path), "impact", target="Box.size", depth=1)
-    assert "a.py:10 use" in answer and "Box.peek" not in answer
+    assert "a.py:10 use" in answer and "Box.peek  (referenced, not called)" in answer
 
 
 def test_tests_behind_ambiguous_callers_are_not_followed_and_the_answer_says_so(tmp_path):
@@ -183,3 +183,91 @@ def test_the_cache_is_saved_through_a_temporary_file(tmp_path, monkeypatch):
     mapper = repomap.RepoMap(tmp_path, tmp_path.parent / "atomic-cache")
     mapper.entries()
     assert replaced and replaced[0] == str(mapper.cache_path)
+
+
+def stars_rule(count, tail="x.py"):
+    return "/".join(["**"] * count) + "/" + tail
+
+
+def test_a_thousand_rules_of_a_hundred_double_stars_are_answered_at_once(tmp_path):
+    write(tmp_path, ".gitignore", "\n".join(stars_rule(100, f"n{number}.py") for number in range(1000)) + "\n")
+    write(tmp_path, "/".join(f"d{level}" for level in range(12)) + "/app.py", "def start():\n    pass\n")
+    started = time.monotonic()
+    answer = ask(workspace_for(tmp_path), "impact", target="start")
+    assert "app.py:1" in answer and not answer.startswith("Error")
+    assert time.monotonic() - started < 2
+
+
+def test_a_rule_of_two_thousand_double_stars_gives_no_error_in_either_tool(tmp_path):
+    write(tmp_path, ".gitignore", stars_rule(2000) + "\n" + "a/" * 200 + "b\n")
+    write(tmp_path, "app.py", "def start():\n    pass\n")
+    workspace = workspace_for(tmp_path)
+    assert "app.py:1" in ask(workspace, "impact", target="start")
+    assert "app.py:1" in ask(workspace, "search_code", query="start")
+
+
+def test_the_parsed_rules_are_kept_between_calls_until_the_file_changes(tmp_path, monkeypatch):
+    write(tmp_path, ".gitignore", "gen/\n")
+    write(tmp_path, "app.py", "def start():\n    pass\n")
+    write(tmp_path, "gen/g.py", "def start():\n    pass\n")
+    workspace = workspace_for(tmp_path)
+    ask(workspace, "impact", target="start")
+    reads = []
+    original = tools.read_text
+    monkeypatch.setattr(tools, "read_text", lambda path: reads.append(path.name) or original(path))
+    ask(workspace, "search_code", query="start")
+    assert ".gitignore" not in reads
+    (tmp_path / ".gitignore").write_text("gen/\napp.py\n")
+    assert "app.py" not in ask(workspace, "search_code", query="start")
+
+
+def test_a_character_class_negation_means_what_git_means(tmp_path):
+    write(tmp_path, ".gitignore", "[^a]x.py\n")
+    ignores = codesearch.Ignores(tmp_path)
+    assert ignores.is_ignored("bx.py") and not ignores.is_ignored("ax.py")
+
+
+CALLBACK_SOURCES = [
+    ("class Button:\n    def on_click(self):\n        pass\n\n    def wire(self, bus):\n        bus.subscribe(self.on_click)\n",
+     "Button.on_click", "Button.wire"),
+    ("import threading\n\n\nclass Job:\n    def run(self):\n        pass\n\n    def start(self):\n"
+     "        threading.Thread(target=self.run).start()\n", "Job.run", "Job.start"),
+    ("import atexit\n\n\nclass Door:\n    def close(self):\n        pass\n\n    def open(self):\n"
+     "        atexit.register(self.close)\n", "Door.close", "Door.open"),
+    ("class Menu:\n    def on_click(self):\n        pass\n\n    def table(self):\n        return {'click': self.on_click}\n",
+     "Menu.on_click", "Menu.table"),
+]
+
+
+@pytest.mark.parametrize("source,target,holder", CALLBACK_SOURCES)
+def test_a_method_handed_over_through_self_is_a_reference(tmp_path, source, target, holder):
+    write(tmp_path, "a.py", source)
+    answer = ask(workspace_for(tmp_path), "impact", target=target, depth=1)
+    assert holder in answer and "referenced, not called" in answer and "[likely]" not in answer
+
+
+def test_reading_self_data_is_still_not_a_caller(tmp_path):
+    write(tmp_path, "a.py", "class Box:\n    def size(self):\n        return 1\n\n    def peek(self):\n        return self.size\n\n\n"
+                            "class Other:\n    def size(self):\n        return 2\n")
+    answer = ask(workspace_for(tmp_path), "impact", target="Other.size", depth=1)
+    assert "Box.peek" not in answer
+
+
+def test_the_answer_never_claims_to_be_exact_about_references(tmp_path):
+    write(tmp_path, "a.py", "def start():\n    pass\n")
+    assert "Exact" not in ask(workspace_for(tmp_path), "impact", target="start")
+
+
+def test_a_failed_save_leaves_no_temporary_file(tmp_path, monkeypatch):
+    import os
+    write(tmp_path, "a.py", "def f():\n    pass\n")
+    cache = tmp_path.parent / "failing-cache"
+
+    def refuse(source, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", refuse)
+    mapper = repomap.RepoMap(tmp_path, cache)
+    mapper.entries()
+    assert "Couldn't save" in mapper.problem
+    assert list(cache.glob("*.tmp")) == []

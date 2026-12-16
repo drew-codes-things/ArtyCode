@@ -28,6 +28,7 @@ BM25_K1 = 1.5
 BM25_B = 0.75
 NAME_WEIGHT = 3
 ANY_FOLDERS = "**"
+MAX_RULE_SEGMENTS = 64
 MODULE_FILE = "<module>"
 FILE_AND_LINE = re.compile(r"^(.+):(\d+)$")
 IDENTIFIER_WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
@@ -148,26 +149,58 @@ def ignore_rule(line: str) -> IgnoreRule | None:
     text = text[1:] if negated else text
     folders_only = text.endswith("/")
     text = text.rstrip("/").removeprefix("\\")
-    segments = tuple(part for part in text.split("/") if part)
-    if not segments:
+    segments = collapsed_segments(part for part in text.split("/") if part)
+    if not segments or len(segments) > MAX_RULE_SEGMENTS:
         return None
     return IgnoreRule(segments, "/" in text, negated, folders_only)
 
 
+def collapsed_segments(parts) -> tuple:
+    kept = []
+    for part in parts:
+        if part == ANY_FOLDERS and kept and kept[-1] == ANY_FOLDERS:
+            continue
+        kept.append(part.replace("[^", "[!"))
+    return tuple(kept)
+
+
+def file_stamp(place: Path) -> tuple | None:
+    try:
+        if place.is_symlink() or not place.is_file():
+            return None
+        info = place.stat()
+    except OSError:
+        return None
+    return (info.st_mtime_ns, info.st_size)
+
+
 class Ignores:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, store: dict | None = None):
         self.root = root
         self.rules = {}
         self.verdicts = {}
+        self.store = store if store is not None else {}
+
+    def gitignore_place(self, folder: str) -> Path:
+        return self.root / folder / ".gitignore" if folder else self.root / ".gitignore"
+
+    def signature(self) -> tuple | None:
+        return file_stamp(self.gitignore_place(""))
 
     def rules_in(self, folder: str) -> list[IgnoreRule]:
         if folder not in self.rules:
-            place = self.root / folder / ".gitignore" if folder else self.root / ".gitignore"
-            try:
-                lines = [] if place.is_symlink() or not place.is_file() else tools.read_text(place).splitlines()
-            except OSError:
-                lines = []
-            self.rules[folder] = [rule for rule in map(ignore_rule, lines) if rule]
+            place = self.gitignore_place(folder)
+            stamp = file_stamp(place)
+            kept = self.store.get(str(place))
+            if kept is not None and kept[0] == stamp:
+                self.rules[folder] = kept[1]
+            else:
+                try:
+                    lines = [] if stamp is None else tools.read_text(place).splitlines()
+                except OSError:
+                    lines = []
+                self.rules[folder] = [rule for rule in map(ignore_rule, lines) if rule]
+                self.store[str(place)] = (stamp, self.rules[folder])
         return self.rules[folder]
 
     def matches(self, relative: str, is_folder: bool) -> bool:
@@ -298,6 +331,8 @@ class Index:
     def judge_python(self, site: Site, target: Definition) -> tuple[str, int] | None:
         if site.kind == repomap.METHOD_ON_SELF:
             return self.judge_own_method(site, target)
+        if site.kind == REFERENCE_KIND and site.receiver in repomap.SELF_NAMES:
+            return self.judge_own_reference(site, target)
         if site.kind == repomap.METHOD_ON_OTHER:
             return self.judge_other_method(site, target)
         return self.judge_plain_name(site, target)
@@ -308,6 +343,11 @@ class Index:
         if wanted and self.defines_here(site.file, wanted):
             return (EXACT, 1) if (target.file, target.qual) == (site.file, wanted) else None
         return self.by_count(self.candidates(site.name, methods=True), target)
+
+    def judge_own_reference(self, site: Site, target: Definition) -> tuple[str, int] | None:
+        owner = self.class_around(site.file, site.scope)
+        wanted = f"{owner}.{site.name}" if owner else ""
+        return (EXACT, 1) if (target.file, target.qual) == (site.file, wanted) else None
 
     def judge_other_method(self, site: Site, target: Definition) -> tuple[str, int] | None:
         imported = self.imports_of(site.file).get(site.receiver) if "." not in site.receiver else None
@@ -357,13 +397,17 @@ class Index:
 
 def code_index(workspace) -> Index:
     mapper = mapper_for(workspace)
-    entries = mapper.entries()
-    remembered = mapper.index_of
-    if remembered is not None and remembered[0] is entries and remembered[1].unread == mapper.unread:
-        return remembered[1]
-    index = Index(entries, mapper.unread, Ignores(workspace.root), mapper.truncated)
-    mapper.index_of = (entries, index)
-    return index
+    ignores = Ignores(workspace.root, workspace.ignore_rules)
+    with mapper.lock:
+        entries = mapper.entries()
+        unread, truncated = mapper.unread, mapper.truncated
+        remembered = mapper.index_of
+        if (remembered is not None and remembered[0] is entries and remembered[1].unread == unread
+                and remembered[2] == ignores.signature()):
+            return remembered[1]
+        index = Index(entries, unread, ignores, truncated)
+        mapper.index_of = (entries, index, ignores.signature())
+        return index
 
 
 def tests_reaching(index: Index, starts: list[Definition]) -> tuple[list[str], bool]:
@@ -462,7 +506,8 @@ def notes_for(index: Index, tree_unsure: bool, targets: list[Definition], names_
     if reasons:
         notes.append("Approximate: " + "; ".join(reasons) + ".")
     else:
-        notes.append("Exact for every call the parser can see in the indexed Python files.")
+        notes.append("Followed every call and every self or plain-name reference the parser can see in the indexed Python "
+                     "files; a method handed over as some other object's attribute without being called is not seen.")
     notes.extend(index_notes(index))
     return notes
 
@@ -643,7 +688,7 @@ def search_code(workspace, query, path=".", glob="*"):
     if not folder.is_relative_to(workspace.root):
         raise tools.ToolError(OUTSIDE_PROJECT.format(path=path, tool="search_code"))
     relative_place = "" if folder == workspace.root else folder.relative_to(workspace.root).as_posix()
-    ignores = Ignores(workspace.root)
+    ignores = Ignores(workspace.root, workspace.ignore_rules)
     hidden = (relative_place and (is_hidden_from_search(relative_place, ignores) if folder.is_file()
                                   else is_folder_hidden_from_search(relative_place, ignores)))
     if hidden:

@@ -200,6 +200,7 @@ class Workspace:
         self.lint = None
         self.repo_map = None
         self.code_map = None
+        self.ignore_rules = {}
         self.sandbox = None
         self.rules = None
         self.receipts = None
