@@ -8,6 +8,8 @@ import time
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
+from arty_cli.remote_model import THINKING_CHOICES, ModelOverride
+
 APP_FOLDER = "arty-cli"
 AUTO_CACHES_FOLDER = "auto-caches"
 PROJECT_KEY_CHARS = 16
@@ -19,9 +21,11 @@ RETIRED_DEFAULT_MODELS = ("arty/qwen2.5-coder:14b",)
 RETIRED_MODEL_PATH = "arty/hf.co/"
 PRIVATE_FILE_MODE = 0o600
 OPTIONAL_SETTINGS = ("context_tokens", "max_command_seconds", "search_with", "finish_check", "notify", "outside_url",
-                     "outside_key", "update_notice", "skipped_update")
+                     "outside_key", "outside_protocol", "remote_servers", "model_overrides", "update_notice", "skipped_update")
 SWITCHED_ON = ("on", "true", "yes", "1")
 SWITCHED_OFF = ("off", "false", "no", "0")
+LEGACY_SERVER_NAME = "outside"
+SERVER_NAME = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 TEMPORARY_NAME_BYTES = 8
 REPLACE_ATTEMPTS = 20
 REPLACE_PAUSE_SECONDS = 0.05
@@ -33,6 +37,7 @@ ENVIRONMENT_NAMES = {
     "access_client_secret": "ARTY_ACCESS_CLIENT_SECRET",
     "outside_url": "ARTY_OUTSIDE_URL",
     "outside_key": "ARTY_OUTSIDE_KEY",
+    "outside_protocol": "ARTY_OUTSIDE_PROTOCOL",
     "model": "ARTY_CLI_MODEL",
     "context_tokens": "ARTY_CLI_CONTEXT_TOKENS",
     "max_command_seconds": "ARTY_CLI_MAX_COMMAND_SECONDS",
@@ -48,6 +53,17 @@ class SettingsError(Exception):
 
 
 @dataclass(frozen=True)
+class RemoteServer:
+    name: str
+    url: str
+    key: str
+    protocol: str = ""
+
+    def is_valid(self) -> bool:
+        return bool(SERVER_NAME.match(self.name) and self.url and self.key)
+
+
+@dataclass(frozen=True)
 class Settings:
     base_url: str = ""
     remote_url: str = ""
@@ -56,6 +72,9 @@ class Settings:
     access_client_secret: str = ""
     outside_url: str = ""
     outside_key: str = ""
+    outside_protocol: str = ""
+    remote_servers: tuple[RemoteServer, ...] = ()
+    model_overrides: tuple[ModelOverride, ...] = ()
     model: str = DEFAULT_MODEL
     context_tokens: str = ""
     max_command_seconds: str = ""
@@ -72,7 +91,23 @@ class Settings:
         return bool(self.api_key and (self.base_url or self.remote_url))
 
     def has_outside(self) -> bool:
+        return bool(self.servers())
+
+    def has_legacy_server(self) -> bool:
         return bool(self.outside_url and self.outside_key)
+
+    def servers(self) -> tuple[RemoteServer, ...]:
+        named = {server.name for server in self.remote_servers}
+        if not self.has_legacy_server() or LEGACY_SERVER_NAME in named:
+            return self.remote_servers
+        legacy = RemoteServer(LEGACY_SERVER_NAME, self.outside_url, self.outside_key, self.outside_protocol)
+        return self.remote_servers + (legacy,)
+
+    def override_for(self, model: str) -> ModelOverride | None:
+        return next((override for override in self.model_overrides if override.model == model), None)
+
+    def uses_only_the_legacy_server(self) -> bool:
+        return not self.remote_servers and self.has_legacy_server()
 
 
 def positive_number(settings: Settings, name: str) -> int | None:
@@ -136,7 +171,54 @@ def read_file(path: Path) -> dict:
     if not isinstance(stored, dict):
         raise SettingsError(f"The settings in {path} should be a JSON object.")
     known = {field.name for field in fields(Settings)}
-    return {name: str(value) for name, value in stored.items() if name in known and value is not None}
+    return {name: stored_value(name, value, path) for name, value in stored.items()
+            if name in known and value is not None}
+
+
+def stored_value(name: str, value, path: Path):
+    if name == "remote_servers":
+        return stored_servers_in(value, path)
+    return stored_overrides_in(value, path) if name == "model_overrides" else str(value)
+
+
+def count_or_none(value, name: str, path: Path) -> int | None:
+    if value in (None, ""):
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise SettingsError(f"{name} in model_overrides in {path} should be a whole number above 0, not {value!r}.")
+    return value
+
+
+def stored_overrides_in(value, path: Path) -> tuple[ModelOverride, ...]:
+    if not isinstance(value, list):
+        raise SettingsError(f"model_overrides in {path} should be a list.")
+    found = []
+    for entry in value:
+        if not isinstance(entry, dict) or not isinstance(entry.get("model"), str) or not entry["model"]:
+            raise SettingsError(f"Each entry in model_overrides in {path} needs a model.")
+        thinking = str(entry.get("thinking") or "")
+        if thinking and thinking not in THINKING_CHOICES:
+            raise SettingsError(f"thinking in model_overrides in {path} should be one of "
+                                f"{', '.join(THINKING_CHOICES)}, not {thinking!r}.")
+        found.append(ModelOverride(entry["model"], count_or_none(entry.get("context_tokens"), "context_tokens", path),
+                                   count_or_none(entry.get("output_tokens"), "output_tokens", path), thinking))
+    return tuple(found)
+
+
+def stored_servers_in(value, path: Path) -> tuple[RemoteServer, ...]:
+    if not isinstance(value, list):
+        raise SettingsError(f"remote_servers in {path} should be a list of servers.")
+    found = []
+    for entry in value:
+        known = {field.name for field in fields(RemoteServer)}
+        if not isinstance(entry, dict) or not {"name", "url", "key"} <= set(entry):
+            raise SettingsError(f"Each server in remote_servers in {path} needs a name, url and key.")
+        server = RemoteServer(**{name: str(item) for name, item in entry.items() if name in known})
+        if not server.is_valid():
+            raise SettingsError(f"The server {server.name!r} in {path} has a bad name (use letters, digits, - and _), "
+                                "or no url or key.")
+        found.append(server)
+    return tuple(found)
 
 
 def is_retired_model(value: str) -> bool:
@@ -191,6 +273,14 @@ def save(settings: Settings, path: Path | None = None) -> Path:
     kept = {name: value for name, value in asdict(settings).items() if value or name not in OPTIONAL_SETTINGS}
     write_private_json(target, kept, indent=2)
     return target
+
+
+def stored_servers(path: Path | None = None) -> tuple[RemoteServer, ...]:
+    return Settings(**read_file(path or config_path())).servers()
+
+
+def remember_servers(servers: tuple[RemoteServer, ...], path: Path | None = None, **changes) -> Path:
+    return remember(path, remote_servers=servers, outside_url="", outside_key="", outside_protocol="", **changes)
 
 
 def remember(path: Path | None = None, **changes) -> Path:
