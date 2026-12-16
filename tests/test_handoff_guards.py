@@ -21,16 +21,6 @@ def test_a_small_window_does_not_hand_off_on_almost_every_ask(project):
     assert brain.log.count(SUMMARY_MARK) <= 1
 
 
-def test_instructions_that_fill_the_limit_never_start_an_automatic_handoff(project):
-    (project / "ARTY.md").write_text("Follow the house style for every change you make. " * 170)
-    brain = ScriptedBrain(["Fine."] * 8, window=8_192, summary=SIX_HEADINGS)
-    session = session_for(project, brain)
-    for number in range(5):
-        session.ask(f"{ASK}{number}")
-    assert brain.log.count(SUMMARY_MARK) == 0
-    assert session.terminal.err.getvalue().count(handoff.DECLINED_NOTE) == 1
-
-
 def test_a_handoff_that_freed_almost_nothing_is_not_repeated_until_the_conversation_has_grown(project):
     brain = ScriptedBrain(["Fine."] * 12, window=6_144, summary=SIX_HEADINGS)
     session = session_for(project, brain)

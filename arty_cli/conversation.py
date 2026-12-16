@@ -150,6 +150,8 @@ class Conversation:
         self.handoff_floor = None
         self.declined_told = False
         self.cleared_changes = []
+        self.seen_checkpoints = []
+        self.dropped_paths = {}
         self.listing = models.Listing(lambda: models.listed_for(self.client, self.client.model))
         self.turns = []
         self.request, self.done = "", []
@@ -208,6 +210,9 @@ class Conversation:
     def restored(self, saved) -> list[dict]:
         self.workspace.todos = list(getattr(saved, "todos", None) or [])
         self.workspace.checkpoints = list(getattr(saved, "checkpoints", None) or [])
+        self.cleared_changes = list(getattr(saved, "cleared_changes", None) or [])
+        self.seen_checkpoints = list(self.workspace.checkpoints)
+        self.dropped_paths = {}
         self.workspace.undone = []
         kept = list(saved.messages or [])
         self.scoped_loads = scoped_loads_from(list(getattr(saved, "scoped_loads", None) or []))
@@ -289,6 +294,7 @@ class Conversation:
             self.terminal.note(FOLLOWING_NOTE.format(path=self.workspace.shown(path), folder=folder))
 
     def after_round(self) -> None:
+        self.sync_changes()
         self.load_scoped_notes()
         self.remember()
 
@@ -312,7 +318,8 @@ class Conversation:
     def remember(self) -> None:
         self.saved.save(self.messages, self.client.model, todos=self.workspace.todos,
                         checkpoints=self.workspace.checkpoints,
-                        scoped_loads=[load.stored() for load in self.scoped_loads], boundaries=self.boundaries)
+                        scoped_loads=[load.stored() for load in self.scoped_loads], boundaries=self.boundaries,
+                        cleared_changes=self.cleared_changes)
 
     def offered(self) -> list[dict]:
         return agent.offered_definitions(self.extras, self.situational)
@@ -360,7 +367,8 @@ class Conversation:
         limit = self.compact_limit()
         grown = self.handoff_floor is None or context.estimated_tokens(messages, self.client) >= (
             self.handoff_floor + limit * handoff.MIN_GROWTH_SHARE)
-        if grown and self.fixed_tokens(messages) < limit * handoff.MAX_FIXED_SHARE:
+        smallest = self.fixed_tokens(messages) + handoff.MIN_NOTE_TOKENS + handoff.OVERHEAD_TOKENS
+        if grown and smallest <= limit * handoff.LAND_SHARE:
             return True
         if not self.declined_told:
             self.declined_told = True
@@ -559,8 +567,9 @@ class Conversation:
     def clear(self) -> None:
         self.mark_history_boundary()
         self.messages = self.fresh()
-        self.goal, self.handoff_floor = "", None
+        self.goal, self.handoff_floor, self.declined_told = "", None, False
         self.cleared_changes = list(self.workspace.checkpoints)
+        self.seen_checkpoints, self.dropped_paths, self.originals = [], {}, {}
         self.turns = []
         self.touched = set()
         claims.forget(self.workspace)
@@ -597,10 +606,17 @@ class Conversation:
         return fitted
 
     def changed_files(self, messages: list[dict]) -> list[str]:
-        forgotten = {id(kept) for kept in self.cleared_changes}
-        paths = [kept.path for kept in self.workspace.checkpoints if id(kept) not in forgotten]
-        return list(dict.fromkeys(self.workspace.shown(path) for path in paths
+        self.sync_changes()
+        live = [kept.path for kept in self.workspace.checkpoints if kept not in self.cleared_changes]
+        return list(dict.fromkeys(self.workspace.shown(path) for path in [*self.dropped_paths, *live]
                                   if not rules.is_record_path(self.workspace, path)))
+
+    def sync_changes(self) -> None:
+        now = {id(kept) for kept in self.workspace.checkpoints} | {id(kept) for kept in self.workspace.undone}
+        for kept in self.seen_checkpoints:
+            if id(kept) not in now and kept not in self.cleared_changes:
+                self.dropped_paths[kept.path] = None
+        self.seen_checkpoints = list(self.workspace.checkpoints)
 
     def goal_of(self, messages: list[dict]) -> str:
         if self.goal:
@@ -611,9 +627,8 @@ class Conversation:
                 return content
         return self.request
 
-    def handoff_note(self, messages: list[dict], instructions: str) -> str:
+    def handoff_note(self, messages: list[dict], instructions: str, room: int) -> str:
         facts = handoff.facts_from(messages, self.changed_files(messages))
-        room = handoff.note_chars(self.compact_limit())
         try:
             return handoff.note_with_facts(self.summary_of(messages, instructions, facts), facts, room)
         except providers.ERRORS as error:
@@ -639,19 +654,21 @@ class Conversation:
                 pinned.append(dropped[index + 1])
         return pinned
 
-    def kept_from(self, messages: list[dict], reserved_tokens: int = 0) -> int:
-        budget = handoff.tail_budget(self.compact_limit(), self.fixed_tokens(messages), reserved_tokens)
-        return handoff.tail_start(messages, budget, self.client)
-
-    def install_handoff(self, messages: list[dict], start: int, lead: str, acknowledged: bool) -> int:
+    def install_handoff(self, messages: list[dict], lead: str, acknowledged: bool) -> int:
         before = context.estimated_tokens(messages, self.client)
         saved, why_not = self.archive(messages)
+        self.originals = {}
         pointer = handoff.TRANSCRIPT_POINTER if saved else ""
+        head = {"role": "user", "content": f"{lead}\n\n{pointer}" if pointer else lead}
+        ack = {"role": "assistant", "content": SUMMARY_ACK}
+        limit = self.compact_limit()
+        used = context.estimated_tokens(self.fresh() + self.pinned_in(messages) + [head, ack], self.client)
+        start = handoff.tail_start(messages, handoff.tail_budget(limit, used), self.client)
         tail = messages[start:]
         opening = self.fresh() + self.pinned_in(messages[:start])
-        rebuilt = opening + [{"role": "user", "content": f"{lead}\n\n{pointer}" if pointer else lead}]
+        rebuilt = opening + [head]
         if tail and tail[0].get("role") == "user" or not tail and acknowledged:
-            rebuilt.append({"role": "assistant", "content": SUMMARY_ACK})
+            rebuilt.append(ack)
         self.mark_history_boundary(tail)
         messages[:] = rebuilt + tail
         self.scoped_from(messages)
@@ -659,12 +676,29 @@ class Conversation:
         if saved:
             self.situational.add(handoff.TRANSCRIPT_TOOL)
         self.handoff_floor = context.estimated_tokens(messages, self.client)
-        self.declined_told = False
         self.remember()
-        self.terminal.note(handoff.compacted_line(before - context.estimated_tokens(messages, self.client),
-                                                  context.estimated_tokens(messages, self.client),
-                                                  self.compact_limit(), saved, why_not))
+        self.terminal.note(handoff.compacted_line(before - self.handoff_floor, self.handoff_floor, limit, saved,
+                                                  why_not))
         return len(opening)
+
+    def hand_off(self, messages: list[dict], instructions: str, squeezing: bool) -> int:
+        limit = self.compact_limit()
+        room = max(int(limit * handoff.LAND_SHARE) - self.fixed_tokens(messages) - handoff.OVERHEAD_TOKENS,
+                   handoff.MIN_NOTE_TOKENS)
+        cap = max(min(int(limit * handoff.NOTE_SHARE), room // 2 if squeezing else room), handoff.MIN_NOTE_TOKENS)
+        note = self.handoff_note(messages, instructions, int(cap * context.CHARS_PER_TOKEN))
+        self.goal = self.goal_of(messages)
+        if not squeezing:
+            index = self.install_handoff(messages, f"{SUMMARY_LEAD}\n{note}", acknowledged=True)
+            self.tell_remote(remote.compacted_event(note, SUMMARY_LEADS, handoff.POINTER_LEAD))
+            return index
+        carried = "\n\n".join(part for part in (self.work_so_far(), self.carried_state(messages)) if part)
+        spare = max(room - context.text_tokens(note), 0)
+        parts = (COMPACTED_LEAD, f"{SUMMARY_HEADING}\n{note}", tools.clipped(carried, int(spare * context.CHARS_PER_TOKEN)))
+        carry_on = "\n\n".join(part for part in parts if part)
+        index = self.install_handoff(messages, carry_on, acknowledged=False)
+        self.tell_remote(remote.compacted_event(carry_on, SUMMARY_LEADS, handoff.POINTER_LEAD))
+        return index
 
     def work_so_far(self) -> str:
         parts = [f"{REQUEST_LEAD}\n{self.request}"] if self.request else []
@@ -724,7 +758,8 @@ class Conversation:
             return
         view = self.last_changed_file()
         if view:
-            messages[-1] = {**messages[-1], "content": f"{messages[-1].get('content') or ''}\n\n{view}"}
+            self.keeping_originals(messages, lambda: messages.__setitem__(
+                -1, {**messages[-1], "content": f"{messages[-1].get('content') or ''}\n\n{view}"}))
 
     def carried_state(self, messages: list[dict]) -> str:
         output = self.last_command_output(messages)
@@ -744,21 +779,13 @@ class Conversation:
             self.terminal.note(PRUNED_NOTE)
             self.measure_room()
             return
-        if not self.worth_handing_off(messages):
+        if not overflowed and not self.worth_handing_off(messages):
             return
         instructions = self.compact_instructions(AUTOMATIC)
         if instructions is None:
             return
-        note = f"{SUMMARY_HEADING}\n{self.handoff_note(messages, instructions)}"
-        carried_room = context.text_tokens(note + self.work_so_far()) + int(
-            self.workspace.result_chars * CARRIED_STATE_SHARE / context.CHARS_PER_TOKEN)
-        start = self.kept_from(messages, carried_room)
-        parts = (COMPACTED_LEAD, note, self.work_so_far(), self.carried_state(messages[:start]))
-        carry_on = "\n\n".join(part for part in parts if part)
-        self.goal = self.goal_of(messages)
-        self.turn_start = self.install_handoff(messages, start, carry_on, acknowledged=False)
+        self.turn_start = self.hand_off(messages, instructions, squeezing=True)
         self.compacted_in_turn = True
-        self.tell_remote(remote.compacted_event(carry_on, SUMMARY_LEADS, handoff.POINTER_LEAD))
 
     def measure_room(self) -> None:
         if self.terminal.measure:
@@ -768,11 +795,7 @@ class Conversation:
         instructions = self.compact_instructions(trigger)
         if instructions is None:
             return False
-        note = self.handoff_note(self.messages, instructions)
-        self.goal = self.goal_of(self.messages)
-        start = self.kept_from(self.messages, context.text_tokens(note))
-        self.install_handoff(self.messages, start, f"{SUMMARY_LEAD}\n{note}", acknowledged=True)
-        self.tell_remote(remote.compacted_event(note, SUMMARY_LEADS, handoff.POINTER_LEAD))
+        self.hand_off(self.messages, instructions, squeezing=False)
         return True
 
     def running(self, state: str):

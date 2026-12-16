@@ -235,7 +235,7 @@ class Session(Conversation):
             return
         self.saved = found
         self.transcripts = self.workspace.transcripts = handoff.Transcripts.beside(found)
-        self.goal, self.handoff_floor = "", None
+        self.goal, self.handoff_floor, self.declined_told = "", None, False
         self.messages = self.restored(found)
         self.settle_unfinished_actions()
         self.turns = []

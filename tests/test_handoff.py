@@ -67,11 +67,17 @@ def fill_to(session, tokens):
         session.messages.append({"role": "assistant", "content": "ok then " * 5})
 
 
-def test_the_trigger_is_a_named_share_of_the_context_limit(project):
-    session = session_for(project, ScriptedBrain([]))
+def test_a_large_window_triggers_at_a_named_share_of_the_context_limit(project):
+    session = session_for(project, ScriptedBrain([], window=context.LARGE_WINDOW_TOKENS))
     full = context.compact_limit(session.client, session.sent_definitions())
     assert 0 < context.HANDOFF_SHARE < 1
     assert session.compact_limit() == int(full * context.HANDOFF_SHARE)
+
+
+def test_a_small_window_triggers_exactly_where_it_did_before_handoffs(project):
+    for window in (6_144, 8_192, 24_576, context.LARGE_WINDOW_TOKENS - 1):
+        session = session_for(project, ScriptedBrain([], window=window))
+        assert session.compact_limit() == context.compact_limit(session.client, session.sent_definitions())
 
 
 def test_a_conversation_under_the_share_is_not_compacted_before_the_next_call(project):

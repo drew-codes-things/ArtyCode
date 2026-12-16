@@ -1601,9 +1601,7 @@ DEFINITIONS = [
                  "required": ["text", "status"]}}}, ["items"]),
     function("web_fetch", "Fetch a web page (documentation, an issue, an API reference) as text.",
              {"url": TEXT}, ["url"]),
-    function(TRANSCRIPT_TOOL, "Search the saved word-for-word transcripts of earlier parts of this project's "
-                              "conversations, the ones a handoff note replaced. Every word of the query must appear. "
-                              "Returns short excerpts with the transcript and turn number.",
+    function(TRANSCRIPT_TOOL, "Search saved earlier conversation. All words must match.",
              {"query": TEXT}, ["query"]),
 ]
 

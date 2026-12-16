@@ -137,18 +137,23 @@ results and file contents shortened so it fits.
 
 ### Handoff notes and transcripts
 
-The conversation is handed off when it reaches 80% of the room before a summary (the number `/status` and the footer
-show), after the pruning above has not been enough, or when you type `/compact`. It happens before the next call to the
+The conversation is handed off when it reaches the room before a summary (the number `/status` and the footer show; on
+a window of 32,768 tokens or more the handoff starts at 80% of it, so the note has room to be written), after the
+pruning above has not been enough, or when you type `/compact`. A small window is handed off exactly where it was
+summarised before, because there an early handoff costs more than it saves. It happens before the next call to the
 model. One call writes a note for the model itself, with a fixed request that asks for these headings: Goal, Decisions
 made, Current state of the files touched, What is next, Open questions and Commands that verify the work. The request
 carries ArtyCode's own record of the files changed and of the latest tool results, and the note ends with that same
-record, so the list of files in it is never the model's guess.
+record. That list covers what the file tools changed; a command can change other files, and the note is asked to say so.
 
 - The list of files changed is ArtyCode's live record of changes (so a refused write, a write in plan mode or one
-  you `/undo`ne is not in it, and `/clear` starts it afresh). The note itself is cut to 15% of the room, and what is
-  kept word for word is sized so the conversation lands under 70% of the room.
-- An automatic handoff is skipped, with one line saying why, when the instructions and pinned notes alone take 60% of
-  the room or the last handoff has not been outgrown by 15% of the room; `/compact` still works. While it runs
+  you `/undo`ne is not in it, and `/clear` starts it afresh, also after you resume the session). The note itself is cut
+  to 12% of the room, and the instructions, the note, the pointer and what is kept word for word together land under 70%
+  of the room.
+- An automatic handoff before a request is skipped, once, with one line saying why, when the instructions and pinned
+  notes plus the smallest note would not land under 70% of the room or the last handoff has not been outgrown by 15% of
+  the room; `/compact` still works. When the model refuses a request as too long, the conversation is always handed off
+  (the note and what is kept shrink as far as needed), never skipped. While it runs
   before a request it says so and Esc stops it. Tool results the pruner shortened are saved in full in the transcript.
 - If that call fails or comes back empty, a plain note is made from the records instead: the goal (your first
   request), the files changed and the last 10 tool calls with what each showed. The work carries on either way.

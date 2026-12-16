@@ -62,19 +62,22 @@ class Saved:
     checkpoints: list = field(default_factory=list)
     scoped_loads: list = field(default_factory=list)
     boundaries: int | None = None
+    cleared_changes: list = field(default_factory=list)
 
     @property
     def first_request(self) -> str:
         return first_request_of(self.messages)
 
     def save(self, messages: list[dict], model: str, todos=None, checkpoints=None, scoped_loads=None,
-             boundaries: int | None = None) -> None:
+             boundaries: int | None = None, cleared_changes=None) -> None:
         self.messages, self.model, self.boundaries = messages, model, boundaries
+        self.cleared_changes = list(cleared_changes or [])[-MAX_SAVED_CHECKPOINTS:]
         self.scoped_loads = list(scoped_loads or [])
         self.todos, self.checkpoints = list(todos or []), list(checkpoints or [])[-MAX_SAVED_CHECKPOINTS:]
         self.path.parent.mkdir(parents=True, exist_ok=True)
         stored = {"model": model, "messages": messages, "todos": self.todos, "scoped_loads": self.scoped_loads,
-                  "checkpoints": [stored_checkpoint(kept) for kept in self.checkpoints]}
+                  "checkpoints": [stored_checkpoint(kept) for kept in self.checkpoints],
+                  "cleared_changes": [stored_checkpoint(kept) for kept in self.cleared_changes]}
         if boundaries is not None:
             stored["boundaries"] = boundaries
         settings.write_private_json(self.path, stored)
@@ -110,9 +113,11 @@ class Store:
         checkpoints = stored.get("checkpoints")
         found = [checkpoint_from(kept) for kept in checkpoints] if isinstance(checkpoints, list) else []
         messages = [kept for kept in stored["messages"] if isinstance(kept, dict)]
+        cleared = stored.get("cleared_changes")
+        cleared_found = [checkpoint_from(kept) for kept in cleared] if isinstance(cleared, list) else []
         return Saved(path.stem, path, messages, str(stored.get("model") or ""), todos_from(stored.get("todos")),
                      [kept for kept in found if kept is not None], scoped_loads_from(stored.get("scoped_loads")),
-                     boundaries_from(stored.get("boundaries")))
+                     boundaries_from(stored.get("boundaries")), [kept for kept in cleared_found if kept is not None])
 
     def listed(self, project: Path) -> list[Saved]:
         folder = self.folder(project)

@@ -1,0 +1,132 @@
+import pytest
+
+from arty_cli import brain as brain_module
+from arty_cli import context, handoff, sessions, tools
+from tests.scripted import SUMMARY_MARK, ScriptedBrain, is_summary_request, project, session_for
+
+__all__ = ["project"]
+SIX_HEADINGS = "".join(f"{name}: {'details about the work so far ' * 8}\n" for name in handoff.SECTIONS)
+STEP = "please carry on with the next step of the job " * 1_000
+SMALL_WINDOW = 6_144
+MOST_NOTE_CALLS_BEFORE_HANDOFFS = {1_000: 4, 1_500: 4, 2_000: 6, 3_000: 7}
+MOST_NOTE_CALLS_ON_FIVE_ASKS = {1_500: 1, 2_000: 1, 3_000: 2}
+
+
+class OverflowBrain(ScriptedBrain):
+    def reply(self, messages, tools, on_text):
+        if not is_summary_request(messages):
+            used = context.estimated_tokens(messages, self) + context.tool_tokens(tools, self)
+            if used > self.window - context.REPLY_ROOM_TOKENS:
+                raise brain_module.WindowOverflow("too long", "m", self.window)
+        return super().reply(messages, tools, on_text)
+
+
+def ask_many(session, chars, asks):
+    answered = 0
+    for number in range(asks):
+        done = session.ask(f"{STEP[:chars]}{number}")
+        answered += bool(done) and session.messages[-1].get("content") == "Fine."
+    return answered
+
+
+@pytest.mark.parametrize("chars", sorted(MOST_NOTE_CALLS_BEFORE_HANDOFFS))
+def test_a_small_window_never_writes_more_notes_than_it_did_before_handoffs(project, chars):
+    brain = ScriptedBrain(["Fine."] * 20, window=SMALL_WINDOW, summary=SIX_HEADINGS)
+    ask_many(session_for(project, brain), chars, 15)
+    assert brain.log.count(SUMMARY_MARK) <= MOST_NOTE_CALLS_BEFORE_HANDOFFS[chars]
+
+
+@pytest.mark.parametrize("chars", sorted(MOST_NOTE_CALLS_ON_FIVE_ASKS))
+def test_the_original_small_window_repro_writes_at_most_what_it_did_before(project, chars):
+    brain = ScriptedBrain(["Fine."] * 8, window=SMALL_WINDOW, summary=SIX_HEADINGS)
+    ask_many(session_for(project, brain), chars, 5)
+    assert brain.log.count(SUMMARY_MARK) <= MOST_NOTE_CALLS_ON_FIVE_ASKS[chars]
+
+
+@pytest.mark.parametrize("instruction_tokens", [1_200, 1_800, 2_400])
+@pytest.mark.parametrize("chars", [1_000, 2_000])
+def test_a_window_the_model_refuses_is_always_compacted_so_every_ask_is_answered(project, instruction_tokens, chars):
+    (project / "ARTY.md").write_text(("Follow the house style for every change you make. " * 400)[:int(instruction_tokens * 3.5)])
+    brain = OverflowBrain(["Fine."] * 25, window=8_192, summary=SIX_HEADINGS)
+    assert ask_many(session_for(project, brain), chars, 15) == 15
+
+
+def test_instructions_that_fill_the_room_skip_the_automatic_handoff_say_so_once_and_still_compact_on_overflow(project):
+    (project / "ARTY.md").write_text("Follow the house style for every change you make. " * 170)
+    brain = OverflowBrain(["Fine."] * 25, window=8_192, summary=SIX_HEADINGS)
+    session = session_for(project, brain)
+    assert ask_many(session, 2_000, 15) == 15
+    assert session.terminal.err.getvalue().count(handoff.DECLINED_NOTE) == 1
+
+
+@pytest.mark.parametrize("window", [6_144, 8_192, 24_576, 40_960])
+def test_a_handoff_lands_under_the_landing_share_even_when_asks_are_big(project, window):
+    brain = ScriptedBrain(["Fine."] * 40, window=window, summary=SIX_HEADINGS)
+    session = session_for(project, brain)
+    landed = []
+    install = session.install_handoff
+
+    def watching(*arguments, **keywords):
+        result = install(*arguments, **keywords)
+        landed.append(context.estimated_tokens(session.messages, brain))
+        return result
+
+    session.install_handoff = watching
+    ask_many(session, window * 4 // 5, 25)
+    assert landed
+    assert max(landed) <= int(session.compact_limit() * handoff.LAND_SHARE)
+
+
+def test_the_smallest_possible_landing_is_asserted_by_the_gate(project):
+    brain = ScriptedBrain(["Fine."], window=SMALL_WINDOW, summary=SIX_HEADINGS)
+    session = session_for(project, brain)
+    smallest = session.fixed_tokens(session.messages) + handoff.MIN_NOTE_TOKENS + handoff.OVERHEAD_TOKENS
+    assert smallest <= session.compact_limit() * handoff.LAND_SHARE
+
+
+def test_more_than_the_checkpoint_cap_of_writes_still_lists_every_path(project):
+    brain = ScriptedBrain(["Fine."], window=24_576, summary=SIX_HEADINGS)
+    session = session_for(project, brain)
+    for number in range(105):
+        tools.write_file(session.workspace, f"f{number:03d}.txt", "x")
+        session.after_round()
+    listed = session.changed_files(session.messages)
+    assert all(f"f{number:03d}.txt" in listed for number in range(105))
+
+
+def test_the_originals_kept_for_the_archive_are_dropped_once_archived(project):
+    brain = ScriptedBrain(["Fine."], window=24_576, summary=SIX_HEADINGS)
+    session = session_for(project, brain)
+    session.ask("hello")
+    session.originals[0] = {"role": "user", "content": "kept"}
+    session.compact()
+    assert session.originals == {}
+
+
+def test_clearing_forgets_the_originals_and_the_declined_notice(project):
+    brain = ScriptedBrain(["Fine."], window=24_576)
+    session = session_for(project, brain)
+    session.originals[0] = {"role": "user", "content": "kept"}
+    session.declined_told = True
+    session.clear()
+    assert session.originals == {} and session.declined_told is False
+
+
+def test_the_changes_cleared_by_clear_are_saved_with_the_session_and_stay_cleared_after_resume(project):
+    brain = ScriptedBrain(["Fine."] * 4, window=24_576, summary=SIX_HEADINGS)
+    session = session_for(project, brain)
+    tools.write_file(session.workspace, "old.txt", "x")
+    session.clear()
+    tools.write_file(session.workspace, "new.txt", "x")
+    session.ask("go")
+    saved = session.saved
+    assert [kept.path for kept in saved.cleared_changes] == [session.workspace.resolve("old.txt")]
+    reread = sessions.Store(saved.path.parent.parent).read(saved.path)
+    fresh = session_for(project, ScriptedBrain(["Fine."], window=24_576))
+    fresh.restored(reread)
+    listed = fresh.changed_files(fresh.messages)
+    assert "new.txt" in listed and "old.txt" not in listed
+
+
+def test_the_note_request_says_the_changed_files_list_covers_file_tools_only():
+    assert "file tools only" in handoff.REQUEST

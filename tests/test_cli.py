@@ -253,7 +253,7 @@ class SummaryFailsBrain(FakeBrain):
 def test_a_provider_error_while_summarising_keeps_the_chat_open(ready, monkeypatch, capsys):
     monkeypatch.setattr(cli.brain, "Brain", SummaryFailsBrain)
     monkeypatch.setattr(cli.Session, "compact_limit", lambda self: 10)
-    monkeypatch.setattr(handoff, "MAX_FIXED_SHARE", 1_000)
+    monkeypatch.setattr(cli.Session, "worth_handing_off", lambda self, messages: True)
     monkeypatch.setattr("sys.stdin", io.StringIO("first\nsecond\n/exit\n"))
     assert cli.main([]) == 0
     assert "The brain is busy" in capsys.readouterr().err

@@ -10,6 +10,7 @@ DEFAULT_WINDOW_TOKENS = 12_288
 REPLY_ROOM_TOKENS = 2_048
 SAFETY_SHARE = 0.9
 HANDOFF_SHARE = 0.8
+LARGE_WINDOW_TOKENS = 32_768
 SMALLEST_SHARE = 0.25
 RESULT_SHARE = 0.25
 SMALLEST_RESULT_CHARS = 2_000
@@ -94,7 +95,8 @@ def compact_limit(client, offered: list[dict] | None = None) -> int:
 
 
 def handoff_limit(client, offered: list[dict] | None = None) -> int:
-    return int(compact_limit(client, offered) * HANDOFF_SHARE)
+    full = compact_limit(client, offered)
+    return int(full * HANDOFF_SHARE) if window_tokens(client) >= LARGE_WINDOW_TOKENS else full
 
 
 def result_chars(limit_tokens: int, client=None) -> int:
