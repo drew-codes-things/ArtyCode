@@ -304,3 +304,23 @@ def test_go_vet_never_runs_another_toolchain(project, tmp_path, real_go):
     checker(project, go_vet=True).problems(project / "main.go", "")
     assert not marker.exists()
     assert real_go == []
+
+
+def test_an_interrupted_checker_takes_its_children_with_it(project, tmp_path, monkeypatch):
+    marker = tmp_path / "child-lived"
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    script = folder / "pyflakes"
+    script.write_text(f"#!/bin/sh\n{SYSTEM_PATH}\n(sleep 1; touch '{marker}') &\nsleep 30\n")
+    script.chmod(0o755)
+
+    def interrupted(process, timeout=None):
+        time.sleep(0.3)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(lint.subprocess.Popen, "communicate", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        checker(project).problems(project / "app.py", "x = 1\n")
+    monkeypatch.undo()
+    time.sleep(1.5)
+    assert not marker.exists()

@@ -26,9 +26,9 @@ your machine, and puts a short list (ten lines at most) in the tool result so th
   your module cache gives a "module lookup disabled" line, which is left out.
 
 These checkers follow the same rules as the linter: only programs found outside the project, run in the sandbox when
-there is one, and never in a way that asks anything. Each gets 5 seconds and is stopped after that, together with any
-programs it started, so an edit never waits long. Turn them off with `"diagnosticsAfterEdits": false` in
-`settings.json` (the linter above stays on).
+there is one, and never in a way that asks anything. Each gets 5 seconds and is stopped after that, or when you
+interrupt, together with any programs it started (on Windows only the checker itself is stopped), so an edit never
+waits long. Turn them off with `"diagnosticsAfterEdits": false` in `settings.json` (the linter above stays on).
 
 At the start (and after `/clear` or a summary) the model gets a short map of the project: the files with their main
 classes and functions, the most used first, tests last, about 3,600 characters at most. It is built with the standard

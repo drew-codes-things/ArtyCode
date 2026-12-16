@@ -67,7 +67,7 @@ def finished_run(run: list[str], folder: Path, timeout_seconds: float, environme
                           errors="replace", env=environment, start_new_session=True) as process:
         try:
             stdout, stderr = process.communicate(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
+        except BaseException:
             stop_group(process)
             raise
     return subprocess.CompletedProcess(run, process.returncode, stdout, stderr)
