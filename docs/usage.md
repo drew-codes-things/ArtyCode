@@ -13,6 +13,7 @@ arty -p "fix the build" --output-format stream-json  # one JSON line per step as
 arty --continue                              # carry on with the last conversation here
 arty --resume <id>                           # an earlier one (/resume picks one in the chat)
 arty --remote                                # chat, shared with your phone and starfire.ai (see Remote control)
+arty acp                                     # serve an editor over the Agent Client Protocol (see Using it from an editor)
 ```
 
 ## Output for scripts

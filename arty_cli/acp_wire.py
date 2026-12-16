@@ -1,0 +1,117 @@
+import contextlib
+import json
+import signal
+import threading
+
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
+METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
+AUTH_REQUIRED = -32000
+SESSION_NOT_FOUND = -32002
+JSONRPC_VERSION = "2.0"
+MAX_FRAME_BYTES = 8 * 1024 * 1024
+DISCARD_CHUNK_BYTES = 65_536
+ENCODING = "utf-8"
+
+
+class RpcError(Exception):
+    def __init__(self, code: int, message: str, data=None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.data = data
+
+    def body(self) -> dict:
+        found = {"code": self.code, "message": self.message}
+        if self.data is not None:
+            found["data"] = self.data
+        return found
+
+
+class FrameTooLarge(Exception):
+    pass
+
+
+class ClientGone(Exception):
+    pass
+
+
+class FrameReader:
+    def __init__(self, stream, limit: int = MAX_FRAME_BYTES):
+        self.stream = stream
+        self.limit = limit
+
+    def discard_rest_of_line(self) -> None:
+        while True:
+            chunk = self.stream.readline(DISCARD_CHUNK_BYTES)
+            if not chunk or chunk.endswith(b"\n"):
+                return
+
+    def next_line(self) -> bytes | None:
+        while True:
+            line = self.stream.readline(self.limit + 1)
+            if not line:
+                return None
+            if len(line) > self.limit and not line.endswith(b"\n"):
+                self.discard_rest_of_line()
+                raise FrameTooLarge(f"a message was larger than {self.limit} bytes")
+            if line.strip():
+                return line
+
+
+def decoded(line: bytes) -> dict:
+    try:
+        message = json.loads(line.decode(ENCODING))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise RpcError(PARSE_ERROR, f"the message was not valid JSON: {error}") from None
+    if not isinstance(message, dict):
+        raise RpcError(INVALID_REQUEST, "a message must be one JSON object")
+    if message.get("jsonrpc") != JSONRPC_VERSION:
+        raise RpcError(INVALID_REQUEST, 'the message is missing "jsonrpc": "2.0"')
+    return message
+
+
+def is_valid_id(value) -> bool:
+    return isinstance(value, (str, int)) and not isinstance(value, bool)
+
+
+def is_response(message: dict) -> bool:
+    return "method" not in message and ("result" in message or "error" in message)
+
+
+@contextlib.contextmanager
+def interrupts_held():
+    holds = hasattr(signal, "pthread_sigmask") and threading.current_thread() is threading.main_thread()
+    if holds:
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        yield
+    finally:
+        if holds:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+
+
+class FrameWriter:
+    def __init__(self, stream):
+        self.stream = stream
+        self.lock = threading.Lock()
+
+    def write(self, message: dict) -> None:
+        data = (json.dumps({"jsonrpc": JSONRPC_VERSION, **message}, ensure_ascii=False) + "\n").encode(ENCODING)
+        with self.lock, interrupts_held():
+            try:
+                self.stream.write(data)
+                self.stream.flush()
+            except (BrokenPipeError, ValueError, OSError) as error:
+                raise ClientGone(f"the client closed the connection: {error}") from None
+
+    def result(self, request_id, result: dict) -> None:
+        self.write({"id": request_id, "result": result})
+
+    def error(self, request_id, error: RpcError) -> None:
+        self.write({"id": request_id, "error": error.body()})
+
+    def notify(self, method: str, params: dict) -> None:
+        self.write({"method": method, "params": params})

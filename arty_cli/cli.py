@@ -47,6 +47,7 @@ TEXT_OUTPUT, JSON_OUTPUT, STREAM_JSON_OUTPUT = "text", "json", "stream-json"
 OUTPUT_FORMATS = (TEXT_OUTPUT, JSON_OUTPUT, STREAM_JSON_OUTPUT)
 REMOTE_ONLY_IN_CHAT = "--remote works in the chat, not with a single question."
 NOTICE_GRACE_SECONDS = 1.0
+ACP_COMMAND = "acp"
 
 
 def parse_arguments(argv):
@@ -54,7 +55,7 @@ def parse_arguments(argv):
                                      "current folder, asking before it changes anything. Runs on your Arty.")
     parser.add_argument("words", nargs="*", help="`login` to connect to Arty (`login outside` to add a server, "
                         "`login outside list` and `login outside remove <name>` to see and remove them), `doctor` to check the setup, `update` to get the newest version, "
-                        "or a question to ask once")
+                        "`acp` to serve editors that speak the Agent Client Protocol (see docs/editors.md), or a question to ask once")
     parser.add_argument("-p", "--print", dest="once", help="ask once, print the answer and exit")
     parser.add_argument("--output-format", choices=OUTPUT_FORMATS, default=TEXT_OUTPUT,
                         help="with -p: text (streamed), json (one object with the answer at the end) or "
@@ -471,6 +472,8 @@ def main(argv=None) -> int:
         return upkeep.run(argv)
     if mcp_sign_in.handles(argv):
         return mcp_sign_in.run(argv)
+    if argv[:1] == [ACP_COMMAND]:
+        return importlib.import_module("arty_cli.acp_server").run(argv)
     arguments = parse_arguments(argv)
     with signals_end_cleanly(takes_interrupt_back=is_chat_session(arguments)):
         return main_session(arguments)
