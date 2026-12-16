@@ -23,8 +23,18 @@ arty serve                                   # a local HTTP API for other progra
 ## Output for scripts
 
 `--output-format json` prints nothing while it works and then one line:
-`{"type": "result", "is_error": false, "result": "...", "session_id": "...", "model": "..."}`.
+`{"type": "result", "is_error": false, "result": "...", "session_id": "...", "model": "...", "checks": [...],
+"checks_green": true}`.
 The exit code is 1 when the request failed.
+
+`checks` lists the tests, builds and lints the work relied on (see the done contract in
+[Built-in working rules](working-rules.md)), each as `{"command", "kind", "state"}` with `kind` `test`, `build` or
+`lint`, `state` `passed`, `failed`, `unrun` (it has not run since the last change) or `could_not_run`, plus `cwd`
+when it ran in a project subfolder and `summary` when it failed. `checks_green` is false when any listed check is not
+`passed`, whether or not the request changed files. When a request that changed files ends with a check failing or
+unrun, `result` starts with `Not done:`, unless the report's Outcome is PARTIAL, BLOCKED or UNVERIFIED, which is left
+as written (`checks_green` stays false). Add `--require-green-checks` to exit with code 3 when `checks_green` is false
+(any `-p` format); without it the exit code is as above.
 
 `--output-format stream-json` prints one JSON object per line as the work happens, for scripts that want to follow
 along:
@@ -35,7 +45,7 @@ along:
 | `text` | each piece of the model's answer as it arrives | `text` |
 | `tool_use` | the model calls a tool | `id`, `name`, `input` |
 | `tool_result` | the tool has finished | `tool_use_id`, `name`, `content`, `is_error` |
-| `result` | last, once | the same fields as `json` above |
+| `result` | last, once | the same fields as `json` above, including `checks` and `checks_green` |
 
 Notes and questions still go to standard error, so standard output is only the JSON lines.
 

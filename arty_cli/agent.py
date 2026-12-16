@@ -1063,9 +1063,16 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
                 continue
             if stop_hooks and claims.sent_back(workspace, gate.mode == permissions.PLAN, messages, content, screen):
                 continue
+            if stop_hooks and checks.contract_sent_back(workspace, gate.mode == permissions.PLAN, messages, content, screen):
+                continue
             if stop_hooks and asked_to_carry_on(messages, extras, screen, continued):
                 continued += 1
                 continue
+            statement = checks.contract_statement(workspace, gate.mode == permissions.PLAN, content) if stop_hooks else ""
+            if statement:
+                content = f"{statement}\n\n{content}"
+                messages[-1] = {"role": "assistant", "content": content}
+                tell(screen, "note", statement, "error")
             if not failed_last:
                 return content
             note = repair.not_finished_note(failed_last)

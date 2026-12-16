@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from arty_cli import extras as extras_module
 from arty_cli import local_servers
 from arty_cli import eyes
-from arty_cli import claims, finish
+from arty_cli import checks, claims, finish
 from arty_cli import rules
 
 from arty_cli import (__version__, agent, auto_watch, brain, commands, context, helpers, hooks, lint, mcp, mcp_sign_in,
@@ -54,6 +54,7 @@ NOTICE_GRACE_SECONDS = 1.0
 ACP_COMMAND = "acp"
 REVIEW_RESULT_UNUSED = ("--review-result does nothing here: this run isn't working in a sandbox copy of the project "
                         "(it needs the sandbox on Linux, see --sandbox).")
+CHECKS_NOT_GREEN = 3
 
 
 def parse_arguments(argv):
@@ -68,6 +69,9 @@ def parse_arguments(argv):
     parser.add_argument("--output-format", choices=OUTPUT_FORMATS, default=TEXT_OUTPUT,
                         help="with -p: text (streamed), json (one object with the answer at the end) or "
                              "stream-json (one JSON object per line as the work happens)")
+    parser.add_argument("--require-green-checks", action="store_true",
+                        help="with -p: exit with code 3 when a test, build or lint check the work relied on is "
+                             "still failing, or has not run since the last change")
     parser.add_argument("-c", "--continue", dest="carry_on", action="store_true",
                         help="carry on with the last conversation in this project")
     parser.add_argument("-r", "--resume", metavar="ID", help="carry on with an earlier conversation (see /resume)")
@@ -705,12 +709,12 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
             terminal.note(REMOTE_ONLY_IN_CHAT, "error")
             return FAILED
         if once and arguments.output_format == JSON_OUTPUT:
-            return answered_as_json(session, once, review_result(arguments, workspace))
+            return green_exit(session, answered_as_json(session, once, review_result(arguments, workspace)), arguments)
         if once and arguments.output_format == STREAM_JSON_OUTPUT:
-            return answered_as_stream(session, once, review_result(arguments, workspace))
+            return green_exit(session, answered_as_stream(session, once, review_result(arguments, workspace)), arguments)
         if once:
             answered = handle(session, once) is not False and session.messages[-1]["role"] == "assistant"
-            return printed_review_end(session, review_result(arguments, workspace), answered)
+            return green_exit(session, printed_review_end(session, review_result(arguments, workspace), answered), arguments)
         try:
             chat(session, share=arguments.remote, plain=arguments.plain, notice=started_update_notice(config))
         finally:
@@ -809,10 +813,17 @@ def printed_review_end(session: Session, wanted: str, answered: bool) -> int:
     return 0 if answered and worked else FAILED
 
 
+def green_exit(session: Session, code: int, arguments) -> int:
+    if code or not getattr(arguments, "require_green_checks", False) or checks.contract_is_green(session.workspace):
+        return code
+    return CHECKS_NOT_GREEN
+
+
 def result_event(session: Session, answered: bool, wanted: str = "") -> dict:
     result = str(session.messages[-1].get("content") or "") if answered else ""
     event = {"type": "result", "is_error": not answered, "result": result, "session_id": session.saved.id,
-             "model": session.client.model}
+             "model": session.client.model, "checks": checks.contract_entries(session.workspace),
+             "checks_green": checks.contract_is_green(session.workspace)}
     said, worked = review_end(session, wanted, answered)
     if wanted:
         event.update({"review_result": wanted, "review": said, "is_error": not (answered and worked)})

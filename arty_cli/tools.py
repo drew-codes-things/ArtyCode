@@ -142,9 +142,10 @@ def change_key(checkpoint: Checkpoint) -> tuple:
 
 
 class Job:
-    def __init__(self, command: str, process: subprocess.Popen):
+    def __init__(self, command: str, process: subprocess.Popen, cwd: str = ""):
         self.command = command
         self.process = process
+        self.cwd = cwd
         self.output = collections.deque()
         self.kept_chars = 0
         self.read_upto = 0
@@ -1425,9 +1426,9 @@ def in_folder(command: str, folder: str) -> str:
     return f"cd -- {shlex.quote(folder)} && {command}"
 
 
-def start_job(workspace, command: str, run_as: str = "") -> str:
+def start_job(workspace, command: str, run_as: str = "", cwd: str = "") -> str:
     job_id = str(len(workspace.jobs) + 1)
-    workspace.jobs[job_id] = Job(command, start_process(workspace, run_as or command))
+    workspace.jobs[job_id] = Job(command, start_process(workspace, run_as or command), cwd)
     return f"Job {job_id} started in the background. Read it with command_output, end it with stop_command."
 
 
@@ -1512,7 +1513,7 @@ def wait_for_output(process: subprocess.Popen, seconds: float, poll_seconds: flo
 def run_command(workspace, command, timeout_seconds=DEFAULT_COMMAND_SECONDS, background=False, cwd=""):
     run_as = in_folder(command, command_folder(workspace, cwd) if cwd else "")
     if background:
-        return start_job(workspace, command, run_as)
+        return start_job(workspace, command, run_as, cwd)
     most = workspace.max_command_seconds
     seconds = min(max(int(timeout_seconds), 1), most)
     process = start_process(workspace, run_as)

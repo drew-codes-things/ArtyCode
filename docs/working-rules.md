@@ -30,6 +30,43 @@ They are also checked, not only told:
   build, lint or the program; looking around with `ls`, `cat` or `git` doesn't count) and the report doesn't say
   `UNVERIFIED` (a command that wasn't found, or a test run that failed, doesn't count; with the finish check off, a
   failing last test run is named in that send-back). Every send-back ends with the report shape.
+- The done contract: a request that changed files can't end as done while a check it ran is failing or has not run
+  since the last change. The checks are the tests, builds and lints the model ran in the request, plus the ones it ran
+  in earlier requests of the same chat (an edit means they must run again). A test is told by the same test-command
+  rules as the finish check; builds and lints come from a short list of known commands (`ruff`, `flake8`, `pylint`,
+  `mypy`, `pyright`, `eslint`, `shellcheck` and similar, `tsc`, `cargo build`, `cargo check`, `cargo clippy`,
+  `go build`, `go vet`, `make`, `npm run build` and `npm run lint`, `gradle build`, `dotnet build`, `python -m
+  build`), since a project has no list of its own. The model is sent back up to twice (the finish check's follow-up
+  limit) with the failing and unrun commands named. If it still isn't green, the final message starts with `Not done:`
+  and names each check that is failing or unrun, and the model's own text follows. A report whose Outcome is PARTIAL,
+  BLOCKED or `UNVERIFIED` is left as written. Plan mode, helpers, a request that changed nothing and the rules being
+  tell-only or off are untouched. ArtyCode only tells the model; any command still goes through the usual permission
+  mode and the sandbox.
+  A check is the command and the folder it ran in (`cwd`), so the same command in two folders is two checks, and the
+  folder is shown in the `Not done:` line. Runs of the same tool in the same folder collapse to the latest one (twelve
+  `pytest -k` runs are one check), except that a failing run is only replaced by a run of the same command, so a
+  failing full run stays failing after a narrower pass, an edit or the next request (it shows as unrun until the same
+  command passes in the same folder; a leading `cd <folder> &&` counts as the folder); at most twelve checks are kept,
+  the oldest passing ones evicted first, and a failing check evicted anyway keeps the run red until it passes again;
+  the `Not done:` line names four and then "and N more". A command that could not run (exit code 126 or 127) is
+  reported once as `could not run` and does not use up send-backs; `--version`, `--help` and `make -n` runs are not
+  checks; a check the finish check or the first send-back already followed up (same command, same folder) is not sent
+  back a second time; a background job counts at the step it started, once. Files changed by a command rather than
+  by an edit tool count as a change. In a git project the files listed by `git ls-files` (tracked first, then untracked
+  ones not ignored, `.arty` left out, the first 50,000) are compared by size and time before and after each command,
+  so a branch switch, a pull, a reset, `.github` edits and an edit with a commit in one command all count, while
+  committing what was already there does not. A command that is itself a check (a test, build or lint) counts only
+  when it changes tracked files, so `.coverage` or `lib/out.js` written by a check do not, and `ruff --fix` does.
+  A check that rewrites a tracked file with the same content it already had (a committed bundle or badge) is not a
+  change: for check commands the content of each file whose size or time changed is compared by `git hash-object`
+  (line-ending settings applied) with what it was before. Files git is told not to watch (assume-unchanged,
+  skip-worktree, `core.ignoreStat`), symlinks, and anything git can't hash in time count as changed when their size
+  or time changed. A symlink to a folder is measured by the folder itself, so a file edited in place inside a linked
+  folder outside the project is not seen. Outside git, check commands never count, and other commands
+  compare sizes and times of the first 5,000 files outside folders that start with a dot, `node_modules`,
+  `__pycache__`, `venv`, `target`, `dist` and `build`, so a same-size write with the old time, or a change past 5,000
+  files, is missed there. The known checks are
+  forgotten by `/clear` and `/resume`, and `/rewind` takes them back to what was known before that request.
 
 If the model writes `.arty/scratchpad.md` or `.arty/history.md` anyway, that is allowed without asking, and
 `.arty/history.md` only at its end: a change that alters an earlier entry is refused. Everything else under `.arty` is
