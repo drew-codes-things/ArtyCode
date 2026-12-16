@@ -1883,6 +1883,16 @@ def test_an_auto_session_stops_its_jobs_before_the_last_quiet_settle(ready, monk
     assert events == ["gate", "stop", "gate", "stop", "terminal"]
 
 
+@pytest.mark.parametrize("mode, wording", [("auto", auto_watch.AUTO), ("default", auto_watch.ASKING)])
+def test_the_last_settle_at_exit_words_its_notes_for_the_session_mode(ready, monkeypatch, mode, wording):
+    worded = []
+    monkeypatch.setattr(agent, "settle_watch", lambda workspace, confirm, shown, wording=auto_watch.ASKING:
+                        worded.append(wording))
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    assert cli.main(["--permission-mode", mode, "-p", "hello"]) == 0
+    assert worded[-1] is wording
+
+
 def test_the_exit_keep_question_is_asked_once_and_kept_on_yes(monkeypatch):
     asked = []
     terminal = type("Terminal", (), {"ask": lambda self, question, preview, scope: asked.append(question) or "y"})()

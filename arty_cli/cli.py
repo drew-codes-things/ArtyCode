@@ -15,8 +15,8 @@ from arty_cli import eyes
 from arty_cli import claims, finish
 from arty_cli import rules
 
-from arty_cli import (__version__, agent, brain, commands, context, helpers, hooks, lint, mcp, mcp_sign_in, memory,
-                      permissions, prompt_line, providers, remote, repomap, sandbox, screen, sessions, settings,
+from arty_cli import (__version__, agent, auto_watch, brain, commands, context, helpers, hooks, lint, mcp, mcp_sign_in,
+                      memory, permissions, prompt_line, providers, remote, repomap, sandbox, screen, sessions, settings,
                       sign_ins, skills, speed, tools, websearch, wrap)
 from arty_cli import update, upkeep
 from arty_cli import look, notify, view
@@ -502,7 +502,8 @@ def main_session(arguments) -> int:
             return run_session(arguments, config, workspace, terminal)
         finally:
             workspace.stop_jobs()
-            agent.settle_watch(workspace, kept_by(terminal), terminal)
+            agent.settle_watch(workspace, kept_by(terminal), terminal,
+                               wording=workspace.watch_wording or auto_watch.ASKING)
     except (*providers.ERRORS, settings.SettingsError) as error:
         terminal.note(str(error), "error")
         return FAILED
@@ -575,9 +576,10 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
             say_how_to_resume(session)
         return 0
     finally:
+        workspace.watch_wording = agent.watch_wording(gate)
         if gate.mode == permissions.AUTO:
             workspace.stop_jobs()
-            agent.settle_watch(workspace, gate.confirm_keep, terminal, wording=agent.watch_wording(gate))
+            agent.settle_watch(workspace, gate.confirm_keep, terminal, wording=workspace.watch_wording)
         for problem in loaded.close():
             terminal.note(problem, "error")
 
