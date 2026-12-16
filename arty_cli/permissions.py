@@ -86,7 +86,6 @@ GIT_PROGRAM_SETTINGS = re.compile(r"^(core\.(fsmonitor|pager|sshcommand|askpass|
                                   r"diff\..+\.(textconv|command)|filter\..+\.(clean|smudge|process)|"
                                   r"gpg(\..+)?\.program|log\.showsignature|include(if)?\..+)=", re.IGNORECASE)
 GIT_HARMLESS_VALUES = {"", "false", "true", "0", "1", "no", "yes", "off", "on", "cat", "less"}
-GIT_NO_PROGRAM_VALUES = GIT_HARMLESS_VALUES | {"never"}
 GIT_LOCAL_SCOPES = ("local", "worktree", "command")
 GIT_CONFIG_SECONDS = 10
 SHELL_CONTROL = re.compile(r"[;&|<>`$\n]")
@@ -306,11 +305,32 @@ GIT_ENVIRONMENT_SETTING = ("--config-env",)
 GIT_ALIAS_SETTING = "alias."
 GIT_MORE_PROGRAM_SETTINGS = re.compile(r"^(credential(\..+)?\.helper|core\.hookspath|protocol\..+\.allow)=",
                                        re.IGNORECASE)
-GIT_PROGRAM_VARIABLES = {"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG",
-                         "GIT_CONFIG_SYSTEM", "GIT_PAGER", "PAGER", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF",
-                         "GIT_EDITOR", "EDITOR", "VISUAL", "GIT_SEQUENCE_EDITOR", "GIT_ASKPASS", "SSH_ASKPASS",
-                         "GIT_PROXY_COMMAND", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR"}
-GIT_CONFIG_PAIR_VARIABLE = re.compile(r"^GIT_CONFIG_(KEY|VALUE)_\d+$")
+GIT_SAFE_SETTINGS = re.compile(r"^(color\..+|user\.(name|email)|advice\..+|core\.quotepath|init\.defaultbranch|"
+                               r"safe\.directory|log\.(date|decorate|abbrevcommit|follow)|format\.pretty)$",
+                               re.IGNORECASE)
+GIT_SWITCH_SETTINGS = re.compile(r"^(core\.fsmonitor|log\.showsignature|merge\.verifysignatures|"
+                                 r"(commit|tag|push)\.gpgsign|filter\..+\.required|protocol(\..+)?\.allow)$",
+                                 re.IGNORECASE)
+GIT_OFF_VALUES = {"false", "no", "off", "0", "never"}
+GIT_SAFE_VARIABLES = re.compile(r"^(GIT_TRACE[A-Z0-9_]*|GIT_INDEX_FILE|GIT_DIFF_OPTS|"
+                                r"GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL|DATE)|GIT_TERMINAL_PROMPT)$")
+GIT_VARIABLE_PREFIX = "GIT_"
+GIT_RELATED_VARIABLES = {"PAGER", "EDITOR", "VISUAL", "LESS", "LESSOPEN", "LESSCLOSE", "HOME", "XDG_CONFIG_HOME",
+                         "SSH_ASKPASS", "PATH"}
+GIT_LOCATION_OPTIONS = ("-C", "--git-dir", "--work-tree")
+GIT_VALUE_OPTIONS = (*GIT_SETTING_OPTION, *GIT_ENVIRONMENT_SETTING, *GIT_LOCATION_OPTIONS, "--namespace",
+                     "--super-prefix", "--attr-source")
+GIT_PROGRAM_PATH_OPTION = "--exec-path="
+GIT_GIVEN_PROGRAM_OPTIONS = ("--upload-pack", "--receive-pack", "--exec", "--extcmd", "--open-files-in-pager")
+GIT_GIVEN_PROGRAM_LETTERS = {"clone": "u", "ls-remote": "u", "rebase": "x", "difftool": "x", "grep": "O"}
+GIT_COMMAND_RUNNERS = {"bisect": "run", "submodule": "foreach"}
+GIT_FILTERING = "filter-branch"
+GIT_SETTING_LISTING = ("config", "--list", "--show-scope", "--includes")
+GIT_DIR_LISTING = ("rev-parse", "--absolute-git-dir")
+VARIABLE_SETTERS = {"export", "declare", "typeset", "readonly", "local"}
+INPUT_READING_CODE = re.compile(r"stdin|<>|\bgets\b|\bARGF\b|readFileSync\(\s*0|\binput\s*\(|\bopen\s*\(\s*0\b|"
+                                r"fileinput", re.IGNORECASE)
+STANDARD_INPUT_MARK = "-"
 EVERY_PROGRAM = "*"
 INPUT_PLACEHOLDER = "{}"
 ESCAPED_WILDCARD = re.compile(r"\[[*?\[]\]")
@@ -942,42 +962,223 @@ def rough_words(part: str) -> list[str]:
     return [word.strip(UNREADABLE_WORD_EDGES) for word in part.split() if word.strip(UNREADABLE_WORD_EDGES)]
 
 
-def git_setting_runs_programs(setting: str) -> bool:
-    if setting.lower().startswith(GIT_ALIAS_SETTING):
+def git_setting_is_safe(setting: str) -> bool:
+    name, has_value, value = setting.partition("=")
+    if GIT_SAFE_SETTINGS.match(name):
         return True
-    if not (GIT_PROGRAM_SETTINGS.match(setting) or GIT_MORE_PROGRAM_SETTINGS.match(setting)):
+    return bool(has_value) and bool(GIT_SWITCH_SETTINGS.match(name)) and value.strip().lower() in GIT_OFF_VALUES
+
+
+def names_git_variable(name: str) -> bool:
+    written = name.upper()
+    if GIT_SAFE_VARIABLES.match(written):
         return False
-    return setting.partition("=")[2].strip().lower() not in GIT_NO_PROGRAM_VALUES
+    return written.startswith(GIT_VARIABLE_PREFIX) or written in GIT_RELATED_VARIABLES
 
 
-def names_git_program_variable(setting: str) -> bool:
-    name = setting.split("=", 1)[0].upper()
-    return name in GIT_PROGRAM_VARIABLES or bool(GIT_CONFIG_PAIR_VARIABLE.match(name))
+def assignment_names_git_variable(setting: str) -> bool:
+    return names_git_variable(setting.split("=", 1)[0])
 
 
-def git_options_hide_programs(arguments: list[str]) -> bool:
-    if admin.option_values(arguments, GIT_ENVIRONMENT_SETTING) or GIT_ENVIRONMENT_SETTING[0] in arguments:
+@dataclass
+class GitRun:
+    settings: list[str]
+    arguments: list[str]
+    fed_from_input: bool
+
+
+@dataclass
+class GitOptions:
+    location: list[str] = field(default_factory=list)
+    settings: list[str] = field(default_factory=list)
+    program_path: bool = False
+    rest: list[str] = field(default_factory=list)
+
+
+def git_option_given(options: GitOptions, option: str, value: str) -> None:
+    if option in GIT_LOCATION_OPTIONS:
+        options.location += [option, os.path.expanduser(value)]
+    elif option in GIT_SETTING_OPTION + GIT_ENVIRONMENT_SETTING:
+        options.settings.append(value if option in GIT_SETTING_OPTION else value.split("=", 1)[0])
+
+
+def git_global_options(arguments: list[str]) -> GitOptions:
+    options, index = GitOptions(), 0
+    while index < len(arguments) and arguments[index].startswith("-"):
+        word = arguments[index]
+        name, glued, value = word.partition("=")
+        if word in GIT_VALUE_OPTIONS:
+            git_option_given(options, word, (arguments[index + 1:index + 2] or [""])[0])
+            index += 2
+            continue
+        if glued and name in GIT_VALUE_OPTIONS:
+            git_option_given(options, name, value)
+        elif word.startswith(GIT_SETTING_OPTION[0]) and not word.startswith("--"):
+            git_option_given(options, GIT_SETTING_OPTION[0], word[len(GIT_SETTING_OPTION[0]):])
+        options.program_path = options.program_path or word.startswith(GIT_PROGRAM_PATH_OPTION)
+        index += 1
+    options.rest = arguments[index:]
+    return options
+
+
+def names_option(arguments: list[str], options: tuple[str, ...]) -> bool:
+    return any(admin.abbreviates(word, option) or word == option or word.startswith(option + "=")
+               for word in arguments for option in options)
+
+
+def git_subcommand_runs_given_program(rest: list[str]) -> bool:
+    if not rest:
+        return False
+    subcommand, arguments = rest[0], rest[1:]
+    if subcommand == GIT_FILTERING or names_option(arguments, GIT_GIVEN_PROGRAM_OPTIONS):
         return True
-    return any(git_setting_runs_programs(value) for value in admin.option_values(arguments, GIT_SETTING_OPTION))
+    if GIT_COMMAND_RUNNERS.get(subcommand) in arguments:
+        return True
+    letter = GIT_GIVEN_PROGRAM_LETTERS.get(subcommand)
+    return bool(letter) and any(letter in admin.short_letters(word) for word in arguments)
 
 
-def git_run_hides_programs(words: list[str]) -> bool:
-    for index, word in enumerate(words):
+def git_runs_in(words: list[str]) -> list[GitRun]:
+    leading = list(itertools.takewhile(ENVIRONMENT_SETTING.match, words))
+    stripped = without_settings_and_keywords(words)
+    if not stripped:
+        return []
+    program = program_name(stripped[0].lstrip("\\"))
+    if program == admin.GIT_PROGRAM:
+        return [GitRun(leading, stripped[1:], False)]
+    if program not in LAUNCHING_OTHERS and program != FIND_PROGRAM:
+        return []
+    found = []
+    for index, word in enumerate(stripped[1:], start=1):
         if program_name(word.lstrip("\\")) != admin.GIT_PROGRAM:
             continue
-        settings_given = itertools.takewhile(ENVIRONMENT_SETTING.match, reversed(words[:index]))
-        if any(names_git_program_variable(setting) for setting in settings_given):
-            return True
-        if git_options_hide_programs(words[index + 1:]):
-            return True
-    return False
+        given = list(itertools.takewhile(ENVIRONMENT_SETTING.match, reversed(stripped[:index])))
+        fed = any(program_name(each) in ARGUMENTS_FROM_INPUT for each in [program, *stripped[1:index]])
+        found.append(GitRun(leading + given, stripped[index + 1:], fed))
+    return found
 
 
-def hides_programs_from_rules(command: str) -> bool:
+def git_listing(location: list[str], folder: Path, listing: tuple[str, ...]) -> list[str] | None:
+    git = admin.system_program(admin.GIT_PROGRAM, Path(folder))
+    if not git:
+        return None
+    try:
+        listed = subprocess.run([git, *location, *listing], cwd=folder, text=True, capture_output=True,
+                                timeout=GIT_CONFIG_SECONDS, stdin=subprocess.DEVNULL, env=safe_git.environment())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return listed.stdout.splitlines() if listed.returncode == 0 else None
+
+
+def local_setting_names_a_program(line: str) -> bool:
+    scope, _, setting = line.partition("\t")
+    name = setting.partition("=")[0]
+    if scope not in GIT_LOCAL_SCOPES or git_setting_is_safe(setting):
+        return False
+    return bool(name.lower().startswith(GIT_ALIAS_SETTING) or GIT_PROGRAM_SETTINGS.match(setting)
+                or GIT_MORE_PROGRAM_SETTINGS.match(setting) or safe_git.neutral_value(name) is not None
+                or safe_git.UNSWITCHABLE.fullmatch(name))
+
+
+def git_place_names_programs(location: list[str], place: Path | None, folder: Path) -> bool:
+    if place is None:
+        return True
+    reached = git_listing(location, place, GIT_DIR_LISTING)
+    if reached is None and location:
+        return True
+    if reached is not None and reached == git_listing([], folder, GIT_DIR_LISTING):
+        return False
+    listed = git_listing(location, place, GIT_SETTING_LISTING)
+    return listed is None or any(local_setting_names_a_program(line) for line in listed)
+
+
+def git_run_hides_programs(run: GitRun, places: list[Path | None], folder: Path) -> bool:
+    if run.fed_from_input or any(assignment_names_git_variable(setting) for setting in run.settings):
+        return True
+    options = git_global_options(run.arguments)
+    if options.program_path or not all(git_setting_is_safe(setting) for setting in options.settings):
+        return True
+    if git_subcommand_runs_given_program(options.rest):
+        return True
+    elsewhere = [place for place in places if options.location or place != folder]
+    return any(git_place_names_programs(options.location, place, folder) for place in elsewhere)
+
+
+def sets_git_variable(words: list[str]) -> bool:
+    words = [word for word in words if word not in SHELL_KEYWORDS]
+    if not words:
+        return False
+    if not without_settings_and_keywords(words):
+        return any(assignment_names_git_variable(word) for word in words)
+    if program_name(words[0]) not in VARIABLE_SETTERS:
+        return False
+    return any(assignment_names_git_variable(word) for word in words[1:] if not word.startswith("-"))
+
+
+def reads_script_from_input(program: str, arguments: list[str]) -> bool:
+    if program in STDIN_RUNNERS or admin.hides_a_script(program, arguments, True):
+        return True
+    if program in INLINE_SCRIPT_PROGRAMS and STANDARD_INPUT_MARK in admin.option_values(arguments,
+                                                                                       (SCRIPT_FILE_OPTION,)):
+        return True
+    if not admin.INLINE_CODE_READERS.match(program):
+        return False
+    return any(INPUT_READING_CODE.search(code) for code in admin.option_values(arguments, admin.INLINE_CODE_OPTIONS))
+
+
+def is_valueless_option(word: str) -> bool:
+    return not (len(word) == 2 or (word.startswith("--") and "=" not in word))
+
+
+def piped_runs(words: list[str]) -> list[list[str]]:
+    stripped = without_settings_and_keywords(words)
+    runs, may_be_a_value, took_a_value = [], False, False
+    for index, word in enumerate(stripped):
+        if index and (word.startswith("-") or ENVIRONMENT_SETTING.match(word)):
+            if took_a_value:
+                return runs
+            may_be_a_value = word.startswith("-") and not is_valueless_option(word)
+            continue
+        runs.append(stripped[index:])
+        launches = program_name(word.lstrip("\\")) in LAUNCHING_OTHERS
+        if not launches and not may_be_a_value:
+            return runs
+        took_a_value, may_be_a_value = not launches, False
+    return runs
+
+
+def pipe_feeds_a_script(text: str) -> bool:
+    runs = piped_runs(words_of(text) or text.split())
+    return any(reads_script_from_input(program_name(words[0].lstrip("\\")), words[1:]) for words in runs)
+
+
+def script_words_hide_programs(words: list[str], folder: Path) -> bool:
+    stripped = without_settings_and_keywords(words)
+    if not stripped or (program_name(stripped[0].lstrip("\\")) not in LAUNCHING_OTHERS
+                        and program_name(stripped[0]) != FIND_PROGRAM):
+        return False
+    return any(hides_programs_from_rules(word, folder) for word in stripped[1:]
+               if any(character.isspace() for character in word))
+
+
+def hides_programs_from_rules(command: str, folder: Path) -> bool:
     if hides_its_programs(command):
         return True
-    texts = [text for _joiner, text in command_pieces(command)] + program_runs(command)
-    return any(git_run_hides_programs(words_of(text) or text.split()) for text in texts)
+    places, variable_set = [folder], False
+    for joiner, text in command_pieces(command):
+        words = words_of(text) or text.split()
+        if joiner in PIPES and pipe_feeds_a_script(text):
+            return True
+        if script_words_hide_programs(words, folder):
+            return True
+        runs = git_runs_in(words)
+        if runs and (variable_set or any(git_run_hides_programs(run, places, folder) for run in runs)):
+            return True
+        variable_set = variable_set or sets_git_variable(words)
+        stripped = without_settings_and_keywords(words)
+        if stripped:
+            places = folders_after(places, admin.directory_after(program_name(stripped[0]), stripped[1:]))
+    return False
 
 
 def hides_its_programs(command: str) -> bool:
@@ -1551,8 +1752,8 @@ class Rules:
     def denies_commands(self) -> bool:
         return any(names_commands(rule) for rule in self.deny)
 
-    def cannot_check(self, name: str, target: str) -> bool:
-        return name == "run_command" and self.denies_commands() and hides_programs_from_rules(target)
+    def cannot_check(self, name: str, target: str, folder: Path) -> bool:
+        return name == "run_command" and self.denies_commands() and hides_programs_from_rules(target, folder)
 
     def last_said(self, name: str, target: str, asked_targets: list[str]) -> str:
         for said in reversed(self.said):
@@ -1582,8 +1783,8 @@ class Rules:
     def asks_commands(self) -> bool:
         return any(names_commands(rule) for rule in self.ask)
 
-    def cannot_check_asks(self, name: str, target: str) -> bool:
-        return name == "run_command" and self.asks_commands() and hides_programs_from_rules(target)
+    def cannot_check_asks(self, name: str, target: str, folder: Path) -> bool:
+        return name == "run_command" and self.asks_commands() and hides_programs_from_rules(target, folder)
 
     def command_prefixes(self) -> list[str]:
         found = [command_prefix_of(*parts) for parts in map(rule_parts, self.allow) if parts]
@@ -1870,17 +2071,19 @@ class Gate:
         target = call_target(self.workspace, name, arguments)
         if self.rules.denies(name, target):
             return RULE_DENIED
-        if self.rules.cannot_check(name, target):
+        folder = self.command_folder(arguments)
+        if self.rules.cannot_check(name, target, folder):
             return UNCHECKABLE_COMMAND
         if not self.runs_like_auto():
             return None
-        if self.rules.cannot_check_asks(name, target):
+        if self.rules.cannot_check_asks(name, target, folder):
             return UNCHECKABLE_ASKED
         return RULE_ASKED_IN_AUTO if self.rules.asks(name, target) else None
 
     def rule_asks(self, name: str, arguments: dict) -> bool:
         target = call_target(self.workspace, name, arguments)
-        return self.rules.asks(name, target) or self.rules.cannot_check_asks(name, target)
+        return self.rules.asks(name, target) or self.rules.cannot_check_asks(name, target,
+                                                                              self.command_folder(arguments))
 
     def confirm_rule_ask(self, name: str, arguments: dict) -> str | None:
         target = call_target(self.workspace, name, arguments)

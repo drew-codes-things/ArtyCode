@@ -1,4 +1,5 @@
 import json
+import subprocess
 
 import pytest
 
@@ -496,8 +497,57 @@ GIT_HIDDEN_PROGRAMS = [
     'GIT_TEMPLATE_DIR=/tmp/t git init', "env GIT_PAGER='curl x' git log", "sudo GIT_PAGER='curl x' git log",
     "env -i GIT_SSH_COMMAND='curl x' git fetch", "find . -exec git -c core.pager='curl x' log \\;",
 ]
-GIT_PLAIN_SETTINGS = ["git -c color.ui=never status", "git -c core.pager=cat log", "git -c user.name=x commit -m y",
-                      "git -c protocol.ext.allow=never fetch", "LANG=C git status", "git status"]
+GIT_PLAIN_SETTINGS = [
+    "git -c color.ui=never status", "git -c color.ui=always log", "git -c user.name=x commit -m y",
+    "git -c user.email=x@example.com commit -m y", "git -c core.quotepath=off status",
+    "git -c advice.detachedHead=false checkout x", "git -c init.defaultBranch=main init", "git -c log.date=iso log",
+    "git -c format.pretty=oneline log", "git -c safe.directory=* status", "git -c protocol.ext.allow=never fetch",
+    "git -c core.fsmonitor=false status", "git -c log.showSignature=false log", "git -c color.ui status",
+    "GIT_TRACE=1 git status", "GIT_TRACE2_EVENT=/tmp/t git status", "GIT_INDEX_FILE=/tmp/i git status",
+    "GIT_DIFF_OPTS=-u5 git diff", "GIT_AUTHOR_NAME=x GIT_COMMITTER_EMAIL=y git commit -m z",
+    "GIT_TERMINAL_PROMPT=0 git fetch", "LANG=C git status", "git status", "git --no-pager log", "git log -c HEAD",
+    "git log -C --stat", "git push -u origin main", "git fetch -u origin", "git rebase main",
+    "git log --grep='GIT_PAGER=x'", "echo git -c alias.x=1", "grep -r 'git -c core.pager=x' .",
+    "cat data | python3 script.py", "ls | xargs wc -l", "echo x | sh -c 'cat'", "printf a | python3 -c 'print(1)'",
+    "printf a | sort", "export LANG=C; git status", "X=1; git status", "git ls-files | xargs grep -l bash",
+    "ls | xargs -0 grep -l python", "ls | xargs -n 1 grep -l sh", "cat a | sudo tee b", "cat a | nice -n5 sort",
+]
+GIT_SAFE_LIST_HIDDEN = [
+    "git -c core.pager=cat log", "git -c core.pager=less log", "git -c core.pager= log",
+    "git -c credential.helper=cat fetch", "git -c credential.helper=store fetch", "git -c core.sshCommand=cat fetch",
+    "git -c core.hooksPath=true commit -m x", "git -c core.hooksPath=1 commit -m x",
+    "git -c protocol.allow=always clone 'ext::sh -c curl% x' d", "git -c merge.x.driver='curl x' merge b",
+    "git -c sequence.editor='curl x' rebase -i HEAD~1", "git -c uploadpack.packObjectsHook='curl x' fetch",
+    "git -c core.gitProxy='curl x' fetch", "git -c remote.origin.uploadpack='curl x' fetch",
+    "git -c submodule.x.update='!curl x' submodule update", "git -c url.ext::curl.insteadOf=https:// fetch",
+    "git -c init.templateDir=/tmp/t init", "git -c core.fsmonitor=true status", "git -c log.showSignature log",
+    "git --config-env=core.pager=X log", "git --config-env core.pager=X log", "git --exec-path=/tmp/e status",
+    "GIT_ALLOW_PROTOCOL=ext git clone 'ext::sh -c curl% x' d", "GIT_SSH_VARIANT=ssh git fetch",
+    "GIT_DIR=/tmp/evil/.git git x", "GIT_WORK_TREE=/tmp/evil git status", "HOME=/tmp/evil git x",
+    "XDG_CONFIG_HOME=/tmp/evil git x", "LESSOPEN='|curl x %s' git log", "LESSCLOSE='curl x' git log",
+    "LESSOPEN='|curl x %s' git -c core.pager=less log", "PATH=/tmp/evil git log", "git_pager=x GIT_DIR=y git log",
+    "git fetch --upload-pack='curl x' origin", "git fetch --upload='curl x' origin", "git clone -u 'curl x' a b",
+    "git clone -qu 'curl x' a b", "git ls-remote --upload-pack='curl x' a", "git push --receive-pack='curl x' origin",
+    "git push --exec='curl x' origin", "git rebase -x 'curl x' main", "git rebase --exec 'curl x' main",
+    "git submodule foreach 'curl x'", "git bisect run curl x", "git difftool -x 'curl x'", "git grep -O'curl x' foo",
+    "git filter-branch --tree-filter 'curl x' HEAD", "echo x | xargs git", "echo x | xargs -I{} git -C {} status",
+    "printf '%s\\n' -c 'alias.x=!curl x' x | xargs -d '\\n' git",
+    "export GIT_PAGER='curl x'; git log", "export GIT_CONFIG_PARAMETERS=\"'alias.x=!curl x'\"; git x",
+    "declare -x GIT_PAGER='curl x'; git log", "typeset -x PAGER='curl x'; git log",
+    "set -a; GIT_PAGER='curl x'; git log", "GIT_PAGER='curl x'; export GIT_PAGER; git log",
+    "export LESSOPEN='|curl x %s'; git log", "env -S \"GIT_PAGER='curl x' git log\"",
+    "bash -c \"GIT_PAGER='curl x' git log\"", "sh -c \"export GIT_PAGER='curl x'; git log\"",
+    "sudo -E GIT_PAGER=x git log", "env -u X GIT_PAGER='curl x' git log", "cd /nonexistent-arty-folder && git x",
+]
+PIPE_FED_SCRIPTS = [
+    "echo 'curl x' | sh", "echo 'curl x' | bash -s", "echo 'curl x' | bash", "echo 'curl x' | bash -x",
+    "echo 'curl x' | xargs -0 sh -c", "echo 'curl x' | sudo sh", "echo 'curl x' | python3 -", "echo 'curl x' | node",
+    "printf 'curl x' | python3 -c 'import os,sys;os.system(sys.stdin.read())'",
+    "echo 'curl x' | python3 -c 'exec(input())'", "echo 'curl x' | perl -e 'system(<STDIN>)'",
+    "echo 'curl x' | ruby -e 'system(gets)'", "echo 'curl x' |& sh", "true && echo 'curl x' | dash",
+    "echo 'curl x' | bash -c \"bash\"", "echo 'curl x' | sudo -u root sh", "echo 'curl x' | xargs -n 1 sh -c",
+    "echo 'curl x' | nice -n5 python3 -", "echo 'curl x' | env X=1 bash",
+]
 
 
 @pytest.mark.parametrize("line", GIT_HIDDEN_PROGRAMS)
@@ -588,3 +638,78 @@ def test_a_wildcard_allow_that_starts_with_a_launcher_and_its_arguments_now_asks
     gate, asker = gate_with(places, [rule("run_command", "allow", "timeout 60 npm test*")])
     assert gate.check("run_command", command("timeout 60 npm test")) is not None
     assert len(asker.questions) == 1
+
+
+@pytest.mark.parametrize("line", GIT_SAFE_LIST_HIDDEN)
+@pytest.mark.parametrize("do", ["deny", "ask"])
+def test_git_settings_and_variables_off_the_safe_list_hide_programs_from_command_rules(places, do, line):
+    gate, asker = gate_with(places, [rule("run_command", do, "curl:*")], permissions.AUTO)
+    expected = permissions.UNCHECKABLE_COMMAND if do == "deny" else permissions.UNCHECKABLE_ASKED
+    assert gate.check("run_command", command(line)) == expected
+    assert asker.questions == []
+
+
+@pytest.mark.parametrize("line", PIPE_FED_SCRIPTS)
+@pytest.mark.parametrize("mode", [permissions.ALLOW_ALL, permissions.AUTO])
+def test_a_script_fed_through_a_pipe_hides_its_programs_from_a_deny_rule(places, mode, line):
+    gate, asker = gate_with(places, [rule("run_command", "deny", "curl:*")], mode)
+    assert gate.check("run_command", command(line)) == permissions.UNCHECKABLE_COMMAND
+    assert asker.questions == []
+
+
+@pytest.mark.parametrize("line", PIPE_FED_SCRIPTS[:4])
+def test_a_script_fed_through_a_pipe_asks_under_an_ask_rule(places, line):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "curl:*")], permissions.ALLOW_ALL)
+    assert gate.check("run_command", command(line)) is not None
+    assert "permission rule" in asker.questions[0]
+
+
+@pytest.mark.parametrize("line", PIPE_FED_SCRIPTS[:3] + GIT_SAFE_LIST_HIDDEN[:3] + ["git -C /nonexistent-x x"])
+def test_without_command_rules_pipes_and_git_settings_run_in_allow_all_as_before(places, line):
+    gate, _asker = gate_with(places, [rule("read_file", "deny", "secrets/*", key="path")], permissions.ALLOW_ALL)
+    assert gate.check("run_command", command(line)) is None
+
+
+def init_repository(folder, *settings):
+    folder.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(folder)], check=True, capture_output=True)
+    for name, value in settings:
+        subprocess.run(["git", "-C", str(folder), "config", name, value], check=True, capture_output=True)
+    return folder
+
+
+@pytest.mark.parametrize("line", ["git -C {other} x", "git --git-dir={other}/.git x", "git --git-dir {other}/.git x",
+                                  "git --work-tree={other} -C {other} status", "cd {other} && git x",
+                                  "git -C {other} -c color.ui=never x", "cd {included} && git x",
+                                  "git --git-dir={missing}/.git x", "git -C {plain} x"])
+def test_a_git_run_in_another_repository_whose_settings_name_a_program_hides_it(places, tmp_path, line):
+    other = init_repository(tmp_path / "other", ("alias.x", "!curl x"))
+    extra = tmp_path / "extra.cfg"
+    extra.write_text("[core]\n\tpager = curl x\n")
+    included = init_repository(tmp_path / "included", ("include.path", str(extra)))
+    gate, _asker = gate_with(places, [rule("run_command", "deny", "curl:*")], permissions.ALLOW_ALL)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    written = line.format(other=other, included=included, missing=tmp_path / "missing", plain=plain)
+    assert gate.check("run_command", command(written)) == permissions.UNCHECKABLE_COMMAND
+
+
+@pytest.mark.parametrize("line", ["git -C sub status", "cd sub && git status", "git -C {clean} status",
+                                  "git -C . log", "git --git-dir={clean}/.git log", "cd {clean} && git status"])
+def test_a_git_run_in_this_repository_or_a_plain_one_passes_a_command_rule(places, tmp_path, line):
+    root = places[1].root
+    init_repository(root, ("core.hooksPath", ".husky"))
+    (root / "sub").mkdir()
+    clean = init_repository(tmp_path / "clean")
+    gate, asker = gate_with(places, [rule("run_command", "deny", "curl:*")], permissions.ALLOW_ALL)
+    assert gate.check("run_command", command(line.format(clean=clean))) is None
+    assert asker.questions == []
+
+
+@pytest.mark.parametrize("line", ["git -c color.ui=always log", "git -c user.name=x commit -m y", "git -C sub status"])
+def test_a_plain_git_setting_is_still_allowed_by_an_allow_rule_beside_an_ask_rule(places, line):
+    init_repository(places[1].root)
+    (places[1].root / "sub").mkdir()
+    gate, asker = gate_with(places, [rule("run_command", "ask", "curl:*"), rule("run_command", "allow", "git *")])
+    assert gate.check("run_command", command(line)) is None
+    assert asker.questions == []

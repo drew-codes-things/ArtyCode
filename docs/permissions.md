@@ -366,37 +366,60 @@ your deny and ask rules, written after them, nor the auto sandbox. What a rule d
 **Commands.** Deny and ask rules are checked against each part of a chained command and against the program each part
 runs, also behind a path (`/bin/rm`), a setting (`X=1 rm`), a shell keyword or a program that starts another (`sudo`,
 `xargs`, `bash -c`), the program `find -exec`, `-execdir`, `-ok` and `-okdir` run, and the program `xargs` and
-`parallel` start (matched as if it had an argument, so `curl *` covers `echo x | xargs curl`). A git run that is told
-on its own line to run some other program hides that program, so it is treated like the unreadable commands below: an
-alias or program setting given with `-c` or `--config-env` (`alias.*`, `core.pager`, `core.sshCommand`,
-`core.fsmonitor`, `core.hooksPath`, `diff.external`, `credential.helper`, `include.path`, `protocol.*.allow` and the
-like, unless the value is plain such as `cat`, `false` or `never`), or a variable set in front of it, also behind
-`env` or `sudo` (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT` with `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`,
-`GIT_CONFIG_GLOBAL`, `GIT_CONFIG`, `GIT_CONFIG_SYSTEM`, `GIT_PAGER`, `PAGER`, `GIT_SSH`, `GIT_SSH_COMMAND`,
-`GIT_EXTERNAL_DIFF`, `GIT_EDITOR`, `EDITOR`, `GIT_ASKPASS` and the like). On Windows the program is matched in any
-letters, behind a module name, and through PowerShell's built-in aliases, so `run_command(Remove-Item:*)` also stops
-`remove-item`, `ri`, `del`, `rm`, `erase`, `rd` and `rmdir` (and `run_command(rm:*)` stops `Remove-Item`). It is still
-a match on the command's words, not on what a program does: `find -delete` or a script that removes files is not
-caught by `run_command(rm *)`, so a command rule covers the usual ways of running that program, not every way of doing
-what it does. While any `run_command` deny rule is set, a command ArtyCode can't read through (a `$` or backtick
-expansion, brackets or braces, `<`, `>` into a file, a `#` comment, a wildcard where a program's name goes, or a git
-run told to start another program, as above) is refused, because `rm$IFS-rf` or `r$@m` would hide the denied program;
-while any `run_command` ask rule is set, such a command asks (and in auto is refused). An allow rule is matched
-against the parsed words of each simple command, never the raw line: a chained command or pipeline (`|`, `&&`, `||`,
-`;`, a new line) is allowed only when every part is, so `npm test; rm -rf ~` is not allowed by `npm test*`. A part
-counts as allowed when the last rule that matches it is an allow rule, when it matches a prefix allowed with **a**,
-or, after a `|`, when it is only a look-only filter (`tail`, `head`, `grep`, `wc`, `sort`, `uniq`, or `cat` with
-nothing after it) that reads nothing outside the project. Nothing is allowed this way with `$`, backticks, `(`, `<`,
-or output sent to a file (`2>&1` and `>/dev/null` are fine). If any part's last matching rule is an ask rule, the
-whole line asks. An allow rule with a wildcard on a program that starts another (`nice *`, `timeout *`, `env *`, `sudo
-*`, `xargs *`, `bash *` and the like) is not followed, like a `:*` prefix for such a program, since it would cover any
-program behind it and override an ask rule for that program; a wildcard in the program's own name that could be such a
-program (`n?ce *`, `[n]ice *`) counts the same. An exact allow such as `nice -n5 npm test` still is followed, but one
-that ends in a wildcard, such as `timeout 60 npm test*`, now asks. Interpreters and two steps are a known limit: an
-allow on `python *` covers `python -c` code that runs any program, a deny or ask rule for a program doesn't see a call
-made from inside a script, and it doesn't see a program saved first (`git config alias.x '!curl x'`, or a pager or
-hook written into git's settings) and started by a later, plain-looking command (`git x`). **s** saves an allow rule
-in the project's `allow` list, which an ask rule in `rules` still overrides.
+`parallel` start (matched as if it had an argument, so `curl *` covers `echo x | xargs curl`). On Windows the program
+is matched in any letters, behind a module name, and through PowerShell's built-in aliases, so
+`run_command(Remove-Item:*)` also stops `remove-item`, `ri`, `del`, `rm`, `erase`, `rd` and `rmdir` (and
+`run_command(rm:*)` stops `Remove-Item`). It is still a match on the command's words, not on what a program does:
+`find -delete` or a script that removes files is not caught by `run_command(rm *)`, so a command rule covers the usual
+ways of running that program, not every way of doing what it does. While any `run_command` deny rule is set, a command
+ArtyCode can't read through (a `$` or backtick expansion, brackets or braces, `<`, `>` into a file, a `#` comment, a
+wildcard where a program's name goes, or one of the git runs and piped scripts below) is refused, because `rm$IFS-rf`
+or `r$@m` would hide the denied program; while any `run_command` ask rule is set, such a command asks (and in auto is
+refused). An allow rule is matched against the parsed words of each simple command, never the raw line: a chained
+command or pipeline (`|`, `&&`, `||`, `;`, a new line) is allowed only when every part is, so `npm test; rm -rf ~` is
+not allowed by `npm test*`. A part counts as allowed when the last rule that matches it is an allow rule, when it
+matches a prefix allowed with **a**, or, after a `|`, when it is only a look-only filter (`tail`, `head`, `grep`,
+`wc`, `sort`, `uniq`, or `cat` with nothing after it) that reads nothing outside the project. Nothing is allowed this
+way with `$`, backticks, `(`, `<`, or output sent to a file (`2>&1` and `>/dev/null` are fine). If any part's last
+matching rule is an ask rule, the whole line asks. An allow rule with a wildcard on a program that starts another
+(`nice *`, `timeout *`, `env *`, `sudo *`, `xargs *`, `bash *` and the like) is not followed, like a `:*` prefix for
+such a program, since it would cover any program behind it and override an ask rule for that program; a wildcard in
+the program's own name that could be such a program (`n?ce *`, `[n]ice *`) counts the same. An exact allow such as
+`nice -n5 npm test` still is followed, but one that ends in a wildcard, such as `timeout 60 npm test*`, now asks.
+
+**Git and piped scripts under command rules.** While any `run_command` deny or ask rule is set, a git run counts
+as one ArtyCode can't read through unless everything it is told on its own line is on a short safe list, because git
+can be told there to start any program (a pager, an editor, an ssh or credential helper, a hook, an alias, a
+transport). A `-c` or `--config-env` setting passes only for `color.*`, `user.name`, `user.email`, `advice.*`,
+`core.quotepath`, `init.defaultBranch`, `safe.directory`, `log.date`, `log.decorate`, `log.abbrevCommit`,
+`log.follow` and `format.pretty`, which only change what is shown or recorded, and for switches set off
+(`core.fsmonitor`, `log.showSignature`, the signing and verifying switches and `filter.*.required` set to `false`,
+`no`, `off` or `0`, and `protocol.*.allow` set to `never`). Any other setting hides programs, even a plain-looking
+value, since `core.pager=less` reads `LESSOPEN` and `core.hooksPath=true` names a folder. A variable set for the run
+(in front of it, behind `env` or `sudo`, or earlier on the line with `export`, `declare -x`, `typeset -x`, `set -a`
+or a plain `NAME=value`) hides programs when it is git's own (`GIT_*`) or one git reads (`PAGER`, `EDITOR`,
+`VISUAL`, `LESS`, `LESSOPEN`, `LESSCLOSE`, `HOME`, `XDG_CONFIG_HOME`, `SSH_ASKPASS`, `PATH`), except `GIT_TRACE*`,
+`GIT_INDEX_FILE`, `GIT_DIFF_OPTS`, the `GIT_AUTHOR_*` and `GIT_COMMITTER_*` names, emails and dates, and
+`GIT_TERMINAL_PROMPT`; so `GIT_DIR`, `GIT_WORK_TREE` and `GIT_ALLOW_PROTOCOL` hide programs too. So do
+`--exec-path`, a program given to the subcommand (`--upload-pack`, `--receive-pack`, `--exec`, `clone -u`,
+`ls-remote -u`, `rebase -x`, `difftool -x`, `grep -O`, `bisect run`, `submodule foreach`, `filter-branch`) and git
+started by `xargs` or `parallel`, whose options come from the input. A run in another repository (`-C`,
+`--git-dir`, `--work-tree`, or after `cd`) hides programs only when that repository's own settings, with the files
+they include, name a program; a run in this project's repository, such as `git -C sub status`, is read like any
+other, and `-C`, `--git-dir` or `--work-tree` aimed at a folder that is not a repository counts as hiding. The text
+given to `bash -c`, `sh -c` or `env -S` is read the same way, and so is a part after `|` that runs its input as a
+script: a shell or interpreter with no script named (`| sh`, `| bash -s`, `| python3 -`, `| xargs sh -c`), or
+interpreter code given with `-c` or `-e` that reads its input (`| python3 -c '...sys.stdin...'`). So
+`git -c color.ui=always log`, `git -c user.name=x commit` and `git -C sub status` are still allowed by an allow rule
+such as `git *`, while `git -c core.pager=less log` asks under an ask rule and is refused under a deny rule. With no
+`run_command` deny or ask rule set, none of this applies and git runs as before.
+
+**Limits of command rules.** A deny or ask rule for a program doesn't see that program run from inside a script file
+(`bash build.sh`, `python tool.py`), by interpreter code on the line (an allow on `python *` covers `python -c` code
+that runs any program, and code that reads its input in a way ArtyCode doesn't spot is not counted), or by a program
+saved in one step and started by a later, plain-looking one: `git config alias.x '!curl x'` then `git x`, a pager,
+hook or helper written into this project's git settings, or a script written to a file and run later. **s** saves an
+allow rule in the project's `allow` list, which an ask rule in `rules` still overrides.
 
 **Rules that can't be read.** A rule that can't be read never gives more access. A broken allow rule is skipped, with
 a message at the start naming the file and the entry. Anything that might hide a deny or an ask rule stops ArtyCode at
