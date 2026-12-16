@@ -520,6 +520,19 @@ def test_a_helper_that_changed_nothing_leaves_no_worktree_or_branch(repo):
     assert workspace.helper_workspaces == []
 
 
+def test_a_helper_that_left_only_ignored_files_keeps_its_worktree_and_says_so(repo):
+    (repo / ".gitignore").write_text("build/\n")
+    commit_all(repo, "ignore build")
+    workspace = tools.Workspace(repo)
+    place = worktrees.helper_worktree(workspace, "builder")
+    (place.worktree.path / "build").mkdir()
+    (place.worktree.path / "build" / "out.bin").write_text("made\n")
+    result = worktrees.helper_finished(workspace, place)
+    assert "build/" in result and "kept" in result and str(place.worktree.path) in result
+    assert (place.worktree.path / "build" / "out.bin").read_text() == "made\n"
+    assert [found.name for found in worktrees.listed(repo)] == [place.worktree.name]
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="the background job is a POSIX sleep")
 def test_background_jobs_a_helper_starts_in_its_worktree_stop_when_it_finishes(repo, monkeypatch):
     made = []

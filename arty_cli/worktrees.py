@@ -35,6 +35,11 @@ HELPER_NOTE = ("The helper worked in its own git worktree, {path}, on branch {br
                "at them with git -C {path} status and git -C {path} diff; once they are committed there, /worktree "
                "finish {name} merges them into this folder's branch by fast-forward.")
 HELPER_UNCHANGED = "The helper changed nothing in its worktree, so the worktree and its branch were removed."
+HELPER_KEPT_IGNORED = ("The helper changed no tracked files and committed nothing, but its worktree {path} holds files "
+                       "git ignores ({files}), so ArtyCode kept it rather than delete them. Once you have looked at "
+                       "them, remove it with git worktree remove {path} and git branch -d {branch}.")
+IGNORED_MARK = "!! "
+MAX_IGNORED_SHOWN = 5
 HELPER_IN_AUTO = ("Error: a helper can't work in its own worktree in auto mode (auto's checks of what commands "
                   "changed cover this folder only). Hand it the job without worktree.")
 
@@ -217,6 +222,18 @@ def opened_worktree(root: Path, name: str) -> Worktree:
     return found
 
 
+def ignored_in(worktree: Worktree) -> list[str]:
+    lines = checked(worktree.path, "status", "--porcelain", "--ignored", "--untracked-files=normal").splitlines()
+    return [line[len(IGNORED_MARK):] for line in lines if line.startswith(IGNORED_MARK)]
+
+
+def kept_for_ignored_note(worktree: Worktree, ignored: list[str]) -> str:
+    shown = ", ".join(ignored[:MAX_IGNORED_SHOWN])
+    more = len(ignored) - MAX_IGNORED_SHOWN
+    files = f"{shown} and {more} more" if more > 0 else shown
+    return HELPER_KEPT_IGNORED.format(path=worktree.path, files=files, branch=worktree.branch)
+
+
 def changes_in(worktree: Worktree) -> list[str]:
     return [line for line in checked(worktree.path, "status", "--porcelain", "--untracked-files=normal").splitlines()
             if line.strip()]
@@ -338,6 +355,9 @@ def helper_finished(parent, place: HelperPlace) -> str:
         parent.helper_workspaces.remove(place.workspace)
     try:
         if is_unchanged(place):
+            ignored = ignored_in(place.worktree)
+            if ignored:
+                return kept_for_ignored_note(place.worktree, ignored)
             remove(place.session_folder, place.worktree, place.session_folder)
             return HELPER_UNCHANGED
     except WorktreeError as error:

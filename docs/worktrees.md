@@ -92,7 +92,8 @@ checks, working rules, receipts and finish checks. Background commands it starts
 session ends first). When it is done, the model is told the folder and branch, so it can look at the changes with
 `git -C <folder> diff`, commit them there, and you can merge them into the session's branch with
 `/worktree finish <name>`. A helper that changed nothing and committed nothing leaves nothing behind: its folder and
-branch are removed. In auto mode a helper
+branch are removed. If its folder holds files git ignores (a build folder, say), it is kept instead, and the helper's
+result names those files and says how to remove the worktree once you have looked at them. In auto mode a helper
 can't use a worktree, because auto's checks of what commands changed cover the session's own folder only; the model is
 told to hand it the job without one. In plan mode, and for helpers that only look, the switch does nothing.
 
@@ -101,7 +102,8 @@ told to hand it the job without one. In plan mode, and for helpers that only loo
 Every git command for worktrees runs the way ArtyCode runs git everywhere: the project's hooks and the programs its git
 settings name (fsmonitor, filters, diff and merge drivers, credential helpers and the like) are switched off, and a
 setting that names a program ArtyCode can't switch off stops the command. ArtyCode never pushes, never fetches, never
-uses `--force`, and never deletes a branch that holds work not merged into the main folder's branch.
+uses `--force`, and never deletes a branch that holds work not merged into the branch it was made from (recorded
+when the worktree is made).
 
 With the sandbox on, or in auto mode, a session in a worktree ArtyCode made may write the parts of the repository's
 shared git data a commit needs: objects, branches (`refs`), logs and its own worktree's entry (its index and `HEAD`),
