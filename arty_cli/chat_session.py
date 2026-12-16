@@ -544,20 +544,23 @@ class Session(Conversation):
     def pick_model(self, listed: models.Choices) -> None:
         offered = [(str(number), models.picker_text(choice, self.client.model))
                    for number, choice in enumerate(listed.listed, 1)]
+        note = models.unreachable_note(listed)
+        asking = f"Model: {self.client.model}. Switch to which?" + (f" Not reachable: {note}." if note else "")
         current = next((str(number) for number, choice in enumerate(listed.listed, 1)
                         if choice.model == self.client.model), None)
-        picked = self.terminal.console.choose(f"Model: {self.client.model}. Switch to which?", offered,
-                                              searchable=True, start=current)
+        picked = self.terminal.console.choose(asking, offered, searchable=True, start=current)
         if picked:
             self.switch_to(listed.pick(picked))
 
     def show_models(self) -> None:
         listed = self.loaded_models()
-        if self.terminal.console:
+        if self.terminal.console and listed.listed:
             self.pick_model(listed)
             return
         for line in listed.lines(self.client.model):
             self.terminal.note(line, "accent" if line.startswith("●") else "dim")
+        if not listed.listed:
+            return
         if not screen.is_interactive():
             self.terminal.note("Switch with /model <number or name>.")
             return

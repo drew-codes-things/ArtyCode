@@ -11,7 +11,7 @@ import urllib.request
 from dataclasses import dataclass
 from urllib.parse import quote_plus, urlparse
 
-from arty_cli import __version__, capabilities, retry, speed
+from arty_cli import __version__, capabilities, messages_api, remote_model, retry, speed
 from arty_cli import settings as settings_module
 
 CONNECT_SECONDS = 3
@@ -28,6 +28,8 @@ BRAIN_FAULT_NOTE = "(Arty's brain hit an error; the details are in its log.)"
 LOST_REASON = "lost the connection to Arty's brain"
 FAULT_REASON = "Arty's brain hit an error"
 UNREACHABLE_REASON = "can't reach it"
+UNREADABLE_REASON = "the server sent tool input that could not be read"
+SERVER_FAULT_REASON = "the server hit an error"
 DEVICE_KEY_PREFIX = "arty_dev_"
 LIST_SECONDS = 30
 QUICK_LIST_SECONDS = 5
@@ -40,8 +42,15 @@ AGENT_MODEL_PREFIXES = (MODEL_PREFIX, OWN_MODEL_PREFIX)
 REMOTE_MODEL_PREFIX = MODEL_PREFIX + "remote/"
 OUTSIDE_PREFIX = "outside/"
 OUTSIDE_MODELS = "/models"
-OUTSIDE_NOT_SET = ("No OpenAI-compatible server is set up for outside/ models. Run `arty-cli login outside` to give "
-                   "its address and key.")
+MESSAGES_PROTOCOL = messages_api.MESSAGES_PROTOCOL
+OPENAI_PROTOCOL = ""
+OUTSIDE_NOT_SET = ("No server is set up for outside/ models. Run `arty-cli login outside` to give its name, "
+                   "address and key.")
+UNKNOWN_SERVER = ("{model} doesn't name one of your servers ({names}). /model lists the models of each; "
+                  "`arty-cli login outside list` shows the servers.")
+UNMATCHED_SERVER = " Or {first} is not one of your servers (yours: {names})."
+UNREACHABLE_CHARS = 100
+EMPTY_MODEL = ("{model} names a server, not a model. /model lists the models of each server that could be reached.")
 DOWNLOADED_MODELS = "/models?all=1"
 OFFERED_MODELS = "/models"
 CODING_MARK = "coding"
@@ -71,6 +80,7 @@ SEARCH_SECONDS = 60
 NOT_FOUND = 404
 REFUSED_KEY = 401
 MISSING_MODEL_CODES = (400, 404)
+LEARNING_CODES = (400, 404, 422)
 UNAVAILABLE = 503
 MODEL_UNAVAILABLE = "model_unavailable"
 OFFLINE_MARK = "(offline)"
@@ -123,6 +133,22 @@ class BrainFault(BrainError):
     pass
 
 
+MESSAGES_WORDING = {
+    messages_api.REFUSED_KEY: (SetupProblem, "{who} refused the key. Run `arty-cli login outside` to give it again."),
+    messages_api.MISSING_MODEL: (SetupProblem, "{who} doesn't have the model {model}. /model lists the ones it has.{hint}"),
+    messages_api.DENIED: (BrainError, "{who} won't let this key use {model}: {detail}"),
+    messages_api.BUSY: (BrainError, "{who} is busy or limiting requests right now ({detail}). "
+                                    "Try again in a minute."),
+    messages_api.TIMEOUT: (BrainError, "{who} stopped answering for {seconds:g} s."),
+    messages_api.DECLINED: (BrainError, "{who} declined this request ({detail})."),
+    messages_api.CUT_OFF: (BrainError, "{who} ended its reply with a tool call it did not finish properly, "
+                                       "so it was not run. Ask again with a smaller step."),
+    messages_api.UNREADABLE: (BrainError, "{who} kept sending tool input that could not be read ({detail}). "
+                                          "Ask again."),
+    messages_api.OTHER: (BrainError, "{who} hit an error: {detail}"),
+}
+
+
 class PatientConnection(http.client.HTTPConnection):
     def connect(self):
         super().connect()
@@ -165,6 +191,7 @@ class Route:
     headers: dict
     must_prove: bool = False
     outside: bool = False
+    key: str = ""
 
 
 def routes(settings) -> list[Route]:
@@ -226,15 +253,95 @@ def is_known_model(name: str) -> bool:
     return is_arty_model(name) or is_outside_model(name)
 
 
-def outside_label(url: str) -> str:
-    return f"the OpenAI-compatible server at {url}"
+def outside_label(url: str, protocol: str = OPENAI_PROTOCOL, name: str = "") -> str:
+    kind = "Messages API" if protocol == MESSAGES_PROTOCOL else "OpenAI-compatible"
+    return f"the {kind} server at {url}" + (f" ({name})" if name else "")
 
 
-def outside_model_ids(url: str, key: str, seconds: float = LIST_SECONDS) -> list[str]:
-    return [model for model, _ in outside_model_entries(url, key, seconds)]
+def server_label(server: settings_module.RemoteServer) -> str:
+    return outside_label(server.url.rstrip("/"), server.protocol, server.name)
 
 
-def outside_model_entries(url: str, key: str, seconds: float = LIST_SECONDS) -> list[tuple[str, bool]]:
+@dataclass(frozen=True)
+class Target:
+    server: settings_module.RemoteServer
+    model: str
+
+
+def outside_target(config, model: str) -> Target:
+    servers, rest = config.servers(), model.removeprefix(OUTSIDE_PREFIX)
+    if not servers:
+        raise SetupProblem(OUTSIDE_NOT_SET)
+    if config.uses_only_the_legacy_server():
+        return Target(servers[0], rest)
+    named = sorted((server for server in servers if rest.startswith(f"{server.name}/")),
+                   key=lambda server: len(server.name), reverse=True)
+    if named:
+        return Target(named[0], rest[len(named[0].name) + 1:])
+    migrated = [server for server in servers if server.name == settings_module.LEGACY_SERVER_NAME]
+    if migrated or len(servers) == 1:
+        return Target((migrated or servers)[0], rest)
+    raise SetupProblem(UNKNOWN_SERVER.format(model=model, names=", ".join(server.name for server in servers)))
+
+
+def short_reason(error: Exception, key: str) -> str:
+    first = str(error).replace(key, "***").split(". ")[0].rstrip(".")
+    return first if len(first) <= UNREACHABLE_CHARS else first[:UNREACHABLE_CHARS - 1] + "…"
+
+
+def override_names(model: str) -> list[str]:
+    legacy = f"{OUTSIDE_PREFIX}{settings_module.LEGACY_SERVER_NAME}/"
+    if model.startswith(legacy):
+        return [model, f"{OUTSIDE_PREFIX}{model.removeprefix(legacy)}"]
+    return [model, f"{legacy}{model.removeprefix(OUTSIDE_PREFIX)}"]
+
+
+def override_of(config, model: str):
+    found = [config.override_for(name) for name in override_names(model)]
+    return next((override for override in found if override), None)
+
+
+def outside_model_id(config, server: settings_module.RemoteServer, model: str) -> str:
+    if config.uses_only_the_legacy_server():
+        return f"{OUTSIDE_PREFIX}{model}"
+    return f"{OUTSIDE_PREFIX}{server.name}/{model}"
+
+
+def outside_model_ids(url: str, key: str, seconds: float = LIST_SECONDS, name: str = "") -> list[str]:
+    return [model for model, _ in outside_model_entries(url, key, seconds, name)]
+
+
+def messages_model_ids(url: str, key: str, seconds: float = LIST_SECONDS) -> list[str]:
+    return messages_api.model_ids(messages_api.make_client(url, key, seconds))
+
+
+def detected_outside(url: str, key: str, seconds: float = LIST_SECONDS) -> tuple[str, list[str]]:
+    try:
+        return MESSAGES_PROTOCOL, messages_model_ids(url, key, seconds)
+    except messages_api.MessagesProblem as problem:
+        if problem.kind == messages_api.TIMEOUT:
+            raise SetupProblem(f"{outside_label(url, MESSAGES_PROTOCOL)} did not list its models within "
+                               f"{seconds:g} s. Try again when it answers.") from None
+        return OPENAI_PROTOCOL, openai_model_ids_after(problem, url, key, seconds)
+
+
+def openai_model_ids_after(problem: messages_api.MessagesProblem, url: str, key: str, seconds: float) -> list[str]:
+    try:
+        return outside_model_ids(url, key, seconds)
+    except SetupProblem:
+        if problem.kind == messages_api.REFUSED_KEY and problem.in_messages_form:
+            raise SetupProblem(f"{outside_label(url, MESSAGES_PROTOCOL)} refused the key. Run `arty-cli login "
+                               "outside` to give it again.") from None
+        raise
+
+
+def outside_model_entries(url: str, key: str, seconds: float = LIST_SECONDS,
+                          name: str = "") -> list[tuple[str, bool]]:
+    return [(str(entry["id"]), entry.get("available") is not False)
+            for entry in outside_listing(url, key, seconds, name)]
+
+
+def outside_listing(url: str, key: str, seconds: float = LIST_SECONDS, name: str = "") -> list[dict]:
     request = urllib.request.Request(f"{url.rstrip('/')}{OUTSIDE_MODELS}", headers={
         "Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": f"arty-cli/{__version__}"})
     try:
@@ -242,15 +349,16 @@ def outside_model_entries(url: str, key: str, seconds: float = LIST_SECONDS) -> 
             listed = json.loads(response.read() or b"{}").get("data") or []
     except urllib.error.HTTPError as error:
         if error.code == REFUSED_KEY:
-            raise SetupProblem(f"{outside_label(url)} refused the key. Run `arty-cli login outside` to give it "
+            raise SetupProblem(f"{outside_label(url, name=name)} refused the key. Run `arty-cli login outside` to give it "
                                "again.") from None
-        raise BrainError(f"{outside_label(url)} couldn't list its models: {error_message(error) or error.code}") from None
+        raise BrainError(f"{outside_label(url, name=name)} couldn't list its models: {error_message(error) or error.code}") from None
     except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError, AttributeError) as error:
-        raise BrainError(f"Couldn't get the models of {outside_label(url)}: {plain_reason(error)}") from None
+        raise BrainError(f"Couldn't get the models of {outside_label(url, name=name)}: {plain_reason(error)}") from None
     if not isinstance(listed, list):
         return []
-    return [(str(entry["id"]), entry.get("available") is not False) for entry in listed
-            if isinstance(entry, dict) and entry.get("id")]
+    return [entry for entry in listed if isinstance(entry, dict) and entry.get("id")]
+
+
 
 
 def shared_messages(messages: list[dict]) -> list[dict]:
@@ -469,6 +577,20 @@ def busy_of(error):
     return None
 
 
+def messages_busy_of(error):
+    if not isinstance(error, messages_api.MessagesProblem):
+        return None
+    if error.kind == messages_api.BUSY:
+        return retry.Busy(error.retry_after)
+    if error.kind == messages_api.FAULT:
+        return retry.Busy(reason=SERVER_FAULT_REASON, tries=FAULT_TRIES)
+    if error.kind == messages_api.CONNECTION:
+        return retry.Busy(reason=f"lost the connection ({error.detail})")
+    if error.kind == messages_api.UNREADABLE:
+        return retry.Busy(reason=UNREADABLE_REASON, tries=messages_api.UNREADABLE_TRIES)
+    return None
+
+
 def decoded_lines(response):
     for raw in response:
         yield raw.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -496,6 +618,12 @@ class Brain:
         self.listed_facts: dict[str, capabilities.ModelFacts] = {}
         self.requests: list[speed.Request] = []
         self.clock = time.monotonic
+        self.effort = ""
+        self.messages_connections: dict[tuple[str, str], object] = {}
+        self.detected: dict[tuple[str, str], tuple[remote_model.RemoteModel, float]] = {}
+        self.lessons: dict[tuple[str, str], remote_model.Lessons] = {}
+        self.unreachable: dict[str, str] = {}
+        self.replays = messages_api.Replays()
 
     def address(self) -> str:
         return self.route.url if self.route else ""
@@ -525,14 +653,25 @@ class Brain:
         raise BrainError(f"Can't reach Arty's brain (tried {tried}). Is the server on, and is this computer online?")
 
     def outside_route(self) -> Route:
-        if not self.settings.has_outside():
-            raise SetupProblem(OUTSIDE_NOT_SET)
-        return Route(self.settings.outside_url.rstrip("/"), {}, outside=True)
+        server = self.outside_target().server
+        return Route(server.url.rstrip("/"), {}, outside=True, key=server.key)
+
+    def outside_target(self) -> Target:
+        target = outside_target(self.settings, self.model)
+        if not target.model:
+            raise SetupProblem(EMPTY_MODEL.format(model=self.model))
+        return target
+
+    def known_target(self) -> Target | None:
+        try:
+            return self.outside_target()
+        except SetupProblem:
+            return None
 
     def outside_request(self, route: Route, body: dict) -> urllib.request.Request:
-        headers = {"Authorization": f"Bearer {self.settings.outside_key}", "Content-Type": "application/json",
+        headers = {"Authorization": f"Bearer {route.key}", "Content-Type": "application/json",
                    "Accept": "text/event-stream", "User-Agent": f"arty-cli/{__version__}"}
-        sent = {**body, "model": body["model"].removeprefix(OUTSIDE_PREFIX)}
+        sent = {**body, "model": self.outside_target().model}
         return urllib.request.Request(f"{route.url}/chat/completions", data=json.dumps(sent).encode(), headers=headers,
                                       method="POST")
 
@@ -559,10 +698,48 @@ class Brain:
         return arty + self.outside_models()
 
     def outside_models(self) -> list[tuple[str, str]]:
-        url = self.settings.outside_url.rstrip("/")
+        servers = self.settings.servers()
+        listed = []
+        self.unreachable = {}
+        for server in servers:
+            try:
+                listed += self.server_models(server)
+            except BrainError as error:
+                if len(servers) == 1:
+                    raise
+                self.unreachable[server.name] = short_reason(error, server.key)
+        return listed
+
+    def unreachable_servers(self) -> dict[str, str]:
+        return dict(self.unreachable)
+
+    def server_models(self, server: settings_module.RemoteServer) -> list[tuple[str, str]]:
+        url = server.url.rstrip("/")
         host = urlparse(url).hostname or url
-        return [(f"{OUTSIDE_PREFIX}{model}", f"on {host}" if available else f"on {host} {OFFLINE_MARK}")
-                for model, available in outside_model_entries(url, self.settings.outside_key)]
+        if server.protocol == MESSAGES_PROTOCOL:
+            listed = [(model, facts, True) for model, facts in self.messages_model_entries(server)]
+        else:
+            entries = outside_listing(url, server.key, LIST_SECONDS, server.name)
+            listed = [(str(entry["id"]), remote_model.from_openai_entry(entry), entry.get("available") is not False)
+                      for entry in entries]
+        about = []
+        for model, facts, available in listed:
+            self.detected[(server.name, model)] = (facts, self.clock())
+            shown = remote_model.combined(facts, self.lessons.get((server.name, model)),
+                                          override_of(self.settings, outside_model_id(self.settings, server, model)))
+            parts = [f"on {host}" if available else f"on {host} {OFFLINE_MARK}", shown.tag_text()]
+            about.append((outside_model_id(self.settings, server, model), capabilities.TAG_JOIN.join(
+                part for part in parts if part)))
+        return about
+
+    def speaks_messages(self) -> bool:
+        return self.outside_target().server.protocol == MESSAGES_PROTOCOL
+
+    def messages_model_entries(self, server: settings_module.RemoteServer) -> list[tuple[str, remote_model.RemoteModel]]:
+        try:
+            return messages_api.model_entries(messages_api.make_client(server.url, server.key, LIST_SECONDS))
+        except messages_api.MessagesProblem as problem:
+            raise self.messages_failure(problem, server) from None
 
     def arty_models(self) -> list[tuple[str, str]]:
         entries = {}
@@ -648,6 +825,65 @@ class Brain:
             raise BrainError("Arty's brain didn't send search results.")
         return result
 
+    def messages_client(self, server: settings_module.RemoteServer, seconds: float = STREAM_IDLE_SECONDS):
+        identity = (server.url, server.key, seconds)
+        if identity not in self.messages_connections:
+            self.messages_connections[identity] = messages_api.make_client(server.url, server.key, seconds)
+        return self.messages_connections[identity]
+
+    def detected_facts(self, target: Target) -> remote_model.RemoteModel:
+        key = (target.server.name, target.model)
+        known = self.detected.get(key)
+        if known and self.clock() - known[1] <= SIZE_REFRESH_SECONDS:
+            return known[0]
+        found = self.looked_up(target, known[0] if known else remote_model.RemoteModel())
+        self.detected[key] = (found, self.clock())
+        return found
+
+    def looked_up(self, target: Target, earlier: remote_model.RemoteModel) -> remote_model.RemoteModel:
+        server = target.server
+        if server.protocol == MESSAGES_PROTOCOL:
+            return messages_api.retrieved_model(self.messages_client(server, QUICK_LIST_SECONDS), target.model)
+        try:
+            listed = outside_listing(server.url.rstrip("/"), server.key, QUICK_LIST_SECONDS, server.name)
+        except BrainError:
+            return earlier
+        found = {str(entry["id"]): remote_model.from_openai_entry(entry) for entry in listed}
+        for model, facts in found.items():
+            self.detected[(server.name, model)] = (facts, self.clock())
+        return found.get(target.model, remote_model.RemoteModel())
+
+    def facts_for(self, target: Target) -> remote_model.RemoteModel:
+        return remote_model.combined(self.detected_facts(target), self.lessons.get((target.server.name, target.model)),
+                                     override_of(self.settings, self.model))
+
+    def unmatched_server_hint(self) -> str:
+        servers, rest = self.settings.servers(), self.model.removeprefix(OUTSIDE_PREFIX)
+        first, slash, _ = rest.partition("/")
+        if self.settings.uses_only_the_legacy_server() or not slash or any(server.name == first for server in servers):
+            return ""
+        return UNMATCHED_SERVER.format(first=first, names=", ".join(server.name for server in servers))
+
+    def learn_from_refusal(self, detail: str) -> bool:
+        target = self.known_target()
+        if target is None:
+            return False
+        key = (target.server.name, target.model)
+        before = self.lessons.get(key, remote_model.Lessons())
+        self.lessons[key] = remote_model.learned_from(detail, before)
+        return self.lessons[key].needs_a_new_request(before)
+
+    def model_features(self) -> str:
+        target = self.known_target()
+        return self.facts_for(target).tag_text() if target else ""
+
+    def outside_size(self, mark: str) -> int | None:
+        target = self.known_target()
+        if target is None:
+            return None
+        facts = self.facts_for(target)
+        return facts.max_input_tokens if mark == CONTEXT_MARK else facts.output_tokens()
+
     def context_tokens(self) -> int | None:
         chosen = settings_module.positive_number(self.settings, "context_tokens")
         if chosen:
@@ -662,6 +898,8 @@ class Brain:
             return SETTINGS_ORIGIN
         if not self.reported_size(CONTEXT_MARK):
             return ""
+        if is_outside_model(self.model):
+            return self.facts_for(self.outside_target()).context_origin
         engine = self.engine_context_origin()
         return f"{ENGINE_ORIGIN_PREFIX}{engine}" if engine else BRAIN_ORIGIN
 
@@ -672,7 +910,7 @@ class Brain:
 
     def reported_size(self, mark: str) -> int | None:
         if is_outside_model(self.model):
-            return None
+            return self.outside_size(mark)
         if self.sized_models is None or self.clock() - self.sized_at > SIZE_REFRESH_SECONDS:
             try:
                 self.sized_models = self.model_entries(DOWNLOADED_MODELS, QUICK_LIST_SECONDS)
@@ -726,51 +964,119 @@ class Brain:
 
     def outside_answer(self, body: dict, on_text) -> dict:
         route = self.outside_route()
+        label = server_label(self.outside_target().server)
         try:
             return self.streamed_reply(route, body, on_text)
         except urllib.error.HTTPError as error:
             if error.code == UNAVAILABLE and error_object(error).get("code") == MODEL_UNAVAILABLE:
-                raise BrainError(f"{self.model} is offline right now on {outside_label(route.url)}. Pick another model "
+                raise BrainError(f"{self.model} is offline right now on {label}. Pick another model "
                                  "with /model or try again later.") from None
             raise
         except TimeoutError:
-            raise BrainError(f"{outside_label(route.url)} stopped answering for {STREAM_IDLE_SECONDS:g} s.") from None
+            raise BrainError(f"{label} stopped answering for {STREAM_IDLE_SECONDS:g} s.") from None
         except (OSError, http.client.HTTPException) as error:
-            raise Dropped(f"Lost the connection to {outside_label(route.url)} ({plain_reason(error)}).",
+            raise Dropped(f"Lost the connection to {label} ({plain_reason(error)}).",
                           plain_reason(error)) from None
 
-    def outside_refusal(self, error: urllib.error.HTTPError) -> BrainError:
-        who = outside_label(self.settings.outside_url.rstrip("/"))
-        detail = str(error_object(error).get("message") or "")
+    def outside_refusal(self, error: urllib.error.HTTPError, found: dict) -> BrainError:
+        who = server_label(self.outside_target().server)
+        detail = str(found.get("message") or "")
         if error.code == REFUSED_KEY:
             return SetupProblem(f"{who} refused the key. Run `arty-cli login outside` to give it again.")
         if error.code in MISSING_MODEL_CODES and MISSING_MODEL.search(detail):
-            return SetupProblem(f"{who} doesn't have the model {self.model}. /model lists the ones it has.")
+            return SetupProblem(f"{who} doesn't have the model {self.model}. /model lists the ones it has."
+                                f"{self.unmatched_server_hint()}")
         if error.code in BUSY_CODES:
             return BrainError(f"{who} is busy or limiting requests right now ({detail or error.code}). "
                               "Try again in a minute.")
         return BrainError(f"{who} hit an error: {detail or error.code}")
 
-    def reply(self, messages, tools, on_text) -> dict:
+    def messages_failure(self, problem: messages_api.MessagesProblem,
+                         server: settings_module.RemoteServer | None = None) -> BrainError:
+        who = server_label(server or self.outside_target().server)
+        if problem.kind == messages_api.CONNECTION:
+            return Dropped(f"Lost the connection to {who} ({problem.detail}).", problem.detail)
+        if problem.kind == messages_api.OVERFLOW:
+            return WindowOverflow(problem.detail or OVERFLOW_FALLBACK, self.model)
+        failure, wording = MESSAGES_WORDING.get(problem.kind, MESSAGES_WORDING[messages_api.OTHER])
+        return failure(wording.format(who=who, model=self.model, detail=problem.detail or problem.kind,
+                                      seconds=STREAM_IDLE_SECONDS, hint=self.unmatched_server_hint()))
+
+    def messages_answer(self, target: Target, body: dict, definitions: list[dict], on_text) -> tuple:
+        timing = speed.Request(started_at=self.clock())
+
+        def note_first_token() -> None:
+            if timing.first_token_seconds is None:
+                timing.first_token_seconds = self.clock() - timing.started_at
+
+        message = messages_api.streamed_message(self.messages_client(target.server), body, on_text, self.on_thinking,
+                                                note_first_token)
+        calls = messages_api.checked_message(message, definitions)
+        timing.total_seconds = self.clock() - timing.started_at
+        timing.usage = messages_api.usage_of(message)
+        self.requests.append(timing)
+        return message, calls
+
+    def messages_reply(self, messages, tools, on_text, may_learn: bool = True) -> dict:
+        target = self.outside_target()
+        facts = self.facts_for(target)
+        definitions, system = messages_api.sent_definitions(messages_api.tool_definitions(tools), facts), \
+            messages_api.system_text(messages)
+        replay = self.replays.of(messages)
+        converted = replay.prepared(self.model, system, definitions, facts.sees_images())
+        body = messages_api.request_body(target.model, system, converted, definitions, facts, self.effort)
+        try:
+            message, calls = retry.with_retries(lambda: self.messages_answer(target, body, definitions, on_text),
+                                                messages_busy_of)
+        except messages_api.MessagesProblem as problem:
+            learned = problem.kind in (messages_api.OTHER, messages_api.OVERFLOW) and \
+                self.learn_from_refusal(problem.detail)
+            if learned and may_learn and problem.kind != messages_api.OVERFLOW:
+                return self.messages_reply(messages, tools, on_text, may_learn=False)
+            raise self.messages_failure(problem, target.server) from None
+        reply = messages_api.reply_from(message, calls)
+        replay.remember(message, reply)
+        return with_written_calls(reply, tools)
+
+    def chat_body(self, messages, tools) -> dict:
         body = {"model": self.model, "messages": shared_messages(messages), "stream": True}
-        if tools:
+        facts = self.facts_for(self.outside_target()) if is_outside_model(self.model) else remote_model.RemoteModel()
+        if tools and facts.takes_tools():
             body["tools"] = tools
+        if not facts.sees_images():
+            body["messages"] = remote_model.text_only(body["messages"])
+        chosen = facts.effort_to_send(self.effort, when_unreported=True) if is_outside_model(self.model) else None
+        if chosen:
+            body["reasoning_effort"] = chosen
+        return body
+
+    def reply(self, messages, tools, on_text) -> dict:
+        if is_outside_model(self.model) and self.speaks_messages():
+            return self.messages_reply(messages, tools, on_text)
+        return self.chat_reply(messages, tools, on_text, may_learn=is_outside_model(self.model))
+
+    def chat_reply(self, messages, tools, on_text, may_learn: bool) -> dict:
+        body = self.chat_body(messages, tools)
         try:
             reply = retry.with_retries(lambda: self.answered_once(body, on_text), busy_of)
         except urllib.error.HTTPError as error:
-            if is_outside_model(self.model):
-                raise self.outside_refusal(error) from None
-            if error.code == REFUSED_KEY:
-                raise SetupProblem("Arty's brain refused the API key. Run `arty-cli login` to log in again.") from None
             found = error_object(error)
-            overflow = window_overflow_in(found)
-            if overflow:
-                raise overflow from None
-            detail = str(found.get("message") or "")
-            if error.code in MISSING_MODEL_CODES and MISSING_MODEL.search(detail):
-                raise SetupProblem(missing_model_message(self.model)) from None
-            if error.code in BUSY_CODES:
-                raise BrainError(f"Arty's brain is busy right now ({detail or error.code}). "
-                                 "Try again in a minute.") from None
-            raise BrainError(f"Arty's brain hit an error: {detail or error.code}") from None
+            if may_learn and error.code in LEARNING_CODES and self.learn_from_refusal(str(found.get("message") or "")):
+                return self.chat_reply(messages, tools, on_text, may_learn=False)
+            raise self.refusal_error(error, found) from None
         return with_written_calls(reply, tools)
+
+    def refusal_error(self, error: urllib.error.HTTPError, found: dict) -> BrainError:
+        if is_outside_model(self.model):
+            return self.outside_refusal(error, found)
+        if error.code == REFUSED_KEY:
+            return SetupProblem("Arty's brain refused the API key. Run `arty-cli login` to log in again.")
+        overflow = window_overflow_in(found)
+        if overflow:
+            return overflow
+        detail = str(found.get("message") or "")
+        if error.code in MISSING_MODEL_CODES and MISSING_MODEL.search(detail):
+            return SetupProblem(missing_model_message(self.model))
+        if error.code in BUSY_CODES:
+            return BrainError(f"Arty's brain is busy right now ({detail or error.code}). Try again in a minute.")
+        return BrainError(f"Arty's brain hit an error: {detail or error.code}")

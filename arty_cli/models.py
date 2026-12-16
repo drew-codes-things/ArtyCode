@@ -8,6 +8,7 @@ STALE_SECONDS = 60
 WAIT_POLL_SECONDS = 0.02
 CURRENT_MARK = "●"
 CURRENT_WORD = "current"
+OUTSIDE_LEAD = brain.OUTSIDE_PREFIX
 NO_MODELS = "Arty's brain listed no models. /model <name> still switches to one by name."
 
 
@@ -16,6 +17,7 @@ class Choice:
     model: str
     about: str
     facts: capabilities.ModelFacts | None = None
+    unreachable: bool = False
 
     def tag_text(self) -> str:
         return self.facts.tag_text() if self.facts else ""
@@ -23,7 +25,8 @@ class Choice:
 
 class Choices:
     def __init__(self, listed: list[Choice]):
-        self.listed = listed
+        self.listed = [choice for choice in listed if not choice.unreachable]
+        self.unreachable = [choice for choice in listed if choice.unreachable]
 
     def pick(self, number: str) -> Choice | None:
         if not number.isdigit() or not 1 <= int(number) <= len(self.listed):
@@ -36,7 +39,7 @@ class Choices:
             mark = "●" if choice.model == model else " "
             about = f"  {shown_about(choice)}" if shown_about(choice) and choice.about != choice.model else ""
             shown.append(f"{mark} {number:>{width}}. {choice.model}{about}{tagged(choice)}")
-        return shown
+        return shown + [f"  {unreachable_text(choice)}" for choice in self.unreachable]
 
 
 def listed_for(client, current_model: str = "") -> list[Choice]:
@@ -44,11 +47,21 @@ def listed_for(client, current_model: str = "") -> list[Choice]:
     known = getattr(client, "listed_model_facts", lambda: {})()
     cleaned = [Choice(one_line(model), one_line(about), known.get(model)) for model, about in listed]
     found = [choice for choice in cleaned if choice.model]
-    if not found:
+    down = [Choice(one_line(f"{OUTSIDE_LEAD}{name}"), one_line(reason), unreachable=True)
+            for name, reason in getattr(client, "unreachable_servers", dict)().items()]
+    if not found and not down:
         raise brain.BrainError(NO_MODELS)
-    if current_model and all(choice.model != current_model for choice in found):
+    if found and current_model and all(choice.model != current_model for choice in found):
         found.insert(0, Choice(current_model, "current"))
-    return found
+    return found + down
+
+
+def unreachable_text(choice: Choice) -> str:
+    return f"{choice.model}: unreachable ({choice.about})"
+
+
+def unreachable_note(listed: Choices) -> str:
+    return "; ".join(unreachable_text(choice) for choice in listed.unreachable)
 
 
 def one_line(text) -> str:

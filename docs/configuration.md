@@ -3,7 +3,7 @@
 [Back to the README](../README.md)
 
 These environment variables override the file: `ARTY_URL`, `ARTY_REMOTE_URL`, `ARTY_API_KEY`,
-`ARTY_ACCESS_CLIENT_ID`, `ARTY_ACCESS_CLIENT_SECRET`, `ARTY_OUTSIDE_URL`, `ARTY_OUTSIDE_KEY` (an OpenAI-compatible
+`ARTY_ACCESS_CLIENT_ID`, `ARTY_ACCESS_CLIENT_SECRET`, `ARTY_OUTSIDE_URL`, `ARTY_OUTSIDE_KEY` (a remote
 server's address and key, `outside_url` and `outside_key` in the file), `ARTY_CLI_MODEL` and `ARTY_CLI_FINISH_CHECK`
 (`on` or `off`, the [finish check](long-jobs.md#long-jobs)). Two optional limits can be set the same way,
 as `context_tokens` and `max_command_seconds` in the file or `ARTY_CLI_CONTEXT_TOKENS` and
@@ -16,8 +16,44 @@ the [check for a newer release](checking-and-updating.md) at the start of a chat
 When something goes wrong the message says what to do next. A refused key says to run `arty-cli login` again; a
 model the brain doesn't have says so and points at `/model` (or `--model` for one run); neither suggests waiting.
 A brain that can't be reached, or a connection that drops, names the address and asks you to try again once it's
-back. For an `outside/` model the messages name that server instead: a refused key says to run `arty-cli login
-outside`, a model it lacks points at `/model`, and a busy or rate-limited server asks you to try again in a minute.
-The context window for an `outside/` model is `context_tokens` when set, otherwise 12288 tokens. `/model` marks a model the
-server lists as `"available": false` with "(offline)" (Arty's models too, when Arty's brain says one is offline), and a chat with a model the server answers with 503
-`model_unavailable` says the model is offline right now instead of waiting and retrying.
+back. For an `outside/` model the messages name that server by its short name and address instead: a refused key says to run
+`arty-cli login outside`, a model it lacks points at `/model`, and a busy or rate-limited server asks you to try again in
+a minute. `/model` marks a model the server lists as `"available": false` with "(offline)" (Arty's models too, when
+Arty's brain says one is offline), and a chat with a model the server answers with 503 `model_unavailable` says the model
+is offline right now instead of waiting and retrying.
+
+## Remote servers
+
+`arty-cli login outside` asks for a short name (letters, digits, `-` and `_`), an address and a key, works out whether
+the server speaks the Messages API or is OpenAI-compatible, and saves it as one entry of `remote_servers` in the
+settings file (name, url, key, protocol; an empty protocol means OpenAI-compatible). Run it again with an existing name to
+update that server. `arty-cli login outside list` shows the saved servers without their keys and
+`arty-cli login outside remove <name>` removes one. Several servers can be saved at once and `/model` lists the models of
+all of them as `outside/<name>/<model>`; a server that can't be reached shows as a line `outside/<name>: unreachable (<reason>)` that cannot be picked, without hiding the others.
+
+A file written before servers had names, with `outside_url` and `outside_key` (and `ARTY_OUTSIDE_URL`,
+`ARTY_OUTSIDE_KEY`, `ARTY_OUTSIDE_PROTOCOL`), keeps working as one server named `outside` whose models are listed as
+`outside/<model>`. It is rewritten in the new form only when you add, update or remove a server.
+
+## What ArtyCode works out for each remote model
+
+For every model on every server ArtyCode asks the server what it can do and uses it automatically: the context window
+(used unless `context_tokens` is set, and explained by `/context`), the reply size (the model's output limit, never
+above 64000), whether it thinks and at which effort levels, whether it takes images, and whether it takes tools. Tools
+are left out for a model that can't take them and images are replaced by a short note for a model that can't see them.
+Thinking shows through the same live thinking line as for any model. For now the effort level of a remote model comes
+from the `thinking` level in its `model_overrides` entry (below), sent only where the server accepts an effort. When a server reports nothing, ArtyCode uses a 12288 token window, a 16000 token reply and no thinking
+or effort fields. When a server answers that it doesn't know a field, ArtyCode remembers that for that model on that
+server, leaves the field out from then on and repeats the request once; when it answers that the conversation is longer
+than a context window it states, ArtyCode remembers that window for the model and the usual summarising follows. `/model` shows a short line of features next to each model.
+
+To set any of this yourself, add `model_overrides` to the settings file; it wins over what the server reports and over
+what was learned:
+
+```json
+"model_overrides": [
+  {"model": "outside/work/some-model", "context_tokens": 65536, "output_tokens": 8000, "thinking": "high"}
+]
+```
+
+`thinking` is `on`, `off` or an effort level (`low`, `medium`, `high`, `xhigh`, `max`). Every part is optional.
