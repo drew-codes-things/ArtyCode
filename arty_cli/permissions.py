@@ -331,6 +331,17 @@ VARIABLE_SETTERS = {"export", "declare", "typeset", "readonly", "local"}
 INPUT_READING_CODE = re.compile(r"stdin|<>|\bgets\b|\bARGF\b|readFileSync\(\s*0|\binput\s*\(|\bopen\s*\(\s*0\b|"
                                 r"fileinput", re.IGNORECASE)
 STANDARD_INPUT_MARK = "-"
+FOUND_FOLDER_RUNNING = {"-execdir", "-okdir"}
+SOURCING_PROGRAMS = {"source", "."}
+SHELL_ON_INPUT_LETTERS = {"sudo": "si"}
+SHELL_ON_INPUT_OPTIONS = {"sudo": ("--shell", "--login")}
+COMMAND_OPTIONS = {"su": ("-c", "--command", "--session-command")}
+GIT_CONFIG_SUBCOMMAND = "config"
+GIT_CONFIG_EDITING = {"edit", "-e", "--edit", "rename-section", "--rename-section"}
+GIT_CONFIG_NOT_WRITING = {"get", "list", "unset", "remove-section", "--get", "--get-all", "--get-regexp",
+                          "--get-urlmatch", "--get-color", "--get-colorbool", "--unset", "--unset-all",
+                          "--remove-section", "-l", "--list"}
+GIT_CONFIG_SETTING = "set"
 EVERY_PROGRAM = "*"
 INPUT_PLACEHOLDER = "{}"
 ESCAPED_WILDCARD = re.compile(r"\[[*?\[]\]")
@@ -985,6 +996,7 @@ class GitRun:
     settings: list[str]
     arguments: list[str]
     fed_from_input: bool
+    in_found_folder: bool = False
 
 
 @dataclass
@@ -1054,7 +1066,8 @@ def git_runs_in(words: list[str]) -> list[GitRun]:
             continue
         given = list(itertools.takewhile(ENVIRONMENT_SETTING.match, reversed(stripped[:index])))
         fed = any(program_name(each) in ARGUMENTS_FROM_INPUT for each in [program, *stripped[1:index]])
-        found.append(GitRun(leading + given, stripped[index + 1:], fed))
+        in_found_folder = program == FIND_PROGRAM and bool(FOUND_FOLDER_RUNNING & set(stripped[1:index]))
+        found.append(GitRun(leading + given, stripped[index + 1:], fed, in_found_folder))
     return found
 
 
@@ -1092,6 +1105,31 @@ def git_place_names_programs(location: list[str], place: Path | None, folder: Pa
     return listed is None or any(local_setting_names_a_program(line) for line in listed)
 
 
+def git_config_operands(arguments: list[str]) -> tuple[list[str], list[str]]:
+    operands, flags, index = [], [], 0
+    while index < len(arguments):
+        word = arguments[index]
+        if word in admin.GIT_CONFIG_VALUE_OPTIONS:
+            index += 2
+            continue
+        if word.startswith("-"):
+            flags.append(word.split("=", 1)[0])
+        else:
+            operands.append(word)
+        index += 1
+    return operands, flags
+
+
+def git_config_writes_a_program(arguments: list[str]) -> bool:
+    operands, flags = git_config_operands(arguments)
+    if GIT_CONFIG_EDITING & {*flags, *operands[:1]}:
+        return True
+    if GIT_CONFIG_NOT_WRITING & {*flags, *operands[:1]}:
+        return False
+    written = operands[1:] if operands[:1] == [GIT_CONFIG_SETTING] else operands
+    return len(written) >= 2 and not git_setting_is_safe(f"{written[0]}={written[1]}")
+
+
 def git_run_hides_programs(run: GitRun, places: list[Path | None], folder: Path) -> bool:
     if run.fed_from_input or any(assignment_names_git_variable(setting) for setting in run.settings):
         return True
@@ -1100,6 +1138,9 @@ def git_run_hides_programs(run: GitRun, places: list[Path | None], folder: Path)
         return True
     if git_subcommand_runs_given_program(options.rest):
         return True
+    if options.rest[:1] == [GIT_CONFIG_SUBCOMMAND] and git_config_writes_a_program(options.rest[1:]):
+        return True
+    places = [*places, None] if run.in_found_folder else places
     elsewhere = [place for place in places if options.location or place != folder]
     return any(git_place_names_programs(options.location, place, folder) for place in elsewhere)
 
@@ -1115,41 +1156,64 @@ def sets_git_variable(words: list[str]) -> bool:
     return any(assignment_names_git_variable(word) for word in words[1:] if not word.startswith("-"))
 
 
+def names_standard_input(arguments: list[str]) -> bool:
+    return any(admin.STANDARD_INPUT_PATH.match(word) for word in arguments)
+
+
+def starts_a_shell_on_input(program: str, arguments: list[str]) -> bool:
+    letters = SHELL_ON_INPUT_LETTERS.get(program, "")
+    if any(set(letters) & set(admin.short_letters(word)) for word in arguments):
+        return True
+    if names_option(arguments, SHELL_ON_INPUT_OPTIONS.get(program, ())):
+        return True
+    return program in COMMAND_OPTIONS and not names_option(arguments, COMMAND_OPTIONS[program])
+
+
 def reads_script_from_input(program: str, arguments: list[str]) -> bool:
     if program in STDIN_RUNNERS or admin.hides_a_script(program, arguments, True):
         return True
-    if program in INLINE_SCRIPT_PROGRAMS and STANDARD_INPUT_MARK in admin.option_values(arguments,
-                                                                                       (SCRIPT_FILE_OPTION,)):
+    if starts_a_shell_on_input(program, arguments):
         return True
+    if program in SOURCING_PROGRAMS and names_standard_input(arguments[:1]):
+        return True
+    if program in INLINE_SCRIPT_PROGRAMS:
+        scripts = admin.option_values(arguments, (SCRIPT_FILE_OPTION,))
+        return STANDARD_INPUT_MARK in scripts or names_standard_input(scripts)
     if not admin.INLINE_CODE_READERS.match(program):
         return False
     return any(INPUT_READING_CODE.search(code) for code in admin.option_values(arguments, admin.INLINE_CODE_OPTIONS))
 
 
-def is_valueless_option(word: str) -> bool:
-    return not (len(word) == 2 or (word.startswith("--") and "=" not in word))
-
-
 def piped_runs(words: list[str]) -> list[list[str]]:
     stripped = without_settings_and_keywords(words)
-    runs, may_be_a_value, took_a_value = [], False, False
+    if not stripped or program_name(stripped[0].lstrip("\\")) not in LAUNCHING_OTHERS:
+        return [stripped] if stripped else []
+    runs = []
     for index, word in enumerate(stripped):
-        if index and (word.startswith("-") or ENVIRONMENT_SETTING.match(word)):
-            if took_a_value:
-                return runs
-            may_be_a_value = word.startswith("-") and not is_valueless_option(word)
+        if word.startswith("-") or (index and ENVIRONMENT_SETTING.match(word)):
             continue
         runs.append(stripped[index:])
-        launches = program_name(word.lstrip("\\")) in LAUNCHING_OTHERS
-        if not launches and not may_be_a_value:
-            return runs
-        took_a_value, may_be_a_value = not launches, False
+        if index and stripped[index - 1].startswith("-"):
+            runs.append(words_of(word) or word.split())
     return runs
 
 
+def piped_program(word: str) -> str:
+    return program_name(word.lstrip("\\")) or word
+
+
+def script_text_reads_input(text: str) -> bool:
+    return any(pipe_feeds_a_script(piece) for _joiner, piece in command_pieces(text))
+
+
 def pipe_feeds_a_script(text: str) -> bool:
-    runs = piped_runs(words_of(text) or text.split())
-    return any(reads_script_from_input(program_name(words[0].lstrip("\\")), words[1:]) for words in runs)
+    words = words_of(text) or text.split()
+    runs = [run for run in piped_runs(words) if run]
+    if any(reads_script_from_input(piped_program(run[0]), run[1:]) for run in runs):
+        return True
+    launches = bool(words) and program_name(words[0].lstrip("\\")) in LAUNCHING_OTHERS
+    return launches and any(script_text_reads_input(word) for word in words[1:]
+                            if any(character.isspace() for character in word))
 
 
 def script_words_hide_programs(words: list[str], folder: Path) -> bool:
@@ -1171,13 +1235,13 @@ def hides_programs_from_rules(command: str, folder: Path) -> bool:
             return True
         if script_words_hide_programs(words, folder):
             return True
+        stripped = without_settings_and_keywords(words)
+        if stripped:
+            places = folders_after(places, admin.directory_after(program_name(stripped[0]), stripped[1:]))
         runs = git_runs_in(words)
         if runs and (variable_set or any(git_run_hides_programs(run, places, folder) for run in runs)):
             return True
         variable_set = variable_set or sets_git_variable(words)
-        stripped = without_settings_and_keywords(words)
-        if stripped:
-            places = folders_after(places, admin.directory_after(program_name(stripped[0]), stripped[1:]))
     return False
 
 

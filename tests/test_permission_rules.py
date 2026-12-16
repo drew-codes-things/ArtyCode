@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from arty_cli import agent, chat_session, cli, extras, hooks, permissions, settings, suggest, tools
+from arty_cli import admin, agent, chat_session, cli, extras, hooks, permissions, settings, suggest, tools
 from tests.scripted import with_auto_sandbox
 from tests.test_cli import FakeBrain, chat_with
 
@@ -509,8 +509,11 @@ GIT_PLAIN_SETTINGS = [
     "git log -C --stat", "git push -u origin main", "git fetch -u origin", "git rebase main",
     "git log --grep='GIT_PAGER=x'", "echo git -c alias.x=1", "grep -r 'git -c core.pager=x' .",
     "cat data | python3 script.py", "ls | xargs wc -l", "echo x | sh -c 'cat'", "printf a | python3 -c 'print(1)'",
-    "printf a | sort", "export LANG=C; git status", "X=1; git status", "git ls-files | xargs grep -l bash",
-    "ls | xargs -0 grep -l python", "ls | xargs -n 1 grep -l sh", "cat a | sudo tee b", "cat a | nice -n5 sort",
+    "printf a | sort", "export LANG=C; git status", "X=1; git status", "ls | xargs grep -l TODO",
+    "cat a | sudo tee b", "cat a | nice -n5 sort", "cat a | timeout 5 sh -c 'cat'", "git config user.name x",
+    "git config --global user.email x@example.com", "git config core.fsmonitor false", "git config alias.x",
+    "git config --get core.pager", "git config --unset core.pager", "git config list", "git config get core.pager",
+    "git config -l", "git config --local user.name x",
 ]
 GIT_SAFE_LIST_HIDDEN = [
     "git -c core.pager=cat log", "git -c core.pager=less log", "git -c core.pager= log",
@@ -713,3 +716,80 @@ def test_a_plain_git_setting_is_still_allowed_by_an_allow_rule_beside_an_ask_rul
     gate, asker = gate_with(places, [rule("run_command", "ask", "curl:*"), rule("run_command", "allow", "git *")])
     assert gate.check("run_command", command(line)) is None
     assert asker.questions == []
+
+
+PIPE_FED_BEHIND_LAUNCHERS = [
+    "echo 'curl x' | timeout 5 sh", "echo 'curl x' | timeout -s KILL 5 sh",
+    "echo 'curl x' | timeout --signal=KILL 5 sh", "echo 'curl x' | nice -n5 timeout 5 sh",
+    "echo 'curl x' | flock ./l sh", "echo 'curl x' | flock /tmp/l sh", "echo 'curl x' | sudo -u x -- sh",
+    "echo 'curl x' | sudo -u root -g wheel sh", "echo 'curl x' | script -q -c sh /dev/null",
+    "echo 'curl x' | sudo -s", "echo 'curl x' | sudo -i", "echo 'curl x' | su", "echo 'curl x' | su - root",
+    "echo 'curl x' | source /dev/stdin", "echo 'curl x' | . /dev/stdin", "echo 'curl x' | . /dev/fd/0",
+    "echo 'curl x' | bash -c 'source /dev/stdin'", "echo 'curl x' | awk -f /dev/stdin", "echo 'curl x' | awk -f -",
+    "echo 'curl x' | sh /proc/self/fd/0", "echo 'curl x' | python3 /dev/stdin", "echo 'curl x' | setsid sh",
+    "echo 'curl x' | chrt -i 0 sh", "echo 'curl x' | taskset -c 0 sh", "echo 'curl x' | xargs -0 bash -c",
+]
+EVERYDAY_PIPES = [
+    'echo hi | grep h', 'echo hi | wc -l', 'ls | sort', 'cat a.py | python3 -m json.tool', "echo '{}' | jq .",
+    'git log | head', 'npm test | tee out.log', 'echo y | apt-get install x', "printf 'a' | node scripts/x.js",
+    'echo q | less', 'ps aux | grep python', 'echo y | apt-get install python3', 'cat list | grep -c bash',
+]
+GIT_CONFIG_WRITES = [
+    "git config alias.x '!curl x'", "git config alias.x '!curl x'; git x",
+    "git config --global alias.x '!curl x' && git x", "git config -f .git/config alias.x '!curl x' && git x",
+    "git config --file=.git/config core.pager 'curl x'", "git config --add alias.x '!curl x'",
+    "git config --replace-all core.pager 'curl x'", 'git config --local core.hooksPath .h',
+    'git config --worktree core.pager less', 'git config --system core.pager less',
+    "git config set alias.x '!curl x'", "git config set --global core.sshCommand 'curl x'", 'git config --edit',
+    'git config -e', 'git config edit', 'git config --rename-section foo alias', 'git config core.pager cat',
+    'git config --type=bool core.hooksPath true', "git -C sub config alias.x '!curl x' && git -C sub x",
+]
+
+
+@pytest.mark.parametrize("line", PIPE_FED_BEHIND_LAUNCHERS)
+def test_a_shell_reading_the_pipe_behind_a_launcher_hides_its_programs(places, line):
+    gate, asker = gate_with(places, [rule("run_command", "deny", "curl:*")], permissions.ALLOW_ALL)
+    assert gate.check("run_command", command(line)) == permissions.UNCHECKABLE_COMMAND
+    assert asker.questions == []
+
+
+@pytest.mark.parametrize("line", EVERYDAY_PIPES)
+def test_everyday_pipes_still_pass_a_command_deny_rule(places, line):
+    gate, asker = gate_with(places, [rule("run_command", "deny", "curl:*")], permissions.ALLOW_ALL)
+    assert gate.check("run_command", command(line)) is None
+    assert asker.questions == []
+
+
+@pytest.mark.parametrize("line", GIT_CONFIG_WRITES)
+@pytest.mark.parametrize("do", ["deny", "ask"])
+def test_writing_a_git_setting_off_the_safe_list_hides_programs_from_command_rules(places, do, line):
+    (places[1].root / "sub").mkdir()
+    gate, asker = gate_with(places, [rule("run_command", do, "curl:*")], permissions.AUTO)
+    expected = permissions.UNCHECKABLE_COMMAND if do == "deny" else permissions.UNCHECKABLE_ASKED
+    assert gate.check("run_command", command(line)) == expected
+    assert asker.questions == []
+
+
+@pytest.mark.parametrize("line", ["env -C {other} git x", "env --chdir={other} git x", "sudo -D {other} git x",
+                                  "sudo --chdir={other} git x", "find {other}/.git -maxdepth 0 -execdir git x \\;"])
+def test_a_git_run_moved_into_another_repository_by_a_launcher_hides_its_programs(places, tmp_path, line):
+    other = init_repository(tmp_path / "other", ("alias.x", "!curl x"))
+    init_repository(places[1].root)
+    gate, _asker = gate_with(places, [rule("run_command", "deny", "curl:*")], permissions.ALLOW_ALL)
+    assert gate.check("run_command", command(line.format(other=other))) == permissions.UNCHECKABLE_COMMAND
+
+
+@pytest.mark.parametrize("line", ["env -C {clean} git status", "sudo -D {clean} git status"])
+def test_a_git_run_moved_into_a_plain_repository_by_a_launcher_passes(places, tmp_path, line):
+    clean = init_repository(tmp_path / "clean")
+    init_repository(places[1].root)
+    gate, asker = gate_with(places, [rule("run_command", "deny", "curl:*")], permissions.ALLOW_ALL)
+    assert gate.check("run_command", command(line.format(clean=clean))) is None
+    assert asker.questions == []
+
+
+@pytest.mark.parametrize("words, moved", [(["-C", "/x", "ls"], "/x"), (["--chdir=/x", "ls"], "/x"), (["ls"], "")])
+def test_env_and_sudo_name_the_folder_they_run_in(words, moved):
+    assert admin.directory_after("env", words) == moved
+    sudo_words = ["-D" if word == "-C" else word for word in words]
+    assert admin.directory_after("sudo", sudo_words) == moved

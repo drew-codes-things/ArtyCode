@@ -387,39 +387,52 @@ such a program, since it would cover any program behind it and override an ask r
 the program's own name that could be such a program (`n?ce *`, `[n]ice *`) counts the same. An exact allow such as
 `nice -n5 npm test` still is followed, but one that ends in a wildcard, such as `timeout 60 npm test*`, now asks.
 
-**Git and piped scripts under command rules.** While any `run_command` deny or ask rule is set, a git run counts
-as one ArtyCode can't read through unless everything it is told on its own line is on a short safe list, because git
-can be told there to start any program (a pager, an editor, an ssh or credential helper, a hook, an alias, a
-transport). A `-c` or `--config-env` setting passes only for `color.*`, `user.name`, `user.email`, `advice.*`,
-`core.quotepath`, `init.defaultBranch`, `safe.directory`, `log.date`, `log.decorate`, `log.abbrevCommit`,
-`log.follow` and `format.pretty`, which only change what is shown or recorded, and for switches set off
-(`core.fsmonitor`, `log.showSignature`, the signing and verifying switches and `filter.*.required` set to `false`,
-`no`, `off` or `0`, and `protocol.*.allow` set to `never`). Any other setting hides programs, even a plain-looking
-value, since `core.pager=less` reads `LESSOPEN` and `core.hooksPath=true` names a folder. A variable set for the run
-(in front of it, behind `env` or `sudo`, or earlier on the line with `export`, `declare -x`, `typeset -x`, `set -a`
-or a plain `NAME=value`) hides programs when it is git's own (`GIT_*`) or one git reads (`PAGER`, `EDITOR`,
-`VISUAL`, `LESS`, `LESSOPEN`, `LESSCLOSE`, `HOME`, `XDG_CONFIG_HOME`, `SSH_ASKPASS`, `PATH`), except `GIT_TRACE*`,
-`GIT_INDEX_FILE`, `GIT_DIFF_OPTS`, the `GIT_AUTHOR_*` and `GIT_COMMITTER_*` names, emails and dates, and
-`GIT_TERMINAL_PROMPT`; so `GIT_DIR`, `GIT_WORK_TREE` and `GIT_ALLOW_PROTOCOL` hide programs too. So do
-`--exec-path`, a program given to the subcommand (`--upload-pack`, `--receive-pack`, `--exec`, `clone -u`,
-`ls-remote -u`, `rebase -x`, `difftool -x`, `grep -O`, `bisect run`, `submodule foreach`, `filter-branch`) and git
-started by `xargs` or `parallel`, whose options come from the input. A run in another repository (`-C`,
-`--git-dir`, `--work-tree`, or after `cd`) hides programs only when that repository's own settings, with the files
-they include, name a program; a run in this project's repository, such as `git -C sub status`, is read like any
+**Git and piped scripts under command rules.** While any `run_command` deny or ask rule is set, a git run counts as
+one ArtyCode can't read through unless everything it is told on its own line is on a short safe list, because git can
+be told there to start any program (a pager, an editor, an ssh or credential helper, a hook, an alias, a transport). A
+`-c` or `--config-env` setting passes only for `color.*`, `user.name`, `user.email`, `advice.*`, `core.quotepath`,
+`init.defaultBranch`, `safe.directory`, `log.date`, `log.decorate`, `log.abbrevCommit`, `log.follow` and
+`format.pretty`, which only change what is shown or recorded, and for switches set off (`core.fsmonitor`,
+`log.showSignature`, the signing and verifying switches and `filter.*.required` set to `false`, `no`, `off` or `0`,
+and `protocol.*.allow` set to `never`). Any other setting hides programs, even a plain-looking value, since
+`core.pager=less` reads `LESSOPEN` and `core.hooksPath=true` names a folder. A variable set for the run (in front of
+it, behind `env` or `sudo`, or earlier on the line with `export`, `declare -x`, `typeset -x`, `set -a` or a plain
+`NAME=value`) hides programs when it is git's own (`GIT_*`) or one git reads (`PAGER`, `EDITOR`, `VISUAL`, `LESS`,
+`LESSOPEN`, `LESSCLOSE`, `HOME`, `XDG_CONFIG_HOME`, `SSH_ASKPASS`, `PATH`), except `GIT_TRACE*`, `GIT_INDEX_FILE`,
+`GIT_DIFF_OPTS`, the `GIT_AUTHOR_*` and `GIT_COMMITTER_*` names, emails and dates, and `GIT_TERMINAL_PROMPT`; so
+`GIT_DIR`, `GIT_WORK_TREE` and `GIT_ALLOW_PROTOCOL` hide programs too. So do `--exec-path`, a program given to the
+subcommand (`--upload-pack`, `--receive-pack`, `--exec`, `clone -u`, `ls-remote -u`, `rebase -x`, `difftool -x`, `grep
+-O`, `bisect run`, `submodule foreach`, `filter-branch`) and git started by `xargs` or `parallel`, whose options come
+from the input. Writing a setting that is not on the list with `git config` (`git config alias.x '!curl x'`, `set`,
+`--add`, `--replace-all`, `--global`, `--system`, `--local`, `--worktree` or `-f`) or opening the settings in an
+editor (`git config --edit`) hides programs too, so a setting written and then used on the same line is caught. A run
+in another repository (`-C`, `--git-dir`, `--work-tree`, after `cd`, behind `env -C` or `sudo -D`, or from `find
+-execdir` in a folder that isn't known in advance) hides programs only when that repository's own settings, with the
+files they include, name a program; a run in this project's repository, such as `git -C sub status`, is read like any
 other, and `-C`, `--git-dir` or `--work-tree` aimed at a folder that is not a repository counts as hiding. The text
 given to `bash -c`, `sh -c` or `env -S` is read the same way, and so is a part after `|` that runs its input as a
-script: a shell or interpreter with no script named (`| sh`, `| bash -s`, `| python3 -`, `| xargs sh -c`), or
-interpreter code given with `-c` or `-e` that reads its input (`| python3 -c '...sys.stdin...'`). So
-`git -c color.ui=always log`, `git -c user.name=x commit` and `git -C sub status` are still allowed by an allow rule
-such as `git *`, while `git -c core.pager=less log` asks under an ask rule and is refused under a deny rule. With no
-`run_command` deny or ask rule set, none of this applies and git runs as before.
+script: a shell or interpreter with no script named, also behind a program that starts another (`| sh`, `| bash -s`,
+`| python3 -`, `| xargs sh -c`, `| timeout 5 sh`, `| flock ./l sh`, `| sudo -u x -- sh`), `sudo -s`, `sudo -i` and
+`su` without a command, a script read from `/dev/stdin`, `/dev/fd/0` or `/proc/self/fd/0` (`| source /dev/stdin`, `|
+awk -f /dev/stdin`, `| python3 /dev/stdin`), or interpreter code given with `-c` or `-e` that reads its input (`|
+python3 -c '...sys.stdin...'`). Behind such a program every word is tried as the program, so `| xargs grep -l bash` is
+also counted. So `git -c color.ui=always log`, `git -c user.name=x commit` and `git -C sub status` are still allowed
+by an allow rule such as `git *`, while `git -c core.pager=less log` asks under an ask rule and is refused under a
+deny rule. `git -c core.editor=vim commit` is refused under a deny rule on purpose: an editor is a program like any
+other, so set it in your own git settings instead. With no `run_command` deny or ask rule set, none of this applies
+and git runs as before.
 
 **Limits of command rules.** A deny or ask rule for a program doesn't see that program run from inside a script file
-(`bash build.sh`, `python tool.py`), by interpreter code on the line (an allow on `python *` covers `python -c` code
-that runs any program, and code that reads its input in a way ArtyCode doesn't spot is not counted), or by a program
-saved in one step and started by a later, plain-looking one: `git config alias.x '!curl x'` then `git x`, a pager,
-hook or helper written into this project's git settings, or a script written to a file and run later. **s** saves an
-allow rule in the project's `allow` list, which an ask rule in `rules` still overrides.
+(`bash build.sh`, `python tool.py`) or by interpreter code on the line (an allow on `python *` covers `python -c` code
+that runs any program, and code that reads its input in a way ArtyCode doesn't spot is not counted). It doesn't see a
+program started by another program that runs its input or its arguments as commands, such as `sed e`, `awk
+'{system($0)}'`, `perl -ne 'system $_'`, `sqlite3` with `.shell`, `vim -es`, `ed`, `m4`, `parallel` with no command,
+or `crontab -` (which schedules it for later). It doesn't see what a variable makes a program load or run, such as
+`LD_PRELOAD` or `BASH_ENV`, or a program saved in one step and started by a later, plain-looking one: a pager, hook,
+alias or helper written into this project's git settings file directly (`tee -a .git/config`) and then used by `git`,
+or a script written to a file and run later. A rule is checked when the command is about to run, so a background job
+started earlier can change files between that check and the run. **s** saves an allow rule in the project's `allow`
+list, which an ask rule in `rules` still overrides.
 
 **Rules that can't be read.** A rule that can't be read never gives more access. A broken allow rule is skipped, with
 a message at the start naming the file and the entry. Anything that might hide a deny or an ask rule stops ArtyCode at
