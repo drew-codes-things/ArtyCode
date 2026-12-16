@@ -157,6 +157,7 @@ arty -p "fix the build" --output-format stream-json  # one JSON line per step as
 arty --continue                              # carry on with the last conversation here
 arty --resume <id>                           # an earlier one (/resume picks one in the chat)
 arty --remote                                # chat, shared with your phone and starfire.ai (see docs/remote.md)
+arty acp                                     # for editors that speak the Agent Client Protocol (see docs/editors.md)
 ```
 
 ## Most-used commands and keys
@@ -222,6 +223,7 @@ The details live in [`docs/`](docs):
 | [Long jobs](docs/long-jobs.md) | Jobs of many steps, the finish and tests checks, long conversations, a busy brain |
 | [Checks after edits, project map and sandbox](docs/checks-and-sandbox.md) | Linting after edits, the project map, `--sandbox` |
 | [Built-in working rules](docs/working-rules.md) | The engineering rules Arty works by and the `.arty/history.md` record |
+| [Using it from an editor](docs/editors.md) | `arty acp` for Zed, JetBrains IDEs and VS Code: setup, what shows, how permissions stay narrow |
 | [Remote control](docs/remote.md) | Following and steering a chat from the Arty apps and starfire.ai |
 | [Skills](docs/skills.md), [Helpers](docs/helpers.md), [Hooks](docs/hooks.md), [MCP servers](docs/mcp-servers.md) | Your own instructions, helpers, commands on events and extra tools, including online services you sign in to in the browser |
 | [Configuration](docs/configuration.md) | Environment variables, limits and what error messages tell you |

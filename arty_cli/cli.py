@@ -49,6 +49,7 @@ TEXT_OUTPUT, JSON_OUTPUT, STREAM_JSON_OUTPUT = "text", "json", "stream-json"
 OUTPUT_FORMATS = (TEXT_OUTPUT, JSON_OUTPUT, STREAM_JSON_OUTPUT)
 REMOTE_ONLY_IN_CHAT = "--remote works in the chat, not with a single question."
 NOTICE_GRACE_SECONDS = 1.0
+ACP_COMMAND = "acp"
 
 
 def parse_arguments(argv):
@@ -56,7 +57,7 @@ def parse_arguments(argv):
                                      "current folder, asking before it changes anything. Runs on your Arty.")
     parser.add_argument("words", nargs="*", help="`login` to connect to Arty (`login outside` to add a server, "
                         "`login outside list` and `login outside remove <name>` to see and remove them, `login local` to use a model server running on this computer), `doctor` to check the setup, `update` to get the newest version, "
-                        "or a question to ask once")
+                        "`acp` to serve editors that speak the Agent Client Protocol (see docs/editors.md), or a question to ask once")
     parser.add_argument("-p", "--print", dest="once", help="ask once, print the answer and exit")
     parser.add_argument("--output-format", choices=OUTPUT_FORMATS, default=TEXT_OUTPUT,
                         help="with -p: text (streamed), json (one object with the answer at the end) or "
@@ -480,6 +481,8 @@ def main(argv=None) -> int:
         return upkeep.run(argv)
     if mcp_sign_in.handles(argv):
         return mcp_sign_in.run(argv)
+    if argv[:1] == [ACP_COMMAND]:
+        return importlib.import_module("arty_cli.acp_server").run(argv)
     arguments = parse_arguments(argv)
     with signals_end_cleanly(takes_interrupt_back=is_chat_session(arguments)):
         return main_session(arguments)
@@ -529,19 +532,7 @@ def brains_coding_model(client) -> str | None:
     return named() if named is not None else None
 
 
-def run_session(arguments, config, workspace, terminal: Terminal) -> int:
-    mode = permissions.AUTO_EDIT if arguments.auto_edit else arguments.permission_mode
-    gate = permissions.Gate(workspace, terminal.ask, mode=mode)
-    store = sessions.Store(settings.config_dir() / SESSIONS_FOLDER)
-    saved = saved_conversation(arguments, store, workspace.root, terminal)
-    client = providers.make(config)
-    if saved.model and not arguments.model and brain.is_known_model(saved.model):
-        client.model = saved.model
-    elif not arguments.model and not settings.model_was_chosen():
-        client.model = brains_coding_model(client) or client.model
-    trusted = project_notes_allowed(workspace, settings.config_dir(), terminal)
-    nested_trusted = trusted and nested_notes_trusted(workspace, settings.config_dir())
-    approved = approved_nested_notes(workspace, settings.config_dir()) if nested_trusted else {}
+def equipped(workspace, gate, client, config, terminal: Terminal, trusted: bool, arguments):
     gate.rules, problems = permissions.load_rules(settings.config_dir(), workspace, trusted)
     if trusted:
         gate.rule_file = project_rule_file(workspace, terminal)
@@ -562,6 +553,23 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
     gate.instead = terminal.instead
     gate.notice = lambda text: terminal.note(text, "error")
     gate.review = notifying(terminal.review_plan, loaded, terminal, PLAN_APPROVAL)
+    return loaded
+
+
+def run_session(arguments, config, workspace, terminal: Terminal) -> int:
+    mode = permissions.AUTO_EDIT if arguments.auto_edit else arguments.permission_mode
+    gate = permissions.Gate(workspace, terminal.ask, mode=mode)
+    store = sessions.Store(settings.config_dir() / SESSIONS_FOLDER)
+    saved = saved_conversation(arguments, store, workspace.root, terminal)
+    client = providers.make(config)
+    if saved.model and not arguments.model and brain.is_known_model(saved.model):
+        client.model = saved.model
+    elif not arguments.model and not settings.model_was_chosen():
+        client.model = brains_coding_model(client) or client.model
+    trusted = project_notes_allowed(workspace, settings.config_dir(), terminal)
+    nested_trusted = trusted and nested_notes_trusted(workspace, settings.config_dir())
+    approved = approved_nested_notes(workspace, settings.config_dir()) if nested_trusted else {}
+    loaded = equipped(workspace, gate, client, config, terminal, trusted, arguments)
     try:
         session = Session(client, workspace, gate, terminal, saved, project_trusted=trusted, extras=loaded,
                           approved_notes=approved,

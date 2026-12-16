@@ -1,0 +1,1287 @@
+import contextlib
+import json
+import os
+import random
+import signal
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from arty_cli import acp_server, acp_sessions, acp_wire, agent, auto_watch, extras, permissions, remote, view
+from tests.acp_client import FakeClient, StreamingBrain, hang_forever
+from tests.scripted import project
+
+__all__ = ["project"]
+WRITE = ("write_file", {"path": "made.txt", "content": "hello\n"})
+
+
+def text_of(client: FakeClient) -> str:
+    return "".join(update["content"]["text"] for update in client.updates_of("agent_message_chunk"))
+
+
+def allow(params: dict) -> dict:
+    return {"outcome": {"outcome": "selected", "optionId": params["options"][0]["optionId"]}}
+
+
+def reject(params: dict) -> dict:
+    return {"outcome": {"outcome": "selected", "optionId": params["options"][-1]["optionId"]}}
+
+
+@pytest.fixture
+def made(project):
+    clients = []
+
+    def make(steps, **options) -> FakeClient:
+        found = FakeClient(StreamingBrain(steps), **options)
+        clients.append(found)
+        return found
+
+    yield make
+    for found in clients:
+        found.close()
+
+
+def test_initialize_reports_the_protocol_and_what_the_agent_can_do(made):
+    client = made([])
+    answer = client.initialize(fs={"readTextFile": True})["result"]
+    assert answer["protocolVersion"] == 1
+    assert answer["agentCapabilities"]["loadSession"] is True
+    assert answer["agentCapabilities"]["promptCapabilities"]["embeddedContext"] is True
+    assert answer["agentInfo"]["name"] == "arty-cli"
+    assert answer["authMethods"] == []
+
+
+def test_a_newer_client_is_answered_with_the_version_the_agent_speaks(made):
+    answer = made([]).call("initialize", {"protocolVersion": 9, "clientCapabilities": {}})
+    assert answer["result"]["protocolVersion"] == 1
+
+
+def test_initialize_needs_a_whole_number_version(made):
+    answer = made([]).call("initialize", {"protocolVersion": "one"})
+    assert answer["error"]["code"] == acp_wire.INVALID_PARAMS
+
+
+def test_nothing_works_before_initialize(made, project):
+    answer = made([]).call("session/new", {"cwd": str(project), "mcpServers": []})
+    assert answer["error"]["code"] == acp_wire.INVALID_REQUEST
+
+
+def test_an_unknown_method_gets_a_method_not_found_error(made):
+    client = made([])
+    client.initialize()
+    answer = client.call("session/teleport", {})
+    assert answer["error"]["code"] == acp_wire.METHOD_NOT_FOUND
+    assert "session/teleport" in answer["error"]["message"]
+
+
+def test_an_unknown_notification_is_ignored_without_an_answer(made):
+    client = made([])
+    client.initialize()
+    client.notify("session/teleport", {})
+    assert client.initialize()["result"]["protocolVersion"] == 1
+
+
+def test_malformed_json_gets_a_parse_error_and_the_connection_carries_on(made):
+    client = made([])
+    client.send_raw(b"{not json\n")
+    client.wait_until(lambda: None in client.responses)
+    assert client.responses[None]["error"]["code"] == acp_wire.PARSE_ERROR
+    assert client.initialize()["result"]["protocolVersion"] == 1
+
+
+@pytest.mark.parametrize("frame", [b"[1, 2]\n", b'"text"\n', b'{"id": 1, "method": "initialize"}\n', b"\xff\xfe\n"])
+def test_frames_that_are_not_requests_are_refused_and_the_connection_carries_on(made, frame):
+    client = made([])
+    client.send_raw(frame)
+    client.wait_until(lambda: None in client.responses)
+    assert client.responses[None]["error"]["code"] in (acp_wire.INVALID_REQUEST, acp_wire.PARSE_ERROR)
+    assert client.initialize()["result"]["protocolVersion"] == 1
+
+
+def test_a_huge_frame_is_refused_and_skipped_without_losing_the_next_one(made):
+    client = made([], frame_limit=1_000)
+    client.send_raw(b'{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"pad": "' + b"x" * 5_000 + b'"}}\n')
+    client.wait_until(lambda: None in client.responses)
+    assert client.responses[None]["error"]["code"] == acp_wire.INVALID_REQUEST
+    assert "larger" in client.responses[None]["error"]["message"]
+    assert client.initialize()["result"]["protocolVersion"] == 1
+
+
+def test_a_session_asks_for_a_folder_that_exists(made, project):
+    client = made([])
+    client.initialize()
+    assert client.call("session/new", {"cwd": "relative", "mcpServers": []})["error"]["code"] == acp_wire.INVALID_PARAMS
+    missing = client.call("session/new", {"cwd": str(project / "nowhere"), "mcpServers": []})
+    assert missing["error"]["code"] == acp_wire.INVALID_PARAMS
+
+
+def test_not_being_logged_in_is_an_auth_error_that_says_what_to_do(made, project):
+    from arty_cli import settings
+    client = made([], load_settings=lambda: settings.Settings())
+    client.initialize()
+    answer = client.call("session/new", {"cwd": str(project), "mcpServers": []})
+    assert answer["error"]["code"] == acp_wire.AUTH_REQUIRED
+    assert "arty-cli login" in answer["error"]["message"]
+
+
+def test_a_prompt_streams_the_answer_and_ends_the_turn(made, project):
+    client = made(["All done here."])
+    client.initialize()
+    session_id = client.new_session(project)
+    answer = client.prompt(session_id, "say hello")
+    assert answer["result"] == {"stopReason": "end_turn"}
+    assert text_of(client) == "All done here."
+    assert all(item["params"]["sessionId"] == session_id for item in client.updates)
+
+
+def test_the_request_the_model_sees_is_the_text_blocks_joined(made, project):
+    client = made(["ok"])
+    client.initialize()
+    session_id = client.new_session(project)
+    client.call("session/prompt", {"sessionId": session_id, "prompt": [
+        {"type": "text", "text": "first"}, {"type": "text", "text": "second"}]})
+    sent = client.brain.prompts[0][-1]["content"]
+    assert "first" in sent and "second" in sent
+
+
+def test_an_empty_prompt_is_invalid_params(made, project):
+    client = made([])
+    client.initialize()
+    session_id = client.new_session(project)
+    answer = client.call("session/prompt", {"sessionId": session_id, "prompt": []})
+    assert answer["error"]["code"] == acp_wire.INVALID_PARAMS
+
+
+def test_a_prompt_for_an_unknown_session_is_session_not_found(made):
+    client = made([])
+    client.initialize()
+    answer = client.call("session/prompt", {"sessionId": "nope", "prompt": [{"type": "text", "text": "x"}]})
+    assert answer["error"]["code"] == acp_wire.SESSION_NOT_FOUND
+
+
+def test_a_file_link_in_the_project_becomes_a_mention(project):
+    (project / "src.py").write_text("x = 1\n")
+    blocks = [{"type": "text", "text": "look at"}, {"type": "resource_link", "name": "src.py",
+                                                    "uri": (project / "src.py").as_uri()}]
+    assert acp_server.prompt_text(blocks, project.resolve()) == "look at\n\n@src.py"
+
+
+def test_a_link_outside_the_project_is_named_not_mentioned(project, tmp_path):
+    outside = tmp_path / "elsewhere.py"
+    blocks = [{"type": "resource_link", "name": "elsewhere.py", "uri": outside.as_uri()}]
+    assert "@" not in acp_server.prompt_text(blocks, project.resolve())
+
+
+def test_embedded_text_resources_are_passed_on(project):
+    blocks = [{"type": "resource", "resource": {"uri": "file:///a.txt", "text": "inside"}}]
+    assert "inside" in acp_server.prompt_text(blocks, project.resolve())
+
+
+def test_a_tool_call_asks_permission_shows_the_diff_and_runs_when_allowed(made, project):
+    client = made([[WRITE], "Made it."], answers={"session/request_permission": allow})
+    client.initialize()
+    session_id = client.new_session(project)
+    assert client.prompt(session_id, "make the file")["result"]["stopReason"] == "end_turn"
+    assert (project / "made.txt").read_text() == "hello\n"
+    announced = client.updates_of("tool_call")[0]
+    assert announced["kind"] == "edit" and announced["status"] == "pending"
+    assert announced["content"][0] == {"type": "diff", "path": str((project / "made.txt").resolve()),
+                                       "oldText": None, "newText": "hello\n"}
+    asked = client.requests_seen[0]["params"]
+    assert asked["sessionId"] == session_id
+    assert asked["toolCall"]["toolCallId"] == announced["toolCallId"]
+    assert [option["kind"] for option in asked["options"]] == ["allow_once", "reject_once"]
+    statuses = [update["status"] for update in client.updates_of("tool_call_update")]
+    assert statuses == ["in_progress", "completed"]
+
+
+def test_a_rejected_permission_leaves_the_file_alone_and_marks_the_call_failed(made, project):
+    client = made([[WRITE], "Not done."], answers={"session/request_permission": reject})
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "make the file")
+    assert not (project / "made.txt").exists()
+    assert client.updates_of("tool_call_update")[-1]["status"] == "failed"
+
+
+def test_an_answer_that_is_not_one_of_the_offered_options_counts_as_no(made, project):
+    bogus = {"outcome": {"outcome": "selected", "optionId": "allow_always"}}
+    client = made([[WRITE], "Done."], answers={"session/request_permission": lambda params: bogus})
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "make the file")
+    assert not (project / "made.txt").exists()
+
+
+def test_a_cancelled_outcome_counts_as_no(made, project):
+    client = made([[WRITE], "Done."])
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "make the file")
+    assert not (project / "made.txt").exists()
+
+
+def test_reading_inside_the_project_asks_nothing(made, project):
+    (project / "a.txt").write_text("one\n")
+    client = made([[("read_file", {"path": "a.txt"})], "Read it."])
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "read it")
+    assert client.requests_seen == []
+    assert client.updates_of("tool_call")[0]["kind"] == "read"
+    assert client.updates_of("tool_call_update")[-1]["status"] == "completed"
+
+
+def test_the_session_never_offers_always_allow(made, project):
+    client = made([[WRITE], "Done."], answers={"session/request_permission": allow})
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "make the file")
+    kinds = {option["kind"] for request in client.requests_seen for option in request["params"]["options"]}
+    assert kinds <= {"allow_once", "reject_once"}
+
+
+def test_plan_mode_refuses_changes_without_asking_the_client(made, project):
+    client = made([[WRITE], "Planned."], mode="plan", answers={"session/request_permission": allow})
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "make the file")
+    assert client.requests_seen == []
+    assert not (project / "made.txt").exists()
+
+
+def test_the_client_cannot_widen_the_mode_it_started_with(made, project):
+    client = made([])
+    client.initialize()
+    opened = client.call("session/new", {"cwd": str(project), "mcpServers": []})["result"]
+    session_id = opened["sessionId"]
+    offered = [mode["id"] for mode in opened["modes"]["availableModes"]]
+    assert offered == [permissions.DEFAULT, permissions.PLAN]
+    assert opened["modes"]["currentModeId"] == permissions.DEFAULT
+    for wider in (permissions.AUTO_EDIT, permissions.AUTO, permissions.ALLOW_ALL, "bogus"):
+        answer = client.call("session/set_mode", {"sessionId": session_id, "modeId": wider})
+        assert answer["error"]["code"] == acp_wire.INVALID_PARAMS
+
+
+def test_the_client_can_narrow_the_mode_and_is_told(made, project):
+    client = made([[WRITE], "Planned."], answers={"session/request_permission": allow})
+    client.initialize()
+    session_id = client.new_session(project)
+    assert client.call("session/set_mode", {"sessionId": session_id, "modeId": "plan"})["result"] == {}
+    client.prompt(session_id, "make the file")
+    assert client.updates_of("current_mode_update")[0]["currentModeId"] == "plan"
+    assert not (project / "made.txt").exists()
+
+
+def test_a_wider_starting_mode_offers_the_modes_up_to_it(made, project):
+    client = made([], mode="auto-edit")
+    client.initialize()
+    opened = client.call("session/new", {"cwd": str(project), "mcpServers": []})["result"]
+    assert [mode["id"] for mode in opened["modes"]["availableModes"]] == ["default", "auto-edit", "plan"]
+
+
+def test_auto_edit_writes_without_asking(made, project):
+    client = made([[WRITE], "Done."], mode="auto-edit")
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "make the file")
+    assert client.requests_seen == []
+    assert (project / "made.txt").read_text() == "hello\n"
+
+
+def test_a_plan_cannot_be_approved_from_a_session_started_in_plan_mode(made, project):
+    client = made([[("present_plan", {"plan": "Do things."})], "Waiting."], mode="plan",
+                  answers={"session/request_permission": allow})
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "plan it")
+    assert client.requests_seen == []
+    assert any("plan mode" in result for result in client.brain.tool_results(-1))
+
+
+def test_an_approved_plan_moves_a_default_session_out_of_plan_mode_and_says_so(made, project):
+    client = made([[("present_plan", {"plan": "Do things."})], "Going."], answers={"session/request_permission": allow})
+    client.initialize()
+    session_id = client.new_session(project)
+    client.call("session/set_mode", {"sessionId": session_id, "modeId": "plan"})
+    client.prompt(session_id, "plan it")
+    assert client.requests_seen[0]["params"]["toolCall"]["kind"] == "switch_mode"
+    assert [update["currentModeId"] for update in client.updates_of("current_mode_update")] == ["plan", "default"]
+
+
+def test_cancel_stops_a_running_prompt_and_the_session_carries_on(made, project):
+    client = made([hang_forever, "Back again."])
+    client.initialize()
+    session_id = client.new_session(project)
+    pending = client.start("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "slow"}]})
+    client.wait_until(lambda: client.brain.prompts)
+    client.notify("session/cancel", {"sessionId": session_id})
+    assert client.wait_for(pending)["result"] == {"stopReason": "cancelled"}
+    assert client.prompt(session_id, "again")["result"] == {"stopReason": "end_turn"}
+    assert "Back again." in text_of(client)
+
+
+def test_cancel_during_a_permission_request_answers_cancelled_and_changes_nothing(made, project):
+    client = made([[WRITE], "Never reached."], answers={"session/request_permission": None})
+    client.initialize()
+    session_id = client.new_session(project)
+    pending = client.start("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "make"}]})
+    client.wait_until(lambda: client.requests_seen)
+    client.notify("session/cancel", {"sessionId": session_id})
+    assert client.wait_for(pending)["result"] == {"stopReason": "cancelled"}
+    assert not (project / "made.txt").exists()
+
+
+def test_a_cancel_with_nothing_running_does_not_spoil_the_next_prompt(made, project):
+    client = made(["Fine."])
+    client.initialize()
+    session_id = client.new_session(project)
+    client.notify("session/cancel", {"sessionId": session_id})
+    assert client.prompt(session_id, "go")["result"] == {"stopReason": "end_turn"}
+
+
+def test_closing_stdin_during_a_prompt_stops_it_and_ends_cleanly(made, project):
+    client = made([hang_forever])
+    client.initialize()
+    session_id = client.new_session(project)
+    client.start("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "slow"}]})
+    client.wait_until(lambda: client.brain.prompts)
+    client.close()
+    assert client.exit_code == 0
+
+
+def test_closing_stdin_while_idle_ends_cleanly(made):
+    client = made([])
+    client.initialize()
+    client.close()
+    assert client.exit_code == 0
+
+
+def test_a_saved_conversation_loads_and_replays_what_was_said(made, project):
+    first = made(["First answer."])
+    first.initialize()
+    session_id = first.new_session(project)
+    first.prompt(session_id, "first question")
+    second = made(["Second answer."])
+    second.initialize()
+    loaded = second.call("session/load", {"sessionId": session_id, "cwd": str(project), "mcpServers": []})
+    assert "modes" in loaded["result"]
+    assert [update["content"]["text"] for update in second.updates_of("user_message_chunk")][-1].startswith("first question")
+    assert "First answer." in "".join(update["content"]["text"] for update in second.updates_of("agent_message_chunk"))
+    second.prompt(session_id, "second question")
+    assert any("first question" in str(message.get("content")) for message in second.brain.prompts[-1])
+
+
+def test_loading_a_conversation_that_does_not_exist_is_session_not_found(made, project):
+    client = made([])
+    client.initialize()
+    answer = client.call("session/load", {"sessionId": "20200101-000000-000000", "cwd": str(project), "mcpServers": []})
+    assert answer["error"]["code"] == acp_wire.SESSION_NOT_FOUND
+
+
+def test_the_model_thinking_streams_as_thought_chunks(made, project):
+    client = made(["Answer."])
+    client.initialize()
+    client.new_session(project)
+    client.brain.on_thinking("pondering")
+    client.wait_until(lambda: client.updates_of("agent_thought_chunk"))
+    assert client.updates_of("agent_thought_chunk")[0]["content"] == {"type": "text", "text": "pondering"}
+
+
+def test_the_checklist_streams_as_a_plan(made, project):
+    steps = [[("todo_write", {"todos": [{"text": "one", "status": "done"}, {"text": "two", "status": "pending"}]})], "Ok."]
+    client = made(steps)
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "list")
+    entries = client.updates_of("plan")[0]["entries"]
+    assert [(entry["content"], entry["status"]) for entry in entries] == [("one", "completed"), ("two", "pending")]
+
+
+def spoken(stdin: bytes, project: Path, tmp_path: Path) -> subprocess.CompletedProcess:
+    environment = {**os.environ, "XDG_CONFIG_HOME": str(tmp_path / "config"), "APPDATA": str(tmp_path / "config"),
+                   "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+    return subprocess.run([sys.executable, "-m", "arty_cli", "acp"], input=stdin, capture_output=True, timeout=60,
+                          env=environment, cwd=project)
+
+
+def test_the_real_command_writes_only_protocol_frames_to_stdout_and_exits_when_stdin_closes(project, tmp_path):
+    frames = b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}\n' \
+             b"garbage\n" \
+             b'{"jsonrpc":"2.0","id":2,"method":"nope","params":{}}\n' \
+             + json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/new",
+                           "params": {"cwd": str(project), "mcpServers": []}}).encode() + b"\n"
+    done = spoken(frames, project, tmp_path)
+    assert done.returncode == 0, done.stderr
+    answers = [json.loads(line) for line in done.stdout.splitlines()]
+    assert all(answer["jsonrpc"] == "2.0" for answer in answers)
+    by_id = {answer["id"]: answer for answer in answers}
+    assert by_id[1]["result"]["protocolVersion"] == 1
+    assert by_id[None]["error"]["code"] == acp_wire.PARSE_ERROR
+    assert by_id[2]["error"]["code"] == acp_wire.METHOD_NOT_FOUND
+    assert by_id[3]["error"]["code"] == acp_wire.AUTH_REQUIRED
+
+
+def test_the_real_command_does_not_let_a_program_it_starts_read_the_protocol(project, tmp_path):
+    done = spoken(b"", project, tmp_path)
+    assert done.returncode == 0
+    assert done.stdout == b""
+
+
+def test_cancel_reaches_a_prompt_running_on_the_main_thread_through_the_real_interrupt(project):
+    client = FakeClient(StreamingBrain([hang_forever, "After."]), interrupt=remote.interrupt_main_thread)
+    outcomes = {}
+
+    def drive() -> None:
+        client.initialize()
+        session_id = client.new_session(project)
+        pending = client.start("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "slow"}]})
+        client.wait_until(lambda: client.brain.prompts)
+        client.notify("session/cancel", {"sessionId": session_id})
+        outcomes["cancelled"] = client.wait_for(pending)["result"]
+        outcomes["next"] = client.prompt(session_id, "again")["result"]
+        client.stdin_of_server.close()
+
+    driver = threading.Thread(target=drive, daemon=True)
+    driver.start()
+    assert client.server.run() == 0
+    driver.join(20)
+    assert outcomes == {"cancelled": {"stopReason": "cancelled"}, "next": {"stopReason": "end_turn"}}
+
+
+def turn_and_cancel_in_settle(project, monkeypatch) -> dict:
+    real = agent.settle_watch
+    seen = {"entered": 0, "finished": 0}
+    inside = threading.Event()
+
+    def slow_settle(*arguments, **keywords):
+        seen["entered"] += 1
+        inside.set()
+        time.sleep(0.4)
+        real(*arguments, **keywords)
+        seen["finished"] += 1
+
+    monkeypatch.setattr(agent, "settle_watch", slow_settle)
+    client = FakeClient(StreamingBrain(["ok", "ok"]), interrupt=remote.interrupt_main_thread)
+    outcome = {}
+
+    def drive() -> None:
+        client.initialize()
+        session_id = client.new_session(project)
+        pending = client.start("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "q"}]})
+        inside.wait(10)
+        client.notify("session/cancel", {"sessionId": session_id})
+        outcome["first"] = client.wait_for(pending)
+        client.stdin_of_server.close()
+
+    driver = threading.Thread(target=drive, daemon=True)
+    driver.start()
+    client.server.run()
+    driver.join(30)
+    return {**seen, **outcome}
+
+
+def test_a_cancel_during_the_review_after_a_turn_does_not_cut_the_review_short(project, monkeypatch):
+    seen = turn_and_cancel_in_settle(project, monkeypatch)
+    assert seen["entered"] >= 1
+    assert seen["finished"] == seen["entered"]
+    assert "result" in seen["first"]
+
+
+def test_a_cancel_racing_the_end_of_a_turn_always_gets_an_answer(project):
+    client = FakeClient(StreamingBrain(["ok"] * 130), interrupt=remote.interrupt_main_thread)
+    reasons, lost = [], []
+
+    def drive() -> None:
+        client.initialize()
+        session_id = client.new_session(project)
+        for number in range(120):
+            pending = client.start("session/prompt", {"sessionId": session_id,
+                                                      "prompt": [{"type": "text", "text": f"q{number}"}]})
+            time.sleep(random.random() * 0.004)
+            client.notify("session/cancel", {"sessionId": session_id})
+            deadline = time.monotonic() + 5
+            while pending not in client.responses and time.monotonic() < deadline:
+                time.sleep(0.002)
+            if pending not in client.responses:
+                lost.append(number)
+                return
+            reasons.append(client.responses[pending].get("result", {}).get("stopReason"))
+        client.stdin_of_server.close()
+
+    driver = threading.Thread(target=drive, daemon=True)
+    driver.start()
+    client.server.run()
+    driver.join(30)
+    assert lost == []
+    assert set(reasons) <= {"end_turn", "cancelled"} and len(reasons) == 120
+
+
+def test_closing_a_session_settles_the_watch_by_putting_changes_back(made, project, monkeypatch):
+    calls = []
+    monkeypatch.setattr(acp_sessions.agent, "settle_watch", lambda *arguments, **keywords: calls.append((arguments, keywords)))
+    client = made([])
+    client.initialize()
+    session_id = client.new_session(project)
+    workspace = client.server.open[session_id].session.workspace
+    client.close()
+    assert len(calls) == 1
+    (watched, confirm, _terminal), keywords = calls[0]
+    assert watched is workspace
+    assert confirm("Keep it?") is False
+    assert keywords["wording"] is auto_watch.ASKING
+
+
+def test_the_servers_of_a_session_are_stopped_when_it_closes(made, project, monkeypatch):
+    closed = []
+    real = extras.Extras.close
+    monkeypatch.setattr(extras.Extras, "close", lambda self: closed.append(True) or real(self))
+    client = made([])
+    client.initialize()
+    session_id = client.new_session(project)
+    assert client.call("session/close", {"sessionId": session_id})["result"] == {}
+    assert closed == [True]
+    answer = client.call("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "x"}]})
+    assert answer["error"]["code"] == acp_wire.SESSION_NOT_FOUND
+
+
+def test_the_agent_advertises_that_sessions_can_be_closed(made):
+    answer = made([]).initialize()["result"]
+    assert answer["agentCapabilities"]["sessionCapabilities"] == {"close": {}}
+
+
+def test_only_a_few_sessions_stay_open_and_the_oldest_is_torn_down(made, project, monkeypatch):
+    torn_down = []
+    real = acp_sessions.Closer.close
+    monkeypatch.setattr(acp_sessions.Closer, "close", lambda self: torn_down.append(self) or real(self))
+    client = made([])
+    client.initialize()
+    first = client.new_session(project)
+    descriptors = len(os.listdir("/proc/self/fd"))
+    for _ in range(acp_server.MAX_OPEN_SESSIONS + 12):
+        client.new_session(project)
+    assert len(client.server.open) == acp_server.MAX_OPEN_SESSIONS
+    assert first not in client.server.open
+    assert len(torn_down) == 13
+    assert len(os.listdir("/proc/self/fd")) - descriptors < 10
+
+
+def test_a_cancel_or_prompt_for_an_unknown_session_leaves_nothing_behind(made):
+    client = made([])
+    client.initialize()
+    client.notify("session/cancel", {"sessionId": "ghost"})
+    client.call("session/prompt", {"sessionId": "ghost", "prompt": [{"type": "text", "text": "x"}]})
+    assert client.server.flags == {}
+
+
+def test_a_session_that_fails_to_start_is_torn_down(made, project, monkeypatch):
+    torn_down = []
+    real = acp_sessions.Closer.close
+    monkeypatch.setattr(acp_sessions.Closer, "close", lambda self: torn_down.append(self) or real(self))
+
+    def fail(self, source):
+        raise RuntimeError("the start hook broke")
+
+    monkeypatch.setattr(acp_sessions.Session, "start_hook", fail)
+    client = made([])
+    client.initialize()
+    answer = client.call("session/new", {"cwd": str(project), "mcpServers": []})
+    assert answer["error"]["code"] == acp_wire.INTERNAL_ERROR
+    assert len(torn_down) == 1
+    assert client.server.open == {} and client.server.flags == {}
+
+
+def test_the_editor_sees_titles_and_text_without_terminal_control_codes(made, project):
+    command = "echo ok \u202e #txt.olleh\x1b[2K\rls"
+    client = made([[("run_command", {"command": command})], "\x1b[31mdone\x1b[0m\u202e"])
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "go")
+    title = client.requests_seen[0]["params"]["toolCall"]["title"]
+    announced = client.updates_of("tool_call")[0]["title"]
+    for shown in (title, announced, text_of(client)):
+        assert "\u202e" not in shown and "\x1b" not in shown and "\r" not in shown
+    assert text_of(client).startswith("done")
+
+
+def test_secrets_in_tool_results_do_not_reach_the_editor(made, project):
+    (project / "key.pem").write_text("-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4\n"
+                                     "-----END RSA PRIVATE KEY-----\n")
+    client = made([[("read_file", {"path": "key.pem"})], "Read."])
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "read it")
+    sent = json.dumps(client.updates)
+    assert "MIIBOgIBAAJB" not in sent
+
+
+def test_a_file_name_that_is_not_utf8_does_not_break_the_turn(made, project):
+    os.close(os.open(os.path.join(os.fsencode(project), b"bad\xff.txt"), os.O_CREAT | os.O_WRONLY))
+    client = made([[("list_files", {"pattern": "*"})], "Listed.", "Second."])
+    client.initialize()
+    session_id = client.new_session(project)
+    assert client.prompt(session_id, "list")["result"] == {"stopReason": "end_turn"}
+    assert client.updates_of("tool_call_update")[-1]["status"] == "completed"
+    assert client.prompt(session_id, "again")["result"] == {"stopReason": "end_turn"}
+
+
+def test_a_lone_surrogate_in_a_method_name_or_folder_does_not_kill_the_server(made):
+    client = made([])
+    client.initialize()
+    client.send_raw(b'{"jsonrpc":"2.0","id":7,"method":"nope\\ud800","params":{}}\n')
+    client.wait_until(lambda: 7 in client.responses)
+    assert client.responses[7]["error"]["code"] == acp_wire.METHOD_NOT_FOUND
+    client.send_raw(b'{"jsonrpc":"2.0","id":8,"method":"session/new","params":{"cwd":"/tmp/\\ud800","mcpServers":[]}}\n')
+    client.wait_until(lambda: 8 in client.responses)
+    assert "error" in client.responses[8]
+    assert client.initialize()["result"]["protocolVersion"] == 1
+
+
+def test_deeply_nested_json_is_a_parse_error_and_the_server_lives(made):
+    client = made([])
+    client.send_raw(b"[" * 200_000 + b"\n")
+    client.wait_until(lambda: None in client.responses)
+    assert client.responses[None]["error"]["code"] == acp_wire.PARSE_ERROR
+    assert client.initialize()["result"]["protocolVersion"] == 1
+
+
+@pytest.mark.parametrize("wrong_id", [True, 1.0, "1"])
+def test_only_an_answer_with_exactly_the_requests_id_resolves_it(made, project, wrong_id):
+    client = made([[WRITE], "Done."], answers={"session/request_permission": None})
+    client.initialize()
+    session_id = client.new_session(project)
+    pending = client.start("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "x"}]})
+    client.wait_until(lambda: client.requests_seen)
+    asked = client.requests_seen[0]["id"]
+    allowed = {"outcome": {"outcome": "selected", "optionId": "allow"}}
+    client.send({"jsonrpc": "2.0", "id": wrong_id, "result": allowed})
+    time.sleep(0.3)
+    assert pending not in client.responses and not (project / "made.txt").exists()
+    client.send({"jsonrpc": "2.0", "id": asked, "result": allowed})
+    client.wait_for(pending)
+    assert (project / "made.txt").exists()
+
+
+def test_a_session_id_that_is_not_a_plain_name_is_refused(made, project):
+    client = made([])
+    client.initialize()
+    answer = client.call("session/load", {"sessionId": "../../../../etc/passwd", "cwd": str(project), "mcpServers": []})
+    assert answer["error"]["code"] == acp_wire.INVALID_PARAMS
+
+
+def test_an_open_session_cannot_be_loaded_for_another_folder(made, project, tmp_path):
+    client = made(["First."])
+    client.initialize()
+    session_id = client.new_session(project)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    answer = client.call("session/load", {"sessionId": session_id, "cwd": str(elsewhere), "mcpServers": []})
+    assert answer["error"]["code"] == acp_wire.INVALID_PARAMS
+
+
+def test_a_loaded_session_keeps_the_id_the_client_gave(made, project):
+    first = made(["First."])
+    first.initialize()
+    session_id = first.new_session(project)
+    first.prompt(session_id, "hello")
+    second = made([])
+    second.initialize()
+    second.call("session/load", {"sessionId": session_id, "cwd": str(project), "mcpServers": []})
+    assert list(second.server.open) == [session_id]
+
+
+def test_a_session_gets_every_safety_step_the_terminal_chat_gets(made, project):
+    client = made([])
+    client.initialize()
+    session_id = client.new_session(project)
+    opened = client.server.open[session_id].session
+    assert opened.workspace.sandbox is not None and opened.workspace.rules is not None
+    assert opened.gate.instead is not None and opened.gate.notice is not None and opened.gate.review is not None
+    assert opened.gate.rules is not None
+
+
+def test_ending_on_a_terminate_signal_closes_the_sessions(project):
+    client = FakeClient(StreamingBrain([]), interrupt=remote.interrupt_main_thread)
+    torn_down = []
+    real = acp_sessions.Closer.close
+
+    def driver() -> None:
+        client.initialize()
+        client.new_session(project)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    original = acp_sessions.Closer.close
+    acp_sessions.Closer.close = lambda self: torn_down.append(self) or real(self)
+    try:
+        threading.Thread(target=driver, daemon=True).start()
+        with pytest.raises(SystemExit) as stopped:
+            client.server.run_ending_on_signals()
+    finally:
+        acp_sessions.Closer.close = original
+    assert stopped.value.code == 128 + signal.SIGTERM
+    assert client.server.ending is True
+    assert len(torn_down) == 1
+
+
+def test_closing_a_session_with_a_question_open_cancels_the_turn_and_the_agent_stays_alive(made, project):
+    client = made([[WRITE], "Done."], answers={"session/request_permission": None})
+    client.initialize()
+    session_id = client.new_session(project)
+    pending = client.start("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "x"}]})
+    client.wait_until(lambda: client.requests_seen)
+    closing = client.start("session/close", {"sessionId": session_id})
+    assert client.wait_for(pending)["result"] == {"stopReason": "cancelled"}
+    assert client.wait_for(closing)["result"] == {}
+    assert not (project / "made.txt").exists()
+    assert client.new_session(project)
+
+
+def test_closing_a_session_during_a_long_model_call_stops_it(made, project):
+    client = made([hang_forever])
+    client.initialize()
+    session_id = client.new_session(project)
+    pending = client.start("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "slow"}]})
+    client.wait_until(lambda: client.brain.prompts)
+    closing = client.start("session/close", {"sessionId": session_id})
+    assert client.wait_for(pending)["result"] == {"stopReason": "cancelled"}
+    assert client.wait_for(closing)["result"] == {}
+    assert session_id not in client.server.open
+    assert client.new_session(project)
+
+
+def test_the_session_evicted_is_the_one_used_least_recently(made, project):
+    client = made(["a"] * 4)
+    client.initialize()
+    active = client.new_session(project)
+    others = [client.new_session(project) for _ in range(acp_server.MAX_OPEN_SESSIONS - 1)]
+    assert client.prompt(active, "still using this one")["result"]["stopReason"] == "end_turn"
+    client.new_session(project)
+    assert active in client.server.open
+    assert others[0] not in client.server.open
+
+
+def test_a_session_that_fails_to_open_evicts_nothing(made, project):
+    client = made([])
+    client.initialize()
+    first = client.new_session(project)
+    for _ in range(acp_server.MAX_OPEN_SESSIONS - 1):
+        client.new_session(project)
+    client.server.factory.load_settings = lambda: (_ for _ in ()).throw(acp_sessions.settings.SettingsError("broken"))
+    assert "error" in client.call("session/new", {"cwd": str(project), "mcpServers": []})
+    assert first in client.server.open and len(client.server.open) == acp_server.MAX_OPEN_SESSIONS
+
+
+def test_a_session_with_a_question_open_is_never_evicted(made, project):
+    client = made([])
+    client.initialize()
+    session_id = client.new_session(project)
+    for _ in range(acp_server.MAX_OPEN_SESSIONS - 1):
+        client.new_session(project)
+    client.server.open[session_id].terminal.asking = 1
+    client.new_session(project)
+    assert session_id in client.server.open
+
+
+def test_the_interruptible_flag_is_cleared_even_when_the_interrupt_arrives_before_the_clearing(project, monkeypatch):
+    real_held = acp_server.interrupts_held
+    in_window = threading.Event()
+    state = {"leaving": False}
+
+    @contextlib.contextmanager
+    def held_after_a_gap():
+        if state["leaving"]:
+            state["leaving"] = False
+            in_window.set()
+            time.sleep(0.3)
+        with real_held():
+            yield
+
+    monkeypatch.setattr(acp_server, "interrupts_held", held_after_a_gap)
+    real_leave = acp_server.TurnGate.leave
+
+    def leave(self):
+        state["leaving"] = True
+        real_leave(self)
+
+    monkeypatch.setattr(acp_server.TurnGate, "leave", leave)
+    real_settle = agent.settle_watch
+    seen = {"entered": 0, "finished": 0}
+    in_settle = threading.Event()
+    client = FakeClient(StreamingBrain(["ok", "ok"]), interrupt=remote.interrupt_main_thread)
+
+    def slow_settle(*arguments, **keywords):
+        seen["entered"] += 1
+        in_settle.set()
+        time.sleep(0.6)
+        real_settle(*arguments, **keywords)
+        seen["finished"] += 1
+
+    monkeypatch.setattr(agent, "settle_watch", slow_settle)
+
+    def drive() -> None:
+        client.initialize()
+        session_id = client.new_session(project)
+        pending = client.start("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "q"}]})
+        in_window.wait(10)
+        client.notify("session/cancel", {"sessionId": session_id})
+        in_settle.wait(10)
+        time.sleep(0.1)
+        client.notify("session/cancel", {"sessionId": session_id})
+        client.wait_for(pending)
+        client.stdin_of_server.close()
+
+    driver = threading.Thread(target=drive, daemon=True)
+    driver.start()
+    client.server.run()
+    driver.join(30)
+    assert seen["finished"] == seen["entered"]
+
+
+def test_a_request_cut_short_by_an_interrupt_still_gets_an_answer_and_the_server_goes_on(made, project):
+    client = made([])
+    client.initialize()
+    session_id = client.new_session(project)
+
+    def interrupted(params):
+        raise KeyboardInterrupt
+
+    client.server.methods["session/set_mode"] = interrupted
+    answer = client.call("session/set_mode", {"sessionId": session_id, "modeId": "plan"})
+    assert answer["error"]["code"] == acp_wire.INTERNAL_ERROR
+    assert client.initialize()["result"]["protocolVersion"] == 1
+
+
+def test_a_prompt_cut_short_by_an_interrupt_before_it_starts_is_answered_as_cancelled(made, project):
+    client = made([])
+    client.initialize()
+    session_id = client.new_session(project)
+
+    def interrupted(params):
+        raise KeyboardInterrupt
+
+    client.server.methods["session/prompt"] = interrupted
+    flags = client.server.flags_for(session_id)
+    answer = client.call("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "x"}]})
+    assert answer["result"] == {"stopReason": "cancelled"}
+    assert flags.running is False
+
+
+def test_a_lone_surrogate_is_replaced_before_it_is_written(made, project):
+    os.close(os.open(os.path.join(os.fsencode(project), b"bad\xff.txt"), os.O_CREAT | os.O_WRONLY))
+    client = made([[("list_files", {"pattern": "*"})], "Listed."])
+    written = []
+    real_write = client.server.writer.stream.write
+    client.server.writer.stream.write = lambda data: written.append(data) or real_write(data)
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "list")
+    frames = b"".join(written)
+    assert b"\\udcff" not in frames and b"\\ufffd" in frames
+
+
+def test_error_text_that_echoes_the_client_has_control_codes_removed(made):
+    client = made([])
+    client.initialize()
+    client.send_raw(b'{"jsonrpc":"2.0","id":9,"method":"x\\u001b[2Jy\\u202e","params":{}}\n')
+    client.wait_until(lambda: 9 in client.responses)
+    message = client.responses[9]["error"]["message"]
+    assert "\x1b" not in message and "\u202e" not in message
+
+
+def test_bidi_and_control_characters_in_a_diff_are_marked_like_the_terminal_marks_them(made, project):
+    content = "name = 'a\u202eb'\nbell\x07\n"
+    client = made([[("write_file", {"path": "made.txt", "content": content})], "Done."],
+                  answers={"session/request_permission": allow})
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "make it")
+    shown = client.updates_of("tool_call")[0]["content"][0]["newText"]
+    assert "\u202e" not in shown and "\x07" not in shown
+
+
+def test_a_session_that_is_ending_does_not_wait_on_the_editor(made, project):
+    client = made([])
+    client.initialize()
+    session_id = client.new_session(project)
+    client.server.ending = True
+    assert client.server.ask_client(session_id, {"toolCallId": "t", "title": "x"},
+                                    [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]) is None
+    assert client.requests_seen == []
+
+
+CHILD_HEAD = """
+import os, signal, sys, threading, time
+from pathlib import Path
+from arty_cli import acp_server, acp_sessions, cli, remote
+from tests.acp_client import FakeClient, StreamingBrain
+"""
+SOURCE_ROOT = str(Path(__file__).resolve().parents[1])
+
+
+def run_child(body: str, tmp_path: Path, seconds: float = 20.0):
+    script = tmp_path / "child.py"
+    script.write_text(textwrap.dedent(body))
+    environment = {**os.environ, "PYTHONPATH": SOURCE_ROOT, "HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path / "cfg")}
+    try:
+        done = subprocess.run([sys.executable, str(script)], cwd=SOURCE_ROOT, env=environment, capture_output=True,
+                              text=True, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return "TIMEOUT", "", ""
+    return done.returncode, done.stdout, done.stderr
+
+
+def test_a_terminate_signal_landing_while_the_flag_lock_is_held_does_not_deadlock(tmp_path):
+    body = CHILD_HEAD + """
+client = FakeClient(StreamingBrain([]), interrupt=remote.interrupt_main_thread)
+server = client.server
+threading.Thread(target=lambda: (time.sleep(0.3), os.kill(os.getpid(), signal.SIGTERM)), daemon=True).start()
+with cli.signals_end_cleanly(takes_interrupt_back=True):
+    for name in cli.ENDING_SIGNALS:
+        signal.signal(getattr(signal, name), server.end_on_signal)
+    try:
+        with server.flag_lock:
+            time.sleep(3)
+    except SystemExit as stop:
+        print("EXITED", stop.code, flush=True)
+"""
+    for _ in range(6):
+        code, out, _err = run_child(body, tmp_path, 10)
+        assert (code, out.strip()) == (0, f"EXITED {128 + signal.SIGTERM}")
+
+
+def test_a_second_ending_signal_does_not_cut_the_teardown_short(tmp_path):
+    body = CHILD_HEAD + """
+closed = []
+real = acp_sessions.Closer.close
+def slow_close(self):
+    closed.append("start")
+    time.sleep(0.4)
+    real(self)
+    closed.append("done")
+acp_sessions.Closer.close = slow_close
+project = Path(os.environ["HOME"]) / "proj"
+project.mkdir(exist_ok=True)
+client = FakeClient(StreamingBrain([]), interrupt=remote.interrupt_main_thread)
+def drive():
+    client.initialize()
+    for _ in range(3):
+        client.new_session(project)
+    os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(0.2)
+    os.kill(os.getpid(), signal.SIGHUP)
+threading.Thread(target=drive, daemon=True).start()
+try:
+    client.server.run_ending_on_signals()
+except SystemExit as stop:
+    print("EXIT", stop.code)
+print("closes", closed, "open", len(client.server.open), flush=True)
+"""
+    code, out, _err = run_child(body, tmp_path, 30)
+    assert code == 0
+    assert f"EXIT {128 + signal.SIGTERM}" in out
+    assert "closes ['start', 'done', 'start', 'done', 'start', 'done'] open 0" in out
+
+
+def test_an_interrupt_during_the_answer_to_an_interrupted_request_does_not_stop_the_server(made, project):
+    client = made(["Done."])
+    client.initialize()
+    session_id = client.new_session(project)
+    real_result = client.server.writer.result
+
+    def result(request_id, body):
+        if isinstance(body, dict) and "stopReason" in body:
+            raise KeyboardInterrupt
+        return real_result(request_id, body)
+
+    client.server.writer.result = result
+    client.start("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "x"}]})
+    client.wait_until(lambda: client.brain.prompts)
+    assert client.initialize()["result"]["protocolVersion"] == 1
+
+
+def test_a_prompt_interrupted_before_it_starts_leaves_no_queued_count_and_no_stale_cancel(made, project, monkeypatch):
+    client = made(["one", "two"])
+    client.initialize()
+    session_id = client.new_session(project)
+    real_text = acp_server.prompt_text
+    state = {"armed": True}
+
+    def text(blocks, root):
+        if state["armed"]:
+            state["armed"] = False
+            raise KeyboardInterrupt
+        return real_text(blocks, root)
+
+    monkeypatch.setattr(acp_server, "prompt_text", text)
+    first = client.prompt(session_id, "x")
+    flags = client.server.flags_for(session_id)
+    assert first["result"] == {"stopReason": "cancelled"}
+    assert (flags.queued, flags.running) == (0, False)
+    client.notify("session/cancel", {"sessionId": session_id})
+    time.sleep(0.2)
+    assert client.prompt(session_id, "y")["result"] == {"stopReason": "end_turn"}
+
+
+def test_marked_text_tells_apart_hidden_characters_that_differ():
+    assert view.marked_exactly("a\u202eb") != view.marked_exactly("a\u202db")
+    assert view.marked_exactly("a\x01b") != view.marked_exactly("a\x02b")
+    assert view.marked_exactly("one\r\ntwo") == "one\ntwo"
+    assert view.marked_exactly("plain text") == "plain text"
+
+
+def test_a_refused_new_session_runs_no_start_hook_and_opens_nothing(made, project, monkeypatch):
+    client = made([])
+    client.initialize()
+    ids = [client.new_session(project) for _ in range(acp_server.MAX_OPEN_SESSIONS)]
+    for session_id in ids:
+        client.server.open[session_id].terminal.asking = 1
+    hooks, closes = [], []
+    real_hook = acp_sessions.Session.start_hook
+    real_close = acp_sessions.Closer.close
+    monkeypatch.setattr(acp_sessions.Session, "start_hook", lambda self, kind: hooks.append(kind) or real_hook(self, kind))
+    monkeypatch.setattr(acp_sessions.Closer, "close", lambda self: closes.append(self) or real_close(self))
+    answer = client.call("session/new", {"cwd": str(project), "mcpServers": []})
+    assert answer["error"]["code"] == acp_wire.INTERNAL_ERROR
+    assert hooks == [] and closes == []
+    assert len(client.server.open) == acp_server.MAX_OPEN_SESSIONS == len(client.server.flags)
+
+
+FULL_CHILD_HEAD = CHILD_HEAD + """
+from tests.acp_client import hang_forever
+project = Path(os.environ["HOME"]) / "proj"
+project.mkdir(exist_ok=True)
+allow = lambda p: {"outcome": {"outcome": "selected", "optionId": p["options"][0]["optionId"]}}
+"""
+
+
+def is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return open(f"/proc/{pid}/stat").read().split()[2] not in ("Z", "X")
+
+
+def test_a_terminate_signal_stops_the_command_a_terminal_chat_is_running(tmp_path):
+    pidfile = tmp_path / "pid"
+    body = f"""
+import os, signal, sys, threading, time
+from pathlib import Path
+from arty_cli import cli, tools
+workspace = tools.Workspace(Path(os.environ["HOME"]))
+threading.Thread(target=lambda: (time.sleep(1.0), os.kill(os.getpid(), signal.SIGTERM)), daemon=True).start()
+with cli.signals_end_cleanly():
+    tools.run_command(workspace, "echo $$ > {pidfile}; exec sleep 60", timeout_seconds=50)
+"""
+    code, _out, _err = run_child(body, tmp_path, 30)
+    pid = int(pidfile.read_text())
+    still = is_running(pid)
+    if still:
+        os.kill(pid, signal.SIGKILL)
+    assert code == 128 + signal.SIGTERM
+    assert not still
+
+
+def test_a_terminate_signal_stops_the_command_an_editor_session_is_running(tmp_path):
+    pidfile = tmp_path / "pid"
+    body = FULL_CHILD_HEAD + f"""
+command = "echo $$ > {pidfile}; exec sleep 60"
+client = FakeClient(StreamingBrain([[("run_command", {{"command": command, "timeout_seconds": 50}})], "done"]),
+                    mode="allow-all", answers={{"session/request_permission": allow}},
+                    interrupt=remote.interrupt_main_thread)
+def drive():
+    client.initialize()
+    sid = client.new_session(project)
+    client.start("session/prompt", {{"sessionId": sid, "prompt": [{{"type": "text", "text": "go"}}]}})
+    while not Path("{pidfile}").exists() or not Path("{pidfile}").read_text().strip():
+        time.sleep(0.02)
+    time.sleep(0.2)
+    os.kill(os.getpid(), signal.SIGTERM)
+threading.Thread(target=drive, daemon=True).start()
+try:
+    client.server.run_ending_on_signals()
+except SystemExit as stop:
+    print("EXIT", stop.code, flush=True)
+"""
+    _code, out, _err = run_child(body, tmp_path, 30)
+    pid = int(pidfile.read_text())
+    still = is_running(pid)
+    if still:
+        os.kill(pid, signal.SIGKILL)
+    assert f"EXIT {128 + signal.SIGTERM}" in out
+    assert not still
+
+
+def test_a_terminate_signal_during_the_teardown_after_end_of_input_does_not_cut_it_short(tmp_path):
+    body = FULL_CHILD_HEAD + """
+closed = []
+real = acp_sessions.Closer.close
+def slow_close(self):
+    closed.append("start")
+    time.sleep(0.4)
+    real(self)
+    closed.append("done")
+acp_sessions.Closer.close = slow_close
+client = FakeClient(StreamingBrain([]), interrupt=remote.interrupt_main_thread)
+def drive():
+    client.initialize()
+    for _ in range(3):
+        client.new_session(project)
+    client.stdin_of_server.close()
+    time.sleep(0.2)
+    os.kill(os.getpid(), signal.SIGTERM)
+threading.Thread(target=drive, daemon=True).start()
+try:
+    client.server.run_ending_on_signals()
+except SystemExit as stop:
+    print("EXIT", stop.code)
+print("closes", closed, "open", len(client.server.open), flush=True)
+"""
+    _code, out, _err = run_child(body, tmp_path, 30)
+    assert f"EXIT {128 + signal.SIGTERM}" in out
+    assert "closes ['start', 'done', 'start', 'done', 'start', 'done'] open 0" in out
+
+
+def test_an_interrupt_right_after_a_terminate_signal_still_ends_the_process(tmp_path):
+    body = FULL_CHILD_HEAD + """
+def step(_messages):
+    try:
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(1)
+    finally:
+        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+        time.sleep(0.2)
+    return "never"
+client = FakeClient(StreamingBrain([step]), interrupt=remote.interrupt_main_thread)
+def drive():
+    client.initialize()
+    sid = client.new_session(project)
+    print("PROMPT", client.prompt(sid, "go"), flush=True)
+threading.Thread(target=drive, daemon=True).start()
+try:
+    client.server.run_ending_on_signals()
+    print("RETURNED", flush=True)
+except SystemExit as stop:
+    print("EXIT", stop.code, flush=True)
+"""
+    code, out, _err = run_child(body, tmp_path, 20)
+    assert code == 0 and f"EXIT {128 + signal.SIGTERM}" in out and "PROMPT" not in out
+
+
+def test_a_message_after_a_write_cut_short_starts_on_a_fresh_line():
+    read_end, write_end = os.pipe()
+    writer = acp_wire.FrameWriter(os.fdopen(write_end, "wb"))
+    real_write = writer.stream.write
+    state = {"cut": True}
+
+    def cutting(data):
+        if state["cut"] and len(data) > 10:
+            state["cut"] = False
+            real_write(data[:10])
+            raise SystemExit(143)
+        return real_write(data)
+
+    writer.stream.write = cutting
+    with pytest.raises(SystemExit):
+        writer.notify("big", {"text": "x" * 100})
+    writer.notify("after", {"n": 1})
+    writer.stream.close()
+    lines = [line for line in os.fdopen(read_end, "rb").read().split(b"\n") if line]
+    assert json.loads(lines[-1])["method"] == "after"
+    assert len(lines) == 2
+
+
+def test_a_stalled_editor_cannot_hold_up_the_teardown_writes_forever():
+    read_end, write_end = os.pipe()
+    writer = acp_wire.FrameWriter(os.fdopen(write_end, "wb"))
+    writer.limit_each_write_to(0.3)
+    started = time.monotonic()
+    with pytest.raises(acp_wire.ClientGone):
+        writer.notify("big", {"text": "x" * 2_000_000})
+    assert time.monotonic() - started < 5
+    assert writer.abandoned
+    with pytest.raises(acp_wire.ClientGone):
+        writer.notify("more", {})
+    os.close(read_end)
+
+
+def test_a_prompt_counted_as_waiting_is_not_lost_when_a_settle_runs_between_the_count_and_the_queue(made, project):
+    client = made(["one", "two"])
+    client.initialize()
+    busy_id = client.new_session(project)
+    waiting_id = client.new_session(project)
+    server = client.server
+    flags = server.flags_for(waiting_id)
+    entered = threading.Event()
+    hold = threading.Event()
+    real_prompt = server.methods["session/prompt"]
+
+    def blocked_prompt(params):
+        entered.set()
+        hold.wait(10)
+        return real_prompt(params)
+
+    server.methods["session/prompt"] = blocked_prompt
+    client.start("session/prompt", {"sessionId": busy_id, "prompt": [{"type": "text", "text": "x"}]})
+    assert entered.wait(5)
+    real_put = server.inbox.put
+    placing = threading.Event()
+
+    def slow_put(message, *arguments, **keywords):
+        placing.set()
+        time.sleep(0.5)
+        return real_put(message, *arguments, **keywords)
+
+    server.inbox.put = slow_put
+    client.start("session/prompt", {"sessionId": waiting_id, "prompt": [{"type": "text", "text": "y"}]})
+    assert placing.wait(5)
+    server.settle_after_interrupt(flags, waiting_id)
+    server.inbox.put = real_put
+    client.notify("session/cancel", {"sessionId": waiting_id})
+    client.wait_until(flags.cancel.is_set)
+    hold.set()
+
+
+def test_a_session_with_a_prompt_waiting_is_never_evicted(made, project):
+    client = made([])
+    client.initialize()
+    session_id = client.new_session(project)
+    for _ in range(acp_server.MAX_OPEN_SESSIONS - 1):
+        client.new_session(project)
+    client.server.flags_for(session_id).queued = 1
+    client.new_session(project)
+    assert session_id in client.server.open
+
+
+@pytest.mark.parametrize("real, literal", [
+    ("a\x01b", "a\\x01b"),
+    ("a\u202eb", "a\\u202eb"),
+    ("\\\x01", "\\x01"),
+    ("\x1b]0;\U0001f600\x07", "\x1b]0;\\U0001f600\x07"),
+    ("\U0001f600", "\\U0001f600"),
+])
+def test_marked_text_is_never_the_same_for_a_hidden_character_and_the_text_that_spells_it(real, literal):
+    assert view.marked_exactly(real) != view.marked_exactly(literal)
+
+
+@pytest.mark.parametrize("hidden", ["\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad", "\U000e0041", "\u180e",
+                                    "\u2028", "\u202a"])
+def test_zero_width_and_format_characters_are_shown(hidden):
+    shown = view.marked_exactly(f"a{hidden}b")
+    assert hidden not in shown and shown.startswith("a\\") and shown != "ab"
+
+
+def test_ordinary_backslashes_and_text_are_left_alone():
+    assert view.marked_exactly("C:\\new\\path and x = 'tab\\t'") == "C:\\new\\path and x = 'tab\\t'"
+
+
+def test_marking_the_largest_diff_stays_fast():
+    for text in ("\x01\u202e" * 100_000, "\x1bP" * 100_000, "\x1b[" * 100_000, "\\" * 200_000):
+        started = time.perf_counter()
+        view.marked_exactly(text)
+        assert time.perf_counter() - started < 3.0

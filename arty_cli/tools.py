@@ -1501,7 +1501,7 @@ def run_command(workspace, command, timeout_seconds=DEFAULT_COMMAND_SECONDS, bac
     except subprocess.TimeoutExpired:
         stop(process)
         return timed_out_note(seconds, most) + clipped(output_after_stop(process), workspace.result_chars)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit):
         stop(process)
         process.wait()
         raise

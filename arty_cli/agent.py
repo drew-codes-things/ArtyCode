@@ -675,7 +675,7 @@ def results_of(calls: list[dict], helpers: Helpers, can_explore: bool, done: lis
     if len(exploring) > 1:
         try:
             results_of_helpers(calls, exploring, helpers, done, extras, results)
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, SystemExit):
             helpers.stopped.set()
             raise
     for index, call in enumerate(calls):

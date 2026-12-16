@@ -88,6 +88,29 @@ def marked(text: str) -> str:
     return "\n".join(CONTROL_SEQUENCE.sub(control_mark, line.removesuffix(WINDOWS_LINE_END)) for line in lines)
 
 
+HIDDEN_CHARACTERS = ("\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufe00-\ufe0f\ufeff"
+                     "\U000e0000-\U000e007f")
+ESCAPED_START = f"[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f{HIDDEN_CHARACTERS}]"
+ESCAPED_TEXT = re.compile(f"{CONTROL_SEQUENCE.pattern}|[{HIDDEN_CHARACTERS}]")
+LOOKS_LIKE_AN_ESCAPE = re.compile(r"\\(?=\\|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|" + ESCAPED_START + ")")
+
+
+def escaped_char(char: str) -> str:
+    if ord(char) < 0x20 or 0x7f <= ord(char) <= 0x9f:
+        return f"\\x{ord(char):02x}"
+    return f"\\U{ord(char):08x}" if ord(char) > 0xffff else f"\\u{ord(char):04x}"
+
+
+def escaped_match(found) -> str:
+    return "".join(escaped_char(char) if ESCAPED_TEXT.fullmatch(char) else char for char in found.group(0))
+
+
+def marked_exactly(text: str) -> str:
+    lines = text.split("\n")
+    return "\n".join(ESCAPED_TEXT.sub(escaped_match, LOOKS_LIKE_AN_ESCAPE.sub(r"\\\\", line.removesuffix(WINDOWS_LINE_END)))
+                     for line in lines)
+
+
 def concealed(text: str) -> str:
     text = readable(text).translate(SENTINEL_STRIPPER)
     stashed: list[str] = []

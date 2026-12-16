@@ -1,0 +1,130 @@
+# Using ArtyCode from an editor
+
+[Back to the README](../README.md)
+
+`arty-cli acp` makes ArtyCode an agent for editors that speak the Agent Client Protocol (ACP). The editor starts it,
+talks to it in JSON over standard input and output, shows the answer as it streams, shows each file change as a
+diff, and asks you before anything ArtyCode would ask about in a terminal. It targets protocol version 1.
+
+Log in once in a terminal first (`arty-cli login`): the editor has no place to type a key, so a session that starts
+without a login answers with an error that says to log in.
+
+## Starting it
+
+```bash
+arty-cli acp                                   # asks before every change and command
+arty-cli acp --auto-edit                       # file edits without asking, commands still ask
+arty-cli acp --permission-mode plan            # look and plan only
+arty-cli acp --model arty/qwen3:14b --sandbox  # a model, and commands in the sandbox
+```
+
+You never type these yourself: you put the command and arguments in the editor's settings, as below. Nothing but
+protocol messages is ever written to standard output. Notes and problems go to standard error, which editors keep in
+their agent log.
+
+## Zed
+
+Add ArtyCode under `agent_servers` in Zed's settings (open them with the command palette: `zed: open settings`):
+
+```json
+{
+  "agent_servers": {
+    "ArtyCode": {
+      "type": "custom",
+      "command": "arty-cli",
+      "args": ["acp"],
+      "env": {}
+    }
+  }
+}
+```
+
+Then open the agent panel, choose the plus menu and start a new ArtyCode thread. If `arty-cli` is not on the PATH Zed
+sees, give the full path in `command`. Setting names can change between Zed releases; the three things that matter
+are the command (`arty-cli`), its argument (`acp`) and that it is a custom agent.
+
+## JetBrains IDEs
+
+In the AI chat's agent menu choose to add a custom agent; it opens an `acp.json` file. Add the same three things:
+
+```json
+{
+  "agent_servers": {
+    "ArtyCode": {
+      "command": "arty-cli",
+      "args": ["acp"],
+      "env": {}
+    }
+  }
+}
+```
+
+Save it, and ArtyCode appears in the agent list. Use the full path to `arty-cli` if the IDE does not inherit your
+shell's PATH.
+
+## VS Code
+
+VS Code has no built-in support for the protocol; install an extension that is an ACP client and add ArtyCode as a
+custom agent there. Whatever the extension calls the fields, it needs the same command and argument: run
+`arty-cli` with the argument `acp`, over standard input and output.
+
+## What the editor sees
+
+| In the editor | In ArtyCode |
+|---|---|
+| The answer, as it streams | The model's text |
+| Thoughts | What the model streams as its reasoning, where the model sends any |
+| A tool call with a title, kind (read, edit, execute, search, fetch) and the files it touches | Each tool the model uses, with its status: pending, in progress, completed or failed |
+| A diff on an edit | The change a write or edit is about to make, shown before you answer |
+| The plan | The checklist ArtyCode keeps with `todo_write` |
+| Stop | The same path as Esc while the model works or a tool runs: the running step stops, what finished is kept and the turn ends as cancelled. Stopping while a question is open answers it as no. The checks that follow a turn are not cut short |
+| Loading an earlier thread | `--resume`: a saved conversation of the same project folder, replayed into the thread |
+
+## Permissions
+
+ArtyCode decides whether a step needs asking exactly as it does in a terminal: its permission mode, your deny, allow
+and ask rules, the protected folders, the sandbox. The editor is only the place the question appears. Each question is
+an ACP permission request with two choices, **Allow** (this once) and **Reject**. Choosing Reject, closing the
+question, or stopping the turn all count as no.
+
+The editor can never widen what the session allows:
+
+- The mode you start with (`--permission-mode`, or `--auto-edit`) is the most the session can ever do. The editor's
+  mode picker lists that mode and the narrower ones, and asking for a wider one is refused.
+- There is no "always allow" and no "save as a rule" choice, so a click cannot turn into a lasting permission. Start
+  with `--auto-edit` if you want edits without asking.
+- In plan mode nothing changes. A plan can be approved from the editor only if the session started wider than plan
+  mode, and approving it only returns to the default mode, which still asks.
+- A thread started in `auto` or `allow-all` behaves as those modes do in a terminal; start them only where you would
+  start them there.
+
+Titles, text and tool output sent to the editor have terminal control codes removed and secrets hidden, as in the
+terminal. Diffs are your own files, so they are sent in full, except that control characters, zero-width and
+invisible characters, soft hyphens, direction-changing characters and tag characters in them are shown as `\xNN`,
+`\uNNNN` or `\UNNNNNNNN` escapes. A backslash that is followed by what looks like an escape (another backslash,
+`x`, `u` or `U` with hex digits, or a hidden character) is doubled, so text that spells an escape never reads the same
+as the character it spells. A Windows line ending is not shown.
+
+When the editor stops reading or the process is told to end, the open sessions are still closed, each message the
+agent sends while ending is given a short deadline, and the exit status is 128 plus the signal number. A command a
+session was running is stopped.
+
+## What it does not do
+
+- The editor's own file and terminal features (reading unsaved buffers, running commands in the editor's terminal)
+  are not used, even when the editor offers them. ArtyCode's own tools do the reading, editing and running, because
+  those are the ones that follow your sandbox, rules and undo history. Unsaved changes in the editor are therefore not
+  seen: save before asking.
+- Slash commands, `!command` and `# note` are not read in an editor prompt; the whole prompt is a request. Use the
+  terminal for `/undo`, `/rewind` and the like.
+- MCP servers the editor lists in a new session are not used. The protocol expects every agent to be able to start
+  stdio MCP servers the editor hands over; ArtyCode does not support that yet and uses only the servers in its own
+  settings.
+- Pictures and audio in a prompt are not sent on. Text, linked files inside the project (taken as `@file`) and
+  attached text are.
+- At most 8 threads stay open at once; opening a ninth closes the one used least recently (never one that is working or asking a question). Closing a thread (the editor's close, a
+  closed connection, or the process being ended; closing a busy thread stops its work first) stops its background jobs and MCP servers and, for changes made
+  while it ran in the background, puts them back rather than asking.
+- One prompt runs at a time; a second one, in the same or another thread, waits for the first to finish.
+- Messages above 8 MiB, JSON that cannot be read and unknown methods get a proper error back and the connection carries
+  on. When the editor closes the connection, a running step is stopped and ArtyCode exits.
