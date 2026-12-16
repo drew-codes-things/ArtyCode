@@ -1,13 +1,13 @@
 import contextlib
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from arty_cli import extras as extras_module
 from arty_cli import rules
 
-from arty_cli import (agent, brain, claims, context, handoff, memory, mentions, models, offering, permissions, prompts,
+from arty_cli import (agent, brain, checks, claims, context, handoff, memory, mentions, models, offering, permissions, prompts,
                       providers, prune, receipts, remote, sandbox, settings, skills, speed, tools)
 from arty_cli.screen import ERROR_MARK
 
@@ -126,6 +126,7 @@ class Turn:
     text: str
     content: object
     steps: int = 0
+    checks: dict = field(default_factory=dict)
 
 
 def changes_after(count: int) -> str:
@@ -405,7 +406,7 @@ class Conversation:
         content = mentions.expand(allowed, self.workspace)
         self.messages.append({"role": "user", "content": content})
         self.turns.append(Turn(self.turn_start, len(self.workspace.checkpoints), text, content,
-                                 claims.steps_so_far(self.workspace)))
+                                 claims.steps_so_far(self.workspace), checks.known_checks(self.workspace)))
         self.request, self.done = text, []
         self.goal = self.goal or text
         self.last_checkpoint = self.workspace.checkpoints[-1] if self.workspace.checkpoints else None
@@ -522,6 +523,7 @@ class Conversation:
         turn = turns[number - 1]
         self.files_back_to(turn.checkpoints)
         claims.forget_after(self.workspace, turn.steps)
+        checks.forget_checks(self.workspace, turn.checks)
         self.mark_history_boundary(self.messages[:turn.index])
         del self.messages[turn.index:]
         self.scoped_from(self.messages)
@@ -569,6 +571,7 @@ class Conversation:
         self.turns = []
         self.touched = set()
         claims.forget(self.workspace)
+        checks.forget_checks(self.workspace)
         self.forget_scoped()
         self.start_hook(CLEAR)
         self.terminal.note("Fresh conversation.")

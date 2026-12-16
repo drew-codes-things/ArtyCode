@@ -2,7 +2,7 @@ import socket
 import sys
 from pathlib import Path
 
-from arty_cli import (commands, context, context_slider, context_view, handoff, helpers, hooks, mcp, mcp_sign_in, memory, models, oauth, permissions,
+from arty_cli import (checks, commands, context, context_slider, context_view, handoff, helpers, hooks, mcp, mcp_sign_in, memory, models, oauth, permissions,
                       providers, remote, replay, rules, sandbox, screen, sessions, settings, sign_ins, skills, slider_prompt, suggest,
                       tools, view, worktrees)
 from arty_cli.conversation import NOTE_ACK, RESUME, SUMMARY_ACK, SUMMARY_LEADS, TODO_MARKS, Conversation
@@ -239,6 +239,7 @@ class Session(Conversation):
         self.messages = self.restored(found)
         self.settle_unfinished_actions()
         self.turns = []
+        checks.forget_checks(self.workspace)
         self.start_hook(RESUME)
         self.terminal.note(f"Carrying on with {found.id}: {found.first_request}", "green")
 

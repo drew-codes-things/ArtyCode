@@ -3,9 +3,12 @@ from dataclasses import dataclass
 from arty_cli import finish, rules
 
 TEST, BUILD, LINT = "test", "build", "lint"
-PASSED, FAILED, UNRUN = "passed", "failed", "unrun"
+PASSED, FAILED, UNRUN, COULD_NOT_RUN = "passed", "failed", "unrun", "could_not_run"
 MAX_DECLARED = 12
+MAX_LISTED = 4
 MAX_SUMMARY_CHARS = 100
+MAX_SHOWN_COMMAND_CHARS = 90
+NOT_FOUND_CODES = ("126", "127")
 HONEST_STATUSES = ("PARTIAL", "BLOCKED", rules.UNVERIFIED)
 LINT_PROGRAMS = {"ruff", "flake8", "pylint", "mypy", "pyright", "eslint", "tslint", "shellcheck", "rubocop",
                  "golangci-lint", "stylelint", "hadolint", "yamllint", "ktlint", "swiftlint"}
@@ -16,13 +19,16 @@ TASK_PROGRAMS = {"npm", "yarn", "pnpm", "bun", "make", "cargo", "go", "gradle", 
                  "deno"}
 TASK_KINDS = {"build": BUILD, "compile": BUILD, "assemble": BUILD, "package": BUILD, "all": BUILD, "lint": LINT,
               "typecheck": LINT, "type-check": LINT, "clippy": LINT, "vet": LINT}
+NOT_CHECKING_FLAGS = finish.NOT_RUNNING_FLAGS | {"-V", "--just-print", "--recon"}
+MAKE_DRY_RUN = "-n"
 CARGO_CHECK = "check"
 FORMAT_TASK = "format"
 CHECK_FLAG = "--check"
 NOT_RUN = "has not run since your last change"
+COULD_NOT_RUN_NOTE = "could not run (not found or refused)"
 REQUEST = ("Done contract: this can't be called done while these checks are failing or unrun: {listed}. Fix what "
-           "fails and run each of these commands again now, or say plainly in your report which cannot pass and "
-           f"why (PARTIAL, BLOCKED or {rules.UNVERIFIED}).")
+           "fails and run each of these commands again now (in the folder shown, if one is), or say plainly in your "
+           f"report which cannot pass and why (PARTIAL, BLOCKED or {rules.UNVERIFIED}).")
 STATEMENT = "Not done: {listed}."
 SHOWN_REQUEST = "Done contract: sent back to fix or run {count} check{plural}"
 
@@ -34,12 +40,21 @@ class CheckRun:
     failed: bool
     summary: str
     step: int
+    cwd: str = ""
+    tool: str = ""
+    could_not_run: bool = False
+
+
+def tool_name(program: str, rest: list[str]) -> str:
+    if finish.PYTHON_PROGRAM.match(program):
+        return f"python -m {finish.python_module_of(rest)}"
+    if program in TASK_PROGRAMS:
+        task = finish.task_words(rest)
+        return f"{program} {task[0]}" if task else program
+    return program
 
 
 def piece_kind(words: list[str]) -> str:
-    words = finish.without_launchers(words)
-    if not words:
-        return ""
     program, rest = finish.bare_program(words[0]), words[1:]
     if finish.PYTHON_PROGRAM.match(program):
         module = finish.python_module_of(rest)
@@ -62,10 +77,29 @@ def is_formatting_only(program: str, rest: list[str]) -> bool:
     return program == "ruff" and FORMAT_TASK in rest[:1] and CHECK_FLAG not in rest
 
 
+def does_not_run(program: str, rest: list[str]) -> bool:
+    flags = {word.split("=")[0] for word in rest}
+    return bool(flags & NOT_CHECKING_FLAGS) or (program == "make" and MAKE_DRY_RUN in flags)
+
+
+def piece_identity(words: list[str]) -> tuple[str, str]:
+    words = finish.without_launchers(words)
+    if not words or does_not_run(finish.bare_program(words[0]), words[1:]):
+        return "", ""
+    kind = TEST if finish.piece_runs_tests(words) else piece_kind(words)
+    return (kind, tool_name(finish.bare_program(words[0]), words[1:])) if kind else ("", "")
+
+
+def identity_of(command: str) -> tuple[str, str]:
+    for words in finish.command_pieces(command):
+        kind, tool = piece_identity(words)
+        if kind:
+            return kind, tool
+    return "", ""
+
+
 def kind_of(command: str) -> str:
-    if finish.is_test_command(command):
-        return TEST
-    return next((kind for words in finish.command_pieces(command) for kind in [piece_kind(words)] if kind), "")
+    return identity_of(command)[0]
 
 
 def last_line(output: str) -> str:
@@ -74,33 +108,56 @@ def last_line(output: str) -> str:
     return text if len(text) <= MAX_SUMMARY_CHARS else text[:MAX_SUMMARY_CHARS - 3] + "..."
 
 
-def outcome_of(command: str, kind: str, result: str) -> tuple[bool, str]:
+def outcome_of(command: str, kind: str, result: str) -> tuple[bool, str, bool]:
     ended = finish.EXIT_CODE_AT_THE_END.search(result)
     if ended is None:
-        return True, "stopped before it finished"
+        return True, "stopped before it finished", False
+    if ended.group(1) in NOT_FOUND_CODES:
+        return True, COULD_NOT_RUN_NOTE, True
     run = finish.test_run_of(command, result) if kind == TEST else None
     if run is not None:
-        return run.failed, run.summary or f"exit code {run.exit_code}"
+        return run.failed, run.summary or f"exit code {run.exit_code}", False
     exit_code = int(ended.group(1))
-    return exit_code != 0, last_line(result[:ended.start()]) or f"exit code {exit_code}"
+    return exit_code != 0, last_line(result[:ended.start()]) or f"exit code {exit_code}", False
 
 
-def noted(declared: dict, command: str, result: str, step: int) -> None:
-    kind = kind_of(command)
-    key = finish.command_key(command)
-    if not kind or (key not in declared and len(declared) >= MAX_DECLARED):
+def key_of(cwd: str, command: str) -> tuple[str, str]:
+    return cwd, finish.command_key(command)
+
+
+def is_failing_now(run: CheckRun, changed_at: int) -> bool:
+    return run.failed and run.step > changed_at
+
+
+def trimmed(declared: dict, changed_at: int) -> None:
+    while len(declared) > MAX_DECLARED:
+        oldest = min(declared, key=lambda key: (is_failing_now(declared[key], changed_at), declared[key].step))
+        del declared[oldest]
+
+
+def noted(declared: dict, command: str, cwd: str, result: str, step: int, changed_at: int) -> None:
+    kind, tool = identity_of(command)
+    if not kind:
         return
-    failed, summary = outcome_of(command, kind, result)
-    declared[key] = CheckRun(command, kind, failed, summary, step)
+    failed, summary, could_not_run = outcome_of(command, kind, result)
+    key = key_of(cwd, command)
+    for other in [other for other, run in declared.items()
+                  if other != key and run.cwd == cwd and run.tool == tool and not is_failing_now(run, changed_at)]:
+        del declared[other]
+    declared.pop(key, None)
+    declared[key] = CheckRun(command, kind, failed, summary, step, cwd, tool, could_not_run)
+    trimmed(declared, changed_at)
 
 
 def carried(declared: dict) -> dict:
-    return {key: CheckRun(run.command, run.kind, False, "", 0) for key, run in declared.items()}
+    return {key: CheckRun(run.command, run.kind, False, "", 0, run.cwd, run.tool) for key, run in declared.items()}
 
 
 def state_of(run: CheckRun, changed_at: int) -> str:
     if run.step <= changed_at:
         return UNRUN
+    if run.could_not_run:
+        return COULD_NOT_RUN
     return FAILED if run.failed else PASSED
 
 
@@ -111,6 +168,7 @@ def report(declared: dict, changed_at: int) -> list[dict]:
             continue
         state = state_of(run, changed_at)
         entries.append({"command": run.command, "kind": run.kind, "state": state,
+                        **({"cwd": run.cwd} if run.cwd else {}),
                         **({"summary": run.summary} if state == FAILED else {})})
     return entries
 
@@ -122,17 +180,31 @@ def unmet(declared: dict, changed_at: int) -> list[dict]:
 
 
 def is_green(declared: dict, changed_at: int) -> bool:
-    return not unmet(declared, changed_at)
+    return all(entry["state"] == PASSED for entry in report(declared, changed_at))
+
+
+def entry_key(entry: dict) -> tuple[str, str]:
+    return key_of(entry.get("cwd", ""), entry["command"])
+
+
+def shortened(command: str) -> str:
+    return command if len(command) <= MAX_SHOWN_COMMAND_CHARS else command[:MAX_SHOWN_COMMAND_CHARS - 3] + "..."
 
 
 def described(entry: dict) -> str:
+    place = f" (in {entry['cwd']})" if entry.get("cwd") else ""
+    name = f"`{shortened(entry['command'])}`{place}"
     if entry["state"] == FAILED:
-        return f"`{entry['command']}` is failing ({entry['summary']})"
-    return f"`{entry['command']}` {NOT_RUN}"
+        return f"{name} is failing ({entry['summary']})"
+    if entry["state"] == COULD_NOT_RUN:
+        return f"{name} {COULD_NOT_RUN_NOTE}"
+    return f"{name} {NOT_RUN}"
 
 
 def listed(entries: list[dict]) -> str:
-    return "; ".join(described(entry) for entry in entries)
+    shown = "; ".join(described(entry) for entry in entries[:MAX_LISTED])
+    more = len(entries) - MAX_LISTED
+    return f"{shown} and {more} more" if more > 0 else shown
 
 
 def plural_of(count: int) -> str:

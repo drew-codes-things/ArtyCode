@@ -1,6 +1,7 @@
 import ast
 import difflib
 import io
+import os
 import re
 import shlex
 import threading
@@ -42,6 +43,9 @@ EM_DASH = "\u2014"
 COMMENT, DOCSTRING, EM_DASH_KIND = "comment", "docstring", "em dash"
 MAX_SHOWN_CHARS = 120
 MAX_COMMENT_SEND_BACKS = 3
+MAX_TREE_FILES = 5000
+UNWATCHED_FOLDERS = {"node_modules", "__pycache__", "venv", "target", "dist", "build"}
+JOB_STARTED = re.compile(r"^Job (\S+) started in the background")
 EXIT_CODE_AT_THE_END = re.compile(r"\[(?:job \S+ finished with )?exit code (-?\d+)\]\s*$")
 STOPPED_AT_THE_END = re.compile(r"\[stopped after \d+ s\b[^\]]*\]\s*$")
 NOT_RUN_EXIT_CODES = ("126", "127")
@@ -89,6 +93,9 @@ class Turn:
     failing_run: finish.TestRun | None = None
     declared: dict = field(default_factory=dict)
     contract_send_backs: int = 0
+    jobs: dict = field(default_factory=dict)
+    read_jobs: set = field(default_factory=set)
+    told_could_not_run: set = field(default_factory=set)
     asked: set = field(default_factory=set)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -103,6 +110,10 @@ class Watched:
     command: str
     path: Path | None
     before: str | None
+    cwd: str = ""
+    tree: dict | None = None
+    background: bool = False
+    job: str = ""
 
 
 def shortened(text: str) -> str:
@@ -249,21 +260,58 @@ def current_turn(workspace) -> Turn | None:
     return turn if isinstance(turn, Turn) else None
 
 
+def known_checks(workspace) -> dict:
+    turn = current_turn(workspace)
+    return contract.carried(turn.declared) if turn is not None else {}
+
+
 def start_turn(workspace) -> None:
-    if not rules.checked(workspace):
-        return
-    previous = workspace.rules.turn
-    workspace.rules.turn = Turn(declared=contract.carried(previous.declared) if isinstance(previous, Turn) else {})
+    if rules.checked(workspace):
+        workspace.rules.turn = Turn(declared=known_checks(workspace))
+
+
+def forget_checks(workspace, known: dict | None = None) -> None:
+    if rules.checked(workspace):
+        workspace.rules.turn = Turn(declared=dict(known or {}))
+
+
+def tree_of(root: Path) -> dict:
+    found = {}
+    for current, folders, files in os.walk(root):
+        folders[:] = [name for name in folders if not name.startswith(".") and name not in UNWATCHED_FOLDERS]
+        for name in files:
+            path = Path(current) / name
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            found[path] = (info.st_mtime_ns, info.st_size)
+            if len(found) >= MAX_TREE_FILES:
+                return found
+    return found
+
+
+def project_folder(workspace, cwd) -> str:
+    if not cwd:
+        return ""
+    try:
+        inside = workspace.resolve(str(cwd)).relative_to(workspace.root)
+        return "" if inside == Path(".") else inside.as_posix()
+    except (tools.ToolError, OSError, ValueError):
+        return str(cwd)
 
 
 def watch(workspace, name: str, arguments: dict) -> Watched | None:
     if current_turn(workspace) is None:
         return None
     if name == "run_command":
-        return Watched(name, str(arguments.get("command") or ""), None, None)
+        background = bool(arguments.get("background"))
+        return Watched(name, str(arguments.get("command") or ""), None, None, project_folder(workspace, arguments.get("cwd")),
+                       None if background else tree_of(workspace.root), background)
     if name == "command_output":
         job = workspace.jobs.get(str(arguments.get("job")))
-        return Watched(name, job.command if job is not None else "", None, None)
+        return Watched(name, job.command if job is not None else "", None, None, getattr(job, "cwd", ""), None, False,
+                       str(arguments.get("job")))
     if name not in tools.CHANGING_TOOLS:
         return None
     try:
@@ -280,15 +328,50 @@ def ran_to_the_end(result: str) -> bool:
     return STOPPED_AT_THE_END.search(result) is not None
 
 
+def could_not_run(result: str) -> bool:
+    ended = EXIT_CODE_AT_THE_END.search(result)
+    return ended is not None and ended.group(1) in NOT_RUN_EXIT_CODES
+
+
+def note_for_contract(turn: Turn, watched: Watched, result: str) -> None:
+    if not watched.job:
+        contract.noted(turn.declared, watched.command, watched.cwd, result, turn.next_step(), turn.changed_at)
+        return
+    if watched.job in turn.read_jobs:
+        return
+    turn.read_jobs.add(watched.job)
+    contract.noted(turn.declared, watched.command, watched.cwd, result, turn.jobs.pop(watched.job, 0), turn.changed_at)
+
+
 def after_command(turn: Turn, watched: Watched, result: str) -> None:
-    if not (is_checking_command(watched.command) and ran_to_the_end(result)):
+    if not is_checking_command(watched.command):
+        return
+    ran = ran_to_the_end(result)
+    if not (ran or could_not_run(result)):
+        return
+    with turn.lock:
+        note_for_contract(turn, watched, result)
+    if not ran:
         return
     run = finish.test_run_of(watched.command, result)
     with turn.lock:
         turn.failing_run = run if run is not None and run.failed else None
         if turn.failing_run is None:
             turn.checked_at = turn.next_step()
-        contract.noted(turn.declared, watched.command, result, turn.next_step())
+
+
+def started_job(turn: Turn, result: str) -> None:
+    started = JOB_STARTED.match(result)
+    if started is not None:
+        with turn.lock:
+            turn.jobs[started.group(1)] = turn.next_step()
+
+
+def changed_by_command(turn: Turn, watched: Watched, workspace) -> None:
+    if watched.tree is None or tree_of(workspace.root) == watched.tree:
+        return
+    with turn.lock:
+        turn.changed_at = turn.next_step()
 
 
 def checked_result(workspace, watched: Watched | None, result: str) -> str:
@@ -296,6 +379,9 @@ def checked_result(workspace, watched: Watched | None, result: str) -> str:
     if turn is None or watched is None:
         return result
     if watched.path is None:
+        if watched.background:
+            started_job(turn, result)
+        changed_by_command(turn, watched, workspace)
         after_command(turn, watched, result)
         return result
     after = text_or_none(watched.path)
@@ -393,11 +479,31 @@ def unmet_checks(workspace, planning: bool, answer: str) -> tuple[Turn | None, l
     return turn, contract.unmet(turn.declared, turn.changed_at)
 
 
+def already_sent_back_keys(workspace, turn: Turn) -> set:
+    keys = set()
+    found = finish.check_of(workspace)
+    if found is not None and found.follow_ups and found.last is not None:
+        keys.add(finish.command_key(found.last.command))
+    if turn.failing_run is not None and VERIFY_STEP in turn.asked:
+        keys.add(finish.command_key(turn.failing_run.command))
+    return keys
+
+
+def worth_sending_back(workspace, turn: Turn, entries: list[dict]) -> list[dict]:
+    covered = already_sent_back_keys(workspace, turn)
+    return [entry for entry in entries
+            if not (entry["state"] == contract.FAILED and finish.command_key(entry["command"]) in covered)
+            and not (entry["state"] == contract.COULD_NOT_RUN and contract.entry_key(entry) in turn.told_could_not_run)]
+
+
 def contract_sent_back(workspace, planning: bool, messages: list[dict], answer: str, screen=None) -> bool:
     turn, entries = unmet_checks(workspace, planning, answer)
+    entries = worth_sending_back(workspace, turn, entries) if entries else []
     if not entries or turn.contract_send_backs >= finish.MAX_FOLLOW_UPS:
         return False
     turn.contract_send_backs += 1
+    turn.told_could_not_run |= {contract.entry_key(entry) for entry in entries
+                                if entry["state"] == contract.COULD_NOT_RUN}
     show(screen, contract.SHOWN_REQUEST.format(count=len(entries), plural=contract.plural_of(len(entries))))
     messages.append({"role": "user", "content": contract.request_for(entries)})
     return True

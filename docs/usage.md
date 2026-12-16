@@ -27,10 +27,12 @@ The exit code is 1 when the request failed.
 
 `checks` lists the tests, builds and lints the work relied on (see the done contract in
 [Built-in working rules](working-rules.md)), each as `{"command", "kind", "state"}` with `kind` `test`, `build` or
-`lint`, `state` `passed`, `failed` or `unrun` (it has not run since the last change), and a `summary` when it failed.
-`checks_green` is false when a request that changed files ends with a check failing or unrun, and then `result`
-starts with `Not done:`. Add `--require-green-checks` to exit with code 3 in that case (any `-p` format); without
-it the exit code is as above.
+`lint`, `state` `passed`, `failed`, `unrun` (it has not run since the last change) or `could_not_run`, plus `cwd`
+when it ran in a project subfolder and `summary` when it failed. `checks_green` is false when any listed check is not
+`passed`, whether or not the request changed files. When a request that changed files ends with a check failing or
+unrun, `result` starts with `Not done:`, unless the report's Outcome is PARTIAL, BLOCKED or UNVERIFIED, which is left
+as written (`checks_green` stays false). Add `--require-green-checks` to exit with code 3 when `checks_green` is false
+(any `-p` format); without it the exit code is as above.
 
 `--output-format stream-json` prints one JSON object per line as the work happens, for scripts that want to follow
 along:

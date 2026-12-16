@@ -42,6 +42,17 @@ They are also checked, not only told:
   BLOCKED or `UNVERIFIED` is left as written. Plan mode, helpers, a request that changed nothing and the rules being
   tell-only or off are untouched. ArtyCode only tells the model; any command still goes through the usual permission
   mode and the sandbox.
+  A check is the command and the folder it ran in (`cwd`), so the same command in two folders is two checks, and the
+  folder is shown in the `Not done:` line. Runs of the same tool in the same folder collapse to the latest one (twelve
+  `pytest -k` runs are one check), except that a failing run is only replaced by a run of the same command, so a
+  failing full run stays failing after a narrower pass; at most twelve checks are kept, the oldest evicted, and the
+  `Not done:` line names four and then "and N more". A command that could not run (exit code 126 or 127) is reported
+  once as `could not run` and does not use up send-backs; `--version`, `--help` and `make -n` runs are not checks;
+  a check the finish check or the first send-back already followed up is not sent back a second time; a background
+  job counts at the step it started, once. Files changed by a command rather than by an edit tool count as a change
+  (found by comparing file sizes and times before and after each command, over the first 5,000 files outside folders
+  that start with a dot, `node_modules`, `__pycache__`, `venv`, `target`, `dist` and `build`). The known checks are
+  forgotten by `/clear` and `/resume`, and `/rewind` takes them back to what was known before that request.
 
 If the model writes `.arty/scratchpad.md` or `.arty/history.md` anyway, that is allowed without asking, and
 `.arty/history.md` only at its end: a change that alters an earlier entry is refused. Everything else under `.arty` is
