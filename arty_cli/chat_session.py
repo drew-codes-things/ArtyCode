@@ -4,7 +4,7 @@ from pathlib import Path
 
 from arty_cli import (commands, context, context_slider, context_view, helpers, hooks, mcp, mcp_sign_in, memory, models, oauth, permissions,
                       providers, remote, replay, rules, sandbox, screen, sessions, settings, sign_ins, skills, slider_prompt, suggest,
-                      tools, view)
+                      tools, view, worktrees)
 from arty_cli.conversation import NOTE_ACK, RESUME, SUMMARY_ACK, SUMMARY_LEADS, TODO_MARKS, Conversation
 
 SESSIONS_FOLDER = "sessions"
@@ -25,6 +25,7 @@ HELP_GROUPS = (
         "line \\": "carry on typing on the next line",
         "/init": "look through the project and write ARTY.md",
         "/review": "review the uncommitted changes",
+        "/worktree [new|open|finish] [name]": "list git worktrees, start a task in its own one, or merge one back",
     }),
     ("Going back", {
         "/undo": "put back the last file change Arty made (again for the one before)",
@@ -86,6 +87,8 @@ SIGN_IN_TROUBLE = (mcp_sign_in.SignInStopped, sign_ins.SignInError, oauth.OAuthE
 
 
 class Session(Conversation):
+    moving_to = None
+
     def run_shell(self, command: str) -> None:
         output = tools.run("run_command", {"command": command}, self.workspace)
         self.terminal.show_output(output + "\n")
@@ -578,6 +581,8 @@ class Session(Conversation):
         }
         if name in ("/exit", "/quit"):
             return False
+        if name == "/worktree":
+            return worktrees.Commands(self).run(rest.strip())
         if name in actions:
             try:
                 actions[name]()

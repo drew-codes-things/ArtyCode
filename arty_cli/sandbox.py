@@ -85,6 +85,8 @@ PRIVATE_CACHES = (("XDG_CACHE_HOME", "xdg"), ("PIP_CACHE_DIR", "pip"), ("UV_CACH
 MAVEN_OPTIONS = "MAVEN_OPTS"
 MAVEN_REPOSITORY = "maven-repository"
 GIT_WORKTREES = "worktrees"
+WORKTREE_SHARED_WRITABLE = ("objects", "refs", "logs")
+WORKTREE_BRANCH_PREFIX, WORKTREES_FOLDER_SUFFIX, WORKTREE_BASE_SETTING = "arty/", ".worktrees", "arty-base"
 HOME_PROJECT = ("the project is your home folder or holds it, so the auto sandbox can't keep the rest of your home "
                 "folder read-only")
 GNUPG_FOLDER = ".gnupg"
@@ -164,18 +166,103 @@ def session_paths(environ) -> list[Path]:
     return [path for path in found if not any(path != other and path.is_relative_to(other) for other in found)]
 
 
+def git_folders_held(git: Path) -> list[Path]:
+    if git.is_file() or git.is_symlink() or not git.is_dir():
+        return []
+    return [git, *admin.inner_git_folders(git)]
+
+
 def protected_places(root: Path) -> list[Path]:
     git = Path(root) / GIT_FOLDER
-    candidates = [git] if git.is_file() else [git / part for part in PROTECTED_GIT_PARTS]
+    candidates = [git] if git.is_file() else [folder / part for folder in git_folders_held(git)
+                                               for part in PROTECTED_GIT_PARTS]
     candidates.append(Path(root) / ARTY_FOLDER)
-    return [path for path in candidates if path.exists() and not path.is_symlink()]
+    return [path for path in dict.fromkeys(candidates) if path.exists() and not path.is_symlink()]
 
 
-def linux_arguments(bwrap: str, root: Path, command: str, network: bool, hidden: list[Path]) -> list[str]:
+def plain_mounts(root: Path) -> list[tuple[Path, str]]:
+    protected = protected_places(root)
+    pinned = pinned_folders(protected, [(Path(root), WRITABLE_BIND)])
+    mounts = [*((place, WRITABLE_BIND) for place in pinned), *((place, READ_ONLY_BIND) for place in protected)]
+    return sorted(mounts, key=lambda mount: len(mount[0].parts))
+
+
+@dataclass(frozen=True)
+class LinkedGit:
+    top: Path
+    common: Path
+    own: Path
+
+
+def nearest_git_marker(root: Path) -> Path | None:
+    for folder in (Path(root), *Path(root).parents):
+        marker = folder / GIT_FOLDER
+        if os.path.lexists(marker):
+            return marker
+    return None
+
+
+def has_recorded_base(common: Path, branch: str) -> bool:
+    try:
+        text = (common / admin.GIT_CONFIG).read_text(errors="replace")
+    except OSError:
+        return False
+    section = re.compile(r'^\s*\[branch\s+"' + re.escape(branch) + r'"\]\s*$(.*?)(?=^\s*\[|\Z)', re.M | re.S)
+    return any(re.search(r"^\s*" + re.escape(WORKTREE_BASE_SETTING) + r"\s*=", found.group(1), re.M | re.I)
+               for found in section.finditer(text))
+
+
+def points_back(own: Path, marker: Path) -> bool:
+    try:
+        named = (own / admin.GIT_OWN_NAME).read_text(errors="replace").strip()
+    except OSError:
+        return False
+    return bool(named) and os.path.realpath(named) == os.path.realpath(marker)
+
+
+def is_arty_worktree(top: Path, common: Path) -> bool:
+    beside = common.parent
+    return (top.parent == beside.parent / f"{beside.name}{WORKTREES_FOLDER_SUFFIX}"
+            and has_recorded_base(common, f"{WORKTREE_BRANCH_PREFIX}{top.name}"))
+
+
+def verified_worktree_git(root: Path) -> LinkedGit | None:
+    marker = nearest_git_marker(Path(root).resolve())
+    if marker is None or marker.is_symlink() or not marker.is_file():
+        return None
+    own = admin.linked_git_folder(marker)
+    common = admin.named_common_folder(own) if own is not None else None
+    if common is None or own.parent != common / GIT_WORKTREES or not admin.is_git_folder(common):
+        return None
+    if not points_back(own, marker) or not is_arty_worktree(marker.parent, common):
+        return None
+    return LinkedGit(marker.parent, common, own)
+
+
+def worktree_git_mounts(linked: LinkedGit | None) -> list[tuple[Path, str]]:
+    if linked is None:
+        return []
+    common, own = linked.common, linked.own
+    writable = [common / name for name in WORKTREE_SHARED_WRITABLE]
+    guarded = [own / part for part in PROTECTED_GIT_PARTS] + [common / "objects" / "info"]
+    if any(place.is_symlink() for place in (*writable, *guarded, own)):
+        return []
+    mounts = [(common, READ_ONLY_BIND), (linked.top / GIT_FOLDER, READ_ONLY_BIND),
+              *((place, WRITABLE_BIND) for place in (*writable, own) if place.is_dir()),
+              *((place, READ_ONLY_BIND) for place in guarded if place.exists())]
+    return sorted(mounts, key=lambda mount: len(mount[0].parts))
+
+
+def linux_arguments(bwrap: str, root: Path, command: str, network: bool, hidden: list[Path],
+                    linked: LinkedGit | None = None) -> list[str]:
     arguments = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    if linked is not None and linked.top != Path(root):
+        arguments += ["--ro-bind", str(linked.top), str(linked.top)]
     arguments += ["--bind", str(root), str(root)]
-    for place in protected_places(root):
-        arguments += ["--ro-bind", str(place), str(place)]
+    for place, kind in plain_mounts(root):
+        arguments += [kind, str(place), str(place)]
+    for place, kind in worktree_git_mounts(linked):
+        arguments += [kind, str(place), str(place)]
     for path in hidden:
         arguments += ["--tmpfs", str(path)] if Path(path).is_dir() else ["--ro-bind", "/dev/null", str(path)]
     arguments += LINUX_ISOLATION + ([] if network else ["--unshare-net"])
@@ -366,19 +453,20 @@ def private_cache_variables(cache: Path, environ) -> dict:
     return named
 
 
-def auto_binds(root: Path, home: Path) -> list[tuple[Path, str]]:
-    return [(place, WRITABLE_BIND if writable else READ_ONLY_BIND) for place, writable in
-            tools.jobs_binds(root, home)]
+def auto_binds(root: Path, home: Path, linked: LinkedGit | None = None) -> list[tuple[Path, str]]:
+    found = [(place, WRITABLE_BIND if writable else READ_ONLY_BIND) for place, writable in tools.jobs_binds(root, home)]
+    return found + worktree_git_mounts(linked)
 
 
-def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ, repositories=None) -> list[str]:
+def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ, repositories=None,
+                   linked: LinkedGit | None = None) -> list[str]:
     arguments = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev"]
     for device in auto_devices():
         arguments += ["--dev-bind-try", device, device]
     arguments += ["--proc", "/proc", "--tmpfs", str(RUN_FOLDER)]
     for place in resolver_places():
         arguments += ["--ro-bind", str(place), str(place)]
-    binds = auto_binds(root, home)
+    binds = auto_binds(root, home, linked)
     mounts = [(place, [kind, str(place), str(place)]) for place, kind in binds]
     runtime = runtime_folder(environ)
     mounts += [(runtime, ["--tmpfs", str(runtime)])] if runtime.is_dir() else []
@@ -528,6 +616,7 @@ class Sandbox:
         self.problem = self.note()
         self.auto_reason = None
         self.repository_search = None
+        self.linked_git = verified_worktree_git(self.root)
 
     def repositories(self) -> admin.RepositorySearch:
         if self.repository_search is None:
@@ -586,7 +675,7 @@ class Sandbox:
                 raise tools.ToolError(self.problem)
             return None
         hidden = hidden_paths(self.home, self.secret_paths + tuple(session_paths(os.environ)))
-        return linux_arguments(self.bwrap_program(), self.root, command, self.choice.network, hidden)
+        return linux_arguments(self.bwrap_program(), self.root, command, self.choice.network, hidden, self.linked_git)
 
     def prepare_auto(self) -> None:
         prepared_places(self.root, self.home, os.environ)
@@ -595,7 +684,7 @@ class Sandbox:
         if self.auto_problem():
             return None
         wrapped = auto_arguments(self.bwrap_program(), self.root, shlex.join(arguments), self.home, os.environ,
-                                 self.fresh_repositories())
+                                 self.fresh_repositories(), self.linked_git)
         return wrapped, auto_environment(os.environ, self.root)
 
     def start(self, command: str, confined: bool = False, **options):
@@ -607,6 +696,6 @@ class Sandbox:
         if not confined or self.auto_problem():
             return None
         confining = auto_arguments(self.bwrap_program(), self.root, command, self.home, os.environ,
-                                   self.fresh_repositories())
+                                   self.fresh_repositories(), self.linked_git)
         environment = auto_environment(os.environ, self.root)
         return subprocess.Popen(confining, start_new_session=True, env=environment, **options)

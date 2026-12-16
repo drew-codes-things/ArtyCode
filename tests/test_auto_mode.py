@@ -2781,8 +2781,8 @@ def test_a_git_marker_planted_in_the_project_never_hides_the_enclosing_repositor
     decoy = temp / "decoy"
     plant = (f"mkdir -p {decoy}/hooks && echo ref: refs/heads/main > {decoy}/HEAD && touch {decoy}/config && "
              f"printf 'gitdir: {decoy}\\n' > .git")
-    run_in_auto(project, plant)
-    assert (main / "pkg" / ".git").is_file()
+    planted, _questions = run_in_auto(project, plant)
+    assert not (main / "pkg" / ".git").exists() and "put back" in planted, planted
     result, _blocked = run_unasked_in_auto(project, "touch ../.git/hooks/pre-commit; echo x >> ../.git/config")
     assert result.count("Read-only file system") == 2, result
     assert not (main / ".git" / "hooks" / "pre-commit").exists()
@@ -2830,3 +2830,44 @@ def test_a_gnupg_home_in_a_temp_folder_stays_read_only(tmp_path, monkeypatch):
     arguments = sandbox.auto_arguments("/usr/bin/bwrap", home_folder / "project", "true", home_folder, environ)
     pairs = list(zip(arguments, arguments[1:], arguments[2:]))
     assert ("--ro-bind", str(temp / "gnupg"), str(temp / "gnupg")) in pairs
+
+
+def plain_git(*words, cwd):
+    return subprocess.run(["git", "-c", "user.email=n@e.invalid", "-c", "user.name=T", "-c", "commit.gpgsign=false",
+                           *words], cwd=cwd, capture_output=True, text=True, check=True).stdout
+
+
+def other_repository_with_worktree(base: Path) -> Path:
+    other = base / "other"
+    other.mkdir()
+    plain_git("init", "-q", "-b", "main", cwd=other)
+    (other / "a.txt").write_text("a\n")
+    plain_git("add", "a.txt", cwd=other)
+    plain_git("commit", "-qm", "a", cwd=other)
+    plain_git("worktree", "add", "-q", "-b", "side", str(base / "other-side"), cwd=other)
+    return other / ".git" / "worktrees" / "other-side"
+
+
+@needs_git
+def test_a_git_file_planted_in_the_project_never_makes_the_watch_touch_another_repository(workspace, home):
+    entry = other_repository_with_worktree(home / "elsewhere")
+    search = admin.searched(workspace.root)
+    before = auto_watch.taken(workspace.root, home, repositories=search)
+    (workspace.root / ".git").write_text(f"gitdir: {entry}\n")
+    found, _now = auto_watch.changes_since(before)
+    assert [(change.path, change.what) for change in found] == [(workspace.root / ".git", "created")]
+    assert {"commondir", "gitdir"} <= {path.name for path in entry.iterdir()}
+
+
+@needs_auto_box
+@needs_git
+def test_a_command_planting_a_git_file_leaves_the_other_repositorys_worktree_entry_alone(workspace, home):
+    entry = other_repository_with_worktree(home / "elsewhere")
+    box = auto_workspace(workspace.root)
+    assert not box.sandbox.auto_problem(), box.sandbox.auto_problem()
+    gate = permissions.Gate(box, permissions.refuse, mode=permissions.AUTO)
+    result = agent.performed("run_command", {"command": f"printf 'gitdir: {entry}\\n' > .git && echo planted"}, box,
+                             gate, extras.Extras(), [])
+    assert "planted" in result and "put back" in result and ".git created" in result
+    assert {"commondir", "gitdir"} <= {path.name for path in entry.iterdir()}
+    assert not (workspace.root / ".git").exists()

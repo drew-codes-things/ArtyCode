@@ -158,6 +158,8 @@ arty --continue                              # carry on with the last conversati
 arty --resume <id>                           # an earlier one (/resume picks one in the chat)
 arty --remote                                # chat, shared with your phone and starfire.ai (see docs/remote.md)
 arty acp                                     # for editors that speak the Agent Client Protocol (see docs/editors.md)
+arty --worktree=fix-login                    # chat in a git worktree on its own branch (see docs/worktrees.md)
+arty serve                                   # a local HTTP API with a key, for other programs (see docs/serve.md)
 ```
 
 ## Most-used commands and keys
@@ -225,6 +227,8 @@ The details live in [`docs/`](docs):
 | [Built-in working rules](docs/working-rules.md) | The engineering rules Arty works by and the `.arty/history.md` record |
 | [Using it from an editor](docs/editors.md) | `arty acp` for Zed, JetBrains IDEs and VS Code: setup, what shows, how permissions stay narrow |
 | [Remote control](docs/remote.md) | Following and steering a chat from the Arty apps and starfire.ai |
+| [Worktrees](docs/worktrees.md) | Tasks and helpers in their own git worktrees and branches, merged back by fast-forward |
+| [Local API](docs/serve.md) | `arty serve`: start sessions, stream their events and answer their questions from other programs, with a key |
 | [Skills](docs/skills.md), [Helpers](docs/helpers.md), [Hooks](docs/hooks.md), [MCP servers](docs/mcp-servers.md) | Your own instructions, helpers, commands on events and extra tools, including online services you sign in to in the browser |
 | [Configuration](docs/configuration.md) | Environment variables, limits and what error messages tell you |
 | [Checking the setup and updating](docs/checking-and-updating.md) | `arty doctor` and `arty update` in full |

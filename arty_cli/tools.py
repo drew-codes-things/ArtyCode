@@ -199,6 +199,7 @@ class Workspace:
         self.watched = None
         self.unsettled = frozenset()
         self.watch_wording = None
+        self.helper_workspaces = []
 
     def lint_note(self, path: Path, text: str) -> str:
         if self.lint is None:
@@ -289,6 +290,8 @@ class Workspace:
             if job.process.poll() is None:
                 stop(job.process)
                 job.process.wait()
+        for inner in list(self.helper_workspaces):
+            inner.stop_jobs()
 
 
 def read_text(path: Path) -> str:

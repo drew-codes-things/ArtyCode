@@ -18,8 +18,8 @@ from arty_cli import rules
 
 from arty_cli import (__version__, agent, auto_watch, brain, commands, context, helpers, hooks, lint, mcp, mcp_sign_in,
                       memory, permissions, prompt_line, providers, remote, repomap, sandbox, screen, sessions, settings,
-                      sign_ins, skills, speed, tools, websearch, wrap)
-from arty_cli import update, upkeep
+                      sign_ins, skills, speed, tools, websearch, worktrees, wrap)
+from arty_cli import serve, update, upkeep
 from arty_cli import look, notify, view
 from arty_cli.chat_session import SESSIONS_FOLDER, Session
 from arty_cli.conversation import HELP_MARK, NOTE_MARK, RESUME, SHELL_MARK, STARTUP
@@ -31,6 +31,7 @@ from arty_cli.welcome import say_how_to_resume, welcome, welcome_header
 NOT_SET_UP = 2
 SIGNAL_EXIT_BASE = 128
 ENDING_SIGNALS = ("SIGTERM", "SIGHUP")
+WORKTREE_WITH_NAME, NAMED_WORKTREE, END_OF_OPTIONS = "--worktree=", "--worktree-name", "--"
 PROMPT = "› "
 CONTINUATION_PROMPT = "… "
 LINE_CONTINUES = "\\"
@@ -57,7 +58,9 @@ def parse_arguments(argv):
                                      "current folder, asking before it changes anything. Runs on your Arty.")
     parser.add_argument("words", nargs="*", help="`login` to connect to Arty (`login outside` to add a server, "
                         "`login outside list` and `login outside remove <name>` to see and remove them, `login local` to use a model server running on this computer), `doctor` to check the setup, `update` to get the newest version, "
-                        "`acp` to serve editors that speak the Agent Client Protocol (see docs/editors.md), or a question to ask once")
+                        "`acp` to serve editors that speak the Agent Client Protocol (see docs/editors.md), "
+                        "`serve` for a local API other programs can drive (see `serve --help`), "
+                        "or a question to ask once")
     parser.add_argument("-p", "--print", dest="once", help="ask once, print the answer and exit")
     parser.add_argument("--output-format", choices=OUTPUT_FORMATS, default=TEXT_OUTPUT,
                         help="with -p: text (streamed), json (one object with the answer at the end) or "
@@ -67,6 +70,11 @@ def parse_arguments(argv):
     parser.add_argument("-r", "--resume", metavar="ID", help="carry on with an earlier conversation (see /resume)")
     parser.add_argument("--model", help="model for this session, e.g. arty/qwen3:14b")
     parser.add_argument("--project", type=Path, default=None, help="project folder (default: here)")
+    parser.add_argument("--worktree", dest="worktree", action="store_const", const="", default=None,
+                        help="work in a new git worktree of the project on its own branch; --worktree=NAME works in "
+                             "the worktree NAME (branch arty/NAME), made if missing; /worktree lists, opens and "
+                             "finishes them")
+    parser.add_argument(NAMED_WORKTREE, dest="worktree", help=argparse.SUPPRESS)
     parser.add_argument("--permission-mode", choices=permissions.MODES, default=permissions.DEFAULT,
                         help="how much to ask first (auto never asks: commands run in a sandbox where there is one, "
                              "and what it blocks is reported, not run outside; allow-all runs commands outside it and "
@@ -81,7 +89,16 @@ def parse_arguments(argv):
     parser.add_argument("--plain", action="store_true",
                         help="keep the plain line-at-a-time prompt instead of the full terminal interface")
     parser.add_argument("--version", action="version", version=f"ArtyCode {__version__}")
-    return parser.parse_args(argv)
+    return parser.parse_args(with_named_worktree(argv))
+
+
+def with_named_worktree(argv: list[str]) -> list[str]:
+    found = []
+    for at, word in enumerate(argv):
+        if word == END_OF_OPTIONS:
+            return found + argv[at:]
+        found += [NAMED_WORKTREE, word[len(WORKTREE_WITH_NAME):]] if word.startswith(WORKTREE_WITH_NAME) else [word]
+    return found
 
 
 def has_project_setup(workspace) -> bool:
@@ -483,13 +500,15 @@ def main(argv=None) -> int:
         return mcp_sign_in.run(argv)
     if argv[:1] == [ACP_COMMAND]:
         return importlib.import_module("arty_cli.acp_server").run(argv)
+    if serve.handles(argv):
+        return serve.run(argv)
     arguments = parse_arguments(argv)
     with signals_end_cleanly(takes_interrupt_back=is_chat_session(arguments)):
         return main_session(arguments)
 
 
-def main_session(arguments) -> int:
-    terminal = Terminal()
+def main_session(arguments, terminal: Terminal | None = None) -> int:
+    terminal = terminal or Terminal()
     try:
         if arguments.words in (["login"], ["setup"]):
             return login(terminal)
@@ -507,20 +526,40 @@ def main_session(arguments) -> int:
                 terminal.note("ArtyCode isn't logged in to Arty yet. Run `arty-cli login` first (or `arty-cli login local` for a model server on this computer).", "error")
             return NOT_SET_UP
         settings.positive_number(config, "context_tokens")
-        workspace = tools.Workspace(arguments.project or Path.cwd())
-        workspace.max_command_seconds = settings.positive_number(config, "max_command_seconds") or tools.MAX_COMMAND_SECONDS
-        workspace.finish_check = finish.FinishCheck(enabled=settings.is_on(config, "finish_check"))
-        workspace.claim_check = claims.ClaimCheck(enabled=settings.is_on(config, "finish_check"))
-        settings.is_on(config, "update_notice")
-        try:
-            return run_session(arguments, config, workspace, terminal)
-        finally:
-            workspace.stop_jobs()
-            agent.settle_watch(workspace, kept_by(terminal), terminal,
-                               wording=workspace.watch_wording or auto_watch.ASKING)
-    except (*providers.ERRORS, settings.SettingsError) as error:
+        if arguments.worktree is not None:
+            arguments.project = worktree_folder(arguments, terminal)
+        while True:
+            code = session_in_folder(arguments, config, terminal)
+            moved = getattr(arguments, "moving_to", None)
+            if moved is None:
+                return code
+            arguments.project, arguments.moving_to = moved, None
+            arguments.carry_on, arguments.resume = False, None
+    except (*providers.ERRORS, settings.SettingsError, worktrees.WorktreeError) as error:
         terminal.note(str(error), "error")
         return FAILED
+
+
+def worktree_folder(arguments, terminal: Terminal) -> Path:
+    root = arguments.project or Path.cwd()
+    worktree, made = worktrees.opened_for_flag(root, arguments.worktree)
+    said = "Made" if made else "Opened"
+    terminal.note(f"{said} the worktree {worktree.name} at {worktree.path} on branch {worktree.branch}.", "green")
+    return worktrees.repository(root).inside(worktree.path)
+
+
+def session_in_folder(arguments, config, terminal: Terminal) -> int:
+    workspace = tools.Workspace(arguments.project or Path.cwd())
+    workspace.max_command_seconds = settings.positive_number(config, "max_command_seconds") or tools.MAX_COMMAND_SECONDS
+    workspace.finish_check = finish.FinishCheck(enabled=settings.is_on(config, "finish_check"))
+    workspace.claim_check = claims.ClaimCheck(enabled=settings.is_on(config, "finish_check"))
+    settings.is_on(config, "update_notice")
+    try:
+        return run_session(arguments, config, workspace, terminal)
+    finally:
+        workspace.stop_jobs()
+        agent.settle_watch(workspace, kept_by(terminal), terminal,
+                           wording=workspace.watch_wording or auto_watch.ASKING)
 
 
 def kept_by(terminal: Terminal):
@@ -582,6 +621,9 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
         warning = sandbox.auto_warning(workspace) if gate.mode == permissions.AUTO else ""
         terminal.tell_mode_entered(gate.mode, warning if once else "")
         session.start_hook(RESUME if saved.messages else STARTUP)
+        served = getattr(arguments, "served", None)
+        if served is not None:
+            return served(session)
         if once and arguments.remote:
             terminal.note(REMOTE_ONLY_IN_CHAT, "error")
             return FAILED
@@ -595,6 +637,7 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
             chat(session, share=arguments.remote, plain=arguments.plain, notice=started_update_notice(config))
         finally:
             say_how_to_resume(session)
+        arguments.moving_to = session.moving_to
         return 0
     finally:
         workspace.watch_wording = agent.watch_wording(gate)

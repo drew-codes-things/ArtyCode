@@ -39,8 +39,10 @@ library and cached in the config folder's `repomap/`, so only changed files are 
 usual:
 
 - Linux: bubblewrap (`bwrap`, install it with your package manager). The system is read-only, the project folder is
-  writable except the parts that make programs run later (`.git/config`, `.git/hooks`, `.git/info` and the `.arty`
-  folder stay read-only, so change git settings or hooks outside the sandbox), `/tmp` is private, and secrets in your home folder (`~/.ssh`, `~/.gnupg`, cloud and `gh` logins,
+  writable except the parts that make programs run later (`.git/config`, `.git/hooks`, `.git/info`, the same parts of
+  every submodule's git folder under `.git/modules`, and the `.arty` folder stay read-only, and `.git` itself and the
+  folders on the way to those parts can't be renamed or swapped for a copy, so change git settings or hooks outside the
+  sandbox), `/tmp` is private, and secrets in your home folder (`~/.ssh`, `~/.gnupg`, cloud and `gh` logins,
   `.netrc`, `.git-credentials`, ArtyCode's own config folder with your API key, shell histories, cargo, gradle, maven
   and git credential files, browser profiles, keystores and key files at the top of your home folder, and others)
   look empty. Your

@@ -89,6 +89,7 @@ class Snapshot:
     folder_identities: dict = field(default_factory=dict)
     repositories: admin.RepositorySearch | None = field(default=None, compare=False)
     links: frozenset = frozenset()
+    own_git_folders: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -241,45 +242,77 @@ def expected_places(home: Path) -> list[Path]:
 
 
 def snapshot_of(root: Path, home: Path, files, folders, git_files: frozenset[str], budget: Budget,
-                repositories: admin.RepositorySearch | None = None) -> Snapshot:
+                repositories: admin.RepositorySearch | None = None,
+                own_git_folders: frozenset[str] = frozenset()) -> Snapshot:
     files, folders = tuple(dict.fromkeys(files)), tuple(dict.fromkeys(folders))
     presence = folder_identities((*files, *folders, *expected_places(home)))
     entries = entries_of(files, folders, git_files, budget)
     links = admin.linked_states(repositories) if repositories is not None else frozenset()
     return Snapshot(Path(root), Path(home), files, folders, git_files, entries, frozenset(budget.overflow),
-                    presence, repositories, links)
+                    presence, repositories, links, own_git_folders)
 
 
 def config_files(places: list[Path]) -> frozenset[str]:
     return frozenset(str(place) for place in places if place.name in (admin.GIT_CONFIG, admin.GIT_WORKTREE_CONFIG))
 
 
-def current_git_places(root: Path, repositories: admin.RepositorySearch | None) -> tuple[list[Path], list[Path]]:
+def current_git_folders(root: Path, repositories: admin.RepositorySearch | None) -> list[Path]:
     if repositories is not None:
         admin.refreshed(repositories)
-    return admin.git_places(root, repositories)
+    return admin.git_folders_in_reach(root, repositories)
+
+
+def is_inside_any(folder: Path, places) -> bool:
+    real = Path(os.path.realpath(folder))
+    return any(real.is_relative_to(os.path.realpath(place)) for place in places)
+
+
+def git_file_markers(root: Path, repositories: admin.RepositorySearch | None) -> list[Path]:
+    markers = [marker for marker in admin.enclosing_git_markers(root) if marker.is_file()]
+    found = sorted(Path(path) for path in repositories.marker_files) if repositories is not None else []
+    return list(dict.fromkeys([*markers, *(marker for marker in found if marker.is_file())]))
+
+
+def foreign_links(root: Path, repositories: admin.RepositorySearch | None,
+                  known: frozenset[str]) -> list[tuple[Path, Path]]:
+    places = (root, *known)
+    return [(marker, folder) for marker in git_file_markers(root, repositories)
+            for folder in admin.marked_git_folders(marker) if not is_inside_any(folder, places)]
+
+
+def watched_git_places(root: Path, repositories: admin.RepositorySearch | None,
+                       known: frozenset[str]) -> tuple[list[Path], list[Path]]:
+    links = foreign_links(root, repositories, known)
+    foreign = [folder for _marker, folder in links]
+    kept = [folder for folder in current_git_folders(root, repositories)
+            if is_inside_any(folder, (root, *known)) or not is_inside_any(folder, foreign)]
+    hooks, git_files = admin.places_in_git_folders(kept)
+    planted = [marker for marker, _folder in links if is_inside_any(marker, (root,))]
+    return hooks, [*git_files, *dict.fromkeys(planted)]
 
 
 def taken(root: Path, home: Path | None = None, environ=os.environ,
           repositories: admin.RepositorySearch | None = None) -> Snapshot:
     home = Path(home) if home else Path.home()
     budget = Budget(MAX_TOTAL_KEPT_BYTES)
-    hooks, git_files = current_git_places(root, repositories)
+    known = current_git_folders(root, repositories)
+    hooks, git_files = admin.places_in_git_folders(known)
     reading = admin.read_start_files(home)
     files = (*(home / name for name in admin.LATER_RUNNING_FILES), *reading.files,
              *capped_python_files(home, budget), *git_files)
     folders = (*(home / name for name in admin.LATER_RUNNING_FOLDERS), *admin.home_path_folders(home, root, environ),
                *(folder for folder in reading.folders if folder != home), *hooks)
-    return snapshot_of(root, home, files, folders, config_files(git_files), budget, repositories)
+    return snapshot_of(root, home, files, folders, config_files(git_files), budget, repositories,
+                       frozenset(str(folder) for folder in known))
 
 
 def taken_again(earlier: Snapshot) -> Snapshot:
     budget = Budget(MAX_TOTAL_KEPT_BYTES)
-    hooks, git_files = current_git_places(earlier.root, earlier.repositories)
+    hooks, git_files = watched_git_places(earlier.root, earlier.repositories, earlier.own_git_folders)
     files = (*earlier.files, *capped_python_files(earlier.home, budget), *git_files)
     folders = (*earlier.folders, *hooks)
     return snapshot_of(earlier.root, earlier.home, files, folders, earlier.git_files | config_files(git_files), budget,
-                       earlier.repositories)
+                       earlier.repositories, earlier.own_git_folders)
 
 
 def changed_settings(old: Entry | None, new: Entry | None) -> list[str]:

@@ -25,3 +25,7 @@ it gets the look-only set `explore` has) and reports back. Up to four helpers, `
 helper that only looks runs as in plan mode; one given `edit_file`, `write_file` or another changing tool asks for
 permission just as the main agent does, and in plan mode it still can't change anything. `/helpers` lists them, and a
 helper file with an unknown tool or no instructions is reported and skipped.
+
+A helper that may change files can also work in its own git worktree and branch, so several of them can edit at once
+without colliding; its changes stay there for you to review and merge. See
+[Helpers in their own worktrees](worktrees.md#helpers-in-their-own-worktrees).
