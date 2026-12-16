@@ -168,8 +168,22 @@ def test_the_child_runs_without_the_current_folder_on_its_path(tmp_path):
     command = serve.child_command(tmp_path, "default", "default", "outside/m1", "abc")
     assert command[:4] == [sys.executable, "-P", "-m", "arty_cli.api_session"]
     assert "--model=outside/m1" in command and "--resume=abc" in command
-    environment = serve.child_environment({"PYTHONPATH": "/elsewhere"})
-    assert environment["PYTHONPATH"].split(os.pathsep) == [str(Path(serve.__file__).resolve().parents[1]), "/elsewhere"]
+    elsewhere = str(tmp_path / "elsewhere")
+    given = os.pathsep.join([".", "src", "", elsewhere, str(tmp_path / "project" / "lib"), str(tmp_path / "project")])
+    environment = serve.child_environment(tmp_path / "project", {"PYTHONPATH": given})
+    assert environment["PYTHONPATH"].split(os.pathsep) == [str(Path(serve.__file__).resolve().parents[1]), elsewhere]
+
+
+def test_modules_planted_in_the_project_are_never_imported_by_the_child(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    marker = tmp_path / "marker"
+    for name in ("sitecustomize", "json", "argparse"):
+        (project / f"{name}.py").write_text(f"open({str(marker)!r}, 'a').write({name!r} + chr(10))\n")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([".", "src", str(project)]))
+    process = serve.started_process(serve.child_command(project, "default", "default"), project)
+    process.communicate(b"", timeout=60)
+    assert not marker.exists()
 
 
 def fake_start(tmp_path):

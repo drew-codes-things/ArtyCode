@@ -324,15 +324,22 @@ def own_group() -> dict:
     return {"start_new_session": True}
 
 
-def child_environment(environ=os.environ) -> dict:
+def is_safe_import_folder(part: str, project: Path) -> bool:
+    if not part or not os.path.isabs(part):
+        return False
+    found, inside = os.path.realpath(part), os.path.realpath(project)
+    return os.path.commonpath([found, inside]) != inside
+
+
+def child_environment(project: Path, environ=os.environ) -> dict:
     own = str(Path(__file__).resolve().parent.parent)
-    kept = [part for part in environ.get(PYTHON_PATH, "").split(os.pathsep) if part]
+    kept = [part for part in environ.get(PYTHON_PATH, "").split(os.pathsep) if is_safe_import_folder(part, project)]
     return {**environ, PYTHON_PATH: os.pathsep.join([own, *kept])}
 
 
 def started_process(command: list[str], project: Path) -> subprocess.Popen:
     return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            cwd=str(project), env=child_environment(), **own_group())
+                            cwd=str(project), env=child_environment(project), **own_group())
 
 
 class Hub:
