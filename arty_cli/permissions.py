@@ -5,7 +5,9 @@ import glob
 import importlib
 import itertools
 import json
+import ntpath
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -84,6 +86,7 @@ GIT_PROGRAM_SETTINGS = re.compile(r"^(core\.(fsmonitor|pager|sshcommand|askpass|
                                   r"diff\..+\.(textconv|command)|filter\..+\.(clean|smudge|process)|"
                                   r"gpg(\..+)?\.program|log\.showsignature|include(if)?\..+)=", re.IGNORECASE)
 GIT_HARMLESS_VALUES = {"", "false", "true", "0", "1", "no", "yes", "off", "on", "cat", "less"}
+GIT_NO_PROGRAM_VALUES = GIT_HARMLESS_VALUES | {"never"}
 GIT_LOCAL_SCOPES = ("local", "worktree", "command")
 GIT_CONFIG_SECONDS = 10
 SHELL_CONTROL = re.compile(r"[;&|<>`$\n]")
@@ -139,7 +142,9 @@ RULES_KEY = "rules"
 PERMISSION_KEYS = (*RULE_LIST_KEYS, RULES_KEY)
 RULE_KEYS = ("tool", "match", "path", "do")
 PATTERN_KEYS = ("match", "path")
-CURRENT_FOLDER_LEAD = "./"
+PATH_KEY = "path"
+EVERYTHING_INSIDE = "*"
+EMPTY_PATH = "the path names nothing once ~, ./ and .. are worked out (write the folder or file it should cover)"
 RULE_ASK_MARK = "\0rule-ask:"
 RULE_ASK_QUESTION = "A permission rule in the settings asks before this: {call}. Allow it?"
 RULE_ASKED_IN_AUTO = ("A permission rule in the settings says to ask before this, and auto mode never asks, so it "
@@ -299,6 +304,14 @@ ENV_SPLITTING = ("-S", "--split-string")
 GIT_SETTING_OPTION = ("-c",)
 GIT_ENVIRONMENT_SETTING = ("--config-env",)
 GIT_ALIAS_SETTING = "alias."
+GIT_MORE_PROGRAM_SETTINGS = re.compile(r"^(credential(\..+)?\.helper|core\.hookspath|protocol\..+\.allow)=",
+                                       re.IGNORECASE)
+GIT_PROGRAM_VARIABLES = {"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG",
+                         "GIT_CONFIG_SYSTEM", "GIT_PAGER", "PAGER", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF",
+                         "GIT_EDITOR", "EDITOR", "VISUAL", "GIT_SEQUENCE_EDITOR", "GIT_ASKPASS", "SSH_ASKPASS",
+                         "GIT_PROXY_COMMAND", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR"}
+GIT_CONFIG_PAIR_VARIABLE = re.compile(r"^GIT_CONFIG_(KEY|VALUE)_\d+$")
+EVERY_PROGRAM = "*"
 INPUT_PLACEHOLDER = "{}"
 ESCAPED_WILDCARD = re.compile(r"\[[*?\[]\]")
 HASH_PATH_OPTION = ("-p",)
@@ -453,11 +466,19 @@ def has_unescaped_wildcard(pattern: str) -> bool:
     return bool(GLOB_CHARACTERS & set(ESCAPED_WILDCARD.sub("", pattern)))
 
 
+def may_name_a_launcher(program: str) -> bool:
+    if program in LAUNCHING_OTHERS:
+        return True
+    if program == EVERY_PROGRAM or not has_unescaped_wildcard(program):
+        return False
+    return any(fnmatch.fnmatchcase(launcher, program) for launcher in LAUNCHING_OTHERS)
+
+
 def wildcard_on_a_launcher(name: str, pattern: str | None) -> bool:
     if name != "run_command" or pattern is None or not has_unescaped_wildcard(pattern):
         return False
     words = pattern.split()
-    return bool(words) and program_name(words[0]) in LAUNCHING_OTHERS
+    return bool(words) and may_name_a_launcher(program_name(words[0]))
 
 
 def is_honoured_allow(rule: str) -> bool:
@@ -921,21 +942,42 @@ def rough_words(part: str) -> list[str]:
     return [word.strip(UNREADABLE_WORD_EDGES) for word in part.split() if word.strip(UNREADABLE_WORD_EDGES)]
 
 
-def git_alias_hides_programs(words: list[str]) -> bool:
-    words = without_settings_and_keywords(words)
-    if not words or program_name(words[0].lstrip("\\")) != admin.GIT_PROGRAM:
+def git_setting_runs_programs(setting: str) -> bool:
+    if setting.lower().startswith(GIT_ALIAS_SETTING):
+        return True
+    if not (GIT_PROGRAM_SETTINGS.match(setting) or GIT_MORE_PROGRAM_SETTINGS.match(setting)):
         return False
-    arguments = words[1:]
+    return setting.partition("=")[2].strip().lower() not in GIT_NO_PROGRAM_VALUES
+
+
+def names_git_program_variable(setting: str) -> bool:
+    name = setting.split("=", 1)[0].upper()
+    return name in GIT_PROGRAM_VARIABLES or bool(GIT_CONFIG_PAIR_VARIABLE.match(name))
+
+
+def git_options_hide_programs(arguments: list[str]) -> bool:
     if admin.option_values(arguments, GIT_ENVIRONMENT_SETTING) or GIT_ENVIRONMENT_SETTING[0] in arguments:
         return True
-    return any(value.lower().startswith(GIT_ALIAS_SETTING) for value in admin.option_values(arguments,
-                                                                                           GIT_SETTING_OPTION))
+    return any(git_setting_runs_programs(value) for value in admin.option_values(arguments, GIT_SETTING_OPTION))
+
+
+def git_run_hides_programs(words: list[str]) -> bool:
+    for index, word in enumerate(words):
+        if program_name(word.lstrip("\\")) != admin.GIT_PROGRAM:
+            continue
+        settings_given = itertools.takewhile(ENVIRONMENT_SETTING.match, reversed(words[:index]))
+        if any(names_git_program_variable(setting) for setting in settings_given):
+            return True
+        if git_options_hide_programs(words[index + 1:]):
+            return True
+    return False
 
 
 def hides_programs_from_rules(command: str) -> bool:
     if hides_its_programs(command):
         return True
-    return any(git_alias_hides_programs(words_of(run) or run.split()) for run in program_runs(command))
+    texts = [text for _joiner, text in command_pieces(command)] + program_runs(command)
+    return any(git_run_hides_programs(words_of(text) or text.split()) for text in texts)
 
 
 def hides_its_programs(command: str) -> bool:
@@ -1596,30 +1638,56 @@ def names_path_tools(tool: str) -> bool:
     return any(fnmatch.fnmatchcase(name, tool) for name in PATH_TOOLS) and not fnmatch.fnmatchcase("run_command", tool)
 
 
+def native_paths():
+    return ntpath if sys.platform == "win32" else posixpath
+
+
+def is_absolute_pattern(pattern: str) -> bool:
+    return native_paths().isabs(pattern) or posixpath.isabs(pattern)
+
+
+def absolute_pattern(pattern: str, root: Path) -> str:
+    written = native_paths().normpath(pattern)
+    if Path(written).is_relative_to(root):
+        inside = Path(written).relative_to(root).as_posix()
+        return "" if inside == posixpath.curdir else inside
+    return written
+
+
 def written_as_compared(pattern: str, root: Path) -> str:
-    pattern = os.path.expanduser(pattern.strip())
-    while pattern.startswith(CURRENT_FOLDER_LEAD):
-        pattern = pattern[len(CURRENT_FOLDER_LEAD):]
-    if pattern.endswith("/"):
-        pattern += "*"
-    if os.path.isabs(pattern) and Path(pattern).is_relative_to(root):
-        pattern = Path(pattern).relative_to(root).as_posix()
-    return pattern
+    expanded = os.path.expanduser(pattern.strip())
+    folder = expanded.endswith("/")
+    if is_absolute_pattern(expanded):
+        written = absolute_pattern(expanded, root)
+    else:
+        written = posixpath.normpath(expanded)
+        if written == posixpath.curdir:
+            return ""
+        if written.split("/", 1)[0] == posixpath.pardir:
+            written = absolute_pattern(os.path.join(root, written), root)
+    if not written or not folder:
+        return written
+    separator = native_paths().sep if is_absolute_pattern(written) else "/"
+    return f"{written.rstrip(separator)}{separator}{EVERYTHING_INSIDE}"
 
 
 def normalised_rule(rule: str, root: Path) -> str:
     parts = rule_parts(rule)
     if parts is None or parts[1] is None or not names_path_tools(parts[0]):
         return rule
-    return f"{parts[0]}({written_as_compared(parts[1], root)})"
+    written = written_as_compared(parts[1], root)
+    return f"{parts[0]}({written})" if written else ""
 
 
-def rule_of_entry(entry: dict) -> str:
-    pattern = next((entry[key] for key in PATTERN_KEYS if key in entry), None)
-    return f"{entry['tool']}({pattern.strip()})" if pattern is not None else entry["tool"]
+def rule_of_entry(entry: dict, root: Path) -> str:
+    key = next((key for key in PATTERN_KEYS if key in entry), None)
+    if key is None:
+        return entry["tool"]
+    pattern = written_as_compared(entry[key], root) if key == PATH_KEY else entry[key].strip()
+    return f"{entry['tool']}({pattern})" if pattern else ""
 
 
-def read_rule_entries(listed: object, problems: RuleProblems) -> list[tuple[str, str]]:
+def read_rule_entries(listed: object, problems: RuleProblems, root: Path) -> list[tuple[str, str]]:
     if not isinstance(listed, list):
         problems.note(None, f"{RULES_KEY} should be a list of rules, not {type(listed).__name__}")
         return []
@@ -1627,23 +1695,30 @@ def read_rule_entries(listed: object, problems: RuleProblems) -> list[tuple[str,
     for number, entry in enumerate(listed, start=1):
         problem = entry_problem(entry)
         word = entry.get("do") if isinstance(entry, dict) else None
+        rule = "" if problem else rule_of_entry(entry, root)
         if problem:
             problems.note(word, f"{RULES_KEY} entry {number} ({json.dumps(entry)}): {problem}")
+        elif not rule:
+            problems.note(None, f"{RULES_KEY} entry {number} ({json.dumps(entry)}): {EMPTY_PATH}")
         else:
-            found.append((word, rule_of_entry(entry)))
+            found.append((word, rule))
     return found
 
 
-def read_rule_list(kind: str, listed: object, problems: RuleProblems) -> list[tuple[str, str]]:
+def read_rule_list(kind: str, listed: object, problems: RuleProblems, root: Path) -> list[tuple[str, str]]:
     if not isinstance(listed, list):
         problems.note(kind, f"{kind} should be a list of rules, not {type(listed).__name__}")
         return []
     found = []
     for rule in listed:
-        if isinstance(rule, str) and rule_parts(rule):
-            found.append((kind, rule.strip()))
-        else:
+        if not (isinstance(rule, str) and rule_parts(rule)):
             problems.note(kind, f"the {kind} rule {rule!r} should be written as tool or tool(pattern)")
+            continue
+        written = normalised_rule(rule.strip(), root)
+        if written:
+            found.append((kind, written))
+        else:
+            problems.note(None, f"the {kind} rule {rule!r}: {EMPTY_PATH}")
     return found
 
 
@@ -1669,7 +1744,7 @@ def permission_table(path: Path, problems: RuleProblems) -> dict:
     return table
 
 
-def rules_in(path: Path) -> tuple[list[tuple[str, str]], RuleProblems]:
+def rules_in(path: Path, root: Path) -> tuple[list[tuple[str, str]], RuleProblems]:
     problems = RuleProblems(path)
     if not path.is_file():
         return [], problems
@@ -1677,9 +1752,9 @@ def rules_in(path: Path) -> tuple[list[tuple[str, str]], RuleProblems]:
     found = []
     for kind in RULE_LIST_KEYS:
         if kind in table:
-            found += read_rule_list(kind, table[kind], problems)
+            found += read_rule_list(kind, table[kind], problems, root)
     if RULES_KEY in table:
-        found += read_rule_entries(table[RULES_KEY], problems)
+        found += read_rule_entries(table[RULES_KEY], problems, root)
     return found, problems
 
 
@@ -1688,9 +1763,9 @@ def load_rules(personal_folder: Path, workspace, include_project: bool) -> tuple
     places = ([workspace.root / PROJECT_SETTINGS] if include_project else []) + [personal]
     rules, skipped, stopping = Rules(), [], []
     for path in places:
-        found, problems = rules_in(path)
+        found, problems = rules_in(path, workspace.root)
         for word, rule in found:
-            rules.add(word, normalised_rule(rule, workspace.root), str(path))
+            rules.add(word, rule, str(path))
         skipped += problems.skipped
         stopping += problems.stopping
     if stopping:

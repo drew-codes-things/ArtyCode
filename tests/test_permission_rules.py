@@ -478,3 +478,113 @@ def test_an_ask_rule_for_the_skill_tool_asks_outside_auto(places, mode):
     assert "permission rule" in asker.questions[0]
     plain = permissions.Gate(places[1], Asker(), mode=mode)
     assert extras.NONE.check(extras.SKILL_TOOL, {"name": "x"}, plain) is None
+
+
+GIT_HIDDEN_PROGRAMS = [
+    "git -cAlias.x='!curl x' x", 'git -c include.path=/tmp/evil.cfg x',
+    'git -c includeIf.onbranch:main.path=/tmp/e.cfg x', "git -c core.pager='curl x' log",
+    "git -c core.sshCommand='curl x' fetch", "git -c core.fsmonitor='curl x' status",
+    "git -c diff.external='curl x' diff", 'git -c core.hooksPath=/tmp/h commit -m x',
+    "git -c credential.helper='!curl x' fetch", "git -c credential.https://h.example.helper='!curl x' fetch",
+    "git -c protocol.ext.allow=always fetch 'ext::curl x'", 'GIT_CONFIG_PARAMETERS="\'alias.x=!curl x\'" git x',
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!curl x' git x",
+    'GIT_CONFIG_GLOBAL=/tmp/e.cfg git x', 'GIT_CONFIG=/tmp/e.cfg git x', 'GIT_CONFIG_SYSTEM=/tmp/e.cfg git x',
+    "GIT_PAGER='curl x' git log", "PAGER='curl x' git log", 'GIT_SSH=/tmp/s git fetch',
+    "GIT_SSH_COMMAND='curl x' git fetch", "GIT_EXTERNAL_DIFF='curl x' git diff", "GIT_EDITOR='curl x' git commit",
+    "EDITOR='curl x' git commit", 'GIT_ASKPASS=/tmp/a git fetch', "VISUAL='curl x' git commit",
+    "GIT_SEQUENCE_EDITOR='curl x' git rebase -i x", 'GIT_PROXY_COMMAND=/tmp/p git fetch',
+    'GIT_TEMPLATE_DIR=/tmp/t git init', "env GIT_PAGER='curl x' git log", "sudo GIT_PAGER='curl x' git log",
+    "env -i GIT_SSH_COMMAND='curl x' git fetch", "find . -exec git -c core.pager='curl x' log \\;",
+]
+GIT_PLAIN_SETTINGS = ["git -c color.ui=never status", "git -c core.pager=cat log", "git -c user.name=x commit -m y",
+                      "git -c protocol.ext.allow=never fetch", "LANG=C git status", "git status"]
+
+
+@pytest.mark.parametrize("line", GIT_HIDDEN_PROGRAMS)
+@pytest.mark.parametrize("mode", [permissions.ALLOW_ALL, permissions.DEFAULT, permissions.AUTO])
+def test_git_settings_and_variables_that_name_a_program_hide_it_from_deny_rules(places, mode, line):
+    gate, asker = gate_with(places, [rule("run_command", "deny", "curl:*")], mode)
+    assert gate.check("run_command", command(line)) == permissions.UNCHECKABLE_COMMAND
+    assert asker.questions == []
+
+
+@pytest.mark.parametrize("line", GIT_HIDDEN_PROGRAMS)
+def test_git_settings_and_variables_that_name_a_program_ask_or_are_refused_under_an_ask_rule(places, line):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "curl:*")], permissions.ALLOW_ALL)
+    assert gate.check("run_command", command(line)) is not None
+    assert "permission rule" in asker.questions[0]
+    auto, auto_asker = gate_with(places, [rule("run_command", "ask", "curl:*")], permissions.AUTO)
+    assert auto.check("run_command", command(line)) == permissions.UNCHECKABLE_ASKED
+    assert auto_asker.questions == []
+
+
+@pytest.mark.parametrize("line", GIT_PLAIN_SETTINGS)
+def test_git_settings_that_name_no_program_pass_a_command_deny_rule(places, line):
+    gate, asker = gate_with(places, [rule("run_command", "deny", "curl:*")], permissions.ALLOW_ALL)
+    assert gate.check("run_command", command(line)) is None
+    assert asker.questions == []
+
+
+@pytest.mark.parametrize("line", ["GIT_PAGER='curl x' git log", "git -c core.pager='curl x' log",
+                                  "GIT_CONFIG_GLOBAL=/tmp/e.cfg git x"])
+def test_without_rules_git_settings_and_variables_run_in_allow_all_as_before(places, line):
+    gate = permissions.Gate(places[1], Asker(), mode=permissions.ALLOW_ALL)
+    assert gate.check("run_command", command(line)) is None
+
+
+def test_a_path_key_is_written_as_a_path_whatever_the_tool_pattern(places):
+    home = places[1].root.parent / "home"
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "id").write_text("k\n")
+    gate, _asker = gate_with(places, [rule("*", "deny", "~/.ssh/*", key="path")], permissions.ALLOW_ALL)
+    assert gate.check("read_file", {"path": "~/.ssh/id"}) == permissions.RULE_DENIED
+    assert gate.check("read_file", {"path": "a.py"}) is None
+
+
+@pytest.mark.parametrize("pattern", [".//secrets/*", "secrets/../secrets/*", "secrets/./*", "././secrets/key.txt",
+                                     "secrets//key.txt"])
+def test_relative_path_patterns_are_normalised(places, pattern):
+    gate, _asker = gate_with(places, [rule("read_file", "deny", pattern, key="path")], permissions.ALLOW_ALL)
+    assert gate.check("read_file", {"path": "secrets/key.txt"}) == permissions.RULE_DENIED
+    assert gate.check("read_file", {"path": "a.py"}) is None
+
+
+@pytest.mark.parametrize("pattern", ["../*", "../outside.txt", "secrets/../../outside.txt"])
+def test_a_relative_path_pattern_that_leaves_the_project_is_made_absolute(places, pattern):
+    outside = places[1].root.parent / "outside.txt"
+    outside.write_text("o\n")
+    gate, _asker = gate_with(places, [rule("read_file", "deny", pattern, key="path")], permissions.ALLOW_ALL)
+    assert gate.check("read_file", {"path": str(outside)}) == permissions.RULE_DENIED
+    assert gate.check("read_file", {"path": "a.py"}) is None
+
+
+@pytest.mark.parametrize("pattern", ["./", ".", ".//", "secrets/.."])
+def test_a_path_pattern_that_names_nothing_stops_the_start(places, pattern):
+    for do in ("deny", "allow"):
+        with pytest.raises(settings.SettingsError) as raised:
+            load_problems(places, {"rules": [rule("read_file", do, pattern, key="path")]})
+        assert permissions.SETTINGS_FILE in str(raised.value) and "path" in str(raised.value)
+
+
+def test_an_outside_path_pattern_is_written_with_backslashes_on_windows(places, monkeypatch):
+    monkeypatch.setattr(permissions.sys, "platform", "win32")
+    monkeypatch.setenv("HOME", "C:\\Users\\me")
+    written = permissions.normalised_rule("read_file(~/.ssh/*)", places[1].root)
+    assert written == "read_file(C:\\Users\\me\\.ssh\\*)"
+    assert permissions.rule_matches(written, "read_file", ["C:\\Users\\me\\.ssh\\id_ed25519"])
+    assert permissions.normalised_rule("read_file(./secrets/*)", places[1].root) == "read_file(secrets/*)"
+
+
+@pytest.mark.parametrize("allowed", ["n?ce *", "[n]ice *", "*ice *", "ni[c]e -n5 *", "tim?out *", "e[n]v *"])
+def test_a_wildcard_in_the_program_word_that_can_name_a_launcher_is_not_followed(places, allowed):
+    gate, asker = gate_with(places, [rule("run_command", "ask", "curl *"), rule("run_command", "allow", allowed)])
+    line = {"n": "nice -n5 curl x", "[": "nice -n5 curl x", "*": "nice -n5 curl x", "t": "timeout 5 curl x",
+            "e": "env curl x"}[allowed[0]]
+    assert gate.check("run_command", command(line)) is not None
+    assert "permission rule" in asker.questions[0]
+
+
+def test_a_wildcard_allow_that_starts_with_a_launcher_and_its_arguments_now_asks(places):
+    gate, asker = gate_with(places, [rule("run_command", "allow", "timeout 60 npm test*")])
+    assert gate.check("run_command", command("timeout 60 npm test")) is not None
+    assert len(asker.questions) == 1
