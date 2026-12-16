@@ -4,6 +4,7 @@ import io
 import os
 import re
 import shlex
+import stat
 import subprocess
 import threading
 import tokenize
@@ -54,6 +55,7 @@ GIT_HASHING_SECONDS = 30
 UNTRACKED_TAG = "?"
 SKIP_WORKTREE_TAG = "S"
 SYMLINK_MODE = "120000"
+LINE_ENDINGS = {"\n", "\r"}
 GIT_RECORDS = ".arty/"
 MAX_GIT_FILES = 50000
 MAX_TREE_FILES = 5000
@@ -311,20 +313,29 @@ def stat_of(path: Path) -> tuple | None:
         info = path.lstat()
     except OSError:
         return None
-    return info.st_mtime_ns, info.st_size
+    if not stat.S_ISLNK(info.st_mode):
+        return info.st_mtime_ns, info.st_size
+    try:
+        target = path.stat()
+    except OSError:
+        return info.st_mtime_ns, info.st_size, None
+    return info.st_mtime_ns, info.st_size, target.st_mtime_ns, target.st_size
 
 
-def git_output(root: Path, words: tuple, text: str | None = None, seconds: int = GIT_LISTING_SECONDS) -> str | None:
+def git_output(root: Path, words: tuple, text: bytes | None = None, seconds: int = GIT_LISTING_SECONDS) -> bytes | None:
     git = admin.system_program(admin.GIT_PROGRAM, Path(root))
     if not git:
         return None
     extra = {} if text is None else {"input": text}
     try:
-        finished = safe_git.run([git], words, cwd=str(root), capture_output=True, text=True, errors="replace",
-                                timeout=seconds, **extra)
+        finished = safe_git.run([git], words, cwd=str(root), capture_output=True, timeout=seconds, **extra)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return finished.stdout if finished.returncode == 0 else None
+
+
+def names_of(listed: bytes) -> list[str]:
+    return [os.fsdecode(name) for name in listed.split(b"\0") if name]
 
 
 @dataclass(frozen=True)
@@ -343,7 +354,8 @@ def all_git_files(root: Path) -> dict | None:
     listed = git_output(root, GIT_ALL_WORDS)
     if listed is None:
         return None
-    entries = [(entry[0] != UNTRACKED_TAG, entry[2:]) for entry in listed.split("\0") if len(entry) > 2]
+    entries = [(entry[:1] != UNTRACKED_TAG.encode(), os.fsdecode(entry[2:])) for entry in listed.split(b"\0")
+               if len(entry) > 2]
     names = [name for _tracked, name in sorted(entries, key=lambda entry: not entry[0]) if is_kept(name)]
     return {name: stat_of(Path(root) / name) for name in names[:MAX_GIT_FILES]}
 
@@ -357,9 +369,9 @@ def git_listing(root: Path) -> Listing | None:
     if listed is None:
         return None
     index, unwatched, symlinks = {}, set(), set()
-    for entry in listed.split("\0"):
-        head, _, name = entry.partition("\t")
-        fields = head.split()
+    for entry in listed.split(b"\0"):
+        head, _, raw_name = entry.partition(b"\t")
+        fields, name = head.decode(errors="replace").split(), os.fsdecode(raw_name)
         if len(fields) < 3 or not is_kept(name):
             continue
         index[name] = fields[2]
@@ -372,13 +384,18 @@ def git_listing(root: Path) -> Listing | None:
                    frozenset(symlinks))
 
 
+def can_be_hashed(name: str) -> bool:
+    return not set(name) & LINE_ENDINGS
+
+
 def git_hashes(root: Path, names: list[str]) -> dict | None:
-    hashable = [name for name in names if "\n" not in name]
+    hashable = [name for name in names if can_be_hashed(name)]
     if not hashable:
         return {}
     top = Path(root).resolve()
-    printed = git_output(root, GIT_HASH_WORDS, "".join(f"{top / name}\n" for name in hashable), GIT_HASHING_SECONDS)
-    ids = printed.split() if printed is not None else []
+    lines = b"".join(os.fsencode(top / name) + b"\n" for name in hashable)
+    printed = git_output(root, GIT_HASH_WORDS, lines, GIT_HASHING_SECONDS)
+    ids = printed.decode().split() if printed is not None else []
     return dict(zip(hashable, ids)) if len(ids) == len(hashable) else None
 
 
@@ -392,11 +409,11 @@ def git_baseline(root: Path) -> tuple[Listing, dict | None] | None:
     listing = git_listing(root)
     if listing is None:
         return None
-    ignores_stat = (git_output(root, GIT_IGNORE_STAT_WORDS) or "").strip() == "true"
+    ignores_stat = (git_output(root, GIT_IGNORE_STAT_WORDS) or b"").strip() == b"true"
     if ignores_stat:
         listing = replace(listing, unwatched=frozenset(listing.index))
     dirty = git_output(root, GIT_DIRTY_WORDS)
-    names = [name for name in dirty.split("\0") if name in listing.index] if dirty is not None else None
+    names = [name for name in names_of(dirty) if name in listing.index] if dirty is not None else None
     return listing, dirty_hashes(root, names) if names is not None else None
 
 
@@ -410,7 +427,10 @@ def content_changed(root: Path, before: tuple, after: Listing) -> bool:
                                    or name not in earlier.index or name not in after.stats for name in moved):
         return True
     now = git_hashes(root, moved)
-    return now is None or any(now.get(name) != dirty_hashes.get(name, earlier.index[name]) for name in moved)
+    if now is None:
+        return True
+    return any(now.get(name) is None or now.get(name) != dirty_hashes.get(name, earlier.index[name])
+               for name in moved)
 
 
 def workspace_snapshot(root: Path, is_check: bool, before: bool = True) -> tuple[tuple | None, object]:

@@ -812,3 +812,69 @@ def test_a_symlink_is_measured_itself_not_by_what_it_points_at(tmp_path):
     (tmp_path / "target.txt").write_text("x" * 100)
     (tmp_path / "link").symlink_to("target.txt")
     assert checks.stat_of(tmp_path / "link")[1] == len("target.txt")
+
+
+def rewriting(name_literal, text="two\n"):
+    return f"open({name_literal}, 'w').write({text!r})\nprint('=== 1 passed ===')\n"
+
+
+def check_pair_run(workspace):
+    return turn_in(workspace, run(BUILD_COMMAND), run(TEST_COMMAND), ("Done.", []), ("Done.", []), ("Done.", []),
+                   ("Done.", []))
+
+
+@NEEDS_GIT
+@pytest.mark.skipif(ON_WINDOWS, reason="symlinks")
+def test_an_edit_made_through_a_link_to_a_file_outside_the_project_counts(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "shared.py").write_text("x = 1\n")
+    folder = tmp_path / "proj"
+    folder.mkdir()
+    (folder / "shared.py").symlink_to("../outside/shared.py")
+    workspace = git_project(folder, pytest=PASSING, build=PASSING)
+    (folder / "tweak.py").write_text("open('shared.py', 'a').write('x = 3\\n')\n")
+    tweak = run(python_call("tweak.py"), "w1")
+    answer, _messages, _brain = turn_in(workspace, run(BUILD_COMMAND), run(TEST_COMMAND), tweak, ("Done.", []),
+                                        ("Done.", []), ("Done.", []), ("Done.", []))
+    assert "-m build" in not_done_line(answer)
+
+
+@pytest.mark.skipif(ON_WINDOWS, reason="symlinks")
+def test_a_link_retargeted_to_a_different_file_of_the_same_size_and_time_is_seen(tmp_path):
+    (tmp_path / "a.txt").write_text("aaaa")
+    (tmp_path / "b.txt").write_text("bbbbbb")
+    (tmp_path / "c.txt").write_text("cc")
+    link = tmp_path / "link"
+    link.symlink_to("a.txt")
+    first = checks.stat_of(link)
+    link.unlink()
+    link.symlink_to("b.txt")
+    os.utime(link, ns=(first[0], first[0]), follow_symlinks=False)
+    assert checks.stat_of(link) != first
+
+
+@NEEDS_GIT
+def test_a_dirty_file_with_a_line_break_in_its_name_is_seen_when_a_check_rewrites_it(tmp_path):
+    (tmp_path / "b\nc.txt").write_text("one\n")
+    workspace = git_project(tmp_path, pytest=rewriting("'b\\nc.txt'"), build=PASSING)
+    (tmp_path / "b\nc.txt").write_text("edited\n")
+    answer, _messages, _brain = check_pair_run(workspace)
+    assert "-m build" in not_done_line(answer)
+
+
+@NEEDS_GIT
+def test_a_file_whose_name_ends_in_a_carriage_return_is_seen(tmp_path):
+    (tmp_path / "a.txt\r").write_text("one\n")
+    workspace = git_project(tmp_path, pytest=rewriting("'a.txt\\r'"), build=PASSING)
+    answer, _messages, _brain = check_pair_run(workspace)
+    assert "-m build" in not_done_line(answer)
+
+
+@NEEDS_GIT
+@pytest.mark.skipif(ON_WINDOWS, reason="raw byte names")
+def test_a_file_whose_name_is_not_valid_text_is_seen(tmp_path):
+    (tmp_path.joinpath(os.fsdecode(b"\xff.txt"))).write_text("one\n")
+    workspace = git_project(tmp_path, pytest=rewriting("b'\\xff.txt'"), build=PASSING)
+    answer, _messages, _brain = check_pair_run(workspace)
+    assert "-m build" in not_done_line(answer)
