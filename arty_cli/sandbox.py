@@ -33,8 +33,11 @@ FALLBACK_NOTE = ("The sandbox is switched on but can't run here ({reason}), so c
 REFUSED_NOTE = ("The sandbox is set to required but can't run here ({reason}), so commands are refused. "
                 "Set \"sandbox\": true to fall back, or fix the reason.")
 STATUS_OFF = "off: commands run on your computer behind the usual approvals"
-STATUS_ON = "on: commands run in a sandbox, only the project folder is writable, {network}"
-STATUS_REQUIRED = "required: commands only run in the sandbox, only the project folder is writable, {network}"
+GIT_SETTINGS_WARNING = ("it cannot stop a command from planting git settings that run programs the next time "
+                        "you use git in this project, so use auto mode for repositories that matter")
+STATUS_ON = "on: commands run in a sandbox, only the project folder is writable, {network}; " + GIT_SETTINGS_WARNING
+STATUS_REQUIRED = ("required: commands only run in the sandbox, only the project folder is writable, {network}; "
+                   + GIT_SETTINGS_WARNING)
 STATUS_FELL_BACK = "on, but fell back: {reason}, so commands run without the sandbox"
 STATUS_REFUSING = "required, but can't run here: {reason}, so commands are refused"
 AUTO_SANDBOXED = ("commands run in the auto sandbox: the project, temp folders and what is in your home folder are "
@@ -662,7 +665,8 @@ class Sandbox:
         if not self.active:
             return ""
         network = "network allowed" if self.choice.network else "no network"
-        return f"Commands run in a sandbox: the project folder is writable, the rest is read-only, {network}."
+        return (f"Commands run in a sandbox: the project folder is writable, the rest is read-only, {network}. "
+                f"Note: {GIT_SETTINGS_WARNING}.")
 
     def bwrap_program(self) -> str:
         if not self.bwrap or not (os.path.isfile(self.bwrap) and os.access(self.bwrap, os.X_OK)):

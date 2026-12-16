@@ -55,6 +55,10 @@ usual:
   then run what was planted. Keeping a name that doesn't exist yet read-only would need bubblewrap to make a
   placeholder for it in your real project folder, which ArtyCode doesn't do. In a folder where a sandboxed command
   made a new repository, look at `.git/config` and `.git/hooks` before you run git there yourself.
+  Even in a project that has them, a sandboxed command can still plant git settings that run a program the next
+  time you use git there, for example a nested repository or a `.git` file in a subfolder that points at a folder
+  it controls. The sandbox doesn't look for those, so the welcome screen and `/status` say so. For repositories that
+  matter use auto mode, which watches the files that can run code later after every command and puts changes back.
 - Windows: an AppContainer and a Job Object. The command can change only the project folder (it starts in a
   `Project:` drive there), can't read your user folder, and everything it started ends with it. A project folder that
   holds your whole user folder is refused. A program only runs inside it when app containers may read its folder

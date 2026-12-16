@@ -371,3 +371,21 @@ def test_git_still_commits_inside_the_plain_sandbox(tmp_path):
                                  "-c commit.gpgsign=false commit -qm boxed")
     logged = subprocess.run(["git", "log", "-1", "--format=%s"], cwd=tmp_path, capture_output=True, text=True).stdout
     assert logged.strip() == "boxed"
+
+
+def test_an_engaged_sandbox_warns_that_it_cannot_guard_git_settings(tmp_path):
+    engaged = sandbox.Sandbox(tmp_path, sandbox.Choice(sandbox.ON, False))
+    required = sandbox.Sandbox(tmp_path, sandbox.Choice(sandbox.REQUIRED, False))
+    if not engaged.active:
+        pytest.skip(engaged.reason)
+    for box in (engaged, required):
+        assert sandbox.GIT_SETTINGS_WARNING in box.status()
+        assert sandbox.GIT_SETTINGS_WARNING in box.describe()
+
+
+def test_a_sandbox_that_is_off_or_fell_back_does_not_warn_about_git_settings(tmp_path, monkeypatch):
+    off = sandbox.Sandbox(tmp_path, sandbox.Choice(sandbox.OFF, False))
+    monkeypatch.setattr(sandbox, "platform_problem", lambda root: "bubblewrap (bwrap) isn't installed")
+    fell_back = sandbox.Sandbox(tmp_path, sandbox.Choice(sandbox.ON, False))
+    for box in (off, fell_back):
+        assert sandbox.GIT_SETTINGS_WARNING not in box.status()
