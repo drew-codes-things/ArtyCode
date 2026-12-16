@@ -109,6 +109,47 @@ When the editor stops reading or the process is told to end, the open sessions a
 agent sends while ending is given a short deadline, and the exit status is 128 plus the signal number. A command a
 session was running is stopped.
 
+## MCP servers from the editor
+
+When the editor lists `mcpServers` in a new or loaded thread, ArtyCode starts them for that thread, next to the ones
+in its own settings, and offers their tools to the model the same way. Two kinds are supported:
+
+- A command (stdio) server: `name`, `command`, `args` and `env` as a list of `name` and `value` pairs. The program is
+  started in the thread's folder with your environment plus those `env` pairs.
+- An `http` server: `name`, `url` and `headers` as a list of `name` and `value` pairs. Redirects are not followed, so
+  the headers never go to another address. The agent advertises `http` and not `sse`; an `sse` entry is refused.
+
+A tool from one of these servers is named `mcp__<name>__<tool>`, exactly as for the servers in your settings, and
+follows the same permission rules: your deny rules refuse it, `auto` and `allow-all` ask only where one of your own
+ask rules says so, and in the other modes the first use of a server asks through the editor. After that a tool marked
+read-only runs, and any other tool asks before each use unless you chose always or a rule allows it. Plan mode refuses
+tools that are not marked read-only.
+
+Checks, all answered with an invalid params error (and nothing is opened) when they fail:
+
+- `mcpServers` must be a list of objects, each with a name of 1 to 40 characters.
+- `command` must be a non-empty text, `args` a list of texts, and `env` or `headers` a list of pairs whose names are
+  non-empty texts (an `env` name cannot hold `=`) and whose values are texts. No text may hold a NUL character.
+- `type` is `stdio` (the default when it is missing), `http` or `sse`; `http` needs an `http://` or `https://` url.
+- Two entries with the same name, or names that become the same tool names once symbols other than letters, digits,
+  dashes and underscores are replaced (`a b` and `a_b`), are refused.
+- Header names must be valid HTTP names, and header values must be printable latin-1 text. A refused header, `env`
+  or `args` value is not repeated in the error. Other notes can still show what a server was given: a server that
+  can't be reached is named with its url, and a server that stops shows the last line it wrote, so keep secrets in
+  headers or `env` rather than in the url, and use servers that don't print them.
+
+Names: a server from the editor wins over a server of the same name in your settings or in the project's
+`.arty/mcp.json`, for that thread only. The one from your settings is not started for the thread, a note says so, and
+other threads still have it. Names are not
+prefixed, so use a name that is not one of your own if you want both.
+
+A server that cannot start (a missing program, no answer in time, a bad address) is not an error for the thread: a
+message in the thread says which one failed and why, and the thread works without it and with the others.
+
+Loading a thread that is already open keeps it as it is; the list is checked but not applied. Closing a thread, using
+it up when a ninth is opened, the editor closing the connection and a terminate or hang-up signal all stop the
+thread's servers.
+
 ## What it does not do
 
 - The editor's own file and terminal features (reading unsaved buffers, running commands in the editor's terminal)
@@ -117,9 +158,6 @@ session was running is stopped.
   seen: save before asking.
 - Slash commands, `!command` and `# note` are not read in an editor prompt; the whole prompt is a request. Use the
   terminal for `/undo`, `/rewind` and the like.
-- MCP servers the editor lists in a new session are not used. The protocol expects every agent to be able to start
-  stdio MCP servers the editor hands over; ArtyCode does not support that yet and uses only the servers in its own
-  settings.
 - Pictures and audio in a prompt are not sent on. Text, linked files inside the project (taken as `@file`) and
   attached text are.
 - At most 8 threads stay open at once; opening a ninth closes the one used least recently (never one that is working or asking a question). Closing a thread (the editor's close, a

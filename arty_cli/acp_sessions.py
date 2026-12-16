@@ -62,7 +62,7 @@ class Factory:
         elif not self.options.model and not settings.model_was_chosen():
             client.model = cli.brains_coding_model(client) or client.model
 
-    def assemble(self, folder: Path, saved, terminal) -> tuple[Session, "Closer"]:
+    def assemble(self, folder: Path, saved, terminal, editor_servers=()) -> tuple[Session, "Closer"]:
         config = self.configured()
         personal = settings.config_dir()
         workspace = tools.Workspace(folder)
@@ -79,9 +79,11 @@ class Factory:
         trusted = cli.project_notes_allowed(workspace, personal, terminal)
         nested_trusted = trusted and cli.nested_notes_trusted(workspace, personal)
         approved = cli.approved_nested_notes(workspace, personal) if nested_trusted else {}
-        loaded = cli.equipped(workspace, gate, client, config, terminal, trusted, self.options)
+        loaded = cli.equipped(workspace, gate, client, config, terminal, trusted, self.options,
+                              {server.name for server in editor_servers})
         closer = Closer(workspace, gate, loaded, terminal)
         try:
+            start_editor_servers(loaded.hub, editor_servers, terminal)
             terminal.can_leave_plan = MODE_RANK[self.ceiling] > MODE_RANK[permissions.PLAN]
             terminal.sent_mode = gate.mode
             session = Session(client, workspace, gate, terminal, saved, project_trusted=trusted, extras=loaded,
@@ -97,6 +99,11 @@ class Factory:
             closer.close()
             raise
         return session, closer
+
+
+def start_editor_servers(hub, wanted, terminal) -> None:
+    for problem in hub.start(list(wanted)):
+        terminal.note(problem, "error")
 
 
 def put_back(_question: str) -> bool:

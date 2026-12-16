@@ -571,7 +571,7 @@ def brains_coding_model(client) -> str | None:
     return named() if named is not None else None
 
 
-def equipped(workspace, gate, client, config, terminal: Terminal, trusted: bool, arguments):
+def equipped(workspace, gate, client, config, terminal: Terminal, trusted: bool, arguments, replaced_servers=()):
     gate.rules, problems = permissions.load_rules(settings.config_dir(), workspace, trusted)
     if trusted:
         gate.rule_file = project_rule_file(workspace, terminal)
@@ -587,7 +587,7 @@ def equipped(workspace, gate, client, config, terminal: Terminal, trusted: bool,
         workspace.repo_map = repomap.RepoMap(workspace.root, settings.config_dir() / REPO_MAP_FOLDER)
     workspace.rules = rules.Rules(rules.chosen(settings.config_dir(), workspace.root, trusted, arguments.rules))
     loaded = session_extras(workspace, trusted, terminal, chosen_search(client, config, terminal),
-                            eyes.Eyes(workspace, client))
+                            eyes.Eyes(workspace, client), replaced_servers)
     gate.ask = notifying(terminal.ask, loaded, terminal)
     gate.instead = terminal.instead
     gate.notice = lambda text: terminal.note(text, "error")
@@ -735,11 +735,14 @@ def chosen_search(client, config, terminal: Terminal):
         return client.search_web
 
 
-def session_extras(workspace, trusted: bool, terminal: Terminal, search, looks=None):
+def session_extras(workspace, trusted: bool, terminal: Terminal, search, looks=None, replaced_servers=()):
     personal = settings.config_dir()
     found_hooks, problems = hooks.load(personal, workspace, trusted)
     wanted, trouble = mcp.configs(personal, workspace, trusted)
     problems += trouble
+    problems += [f"The MCP server {config.name} from your settings isn't started in this session: the editor gives one "
+                 f"of that name, which replaces it." for config in wanted if config.name in replaced_servers]
+    wanted = [config for config in wanted if config.name not in replaced_servers]
     found_helpers, trouble = helpers.find(personal, workspace, trusted)
     problems += trouble
     hub = mcp.Hub(workspace, sign_ins_store=sign_ins.Store(personal))

@@ -192,3 +192,39 @@ def test_a_bare_program_name_is_never_found_in_the_project_or_the_current_folder
     assert mcp.program_path("helper-tool", tools.Workspace(project)) == str(real)
     monkeypatch.setenv("PATH", os.pathsep.join([".", str(planted)]))
     assert mcp.program_path("helper-tool", tools.Workspace(project)) is None
+
+
+@pytest.mark.parametrize("headers", [{"Authorization": "Bearer TOPSECRET123\n"}, {"X Bad:": "1"}, {"A": "caf\u20ac"}])
+def test_a_header_that_cannot_be_sent_is_a_problem_that_hides_the_value_and_other_servers_still_start(tmp_path, headers):
+    bad = mcp.ServerConfig("web", "", [], {}, "yours", url="http://127.0.0.1:9/mcp", headers=headers)
+    started = mcp.Hub(tools.Workspace(tmp_path), call_seconds=2)
+    problems = started.start([bad, fake_config()])
+    try:
+        assert len(problems) == 1 and "web didn't start" in problems[0]
+        assert "TOPSECRET123" not in problems[0] and "caf" not in problems[0]
+        assert "mcp__fake__echo" in [d["function"]["name"] for d in started.definitions()]
+    finally:
+        started.close()
+
+
+def test_a_lone_surrogate_in_the_arguments_is_a_problem_not_a_crash(tmp_path):
+    config = mcp.ServerConfig("odd", sys.executable, ["\ud800"], {}, "yours")
+    started = mcp.Hub(tools.Workspace(tmp_path))
+    assert "odd didn't start" in started.start([config])[0]
+
+
+def test_an_interrupt_while_a_server_starts_still_closes_that_server(tmp_path):
+    closed = []
+
+    class Slow:
+        def start(self):
+            raise KeyboardInterrupt
+
+        def close(self):
+            closed.append(True)
+
+    started = mcp.Hub(tools.Workspace(tmp_path))
+    started.made = lambda config: Slow()
+    with pytest.raises(KeyboardInterrupt):
+        started.start([fake_config()])
+    assert closed == [True]
