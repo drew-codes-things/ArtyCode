@@ -9,6 +9,7 @@ NEAR_WINDOW_SHARE = 0.9
 DEFAULT_WINDOW_TOKENS = 12_288
 REPLY_ROOM_TOKENS = 2_048
 SAFETY_SHARE = 0.9
+HANDOFF_SHARE = 0.8
 SMALLEST_SHARE = 0.25
 RESULT_SHARE = 0.25
 SMALLEST_RESULT_CHARS = 2_000
@@ -90,6 +91,10 @@ def compact_limit(client, offered: list[dict] | None = None) -> int:
     window = window_tokens(client)
     room = int((window - tool_tokens(offered or [], client) - reply_room(client)) * SAFETY_SHARE)
     return max(room, int(window * SMALLEST_SHARE))
+
+
+def handoff_limit(client, offered: list[dict] | None = None) -> int:
+    return int(compact_limit(client, offered) * HANDOFF_SHARE)
 
 
 def result_chars(limit_tokens: int, client=None) -> int:

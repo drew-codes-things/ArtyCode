@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from arty_cli import chat_session, cli, conversation, sandbox, screen, settings, welcome
+from arty_cli import chat_session, cli, conversation, handoff, sandbox, screen, settings, welcome
 from tests.portable import file_making_call, python_call
 
 MAKE_THE_FILE = file_making_call("made.txt")
@@ -407,7 +407,7 @@ def test_a_conversation_that_grows_mid_request_is_summarised_before_the_next_ste
     calls = FakeBrain.made[0].calls
     assert calls[2][-1]["content"] == conversation.SUMMARY_REQUEST
     after = calls[3]
-    assert [m["role"] for m in after] == ["system", "user"]
+    assert [m["role"] for m in after][:2] == ["system", "user"]
     assert "read big.txt so far" in after[1]["content"]
     assert cli.context.estimated_tokens(after, FakeBrain.made[0]) < 3_000
 
@@ -1305,7 +1305,8 @@ def test_after_a_summary_mid_job_the_request_checklist_and_changes_are_kept(read
 
 def test_a_summary_that_fails_mid_job_does_not_stop_the_job(ready, monkeypatch, capsys):
     carried = squeezed_request(ready, monkeypatch, summary_fails=True)[1]["content"]
-    assert carried.startswith(f"{conversation.COMPACTED_LEAD}\n\n{conversation.NO_SUMMARY_LEAD}") and "make me an app" in carried
+    assert carried.startswith(f"{conversation.COMPACTED_LEAD}\n\n{conversation.SUMMARY_HEADING}\n{handoff.MECHANICAL_LEAD}")
+    assert "Goal: make me an app" in carried and f"{handoff.FILES_HEADING}\n- app.py" in carried
     assert "Finished." in capsys.readouterr().out
 
 

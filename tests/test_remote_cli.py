@@ -270,7 +270,8 @@ def test_compacting_while_shared_sends_a_marker_with_the_summary(bridged, monkey
 
 def test_a_chat_compacted_before_sharing_shows_the_marker_in_its_history(bridged, monkeypatch):
     chat_with(monkeypatch, "hello", "/compact", "/remote")
-    assert FakeBridge.made[0].history == [{"type": "compacted", "text": "Hi there.", "history": True}]
+    assert FakeBridge.made[0].history == [{"type": "compacted", "text": "Hi there.", "history": True},
+                                          {"type": "assistant", "text": "Hi there.", "history": True}]
 
 
 def test_the_chat_is_shared_under_the_title_the_brain_gave_this_terminal(bridged, monkeypatch, capsys):

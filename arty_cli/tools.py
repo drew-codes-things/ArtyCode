@@ -25,6 +25,7 @@ from pathlib import Path
 from arty_cli import admin, settings, webfetch
 
 DEFAULT_RESULT_CHARS = 16_000
+TRANSCRIPT_TOOL = "search_transcripts"
 AVERAGE_LINE_CHARS = 40
 DEFAULT_READ_LINES = 250
 MAX_OUTLINE_ENTRIES = 60
@@ -200,6 +201,7 @@ class Workspace:
         self.unsettled = frozenset()
         self.watch_wording = None
         self.helper_workspaces = []
+        self.transcripts = None
 
     def lint_note(self, path: Path, text: str) -> str:
         if self.lint is None:
@@ -1511,6 +1513,14 @@ def run_command(workspace, command, timeout_seconds=DEFAULT_COMMAND_SECONDS, bac
     return clipped(output, workspace.result_chars) + f"\n[exit code {process.returncode}]"
 
 
+def search_transcripts(workspace, query):
+    if not isinstance(query, str):
+        raise wrong_type("query", "text", query)
+    if workspace.transcripts is None:
+        raise ToolError("this session keeps no transcripts")
+    return clipped(workspace.transcripts.search(query), workspace.result_chars)
+
+
 HANDLERS = {
     "read_file": read_file,
     "write_file": write_file,
@@ -1524,6 +1534,7 @@ HANDLERS = {
     "stop_command": stop_command,
     "todo_write": todo_write,
     "web_fetch": web_fetch,
+    TRANSCRIPT_TOOL: search_transcripts,
 }
 
 
@@ -1590,6 +1601,10 @@ DEFINITIONS = [
                  "required": ["text", "status"]}}}, ["items"]),
     function("web_fetch", "Fetch a web page (documentation, an issue, an API reference) as text.",
              {"url": TEXT}, ["url"]),
+    function(TRANSCRIPT_TOOL, "Search the saved word-for-word transcripts of earlier parts of this project's "
+                              "conversations, the ones a handoff note replaced. Every word of the query must appear. "
+                              "Returns short excerpts with the transcript and turn number.",
+             {"query": TEXT}, ["query"]),
 ]
 
 PROPERTIES = {definition["function"]["name"]: definition["function"]["parameters"]["properties"]

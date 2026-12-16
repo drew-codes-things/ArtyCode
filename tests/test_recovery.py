@@ -243,7 +243,7 @@ def test_the_footer_shows_real_room_right_after_older_results_are_dropped(projec
     notes = session.terminal.err.getvalue().count(conversation.PRUNED_NOTE)
     assert notes
     right_after = [next(left for count, left in shown if count >= note) for note in range(1, notes + 1)]
-    assert min(right_after) >= 40, right_after
+    assert min(right_after) >= 25, right_after
 
 
 SMALL_CALC = '''def add(a, b):

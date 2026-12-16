@@ -130,11 +130,35 @@ read of the file changed last since its last change, that file is attached, numb
 as read), and the footer's context meter is measured again. Only if all that is not enough is it summarised. If the brain still refuses a conversation as longer than the model's window (a 413
 `context_length_exceeded`, or a streamed reply ending in that error), the refusal is not shown as the answer: the
 conversation is cut down harder and sent once more, and a second refusal ends the request with a message saying so. `/status` shows the
-estimate. A summary in the middle of a request keeps the request itself, the checklist, the changes made and the
+estimate. A handoff in the middle of a request keeps the request itself, the checklist, the changes made and the
 commands run with what each showed, the end of the last command's output and the file changed last (numbered, so it
-can be edited at once), then the work carries on; the conversation sent to be summarised has big tool results and file
-contents shortened so it fits. If summarising fails at the start of a request, it carries on unsummarised; if it fails
-in the middle, the work carries on from the request, the checklist and what already ran.
+can be edited at once), then the work carries on; the conversation sent to the model to write the note has big tool
+results and file contents shortened so it fits.
+
+### Handoff notes and transcripts
+
+The conversation is handed off when it reaches 80% of the room before a summary (the number `/status` and the footer
+show), after the pruning above has not been enough, or when you type `/compact`. It happens before the next call to the
+model. One call writes a note for the model itself, with a fixed request that asks for these headings: Goal, Decisions
+made, Current state of the files touched, What is next, Open questions and Commands that verify the work. The request
+carries ArtyCode's own record of the files changed and of the latest tool results, and the note ends with that same
+record, so the list of files in it is never the model's guess.
+
+- If that call fails or comes back empty, a plain note is made from the records instead: the goal (your first
+  request), the files changed and the last 10 tool calls with what each showed. The work carries on either way.
+- The newest messages stay word for word, up to 6,000 tokens or a quarter of the room, whichever is less (never
+  the whole conversation). A tool call is never split from its results. The system prompt, the project notes in it, the
+  notes of subfolders and anything a SessionStart hook added are never dropped.
+- The whole conversation before the handoff is saved first, as `transcripts/<session>-<number>.json` next to the
+  project's saved conversations (the folder is private to you, mode 700, and each file 600). Text the receipt
+  scrubber hides (keys, tokens, passwords, private key blocks) is hidden in the transcript too. If it cannot be
+  written, the handoff still happens and the line says it was not saved.
+- One line says what happened: `Compacted the conversation: freed about 9,400 tokens (4,100 of 14,500 in use now);
+  the full transcript is saved at ...`. In `-p` and `serve` it goes where the other notes go (the error stream, or a
+  `note` event); the `compacted` event of `serve` and remote control keeps its shape.
+- After a handoff the model is offered `search_transcripts`, which searches every transcript of the project (not
+  only this session's) and answers with short excerpts, each with its transcript and turn number. It asks nothing.
+  `/transcripts <text>` does the same for you.
 
 ## When Arty is busy
 
