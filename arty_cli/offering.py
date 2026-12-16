@@ -2,11 +2,11 @@ import os
 import re
 from pathlib import Path
 
-from arty_cli import eyes, tools
+from arty_cli import eyes, pullrequests, tools
 
 NOTEBOOK_TOOL = "notebook_edit"
 PICTURE_TOOLS = (eyes.VIEW_IMAGE, eyes.SCREENSHOT)
-SITUATIONAL_TOOLS = (NOTEBOOK_TOOL, *PICTURE_TOOLS, tools.TRANSCRIPT_TOOL)
+SITUATIONAL_TOOLS = (NOTEBOOK_TOOL, *PICTURE_TOOLS, tools.TRANSCRIPT_TOOL, pullrequests.TOOL)
 MAX_SCANNED_FILES = 5000
 NOTEBOOK_SUFFIXES = {tools.NOTEBOOK_SUFFIX}
 PICTURE_SUFFIXES = {".html", ".htm", ".css", ".jsx", ".tsx", ".vue", ".svelte", ".png", ".jpg", ".jpeg", ".gif",
@@ -35,6 +35,8 @@ def wanted_tools(root: Path, request: str = "") -> set[str]:
         wanted.add(NOTEBOOK_TOOL)
     if suffixes & PICTURE_SUFFIXES or PICTURE_WORDS.search(request):
         wanted.update(PICTURE_TOOLS)
+    if pullrequests.is_available(root):
+        wanted.add(pullrequests.TOOL)
     return wanted
 
 

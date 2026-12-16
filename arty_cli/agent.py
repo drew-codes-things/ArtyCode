@@ -6,7 +6,7 @@ import threading
 
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
-from arty_cli import (auto_watch, checks, claims, context, finish, hooks, offering, permissions, prune, receipts,
+from arty_cli import (auto_watch, checks, claims, context, finish, hooks, offering, permissions, prune, pullrequests, receipts,
                       remote, repair, review, sandbox, tools, worktrees)
 from arty_cli import settings as settings_module
 
@@ -271,7 +271,8 @@ def anchor_note(request: str, todos: list[dict]) -> str:
 
 def offered_definitions(extras, situational=None) -> list[dict]:
     custom = [helper_definition(extras.helpers)] if extras.helpers else []
-    return offering.kept(tools.DEFINITIONS + [EXPLORE_DEFINITION] + custom + extras.definitions(), situational)
+    listed = tools.DEFINITIONS + [EXPLORE_DEFINITION] + custom + extras.definitions()
+    return offering.kept(listed + ([pullrequests.DEFINITION] if situational is not None else []), situational)
 
 
 def planning_definitions(gate) -> list[dict]:
@@ -589,6 +590,11 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
         claims.record(workspace, name, arguments, result)
         if extras.may_change_things(name):
             done.append(activity_line(name, arguments))
+        return result
+    if name == pullrequests.TOOL:
+        result = pullrequests.run(workspace, gate.confirm_every_time, arguments)
+        claims.record(workspace, name, arguments, result)
+        done.append(f"{name}: {one_line(result)}")
         return result
     if name == finish.UNDO_TOOL:
         with tools.paused_jobs(workspace):
@@ -959,7 +965,7 @@ def remembered_text_format(state: repair.Reliability, brain, screen) -> None:
 
 def is_known_tool(name: str, offered: list[dict], extras) -> bool:
     return (name in repair.tool_names(offered) or name in tools.HANDLERS or extras.handles(name)
-            or name in (EXPLORE_NAME, HELPER_TOOL, permissions.PLAN_TOOL, finish.UNDO_TOOL))
+            or name in (EXPLORE_NAME, HELPER_TOOL, permissions.PLAN_TOOL, finish.UNDO_TOOL, pullrequests.TOOL))
 
 
 def is_unusable(call: dict, offered: list[dict], extras) -> bool:

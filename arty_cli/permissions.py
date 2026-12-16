@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import admin, elevation, eyes, finish, rules, safe_git, sandbox, settings, tools
+from arty_cli import admin, elevation, eyes, finish, pullrequests, rules, safe_git, sandbox, settings, tools
 
 YES, NO, ALWAYS, SAVE = "y", "n", "a", "s"
 AUTO_ANSWER = "u"
@@ -2274,6 +2274,14 @@ class Gate:
     def confirm_once(self, question: str) -> str | None:
         return None if self.ask(question, "") in AGREEING else self.refused()
 
+    def confirm_every_time(self, question: str, preview: str = "") -> str | None:
+        return None if self.ask(question, preview) in AGREEING else self.refused()
+
+    def check_pull_request(self, arguments: dict) -> str | None:
+        if self.mode == PLAN and pullrequests.publishes(arguments):
+            return PLAN_REFUSAL
+        return None
+
     def confirm(self, question: str, preview: str = "", remember: str = "", rule: str = "") -> str | None:
         return self.confirm_scoped(question, preview, [remember] if remember else [], [rule])
 
@@ -2344,6 +2352,8 @@ class Gate:
             return rules.append_only_refusal(self.workspace, name, arguments)
         if self.rule_asks(name, arguments) and not (self.mode == PLAN and self.changes_things(name, arguments)):
             return self.confirm_rule_ask(name, arguments)
+        if name == pullrequests.TOOL:
+            return self.check_pull_request(arguments)
         if self.mode == ALLOW_ALL and name == "run_command":
             return self.confirm_unreadable(str(arguments.get("command") or ""))
         if self.mode == AUTO:

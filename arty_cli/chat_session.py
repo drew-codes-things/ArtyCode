@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 from arty_cli import (commands, context, context_slider, context_view, handoff, helpers, hooks, mcp, mcp_sign_in, memory, models, oauth,
-                      permissions, providers, remote, replay, review, rules, sandbox, screen, sessions, settings, sign_ins, skills,
+                      permissions, providers, pullrequests, remote, replay, review, rules, sandbox, screen, sessions, settings, sign_ins, skills,
                       slider_prompt, suggest, tools, view, worktrees)
 from arty_cli.conversation import NOTE_ACK, RESUME, SUMMARY_ACK, SUMMARY_LEADS, TODO_MARKS, Conversation
 
@@ -26,6 +26,7 @@ HELP_GROUPS = (
         "/init": "look through the project and write ARTY.md",
         "/review": "review the uncommitted changes",
         "/worktree [new|open|finish] [name]": "list git worktrees, start a task in its own one, or merge one back",
+        "/pr [open|checks|comments|tasks]": "the pull request of this branch: open it (always asks first), CI, review",
         "/diff, /apply, /discard": "in a sandbox copy: see its changes, bring them into your folder, or throw them away",
     }),
     ("Going back", {
@@ -596,6 +597,8 @@ class Session(Conversation):
             return False
         if name == "/worktree":
             return worktrees.Commands(self).run(rest.strip())
+        if name == "/pr":
+            return pullrequests.Commands(self).run(rest.strip())
         if name in review.COMMANDS:
             return review.Commands(self).run(name, rest.strip())
         if name in actions:
