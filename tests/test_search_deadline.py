@@ -70,3 +70,33 @@ def test_a_wrongly_typed_glob_is_a_tool_error(tmp_path, workspace, glob):
 def test_a_wrongly_typed_glob_straight_to_search_is_a_tool_error(workspace):
     with pytest.raises(tools.ToolError):
         tools.search(workspace, "x", glob=["*.py"])
+
+
+def test_matches_found_before_the_deadline_are_kept(tmp_path, workspace, monkeypatch):
+    (tmp_path / "a.txt").write_text("a hit here\n")
+    (tmp_path / "b.txt").write_text("x" * 60 + "\n")
+    monkeypatch.setattr(tools, "SEARCH_SECONDS", 1)
+    result = tools.run("search", {"pattern": "hit|(x+x+)+y"}, workspace)
+    assert result.startswith("a.txt:1:a hit here")
+    assert "the search stopped after 1 s" in result
+
+
+def test_a_slow_pattern_is_blamed_but_a_big_search_is_called_a_time_limit():
+    now = time.monotonic()
+    assert "pattern is too slow" in str(tools.stopped_for(10, 3, 9, now - 6))
+    limit = str(tools.stopped_for(10, 3, 9, now))
+    assert "time limit" in limit and "3 of 9 files" in limit
+
+
+def test_stopping_a_search_early_never_prints_a_reader_traceback(tmp_path, workspace, capsys):
+    (tmp_path / "many.txt").write_text("hit\n" * 2000)
+    raised = []
+    previous = threading.excepthook
+    threading.excepthook = lambda arguments: raised.append(arguments)
+    try:
+        for _ in range(60):
+            tools.run("search", {"pattern": "hit"}, workspace)
+    finally:
+        threading.excepthook = previous
+    assert raised == []
+    assert capsys.readouterr().err == ""

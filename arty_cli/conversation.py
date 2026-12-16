@@ -147,6 +147,7 @@ class Conversation:
         self.compacted_in_turn = False
         self.listing = models.Listing(lambda: models.listed_for(self.client, self.client.model))
         self.turns = []
+        self.unfinished_changes, self.told_once = [], set()
         self.request, self.done = "", []
         self.last_checkpoint = None
         client.on_thinking = terminal.count_thinking
@@ -373,9 +374,11 @@ class Conversation:
                                on_round=self.after_round,
                                offered=self.sent_definitions())
         except KeyboardInterrupt:
+            self.carry_changes_over()
             self.abandon_turn(self.done, (self.remote.stop_reason() if self.remote else "") or "Stopped.")
             return False
         except providers.ERRORS as error:
+            self.carry_changes_over()
             self.abandon_turn(self.done, str(error) if is_lasting(error) else f"{error} {ASK_AGAIN}")
             return False
         finally:
@@ -390,12 +393,23 @@ class Conversation:
         self.remember()
         return True
 
+    def carry_changes_over(self) -> None:
+        if self.workspace.git_commits:
+            paths = [kept.path for kept in self.changes_this_request()]
+            self.unfinished_changes = list(dict.fromkeys(self.unfinished_changes + paths))
+
     def commit_turn(self, before_turn) -> None:
         if before_turn is None:
             return
-        paths = list(dict.fromkeys(kept.path for kept in self.changes_this_request()))
-        outcome = commits.commit_changes(self.workspace.root, paths, before_turn)
+        earlier = self.unfinished_changes
+        paths = list(dict.fromkeys(earlier + [kept.path for kept in self.changes_this_request()]))
+        outcome = commits.commit_changes(self.workspace.root, paths, before_turn, earlier)
+        refused = any(note.startswith(commits.NOT_COMMITTING) for note in outcome.notes)
+        self.unfinished_changes = paths if refused else []
         for note in outcome.notes:
+            if note.startswith(commits.NOT_COMMITTING) and note in self.told_once:
+                continue
+            self.told_once.add(note)
             self.terminal.note(note, "green" if outcome.committed and note.startswith("Committed") else "error")
 
     def changes_this_request(self) -> list:

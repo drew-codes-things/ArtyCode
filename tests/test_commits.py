@@ -181,3 +181,128 @@ def test_the_command_without_words_says_the_state_and_a_bad_word_is_refused(proj
     assert "Commits: off" in shown
     assert "Use /commits on or /commits off" in shown
     assert session.workspace.git_commits is False
+
+
+def turn_in(folder, edits, root=None):
+    root = root or folder
+    before = commits.snapshot_before(root)
+    changed = []
+    for relative, text in edits:
+        target = folder / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+        changed.append(target)
+    return commits.commit_changes(root, changed, before), changed
+
+
+def test_an_untracked_file_of_the_users_is_left_out_even_when_git_is_set_to_hide_untracked_files(project):
+    repository(project)
+    git(project, "config", "status.showUntrackedFiles", "no")
+    (project / "secret.env").write_text("TOKEN=mine\n")
+    outcome, _ = turn_in(project, [("secret.env", "TOKEN=mine\nX=1\n")])
+    assert not outcome.committed
+    assert "secret.env" not in git(project, "ls-tree", "-r", "--name-only", "HEAD")
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_files_git_was_told_to_ignore_changes_in_are_never_committed(project, flag):
+    repository(project)
+    git(project, "update-index", flag, "other.py")
+    (project / "other.py").write_text("y = 1\npassword = mine\n")
+    outcome, _ = turn_in(project, [("other.py", "y = 1\npassword = mine\nmore = 1\n")])
+    assert not outcome.committed
+    assert git(project, "show", "HEAD:other.py") == "y = 1\n"
+
+
+def test_a_repository_that_is_the_home_folder_is_not_committed_to(project, monkeypatch):
+    repository(project)
+    monkeypatch.setenv("HOME", str(project))
+    outcome, _ = turn_in(project, [("app.py", "x = 9\n")])
+    assert not outcome.committed and "home folder" in outcome.notes[0]
+
+
+def test_only_files_inside_the_workspace_folder_are_committed(project):
+    repository(project)
+    (project / "sub").mkdir()
+    (project / "sub" / "a.txt").write_text("a\n")
+    git(project, "add", ".")
+    git(project, "commit", "-q", "-m", "sub")
+    outcome, _ = turn_in(project, [("elsewhere.txt", "e\n"), ("sub/a.txt", "a2\n")], root=project / "sub")
+    assert outcome.committed
+    assert git(project, "show", "--stat", "--format=", "HEAD").split()[0] == "sub/a.txt"
+
+
+def test_a_staged_rename_counts_both_names_as_the_users(project):
+    repository(project)
+    git(project, "mv", "app.py", "main.py")
+    outcome, _ = turn_in(project, [("app.py", "model\n")])
+    assert not outcome.committed
+    assert "Left out" in outcome.notes[0]
+    assert commits.status_paths("R  main.py\0app.py\0 M other.py\0") == {"main.py", "app.py", "other.py"}
+
+
+def test_a_file_name_cannot_inject_lines_into_the_message(project):
+    repository(project)
+    outcome, _ = turn_in(project, [("x\n\nSigned-off-by: Someone <s@example.com>", "z\n")])
+    assert outcome.committed
+    assert git(project, "log", "-1", "--format=%B").strip().count("\n") == 0
+    assert git(project, "log", "-1", "--format=%(trailers)").strip() == ""
+    assert "\n" not in outcome.notes[0]
+
+
+def test_git_folder_files_and_submodule_files_are_left_out_without_failing_the_rest(project):
+    repository(project)
+    inner = project / "inner"
+    inner.mkdir()
+    git(inner, "init", "-q")
+    (inner / "f.txt").write_text("f\n")
+    outcome, _ = turn_in(project, [("app.py", "x = 5\n"), ("inner/f.txt", "g\n")])
+    (project / ".git" / "description").write_text("changed\n")
+    assert outcome.committed
+    assert git(project, "show", "--stat", "--format=", "HEAD").split()[0] == "app.py"
+
+
+def test_a_failed_commit_leaves_the_users_index_as_it_was(project, isolated_git):
+    repository(project)
+    isolated_git.write_text(isolated_git.read_text() + "[commit]\n\tgpgsign = true\n[user]\n\tsigningkey = nonexistent\n")
+    git(project, "add", "-N", ".")
+    before = git(project, "diff", "--cached", "--name-status")
+    outcome, _ = turn_in(project, [("app.py", "x = 7\n")])
+    assert not outcome.committed and "did not go through" in outcome.notes[0]
+    assert git(project, "diff", "--cached", "--name-status") == before
+
+
+def test_changes_that_net_to_nothing_say_nothing(project):
+    repository(project)
+    before = commits.snapshot_before(project)
+    outcome = commits.commit_changes(project, [project / "app.py"], before)
+    assert outcome.notes == [] and not outcome.committed
+
+
+def test_a_detached_head_is_not_committed_to_and_the_reason_is_told_once(project):
+    repository(project)
+    git(project, "checkout", "-q", "--detach")
+    session = ask_once(project, edit_app())
+    session.workspace.checkpoints = []
+    session.ask("again")
+    assert git(project, "log", "--oneline").count("\n") == 1
+    assert session.terminal.err.getvalue().count("detached HEAD") == 1
+
+
+class StoppedAfterEditing(ScriptedBrain):
+    def reply(self, messages, tools, on_text):
+        if self.calls_made >= 2:
+            raise KeyboardInterrupt
+        return super().reply(messages, tools, on_text)
+
+
+def test_a_stopped_turns_changes_are_committed_at_the_next_completed_turn_without_blaming_the_user(project):
+    repository(project)
+    session = session_for(project, StoppedAfterEditing(edit_app()))
+    session.workspace.git_commits = True
+    session.ask("change it")
+    assert git(project, "log", "--oneline").count("\n") == 1
+    session.client = ScriptedBrain(["fine"])
+    session.ask("carry on")
+    assert git(project, "log", "--format=%s", "-1").strip() == "Update app.py"
+    assert "Left out" not in session.terminal.err.getvalue()

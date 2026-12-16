@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
+from arty_cli.origins import LOOPBACK_HOSTS
 from arty_cli.remote_model import THINKING_CHOICES, ModelOverride
 
 APP_FOLDER = "arty-cli"
@@ -27,7 +28,6 @@ OPTIONAL_SETTINGS = ("context_tokens", "max_command_seconds", "search_with", "fi
 SWITCHED_ON = ("on", "true", "yes", "1")
 SWITCHED_OFF = ("off", "false", "no", "0")
 LEGACY_SERVER_NAME = "outside"
-LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 SERVER_NAME = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 TEMPORARY_NAME_BYTES = 8
 REPLACE_ATTEMPTS = 20

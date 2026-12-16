@@ -25,6 +25,7 @@ NO_SERVERS = "No outside servers are saved. Run `arty-cli login outside` to add 
 PROTOCOL_WORDS = {brain.MESSAGES_PROTOCOL: "Messages API", brain.OPENAI_PROTOCOL: "OpenAI-compatible",
                   "": "kind checked when first used"}
 WEB_SCHEMES = ("http", "https")
+MAX_MODELS_SHOWN = 20
 
 
 def address_help(windows: bool) -> str:
@@ -118,6 +119,15 @@ def outside_server(terminal: Terminal) -> int:
     return 0
 
 
+def free_local_name(wanted: str, saved: tuple[settings.RemoteServer, ...]) -> str:
+    keyed = {each.name for each in saved if each.key}
+    name, number = wanted, 1
+    while name in keyed:
+        number += 1
+        name = f"{wanted}-{number}"
+    return name
+
+
 def local_choice(terminal: Terminal, found: list[local_servers.LocalServer]) -> local_servers.LocalServer | None:
     terminal.note("Model servers answering on this computer:", "accent")
     for number, server in enumerate(found, 1):
@@ -144,12 +154,15 @@ def local_server(terminal: Terminal, found: list[local_servers.LocalServer] | No
     if chosen.needs_key:
         terminal.note("That server wants a key, so nothing was saved. Run arty-cli login outside to give one.", "error")
         return FAILED
-    kept = tuple(each for each in settings.stored_servers() if each.name != chosen.name)
-    changes = {} if settings.load().has_arty() else {"model": f"{brain.OUTSIDE_PREFIX}{chosen.name}/{chosen.models[0]}"}
-    saved = settings.remember_servers(kept + (chosen.remote_server(),), **changes)
-    names = ", ".join(f"{brain.OUTSIDE_PREFIX}{chosen.name}/{model}" for model in chosen.models)
-    terminal.note(f"Saved {chosen.name} ({PROTOCOL_WORDS[chosen.protocol]}, no key) to {saved}. Its models: {names}. "
-                  "Pick one with /model.", "green")
+    saved_servers = settings.stored_servers()
+    server = replace(chosen.remote_server(), name=free_local_name(chosen.name, saved_servers))
+    kept = tuple(each for each in saved_servers if each.name != server.name)
+    changes = {} if settings.load().has_arty() else {"model": f"{brain.OUTSIDE_PREFIX}{server.name}/{chosen.models[0]}"}
+    saved = settings.remember_servers(kept + (server,), **changes)
+    names = ", ".join(f"{brain.OUTSIDE_PREFIX}{server.name}/{model}" for model in chosen.models[:MAX_MODELS_SHOWN])
+    more = f" and {len(chosen.models) - MAX_MODELS_SHOWN} more" if len(chosen.models) > MAX_MODELS_SHOWN else ""
+    terminal.note(f"Saved {server.name} ({PROTOCOL_WORDS[chosen.protocol]}, no key) to {saved}. Its models: "
+                  f"{names}{more}. Pick one with /model.", "green")
     return 0
 
 

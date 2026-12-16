@@ -23,7 +23,8 @@ def main() -> int:
     for index, path in enumerate(request["files"]):
         for number, line in matching_lines(expression, path):
             sys.stdout.write(json.dumps([index, number, line]) + "\n")
-            sys.stdout.flush()
+        sys.stdout.write(json.dumps({"file": index}) + "\n")
+        sys.stdout.flush()
     sys.stdout.write(json.dumps({"done": True}) + "\n")
     sys.stdout.flush()
     return 0

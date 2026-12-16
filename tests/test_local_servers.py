@@ -172,3 +172,87 @@ def test_login_local_is_a_command(monkeypatch):
     monkeypatch.setattr(cli, "local_server", lambda terminal: called.append(terminal) or 0)
     assert cli.main(["login", "local"]) == 0
     assert called
+
+
+def test_a_keyless_messages_server_is_listed_without_any_key_even_with_keys_in_the_environment(monkeypatch):
+    from arty_cli import messages_api
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "env-key-must-not-leave")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "env-token-must-not-leave")
+    with serving(body=MESSAGES_LISTING) as (port, seen):
+        entries = messages_api.model_entries(messages_api.make_client(f"http://127.0.0.1:{port}/v1", "", 5))
+    assert [name for name, _ in entries] == ["messages-model"]
+    sent = {name.lower() for request in seen for name in request["headers"]}
+    assert not {"authorization", "x-api-key"} & sent
+    assert "must-not-leave" not in json.dumps(seen)
+
+
+def test_a_messages_server_with_a_key_still_gets_it(monkeypatch):
+    from arty_cli import messages_api
+    with serving(body=MESSAGES_LISTING) as (port, seen):
+        messages_api.model_entries(messages_api.make_client(f"http://127.0.0.1:{port}/v1", "real-key", 5))
+    assert seen[0]["headers"]["x-api-key"] == "real-key"
+
+
+def test_requests_to_this_computer_skip_the_proxy(monkeypatch):
+    with serving() as (proxy_port, proxied):
+        with serving() as (port, direct):
+            monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{proxy_port}")
+            monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy_port}")
+            found = local_servers.probe(port)
+            listed = brain.outside_listing(f"http://127.0.0.1:{port}/v1", "")
+    assert found is not None and listed
+    assert proxied == [] and len(direct) == 2
+
+
+def test_a_server_that_drips_its_answer_cannot_hold_the_scan_up(monkeypatch):
+    import time
+    from http.server import BaseHTTPRequestHandler
+
+    class Drip(BaseHTTPRequestHandler):
+        def log_message(self, *arguments):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"data": [{"id": "m"}] ')
+            self.wfile.flush()
+            for _ in range(20):
+                time.sleep(0.3)
+                try:
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                except OSError:
+                    return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Drip)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    started = time.monotonic()
+    found = REAL_SCAN((server.server_address[1],), seconds=1, total_seconds=2)
+    server.shutdown()
+    assert found == [] and time.monotonic() - started < 3
+
+
+def test_model_names_with_control_characters_are_dropped_and_the_list_is_capped():
+    entries = [{"id": "\x1b]0;pwned\x07evil"}, {"id": "fine"}] + [{"id": f"m{number}"} for number in range(900)]
+    found = local_servers.listing_from(1234, json.dumps({"data": entries}).encode())
+    assert found.models[0] == "fine" and len(found.models) == local_servers.MAX_MODELS_KEPT
+
+
+def test_login_local_does_not_replace_a_saved_server_that_has_a_key(monkeypatch):
+    settings.remember_servers((settings.RemoteServer("local-1234", "http://127.0.0.1:1234/v1", "secret-key"),))
+    server = local_servers.LocalServer(1234, brain.OPENAI_PROTOCOL, ("m",))
+    pick(monkeypatch, ["1"])
+    assert login_flow.local_server(Terminal(io.StringIO(), io.StringIO()), [server]) == 0
+    saved = {each.name: each.key for each in settings.stored_servers()}
+    assert saved == {"local-1234": "secret-key", "local-1234-2": ""}
+
+
+def test_only_the_first_models_are_printed_with_a_count_of_the_rest(monkeypatch):
+    names = tuple(f"model-{number}" for number in range(50))
+    pick(monkeypatch, ["1"])
+    terminal = Terminal(io.StringIO(), io.StringIO())
+    login_flow.local_server(terminal, [local_servers.LocalServer(1234, brain.OPENAI_PROTOCOL, names)])
+    shown = terminal.err.getvalue()
+    assert "model-19" in shown and "model-20" not in shown and "and 30 more" in shown

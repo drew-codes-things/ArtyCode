@@ -29,10 +29,10 @@ is offline right now instead of waiting and retrying.
 `git_commits` in the settings file (or `ARTY_CLI_GIT_COMMITS`) is off unless set to `on`; `/commits on` and
 `/commits off` switch it and remember the choice. When on, after each request that changed files in a git project,
 ArtyCode commits just the files it changed, with a short message such as `Update app.py`, under your own git name and
-email (it does nothing if git has none set), and never pushes. It does not commit while a merge, rebase, cherry-pick or
-revert is in progress, leaves out ignored files, and leaves out a file you already had uncommitted changes in (it
+email (it does nothing if git has none set), and never pushes. It only commits files inside the project folder, not on a detached HEAD, not in your home folder's own repository, and not while a merge, rebase, cherry-pick or
+revert is in progress. It leaves out ignored files, files git is told to ignore changes in, files in nested repositories, and a file you already had uncommitted changes in (it
 says so) so your own edits are not committed for you. Your staged work stays staged. Git runs with the project's hooks
-and program settings switched off, as for every git command ArtyCode runs. Commits carry no attribution lines. Files
+and program settings switched off, as for every git command ArtyCode runs. Commits carry no attribution lines. Changes from a request you stopped (or that failed) are committed at the next finished request. Files
 changed by a command it ran (rather than its edit tools) are not committed.
 
 ## A model server on this computer
@@ -40,7 +40,7 @@ changed by a command it ran (rather than its edit tools) are not committed.
 `arty-cli login local` asks ports 1234, 1337, 5001, 8000, 8080 and 11434 on 127.0.0.1 for `/v1/models` (1.5 s each,
 at once, no key and nothing else sent), lists every server that answers with its kind and models, and saves your pick
 as a server named `local-<port>` with no key. Only a server on this computer (127.0.0.1, localhost or ::1) may be saved
-without a key; requests to it carry no `Authorization` header. A server that answers 401 or 403 is listed as needing a
+without a key; requests to it carry no `Authorization` or `x-api-key` header (no key from the environment is ever sent either), and they skip any proxy settings. A server that answers 401 or 403 is listed as needing a
 key, to be added with `arty-cli login outside`. On a first run with nothing set up this search runs before the login
 menu. With a local server saved and no Arty brain, the first of its models becomes the model, ArtyCode talks to it as to
 any outside server, and the context window is read from its model list where it reports one (otherwise 12,288 tokens

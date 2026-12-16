@@ -193,8 +193,8 @@ class PatientHttps(urllib.request.HTTPSHandler):
         return self.do_open(PatientSecureConnection, request, context=self._context)
 
 
-def patient_opener():
-    return origins.same_origin_opener(PatientHttp, PatientHttps)
+def patient_opener(url: str = ""):
+    return origins.same_origin_opener(PatientHttp, PatientHttps, url=url)
 
 
 def missing_model_message(model: str) -> str:
@@ -1121,7 +1121,7 @@ class Brain:
             if timing.first_token_seconds is None:
                 timing.first_token_seconds = self.clock() - timing.started_at
 
-        with patient_opener().open(self.request(route, body), timeout=CHAT_CONNECT_SECONDS) as response:
+        with patient_opener(route.url).open(self.request(route, body), timeout=CHAT_CONNECT_SECONDS) as response:
             if "html" in (response.headers.get("Content-Type") or ""):
                 raise BrainError("The remote address answered with a web page: Cloudflare Access turned the "
                                  "request away. Check access_client_id and access_client_secret.")
