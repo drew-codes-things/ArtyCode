@@ -44,14 +44,19 @@ new key, stop the server, remove the file and start it again.
   slash commands, `!command` and `# note` are not run, so the API can't change the mode or run a command past the
   questions.
 - **Limits.** Bodies up to 256 KB, prompts up to 200,000 characters, `--max-sessions` sessions running at once
-  (default 4, at most 32; `429` when full), 32 connections at once (`503` beyond), and about 2 requests a second per
-  client with bursts up to 60 (`429` with `Retry-After`). A wrong key costs as much as eleven requests.
+  (default 4, at most 32; `429` when full), 32 connections at once and 16 from one address (`503` beyond; every
+  program on this computer shares the address `127.0.0.1`), and about 2 requests a second per client with bursts up to
+  60 (`429` with `Retry-After`). Requests without the right key have an allowance of their own, where each costs ten,
+  so wrong keys never slow down a client that has the right one. A request's headers and body must arrive within 15
+  seconds (`408`, or the connection is closed).
 - **No browsers.** There are no CORS headers, and a request that carries `Origin`, `Sec-Fetch-Site` or
   `Sec-Fetch-Mode` (as web pages send) is refused with `403`. The `Host` header must be `localhost` or a loopback
   address (with this server's port, if given), which stops a web page that rebinds its own name to `127.0.0.1`
   (`421`). Every body must be `application/json` with a `Content-Length`.
-- **Nothing secret comes back.** Responses carry the session's own events and short notes (with secret-looking values
-  hidden). The key, Arty's API key and the keys of outside servers are never part of any response.
+- **No keys from the server.** Responses carry the session's own events and short notes (with secret-looking values
+  hidden). The server never adds the key, Arty's API key or the keys of outside servers to a response. A session's
+  own tool results are passed on as they are, as in the terminal: if you allow a command or a read that prints a key
+  (under `allow-all`, say, which asks nothing), the result shows it.
 - **Only this computer.** `--host` takes an IP address. One that other computers can reach (such as `0.0.0.0`) is
   refused unless you also give `--allow-remote`; then any IP address is accepted in `Host`, but names other than
   `localhost` still are not. The traffic isn't encrypted, so an SSH tunnel to `127.0.0.1` is the safer way to reach it

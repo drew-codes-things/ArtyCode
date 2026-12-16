@@ -15,8 +15,10 @@ import pytest
 
 from arty_cli import api_session, cli, permissions, serve
 from tests.portable import python_call
+from tests.test_cli import ready
 
 KEY = "k" * 40
+SUPERSCRIPT_TWO = "\u00b2"
 OUTSIDE_KEY = "sf_outside_secret_0123456789abcdef"
 POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="file modes and owners are POSIX")
 FAKE_CHILD = r"""
@@ -304,11 +306,11 @@ def test_too_many_requests_are_turned_away(tmp_path):
         assert int(call(served, "GET", "/v1/sessions")[2]["Retry-After"]) >= 1
 
 
-def test_wrong_keys_use_up_the_allowance_faster(tmp_path):
+def test_wrong_keys_use_up_their_own_allowance_and_never_the_right_keys(tmp_path):
     with running(tmp_path, limiter=serve.Limiter(size=12, per_second=0.01)) as served:
         assert call(served, "GET", "/v1/sessions", key="w" * 40)[0] == 401
-        assert call(served, "GET", "/v1/sessions")[0] == 200
-        assert call(served, "GET", "/v1/sessions")[0] == 429
+        assert call(served, "GET", "/v1/sessions", key="w" * 40)[0] == 429
+        assert [call(served, "GET", "/v1/sessions")[0] for _ in range(3)] == [200, 200, 200]
 
 
 def test_a_session_streams_events_and_takes_answers_through_the_api(tmp_path):
@@ -693,3 +695,124 @@ def test_programs_the_session_runs_cannot_read_the_answers_channel():
                                  env={**os.environ, "PYTHONPATH": str(Path(serve.__file__).resolve().parents[1])},
                                  timeout=60)
     assert found.stdout.decode().split() == ["b''", "b'{\"type\":", "\"answer\"}\\n'"]
+
+
+def raw_reply(served, data: bytes, wait: float = 10.0) -> bytes:
+    sock = serve.socket.create_connection(("127.0.0.1", served.port), timeout=wait)
+    sock.sendall(data)
+    found = b""
+    try:
+        while chunk := sock.recv(65536):
+            found += chunk
+    except (TimeoutError, ConnectionResetError):
+        pass
+    sock.close()
+    return found
+
+
+def posted(served, extra_headers: str, body: bytes) -> str:
+    head = (f"POST /v1/sessions HTTP/1.1\r\nHost: 127.0.0.1:{served.port}\r\nAuthorization: Bearer {KEY}\r\n"
+            f"Content-Type: application/json\r\n{extra_headers}\r\n")
+    return raw_reply(served, head.encode() + body).split(b"\r\n", 1)[0].decode()
+
+
+def test_odd_lengths_chunking_and_deep_json_are_refused_without_starting_anything(tmp_path):
+    with running(tmp_path) as served:
+        assert posted(served, f"Content-Length: {SUPERSCRIPT_TWO}\r\n", b"{}").endswith(" 400 Bad Request")
+        assert posted(served, "Content-Length: 2\r\nContent-Length: 50\r\n", b"{}").endswith(" 400 Bad Request")
+        assert posted(served, "Transfer-Encoding: \r\nContent-Length: 2\r\n", b"{}").endswith(" 400 Bad Request")
+        deep = b"[" * 100000
+        assert posted(served, f"Content-Length: {len(deep)}\r\n", deep).endswith(" 400 Bad Request")
+        assert served.hub.listed() == []
+
+
+def slow_server(tmp_path, monkeypatch, connections=1, per_client=0):
+    monkeypatch.setattr(serve, "REQUEST_SECONDS", 1.5, raising=False)
+    hub = serve.Hub(tmp_path, permissions.DEFAULT, 1, fake_start(tmp_path))
+    served = serve.Served(KEY, hub, 0, False, quiet=True)
+    limits = {"per_client": per_client} if per_client else {}
+    server = serve.ApiServer(("127.0.0.1", 0), serve.socket.AF_INET, serve.handler_for(served),
+                             connections=connections, **limits)
+    served.port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return served, server
+
+
+def trickled_for(served, first: bytes, more: bytes, seconds: float) -> float:
+    sock = serve.socket.create_connection(("127.0.0.1", served.port), timeout=seconds + 5)
+    started = time.monotonic()
+    sock.sendall(first)
+    try:
+        while time.monotonic() - started < seconds:
+            time.sleep(0.3)
+            sock.sendall(more)
+        sock.recv(65536)
+    except OSError:
+        pass
+    held = time.monotonic() - started
+    sock.close()
+    return held
+
+
+def test_headers_trickled_in_slowly_never_hold_a_connection_past_the_deadline(tmp_path, monkeypatch):
+    served, server = slow_server(tmp_path, monkeypatch)
+    try:
+        held = trickled_for(served, b"GET /v1/sessions HTTP/1.1\r\n", b"X-a: b\r\n", 6.0)
+        assert held < 5.0
+        assert call(served, "GET", "/v1/sessions")[0] == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_body_trickled_in_slowly_is_cut_off_at_the_deadline(tmp_path, monkeypatch):
+    served, server = slow_server(tmp_path, monkeypatch)
+    head = (f"POST /v1/sessions HTTP/1.1\r\nHost: 127.0.0.1:{served.port}\r\nAuthorization: Bearer {KEY}\r\n"
+            "Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{").encode()
+    try:
+        assert trickled_for(served, head, b" ", 6.0) < 5.0
+        assert served.hub.listed() == [] and call(served, "GET", "/v1/sessions")[0] == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_one_client_cannot_take_every_connection(tmp_path, monkeypatch):
+    served, server = slow_server(tmp_path, monkeypatch, connections=4, per_client=1)
+    try:
+        holder = serve.socket.create_connection(("127.0.0.1", served.port))
+        time.sleep(0.3)
+        assert call(served, "GET", "/v1/sessions")[0] == 503
+        holder.close()
+        time.sleep(0.3)
+        assert call(served, "GET", "/v1/sessions")[0] == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_client_gone_before_its_refusal_is_written_is_only_logged(tmp_path, monkeypatch, capsys):
+    def gone(*_words, **_options):
+        raise BrokenPipeError(32, "Broken pipe")
+    with running(tmp_path) as served:
+        served.quiet = False
+        monkeypatch.setattr(serve.BaseHTTPRequestHandler, "send_response", gone)
+        raw_reply(served, b"GET /v1/sessions HTTP/1.1\r\nHost: evil.example\r\n\r\n", wait=3)
+        time.sleep(0.3)
+    told = capsys.readouterr().err
+    assert "the client went away" in told and "Traceback" not in told
+
+
+def test_only_a_key_that_cannot_be_made_is_reported_as_such(ready, monkeypatch, capsys, tmp_path):
+    def broken(*_words, **_options):
+        raise OSError(5, "Input/output error")
+    real = serve.made_key
+    monkeypatch.setattr(serve, "made_key", broken)
+    assert serve.run(["serve", "--project", str(tmp_path)]) == serve.FAILED
+    assert "The API key couldn't be made" in capsys.readouterr().err
+    monkeypatch.setattr(serve, "made_key", real)
+    monkeypatch.setattr(serve, "serve_until_stopped", broken)
+    monkeypatch.setattr(serve, "started_server", lambda served, host: None)
+    assert serve.run(["serve", "--project", str(tmp_path)]) == serve.FAILED
+    told = capsys.readouterr().err
+    assert "Input/output error" in told and "couldn't be made" not in told

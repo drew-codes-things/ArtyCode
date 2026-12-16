@@ -36,9 +36,13 @@ MAX_PROMPT_CHARS = 200_000
 DEFAULT_MAX_SESSIONS = 4
 MAX_ALLOWED_SESSIONS = 32
 MAX_CONNECTIONS = 32
+MAX_CONNECTIONS_PER_CLIENT = 16
+REQUEST_SECONDS = 15
+BODY_CHUNK_BYTES = 65536
 BUCKET_SIZE = 60
 REFILL_PER_SECOND = 2.0
 FAILED_KEY_COST = 10
+FAILED_BUCKET, GOOD_BUCKET = "failed ", "good "
 MAX_TRACKED_CLIENTS = 256
 READ_SECONDS = 20
 KEEP_ALIVE_SECONDS = 15
@@ -211,9 +215,9 @@ class Limiter:
             self.buckets.pop(next(iter(self.buckets)))
         return found
 
-    def allowed(self, client: str, cost: float = 1.0) -> tuple[bool, int]:
+    def allowed(self, client: str, cost: float = 1.0, failed: bool = False) -> tuple[bool, int]:
         with self.lock:
-            found = self.bucket(client)
+            found = self.bucket(f"{FAILED_BUCKET if failed else GOOD_BUCKET}{client}")
             return found.take(cost), found.seconds_until(cost)
 
 
@@ -518,25 +522,50 @@ def wait_for_end(session: ApiSession, readers: list[threading.Thread]) -> None:
     session.add({"type": "ended", "exit_code": code})
 
 
+def body_length(handler) -> int:
+    lengths = handler.headers.get_all("Content-Length") or []
+    if not lengths:
+        raise RequestError(411, "Send a Content-Length.")
+    text = lengths[0].strip()
+    if len(lengths) > 1 or not (text.isascii() and text.isdigit()):
+        raise RequestError(400, "Send one Content-Length, as a number.")
+    length = int(text)
+    if length > MAX_BODY_BYTES:
+        raise RequestError(413, f"The body is larger than {MAX_BODY_BYTES} bytes.")
+    return length
+
+
+def body_bytes(handler, length: int) -> bytes:
+    deadline = handler.started + REQUEST_SECONDS
+    chunks, left = [], length
+    while left:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RequestError(408, "The request took too long to arrive.")
+        handler.connection.settimeout(min(READ_SECONDS, remaining))
+        try:
+            chunk = handler.rfile.read1(min(left, BODY_CHUNK_BYTES))
+        except TimeoutError:
+            raise RequestError(408, "The request took too long to arrive.") from None
+        if not chunk:
+            raise RequestError(400, "The body ended before its Content-Length.")
+        chunks.append(chunk)
+        left -= len(chunk)
+    handler.connection.settimeout(READ_SECONDS)
+    return b"".join(chunks)
+
+
 def body_of(handler) -> dict:
-    if handler.headers.get("Transfer-Encoding"):
+    if "Transfer-Encoding" in handler.headers:
         raise RequestError(400, "Send the body with a Content-Length, not in chunks.")
     content_type = (handler.headers.get("Content-Type") or "").split(";")[0].strip().lower()
     if content_type != JSON_TYPE:
         raise RequestError(415, f"Send the body as {JSON_TYPE}.")
-    length_text = handler.headers.get("Content-Length")
-    if length_text is None:
-        raise RequestError(411, "Send a Content-Length.")
-    if not length_text.isdigit():
-        raise RequestError(400, "The Content-Length isn't a number.")
-    length = int(length_text)
-    if length > MAX_BODY_BYTES:
-        raise RequestError(413, f"The body is larger than {MAX_BODY_BYTES} bytes.")
-    raw = handler.rfile.read(length)
+    raw = body_bytes(handler, body_length(handler))
     try:
         found = json.loads(raw or b"{}")
-    except ValueError:
-        raise RequestError(400, "The body isn't JSON.") from None
+    except (ValueError, RecursionError):
+        raise RequestError(400, "The body isn't JSON (or is nested too deeply).") from None
     if not isinstance(found, dict):
         raise RequestError(400, "The body must be a JSON object.")
     return found
@@ -617,23 +646,50 @@ def handler_for(state: "Served"):
             if any(self.headers.get(name) for name in BROWSER_HEADERS):
                 raise RequestError(403, "Requests from web pages are refused.")
             client = self.client_address[0]
-            allowed, wait = state.limiter.allowed(client)
+            scheme, _, given = (self.headers.get("Authorization") or "").partition(" ")
+            has_key = scheme.lower() == "bearer" and is_same_key(given.strip(), state.key)
+            allowed, wait = state.limiter.allowed(client, 1.0 if has_key else FAILED_KEY_COST, failed=not has_key)
             if not allowed:
                 raise RequestError(429, "Too many requests; slow down.", {"Retry-After": str(wait)})
-            scheme, _, given = (self.headers.get("Authorization") or "").partition(" ")
-            if scheme.lower() != "bearer" or not is_same_key(given.strip(), state.key):
-                state.limiter.allowed(client, FAILED_KEY_COST)
+            if not has_key:
                 raise RequestError(401, "A valid key is needed: Authorization: Bearer <key>.",
                                    {"WWW-Authenticate": "Bearer"})
 
+        def setup(self):
+            super().setup()
+            self.started = time.monotonic()
+            self.cutoff = threading.Timer(REQUEST_SECONDS, self.cut_off)
+            self.cutoff.daemon = True
+            self.cutoff.start()
+
+        def cut_off(self) -> None:
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                return
+
+        def finish(self):
+            self.cutoff.cancel()
+            super().finish()
+
         def handled(self, route) -> None:
+            self.cutoff.cancel()
             try:
                 self.admitted()
                 route()
             except RequestError as error:
+                self.refused_quietly(error)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                self.went_away()
+
+        def refused_quietly(self, error: RequestError) -> None:
+            try:
                 self.refused(error)
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
-                state.log(f"{self.command} {urlsplit(self.path).path}: the client went away")
+                self.went_away()
+
+        def went_away(self) -> None:
+            state.log(f"{self.command} {urlsplit(self.path).path}: the client went away")
 
         def do_GET(self):
             self.handled(self.get_route)
@@ -738,13 +794,38 @@ class ApiServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = sys.platform != "win32"
 
-    def __init__(self, address: tuple, family: int, handler, connections: int = MAX_CONNECTIONS):
+    def __init__(self, address: tuple, family: int, handler, connections: int = MAX_CONNECTIONS,
+                 per_client: int = MAX_CONNECTIONS_PER_CLIENT):
         self.address_family = family
         self.slots = threading.BoundedSemaphore(connections)
+        self.per_client = per_client
+        self.open_by_client: dict[str, int] = {}
+        self.counting = threading.Lock()
         super().__init__(address, handler)
 
+    def took_client_slot(self, client: str) -> bool:
+        with self.counting:
+            if self.open_by_client.get(client, 0) >= self.per_client:
+                return False
+            self.open_by_client[client] = self.open_by_client.get(client, 0) + 1
+            return True
+
+    def gave_back_client_slot(self, client: str) -> None:
+        with self.counting:
+            left = self.open_by_client.get(client, 1) - 1
+            if left > 0:
+                self.open_by_client[client] = left
+            else:
+                self.open_by_client.pop(client, None)
+
     def process_request(self, request, client_address):
+        client = client_address[0]
+        if not self.took_client_slot(client):
+            self.turn_away(request)
+            self.shutdown_request(request)
+            return
         if not self.slots.acquire(blocking=False):
+            self.gave_back_client_slot(client)
             self.turn_away(request)
             self.shutdown_request(request)
             return
@@ -752,6 +833,7 @@ class ApiServer(ThreadingHTTPServer):
             super().process_request(request, client_address)
         except BaseException:
             self.slots.release()
+            self.gave_back_client_slot(client)
             raise
 
     def process_request_thread(self, request, client_address):
@@ -759,6 +841,7 @@ class ApiServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self.slots.release()
+            self.gave_back_client_slot(client_address[0])
 
     def turn_away(self, request) -> None:
         body = b'{"error": "Too many connections at once."}'
@@ -833,9 +916,19 @@ def tell_key(path: Path, made: bool) -> None:
                      "Send it with every request as: Authorization: Bearer <key>\n")
 
 
+def key_ready(path: Path) -> tuple[str, bool]:
+    try:
+        made = made_key(path)
+    except OSError as error:
+        raise ServeError(f"The API key couldn't be made in {path}: {error.strerror or error}") from None
+    try:
+        return read_key(path), made
+    except OSError as error:
+        raise ServeError(f"The API key in {path} couldn't be read: {error.strerror or error}") from None
+
+
 def show_key(path: Path) -> int:
-    made = made_key(path)
-    read_key(path)
+    _key, made = key_ready(path)
     tell_key(path, made)
     return 0
 
@@ -877,8 +970,7 @@ def run(argv: list[str]) -> int:
         project = (found.project or Path.cwd()).resolve()
         if not project.is_dir():
             raise ServeError(f"The project folder {project} doesn't exist.")
-        made = made_key(path)
-        key = read_key(path)
+        key, made = key_ready(path)
         tell_key(path, made)
         if found.allow_remote and not listening_address(found.host).is_loopback:
             sys.stderr.write("Listening beyond this computer: anyone who can reach it and has the key can run "
@@ -890,5 +982,5 @@ def run(argv: list[str]) -> int:
         sys.stderr.write(f"{error}\n")
         return FAILED
     except OSError as error:
-        sys.stderr.write(f"The API key couldn't be made in {path}: {error.strerror or error}\n")
+        sys.stderr.write(f"The server stopped: {error}\n")
         return FAILED
