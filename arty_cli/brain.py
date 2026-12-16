@@ -96,6 +96,9 @@ LINE_START_JSON = re.compile(r"^[ \t]*([\[{])", re.M)
 WRITTEN_CALL_ID = "written_call_{}"
 
 
+UNREADABLE_REPLY = "Arty's brain sent something unreadable"
+
+
 class BrainError(Exception):
     pass
 
@@ -456,6 +459,20 @@ def reasoning_in(delta: dict) -> str:
     return "".join(delta[field] for field in REASONING_FIELDS if isinstance(delta.get(field), str))
 
 
+def has_readable_shape(delta) -> bool:
+    if not isinstance(delta, dict) or not isinstance(delta.get("content"), (str, type(None))):
+        return False
+    calls = delta.get("tool_calls")
+    return calls is None or isinstance(calls, list) and all(isinstance(call, dict) for call in calls)
+
+
+def checked_delta(choice) -> dict:
+    delta = choice.get("delta") or {}
+    if not has_readable_shape(delta):
+        raise BrainError(f"{UNREADABLE_REPLY}: a reply chunk had the wrong shape")
+    return delta
+
+
 def read_reply(lines, on_text, on_thinking=None, on_token=None) -> dict:
     content, calls, finished, usage, held = [], {}, False, None, ""
     for line in lines:
@@ -468,7 +485,7 @@ def read_reply(lines, on_text, on_thinking=None, on_token=None) -> dict:
             chunk = json.loads(line[len(DATA_PREFIX):])
             choice = (chunk.get("choices") or [{}])[0]
         except (ValueError, AttributeError) as error:
-            raise BrainError(f"Arty's brain sent something unreadable: {error}") from None
+            raise BrainError(f"{UNREADABLE_REPLY}: {error}") from None
         overflow = window_overflow_in(chunk.get("error"))
         if overflow:
             raise overflow
@@ -479,7 +496,7 @@ def read_reply(lines, on_text, on_thinking=None, on_token=None) -> dict:
             held = ""
         usage = chunk.get("usage") if isinstance(chunk.get("usage"), dict) else usage
         finished = finished or bool(choice.get("finish_reason"))
-        delta = choice.get("delta") or {}
+        delta = checked_delta(choice)
         if on_token and (delta.get("content") or reasoning_in(delta) or delta.get("tool_calls")):
             on_token()
         if on_thinking and reasoning_in(delta):

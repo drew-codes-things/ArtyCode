@@ -15,10 +15,11 @@ MAX_SAVED_CHECKPOINTS = 20
 
 def first_request_of(messages: list[dict]) -> str:
     for message in messages:
-        if message.get("role") == "user":
+        if isinstance(message, dict) and message.get("role") == "user":
             content = message.get("content")
             text = content if isinstance(content, str) else " ".join(
-                part.get("text", "") for part in content or [] if isinstance(part, dict))
+                part["text"] for part in content or [] if isinstance(part, dict) and isinstance(part.get("text"), str)
+            ) if isinstance(content, list) else ""
             return text.strip().splitlines()[0][:FIRST_REQUEST_CHARS] if text.strip() else ""
     return ""
 
@@ -106,8 +107,10 @@ class Store:
             return None
         if not isinstance(stored, dict) or not isinstance(stored.get("messages"), list):
             return None
-        found = [checkpoint_from(kept) for kept in stored.get("checkpoints") or []]
-        return Saved(path.stem, path, stored["messages"], str(stored.get("model") or ""), todos_from(stored.get("todos")),
+        checkpoints = stored.get("checkpoints")
+        found = [checkpoint_from(kept) for kept in checkpoints] if isinstance(checkpoints, list) else []
+        messages = [kept for kept in stored["messages"] if isinstance(kept, dict)]
+        return Saved(path.stem, path, messages, str(stored.get("model") or ""), todos_from(stored.get("todos")),
                      [kept for kept in found if kept is not None], scoped_loads_from(stored.get("scoped_loads")),
                      boundaries_from(stored.get("boundaries")))
 
