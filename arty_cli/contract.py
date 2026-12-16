@@ -1,3 +1,5 @@
+import os
+import re
 from dataclasses import dataclass
 
 from arty_cli import finish, rules
@@ -21,6 +23,7 @@ TASK_KINDS = {"build": BUILD, "compile": BUILD, "assemble": BUILD, "package": BU
               "typecheck": LINT, "type-check": LINT, "clippy": LINT, "vet": LINT}
 NOT_CHECKING_FLAGS = finish.NOT_RUNNING_FLAGS | {"-V", "--just-print", "--recon"}
 MAKE_DRY_RUN = "-n"
+LEADING_CD = re.compile(r"^\s*cd\s+([\w./-]+)\s*&&\s*")
 CARGO_CHECK = "check"
 FORMAT_TASK = "format"
 CHECK_FLAG = "--check"
@@ -30,6 +33,7 @@ REQUEST = ("Done contract: this can't be called done while these checks are fail
            "fails and run each of these commands again now (in the folder shown, if one is), or say plainly in your "
            f"report which cannot pass and why (PARTIAL, BLOCKED or {rules.UNVERIFIED}).")
 STATEMENT = "Not done: {listed}."
+DROPPED_NOTE = "dropped to make room for newer checks"
 SHOWN_REQUEST = "Done contract: sent back to fix or run {count} check{plural}"
 
 
@@ -43,6 +47,13 @@ class CheckRun:
     cwd: str = ""
     tool: str = ""
     could_not_run: bool = False
+    carried: bool = False
+
+
+class Declared(dict):
+    def __init__(self, *arguments, dropped: dict | None = None):
+        super().__init__(*arguments)
+        self.dropped = dict(dropped or {})
 
 
 def tool_name(program: str, rest: list[str]) -> str:
@@ -125,51 +136,71 @@ def key_of(cwd: str, command: str) -> tuple[str, str]:
     return cwd, finish.command_key(command)
 
 
-def is_failing_now(run: CheckRun, changed_at: int) -> bool:
-    return run.failed and run.step > changed_at
+def folder_of(cwd: str, command: str) -> str:
+    entered = LEADING_CD.match(command or "")
+    if entered is None or entered.group(1).startswith(("/", "..")):
+        return cwd
+    joined = os.path.normpath(os.path.join(cwd, entered.group(1))).replace("\\", "/")
+    return "" if joined == "." else joined
 
 
-def trimmed(declared: dict, changed_at: int) -> None:
+def trimmed(declared: Declared) -> None:
     while len(declared) > MAX_DECLARED:
-        oldest = min(declared, key=lambda key: (is_failing_now(declared[key], changed_at), declared[key].step))
+        oldest = min(declared, key=lambda key: (declared[key].failed, declared[key].step))
+        if declared[oldest].failed:
+            declared.dropped[oldest] = declared[oldest]
         del declared[oldest]
 
 
-def noted(declared: dict, command: str, cwd: str, result: str, step: int, changed_at: int) -> None:
+def noted(declared: Declared, command: str, cwd: str, result: str, step: int) -> None:
     kind, tool = identity_of(command)
     if not kind:
         return
+    cwd = folder_of(cwd, command)
     failed, summary, could_not_run = outcome_of(command, kind, result)
     key = key_of(cwd, command)
     for other in [other for other, run in declared.items()
-                  if other != key and run.cwd == cwd and run.tool == tool and not is_failing_now(run, changed_at)]:
+                  if other != key and run.cwd == cwd and run.tool == tool and not run.failed]:
         del declared[other]
     declared.pop(key, None)
+    declared.dropped.pop(key, None)
     declared[key] = CheckRun(command, kind, failed, summary, step, cwd, tool, could_not_run)
-    trimmed(declared, changed_at)
+    trimmed(declared)
 
 
-def carried(declared: dict) -> dict:
-    return {key: CheckRun(run.command, run.kind, False, "", 0, run.cwd, run.tool) for key, run in declared.items()}
+def carried(declared: dict) -> Declared:
+    return Declared({key: CheckRun(run.command, run.kind, run.failed, run.summary, 0, run.cwd, run.tool, False, True)
+                     for key, run in declared.items()}, dropped=getattr(declared, "dropped", None))
+
+
+def is_unrun(run: CheckRun, changed_at: int) -> bool:
+    return run.carried or bool(changed_at and run.step <= changed_at)
 
 
 def state_of(run: CheckRun, changed_at: int) -> str:
-    if run.step <= changed_at:
+    if is_unrun(run, changed_at):
         return UNRUN
     if run.could_not_run:
         return COULD_NOT_RUN
     return FAILED if run.failed else PASSED
 
 
-def report(declared: dict, changed_at: int) -> list[dict]:
+def is_shown(run: CheckRun, changed_at: int) -> bool:
+    return not run.carried or bool(changed_at) or run.failed
+
+
+def entry_of(run: CheckRun, state: str, summary: str = "") -> dict:
+    return {"command": run.command, "kind": run.kind, "state": state, **({"cwd": run.cwd} if run.cwd else {}),
+            **({"summary": summary} if summary else {})}
+
+
+def report(declared: Declared, changed_at: int) -> list[dict]:
     entries = []
     for run in declared.values():
-        if not (run.step or changed_at):
-            continue
-        state = state_of(run, changed_at)
-        entries.append({"command": run.command, "kind": run.kind, "state": state,
-                        **({"cwd": run.cwd} if run.cwd else {}),
-                        **({"summary": run.summary} if state == FAILED else {})})
+        if is_shown(run, changed_at):
+            state = state_of(run, changed_at)
+            entries.append(entry_of(run, state, run.summary if state == FAILED else ""))
+    entries += [entry_of(run, FAILED, DROPPED_NOTE) for run in getattr(declared, "dropped", {}).values()]
     return entries
 
 

@@ -4,12 +4,13 @@ import io
 import os
 import re
 import shlex
+import subprocess
 import threading
 import tokenize
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from arty_cli import contract, finish, rules, tools
+from arty_cli import admin, contract, finish, rules, safe_git, tools
 
 PYTHON_SUFFIXES = {".py", ".pyi"}
 HASH_SUFFIXES = {".sh", ".bash", ".zsh", ".rb", ".pl", ".pm", ".r", ".ps1", ".psm1", ".nim", ".ex", ".exs", ".jl",
@@ -43,6 +44,10 @@ EM_DASH = "\u2014"
 COMMENT, DOCSTRING, EM_DASH_KIND = "comment", "docstring", "em dash"
 MAX_SHOWN_CHARS = 120
 MAX_COMMENT_SEND_BACKS = 3
+GIT_STATUS_SECONDS = 5
+GIT_STATUS_ARGUMENTS = ("status", "--porcelain=v1", "-z", "--untracked-files=all")
+COPY_OR_RENAME = "RC"
+GIT_RECORDS = ".arty/"
 MAX_TREE_FILES = 5000
 UNWATCHED_FOLDERS = {"node_modules", "__pycache__", "venv", "target", "dist", "build"}
 JOB_STARTED = re.compile(r"^Job (\S+) started in the background")
@@ -91,7 +96,8 @@ class Turn:
     checked_at: int = 0
     comment_send_backs: int = 0
     failing_run: finish.TestRun | None = None
-    declared: dict = field(default_factory=dict)
+    declared: dict = field(default_factory=contract.Declared)
+    last_test_cwd: str = ""
     contract_send_backs: int = 0
     jobs: dict = field(default_factory=dict)
     read_jobs: set = field(default_factory=set)
@@ -262,7 +268,7 @@ def current_turn(workspace) -> Turn | None:
 
 def known_checks(workspace) -> dict:
     turn = current_turn(workspace)
-    return contract.carried(turn.declared) if turn is not None else {}
+    return contract.carried(turn.declared) if turn is not None else contract.Declared()
 
 
 def start_turn(workspace) -> None:
@@ -272,7 +278,7 @@ def start_turn(workspace) -> None:
 
 def forget_checks(workspace, known: dict | None = None) -> None:
     if rules.checked(workspace):
-        workspace.rules.turn = Turn(declared=dict(known or {}))
+        workspace.rules.turn = Turn(declared=contract.carried(known or {}))
 
 
 def tree_of(root: Path) -> dict:
@@ -291,6 +297,49 @@ def tree_of(root: Path) -> dict:
     return found
 
 
+def git_top(root: Path) -> Path | None:
+    return next((folder for folder in [root, *root.parents] if (folder / ".git").exists()), None)
+
+
+def stat_of(path: Path) -> tuple | None:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_mtime_ns, info.st_size
+
+
+def parsed_status(raw: str, top: Path) -> dict:
+    found, entries, at = {}, raw.split("\0"), 0
+    while at < len(entries):
+        entry, at = entries[at], at + 1
+        if len(entry) < 4:
+            continue
+        if entry[0] in COPY_OR_RENAME:
+            at += 1
+        if not entry[3:].startswith(GIT_RECORDS):
+            found[entry[3:]] = (entry[:2], stat_of(top / entry[3:]))
+    return found
+
+
+def git_changes(root: Path) -> dict | None:
+    top = git_top(Path(root))
+    git = admin.system_program(admin.GIT_PROGRAM, Path(root)) if top is not None else ""
+    if not git:
+        return None
+    try:
+        finished = safe_git.run([git], GIT_STATUS_ARGUMENTS, cwd=str(root), capture_output=True, text=True,
+                                errors="replace", timeout=GIT_STATUS_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return parsed_status(finished.stdout, top) if finished.returncode == 0 else None
+
+
+def workspace_snapshot(root: Path) -> tuple:
+    changes = git_changes(root)
+    return ("git", changes) if changes is not None else ("files", tree_of(root))
+
+
 def project_folder(workspace, cwd) -> str:
     if not cwd:
         return ""
@@ -306,8 +355,10 @@ def watch(workspace, name: str, arguments: dict) -> Watched | None:
         return None
     if name == "run_command":
         background = bool(arguments.get("background"))
-        return Watched(name, str(arguments.get("command") or ""), None, None, project_folder(workspace, arguments.get("cwd")),
-                       None if background else tree_of(workspace.root), background)
+        command = str(arguments.get("command") or "")
+        return Watched(name, command, None, None, project_folder(workspace, arguments.get("cwd")),
+                       None if background or contract.kind_of(command) else workspace_snapshot(workspace.root),
+                       background)
     if name == "command_output":
         job = workspace.jobs.get(str(arguments.get("job")))
         return Watched(name, job.command if job is not None else "", None, None, getattr(job, "cwd", ""), None, False,
@@ -335,12 +386,12 @@ def could_not_run(result: str) -> bool:
 
 def note_for_contract(turn: Turn, watched: Watched, result: str) -> None:
     if not watched.job:
-        contract.noted(turn.declared, watched.command, watched.cwd, result, turn.next_step(), turn.changed_at)
+        contract.noted(turn.declared, watched.command, watched.cwd, result, turn.next_step())
         return
     if watched.job in turn.read_jobs:
         return
     turn.read_jobs.add(watched.job)
-    contract.noted(turn.declared, watched.command, watched.cwd, result, turn.jobs.pop(watched.job, 0), turn.changed_at)
+    contract.noted(turn.declared, watched.command, watched.cwd, result, turn.jobs.pop(watched.job, 0))
 
 
 def after_command(turn: Turn, watched: Watched, result: str) -> None:
@@ -355,6 +406,8 @@ def after_command(turn: Turn, watched: Watched, result: str) -> None:
         return
     run = finish.test_run_of(watched.command, result)
     with turn.lock:
+        if run is not None:
+            turn.last_test_cwd = contract.folder_of(watched.cwd, watched.command)
         turn.failing_run = run if run is not None and run.failed else None
         if turn.failing_run is None:
             turn.checked_at = turn.next_step()
@@ -368,7 +421,7 @@ def started_job(turn: Turn, result: str) -> None:
 
 
 def changed_by_command(turn: Turn, watched: Watched, workspace) -> None:
-    if watched.tree is None or tree_of(workspace.root) == watched.tree:
+    if watched.tree is None or workspace_snapshot(workspace.root) == watched.tree:
         return
     with turn.lock:
         turn.changed_at = turn.next_step()
@@ -483,16 +536,16 @@ def already_sent_back_keys(workspace, turn: Turn) -> set:
     keys = set()
     found = finish.check_of(workspace)
     if found is not None and found.follow_ups and found.last is not None:
-        keys.add(finish.command_key(found.last.command))
+        keys.add(contract.key_of(turn.last_test_cwd, found.last.command))
     if turn.failing_run is not None and VERIFY_STEP in turn.asked:
-        keys.add(finish.command_key(turn.failing_run.command))
+        keys.add(contract.key_of(turn.last_test_cwd, turn.failing_run.command))
     return keys
 
 
 def worth_sending_back(workspace, turn: Turn, entries: list[dict]) -> list[dict]:
     covered = already_sent_back_keys(workspace, turn)
     return [entry for entry in entries
-            if not (entry["state"] == contract.FAILED and finish.command_key(entry["command"]) in covered)
+            if not (entry["state"] == contract.FAILED and contract.entry_key(entry) in covered)
             and not (entry["state"] == contract.COULD_NOT_RUN and contract.entry_key(entry) in turn.told_could_not_run)]
 
 

@@ -1,5 +1,7 @@
 import json
 import os
+import shutil
+import subprocess
 
 import pytest
 
@@ -122,7 +124,7 @@ def test_plan_mode_is_untouched(tmp_path):
     checks.start_turn(workspace)
     turn = checks.current_turn(workspace)
     turn.changed_at = 1
-    contract.noted(turn.declared, LINT_COMMAND, "", "app.py:1: E999\n[exit code 1]", 2, 1)
+    contract.noted(turn.declared, LINT_COMMAND, "", "app.py:1: E999\n[exit code 1]", 2)
     messages = []
     assert checks.contract_sent_back(workspace, True, messages, "Done.") is False and messages == []
     assert checks.contract_statement(workspace, True, "Done.") == ""
@@ -160,17 +162,17 @@ def test_the_rules_being_off_switches_the_contract_off(tmp_path):
 
 
 def test_a_long_run_of_distinct_tools_evicts_the_oldest_and_never_refuses_a_new_one():
-    declared = {}
+    declared = contract.Declared()
     tools_ = sorted(contract.LINT_PROGRAMS)
     for number, program in enumerate(tools_):
-        contract.noted(declared, f"{program} .", "", "ok\n[exit code 0]", number + 1, 0)
+        contract.noted(declared, f"{program} .", "", "ok\n[exit code 0]", number + 1)
     assert len(declared) == contract.MAX_DECLARED
     assert ("", f"{tools_[-1]} .") in declared and ("", f"{tools_[0]} .") not in declared
 
 
 def test_a_stopped_check_counts_as_failing():
-    declared = {}
-    contract.noted(declared, "pytest", "", "[stopped after 120 s]", 5, 0)
+    declared = contract.Declared()
+    contract.noted(declared, "pytest", "", "[stopped after 120 s]", 5)
     assert declared[("", "pytest")].failed
 
 
@@ -360,7 +362,7 @@ def carried_commands(session):
 
 def remembered_a_check(session, command):
     checks.start_turn(session.workspace)
-    contract.noted(checks.current_turn(session.workspace).declared, command, "", "ok\n[exit code 0]", 1, 0)
+    contract.noted(checks.current_turn(session.workspace).declared, command, "", "ok\n[exit code 0]", 1)
 
 
 def test_clearing_the_conversation_forgets_the_carried_checks(project):
@@ -416,3 +418,168 @@ def test_a_command_edit_then_a_failing_test_is_red_in_the_exit_code(ready, monke
     result = printed_result(capsys)
     assert code == cli.CHECKS_NOT_GREEN and result["checks_green"] is False
     assert result["result"].startswith("Not done:")
+
+
+FAILS_ON_A = "import sys\nbad = any(word.endswith('a.py') for word in sys.argv)\nprint('=== 2 failed ===' if bad else '=== 1 passed ===')\nraise SystemExit(1 if bad else 0)\n"
+WRITES_COVERAGE = "open('.coverage', 'w').write('data')\nprint('=== 1 passed ===')\n"
+WRITES_OUTPUT = "import os\nos.makedirs('lib', exist_ok=True)\nopen('lib/out.js', 'w').write('built')\n"
+NEEDS_GIT = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+
+
+def narrow_run(*words, call_id="n1"):
+    return run(python_call("-m", "pytest", *words), call_id)
+
+
+def not_done_line(answer):
+    assert answer.startswith("Not done:")
+    return answer.splitlines()[0]
+
+
+def test_a_failing_run_is_not_dropped_by_a_narrower_pass_after_an_edit(tmp_path):
+    workspace = project_with(tmp_path, pytest=BY_ARGUMENTS)
+    answer, _messages, _brain = turn_in(workspace, EDIT, run(TEST_COMMAND), SECOND_EDIT, narrow_run("-k", "one"),
+                                        ("All fixed.", []), ("All fixed.", []), ("All fixed.", []))
+    assert contract.NOT_RUN in not_done_line(answer) and TEST_COMMAND in not_done_line(answer)
+    assert not checks.contract_is_green(workspace)
+
+
+def test_a_failing_file_is_not_dropped_by_a_passing_other_file(tmp_path):
+    workspace = project_with(tmp_path, pytest=FAILS_ON_A)
+    answer, _messages, _brain = turn_in(workspace, EDIT, narrow_run("tests/a.py"), SECOND_EDIT,
+                                        narrow_run("tests/b.py", call_id="n2"), ("Done.", []), ("Done.", []),
+                                        ("Done.", []))
+    assert "tests/a.py" in not_done_line(answer)
+
+
+def test_a_failing_check_run_with_cd_is_not_dropped_by_the_same_tool_at_the_root(tmp_path):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "pytest.py").write_text(FAILING)
+    workspace = project_with(tmp_path, pytest=PASSING)
+    in_sub = run(f"cd sub && {TEST_COMMAND}", "s1")
+    answer, _messages, _brain = turn_in(workspace, EDIT, in_sub, SECOND_EDIT, run(TEST_COMMAND, "r2"),
+                                        ("Done.", []), ("Done.", []), ("Done.", []))
+    assert "(in sub)" in not_done_line(answer)
+    assert {entry.get("cwd", "") for entry in checks.contract_entries(workspace)} == {"", "sub"}
+
+
+def test_a_failure_carried_from_the_last_request_is_not_dropped_by_a_narrower_pass(tmp_path):
+    workspace = project_with(tmp_path, pytest=BY_ARGUMENTS)
+    turn_in(workspace, run(TEST_COMMAND), ("Outcome: BLOCKED, two tests fail.", []))
+    answer, _messages, _brain = turn_in(workspace, EDIT, narrow_run("-k", "one"), ("Done.", []), ("Done.", []),
+                                        ("Done.", []))
+    assert contract.NOT_RUN in not_done_line(answer) and TEST_COMMAND in not_done_line(answer)
+
+
+def test_the_failing_check_leaves_only_when_the_same_command_in_the_same_folder_passes(tmp_path):
+    workspace = project_with(tmp_path, pytest=BY_ARGUMENTS)
+    fix = run(python_call("-c", "open('pytest.py', 'w').write('print(1)')"), "f1")
+    answer, _messages, _brain = turn_in(workspace, EDIT, run(TEST_COMMAND), fix, run(TEST_COMMAND, "r2"),
+                                        ("Fixed.", []))
+    assert answer == "Fixed." and checks.contract_is_green(workspace)
+
+
+def test_a_check_that_writes_files_does_not_make_a_tests_only_request_a_changed_one(tmp_path):
+    workspace = project_with(tmp_path, pytest=WRITES_COVERAGE)
+    answer, messages, _brain = turn_in(workspace, run(TEST_COMMAND), ("All pass.", []))
+    assert answer == "All pass." and sent_back_texts_of(messages) == []
+    assert checks.contract_is_green(workspace) and checks.current_turn(workspace).changed_at == 0
+
+
+def sent_back_texts_of(messages):
+    return [m["content"] for m in messages if m["role"] == "user" and m["content"].startswith(checks.FINISH_LEAD)]
+
+
+def test_two_checks_that_write_files_do_not_make_each_other_unrun(tmp_path):
+    workspace = project_with(tmp_path, pytest=WRITES_COVERAGE, build=WRITES_OUTPUT)
+    replies = [EDIT]
+    for number in range(4):
+        replies += [run(TEST_COMMAND, f"t{number}"), run(BUILD_COMMAND, f"b{number}")]
+    answer, _messages, _brain = turn_in(workspace, *replies, ("All good.", []))
+    assert answer == "All good." and checks.contract_is_green(workspace)
+    assert sorted(entry_states(workspace).values()) == [contract.PASSED, contract.PASSED]
+
+
+def git_project(tmp_path, **programs):
+    workspace = project_with(tmp_path, **programs)
+    (tmp_path / ".github" / "workflows").mkdir(parents=True)
+    (tmp_path / ".github" / "workflows" / "ci.yml").write_text("name: one\n")
+    identity = ["-c", "user.name=tester", "-c", "user.email=tester@example.invalid"]
+    for words in (["init", "-q"], ["add", "."], [*identity, "commit", "-q", "-m", "start"]):
+        subprocess.run(["git", *words], cwd=tmp_path, check=True, capture_output=True)
+    return workspace
+
+
+@NEEDS_GIT
+def test_a_command_edit_inside_a_dot_folder_counts_as_a_change_in_a_git_project(tmp_path):
+    workspace = git_project(tmp_path, ruff=LINT_FAILING)
+    edit = run(python_call("-c", "open('.github/workflows/ci.yml', 'w').write('name: three\\n')"), "w1")
+    answer, messages, _brain = turn_in(workspace, edit, run(LINT_COMMAND, "l1"), ("Done.", []), ("Done.", []),
+                                       ("Done.", []), ("Done.", []))
+    assert answer.startswith("Not done:") and len(contract_requests(messages)) == 2
+
+
+@NEEDS_GIT
+def test_in_a_git_project_a_check_writing_files_is_not_a_change_and_ignored_files_are_not_seen(tmp_path):
+    workspace = git_project(tmp_path, pytest=WRITES_COVERAGE)
+    (tmp_path / ".gitignore").write_text("cache.bin\n")
+    writes_ignored = run(python_call("-c", "open('cache.bin', 'w').write('x')"), "w1")
+    answer, _messages, _brain = turn_in(workspace, writes_ignored, run(TEST_COMMAND), ("All pass.", []))
+    assert answer == "All pass." and checks.current_turn(workspace).changed_at == 0
+
+
+@NEEDS_GIT
+def test_a_second_edit_of_an_already_modified_file_is_seen_in_a_git_project(tmp_path):
+    workspace = git_project(tmp_path, ruff=LINT_FAILING)
+    edit = lambda text, number: run(python_call("-c", f"open('app.py', 'w').write({text!r})"), f"w{number}")
+    turn_in(workspace, edit("x = 1\n", 1), ("Fine.", []))
+    turn_in(workspace, edit("x = 22222\n", 2), run(LINT_COMMAND, "l1"), ("Done.", []), ("Done.", []), ("Done.", []),
+            ("Done.", []))
+    assert checks.current_turn(workspace).changed_at > 0
+
+
+def test_a_failing_check_evicted_by_the_cap_keeps_the_run_red_until_it_passes():
+    declared = contract.Declared()
+    programs = sorted(contract.LINT_PROGRAMS)
+    for number, program in enumerate(programs):
+        contract.noted(declared, f"{program} .", "", "bad\n[exit code 1]", number + 1)
+    assert len(declared) == contract.MAX_DECLARED
+    entries = contract.report(declared, 0)
+    dropped = [entry for entry in entries if entry["summary"] == contract.DROPPED_NOTE]
+    evicted = programs[:len(programs) - contract.MAX_DECLARED]
+    assert [entry["command"] for entry in dropped] == [f"{program} ." for program in evicted]
+    assert not contract.is_green(declared, 0)
+    contract.noted(declared, f"{programs[0]} .", "", "ok\n[exit code 0]", 99)
+    still_dropped = [entry["command"] for entry in contract.report(declared, 0)
+                     if entry["summary"] == contract.DROPPED_NOTE]
+    assert still_dropped == [f"{program} ." for program in evicted[1:]]
+
+
+def test_a_failing_test_in_another_folder_is_not_covered_by_the_follow_up_of_the_root_one(tmp_path):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "pytest.py").write_text(FAILING)
+    workspace = project_with(tmp_path, pytest=FAILING)
+    workspace.finish_check = finish.FinishCheck()
+    in_sub = ("", [call("run_command", "s1", command=TEST_COMMAND, cwd="sub")])
+    answer, messages, _brain = turn_in(workspace, EDIT, in_sub, run(TEST_COMMAND, "r2"), ("Done.", []),
+                                       ("Done.", []), ("Done.", []), ("Done.", []))
+    assert any("(in sub)" in request for request in contract_requests(messages))
+    assert answer.startswith("Not done:")
+
+
+def test_a_job_started_in_an_earlier_request_and_read_now_is_recorded(tmp_path):
+    workspace = project_with(tmp_path, pytest=PASSING)
+    started = ("", [call("run_command", "b1", command=TEST_COMMAND, background=True)])
+    turn_in(workspace, started, ("Started.", []))
+    read = ("", [call("command_output", "b2", job="1", wait_seconds=10)])
+    answer, _messages, _brain = turn_in(workspace, read, ("It passed.", []))
+    assert list(entry_states(workspace).values()) == [contract.PASSED] and answer == "It passed."
+
+
+def test_a_job_from_an_earlier_request_read_after_an_edit_is_unrun(tmp_path):
+    workspace = project_with(tmp_path, pytest=PASSING)
+    started = ("", [call("run_command", "b1", command=TEST_COMMAND, background=True)])
+    turn_in(workspace, started, ("Started.", []))
+    read = ("", [call("command_output", "b2", job="1", wait_seconds=10)])
+    answer, _messages, _brain = turn_in(workspace, EDIT, read, ("Done.", []), ("Done.", []), ("Done.", []),
+                                        ("Done.", []))
+    assert list(entry_states(workspace).values()) == [contract.UNRUN] and answer.startswith("Not done:")

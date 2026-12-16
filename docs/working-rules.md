@@ -45,13 +45,19 @@ They are also checked, not only told:
   A check is the command and the folder it ran in (`cwd`), so the same command in two folders is two checks, and the
   folder is shown in the `Not done:` line. Runs of the same tool in the same folder collapse to the latest one (twelve
   `pytest -k` runs are one check), except that a failing run is only replaced by a run of the same command, so a
-  failing full run stays failing after a narrower pass; at most twelve checks are kept, the oldest evicted, and the
-  `Not done:` line names four and then "and N more". A command that could not run (exit code 126 or 127) is reported
-  once as `could not run` and does not use up send-backs; `--version`, `--help` and `make -n` runs are not checks;
-  a check the finish check or the first send-back already followed up is not sent back a second time; a background
-  job counts at the step it started, once. Files changed by a command rather than by an edit tool count as a change
-  (found by comparing file sizes and times before and after each command, over the first 5,000 files outside folders
-  that start with a dot, `node_modules`, `__pycache__`, `venv`, `target`, `dist` and `build`). The known checks are
+  failing full run stays failing after a narrower pass, an edit or the next request (it shows as unrun until the same
+  command passes in the same folder; a leading `cd <folder> &&` counts as the folder); at most twelve checks are kept,
+  the oldest passing ones evicted first, and a failing check evicted anyway keeps the run red until it passes again;
+  the `Not done:` line names four and then "and N more". A command that could not run (exit code 126 or 127) is
+  reported once as `could not run` and does not use up send-backs; `--version`, `--help` and `make -n` runs are not
+  checks; a check the finish check or the first send-back already followed up (same command, same folder) is not sent
+  back a second time; a background job counts at the step it started, once. Files changed by a command rather than
+  by an edit tool count as a change, except when the command is itself a check (a test run writing `.coverage` is
+  not an edit). In a git project the change is read from `git status` (untracked files included, `.gitignore`
+  respected, `.arty` left out) with the size and time of each listed file, before and after the command; outside git
+  it compares sizes and times of the first 5,000 files outside folders that start with a dot, `node_modules`,
+  `__pycache__`, `venv`, `target`, `dist` and `build`, so a same-size write with the old time, or a change past 5,000
+  files, is missed there. The known checks are
   forgotten by `/clear` and `/resume`, and `/rewind` takes them back to what was known before that request.
 
 If the model writes `.arty/scratchpad.md` or `.arty/history.md` anyway, that is allowed without asking, and
