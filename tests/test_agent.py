@@ -982,6 +982,8 @@ def test_the_same_call_with_a_new_result_each_time_is_not_taken_for_being_stuck(
 
 
 class LongBuild:
+    wake = None
+
     def __init__(self, polls_before_done):
         self.polls_left = polls_before_done
 

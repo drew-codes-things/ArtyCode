@@ -29,7 +29,7 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar
 
-from arty_cli import agent, context, context_slider, look, permissions, prompt_line, remote, suggest, tools, view, waiting, wrap
+from arty_cli import agent, context, context_slider, look, permissions, prompt_line, remote, suggest, tools, view, wake, waiting, wrap
 
 HISTORY_FOLDER = "history"
 PROJECT_KEY_CHARS = 16
@@ -1286,12 +1286,13 @@ class Interface:
             self.show_request(text)
         return taken
 
-    def next_message(self) -> str | None:
+    def next_message(self, ready=None):
         while not self.leaving:
             try:
                 return self.messages.get(timeout=POLL_SECONDS)
             except queue.Empty:
-                continue
+                if ready is not None and ready():
+                    return wake.WOKEN
         return None
 
     def show_request(self, text: str) -> None:

@@ -7,7 +7,7 @@ import threading
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
 from arty_cli import (auto_watch, checks, claims, context, finish, hooks, learned, offering, permissions, prune, receipts,
-                      remote, repair, review, sandbox, tools, worktrees)
+                      remote, repair, review, sandbox, tools, wake, worktrees)
 from arty_cli import settings as settings_module
 
 STUCK_REPEATS = 3
@@ -253,7 +253,8 @@ def helper_definition(found: dict) -> dict:
 
 def request_of(messages: list[dict]) -> str:
     last = messages[-1] if messages else {}
-    return remote.shown_content(last.get("content")).strip() if last.get("role") == "user" else ""
+    shown = remote.shown_content(last.get("content")).strip() if last.get("role") == "user" else ""
+    return wake.user_text(shown)
 
 
 def updates_checklist(calls: list[dict]) -> bool:

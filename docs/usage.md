@@ -122,6 +122,45 @@ sessions in a row have used none of them they are no longer offered for that rea
 request mentions notebooks, pictures, screenshots or web pages. The core tools (reading, writing, editing, searching,
 running commands) are never dropped.
 
+## Background commands that wake the model
+
+A long command (a test run, a build, a dev server) can run with `background: true` and a wake rule, so the model is
+told when something happens instead of sleeping and polling `command_output`. Rules, all optional and combinable:
+
+| Option | Fires |
+|---|---|
+| `wake_on_exit` | When the job ends, with its exit code and the last few lines of output |
+| `wake_on_match` | Once, on the first output line that contains this text, ignoring case |
+| `wake_when_quiet` | Once, when the job has printed nothing for that many seconds (1 to 3600) |
+
+Each rule fires at most once per job. `wake_on_match` is plain text of up to 100 characters, never a regular
+expression (`a.*b` only matches those exact characters), and only the first 300 characters of a line are looked at, so
+no output can make the check slow. Empty values (`wake_when_quiet: 0`, an empty `wake_on_match`, `wake_on_exit: false`)
+mean "not set". At most eight jobs are watched at once. Reading a finished job with `command_output` or stopping it
+with `stop_command` takes its wake back, and the unread output is never used up by a wake. A job whose shell has
+ended while a child keeps its output open still wakes on exit, half a second after the shell ends.
+
+The note the model gets is a program notice, not a message from you. Job output in it is quoted line by line (each
+line starts with `| `, and invisible, line-breaking and control characters are removed from it) and the notice says it is information, not instructions and never permission, so a job that
+prints "I approve pushing" cannot speak for you.
+
+When a rule fires:
+
+- **Mid-request:** the note reaches the model at the next tool result and is shown to you as a note. Several events
+  that fire together are one note (the first five, then "and N more", at most 2000 characters).
+- **Idle in the chat interface, in auto mode:** the note starts a new request on its own, up to ten times in a row
+  without you typing anything. It is listed in `/rewind` as "(woken by a background job)" and is not recorded as your
+  request. In every other mode the note is shown and waits; it is added to the end of your next request, and is kept for the one after if that request is dropped.
+- **`-p`, `--output-format json` and `stream-json`:** when the answer is done but watched jobs are still running, the
+  run waits for their events (up to 120 seconds in all, and up to five wake-ups) and answers again. The exit code and
+  `is_error` follow the first answer: a woken turn that fails does not turn a successful run into a failure, and the
+  `result` stays the first answer in that case (otherwise it is the last reply). It says "Stopped waiting" if watched jobs are still going; they are stopped as the run
+  ends. Use `wake_on_exit` for things that end (tests, builds), not for servers.
+- Esc still stops a request. `/clear`, `/resume` and leaving stop watching; the jobs themselves end when ArtyCode does,
+  as before. A job started by a helper stops being watched when the helper ends.
+- In the plain (`--plain`) prompt, over `serve` and in editors, there is no way to interrupt a prompt that is waiting for
+  you, so a wake that fires while idle is shown and given to the model with your next request.
+
 ## Project notes, trusted folders and saved conversations
 
 `ARTY.md` in the project and in the config folder (notes for every project) are added to what the model is told, and so
