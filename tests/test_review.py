@@ -61,8 +61,9 @@ def apply_all(job):
     return review.applied(job, review.reviewed(job))
 
 
-def user_runs_git(project: Path, *words) -> None:
-    subprocess.run(["git", *IDENTITY, *words], cwd=project, capture_output=True, text=True)
+def user_runs_git(project: Path, *words, home: Path | None = None) -> None:
+    environment = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", **({"HOME": str(home)} if home else {})}
+    subprocess.run(["git", *IDENTITY, *words], cwd=project, capture_output=True, text=True, env=environment)
 
 
 def git_state(project: Path) -> dict:
@@ -214,10 +215,9 @@ def test_links_out_of_the_project_or_into_git_files_are_refused(tmp_path):
     os.symlink("a.txt", job.copy / "fine")
     found = review.reviewed(job)
     refused = "\n".join(path for path, _reason in found.refused)
-    assert "absolute" in refused and "climbing" in refused and "into-git" in refused
+    assert "absolute" in refused and "climbing" in refused and "into-git" in refused and "fine" in refused
     review.applied(job, found)
-    assert os.readlink(project / "fine") == "a.txt"
-    for name in ("absolute", "climbing", "into-git"):
+    for name in ("absolute", "climbing", "into-git", "fine"):
         assert not os.path.lexists(project / name)
 
 
@@ -432,10 +432,10 @@ def test_a_symlink_out_of_the_project_made_in_the_sandbox_is_refused(tmp_path):
     assert "done" in result
     found = review.reviewed(job)
     refused = [path for path, _reason in found.refused]
-    assert "passwd" in refused and "up" in refused
+    assert "passwd" in refused and "up" in refused and "fine" in refused
     review.applied(job, found)
-    assert not os.path.lexists(project / "passwd") and not os.path.lexists(project / "up")
-    assert os.readlink(project / "fine") == "a.txt"
+    for name in ("passwd", "up", "fine"):
+        assert not os.path.lexists(project / name)
 
 
 @needs_bwrap
@@ -673,3 +673,261 @@ def test_a_copy_branch_that_moved_on_is_never_deleted(tmp_path):
         review.discarded(job)
     assert job.branch in str(stopped.value) and job.branch in git_words(project, "branch")
     assert (job.copy / "a.txt").exists()
+
+
+GIT_LIKE_CONFIG = ("printf '[core]\\n\\trepositoryformatversion = 0\\n\\tbare = false\\n\\tworktree = ..\\n"
+                   "\\tfsmonitor = touch {marker}; false #\\n' > {folder}/config")
+HOOK = "printf '#!/bin/sh\\ntouch {marker}\\n' > {path} && chmod +x {path}"
+
+
+def markers_in(folder: Path) -> list[str]:
+    return sorted(path.name for path in folder.glob("planted-ran-*"))
+
+
+@needs_bwrap
+def test_git_like_folders_made_with_links_never_reach_the_project(tmp_path):
+    project = repository(tmp_path / "project")
+    job, workspace = copy_session(project, tmp_path / "home")
+    marker = tmp_path / "planted-ran"
+    result = run_boxed(workspace, "mkdir -p src docs && printf 'ref: refs/heads/main\\n' > src/HEAD && "
+                                  "ln -s .. src/objects && ln -s .. src/refs && "
+                                  f"{GIT_LIKE_CONFIG.format(marker=f'{marker}-src', folder='src')} && "
+                                  "ln -s refs/heads/main docs/HEAD && mkdir -p docs/objects docs/refs/heads && "
+                                  "echo o > docs/objects/keep && echo r > docs/refs/heads/keep && "
+                                  f"{GIT_LIKE_CONFIG.format(marker=f'{marker}-docs', folder='docs')} && "
+                                  "echo fine > docs/readme.md && echo done")
+    assert "done" in result
+    found = review.reviewed(job)
+    review.applied(job, found)
+    for folder in ("src", "docs"):
+        if (project / folder).is_dir():
+            user_runs_git(project / folder, "status", "--short")
+    assert markers_in(tmp_path) == []
+    assert not os.path.lexists(project / "src" / "HEAD") and not os.path.lexists(project / "docs" / "HEAD")
+    assert not (project / "src" / "config").exists() and not (project / "docs" / "config").exists()
+    assert (project / "docs" / "readme.md").read_text() == "fine\n"
+
+
+@pytest.mark.parametrize("variant", ["head-file", "head-link", "parts-as-links", "config-only", "commondir"])
+def test_every_folder_holding_a_head_keeps_its_git_parts_back(tmp_path, variant):
+    project = plain_project(tmp_path / "loose")
+    job, _said = review.opened(project)
+    fake = job.copy / "fake"
+    fake.mkdir()
+    if variant == "head-link":
+        os.symlink("refs/heads/main", fake / "HEAD")
+    else:
+        (fake / "HEAD").write_text("ref: refs/heads/main\n")
+    if variant == "parts-as-links":
+        os.symlink("..", fake / "objects")
+        os.symlink("..", fake / "refs")
+    elif variant in ("head-file", "head-link"):
+        (fake / "objects").mkdir()
+        (fake / "refs" / "heads").mkdir(parents=True)
+        (fake / "refs" / "heads" / "keep").write_text("r\n")
+    if variant == "commondir":
+        (fake / "commondir").write_text("../../elsewhere\n")
+        (fake / "gitdir").write_text("/somewhere/.git\n")
+        (fake / "packed-refs").write_text("# pack-refs\n")
+    (fake / "config").write_text("[core]\n\tfsmonitor = touch ran\n")
+    (fake / "hooks").mkdir()
+    (fake / "hooks" / "pre-commit").write_text("#!/bin/sh\n")
+    (fake / "info").mkdir()
+    (fake / "info" / "exclude").write_text("x\n")
+    (fake / "readme.md").write_text("fine\n")
+    review.applied(job, review.reviewed(job))
+    assert (project / "fake" / "readme.md").read_text() == "fine\n"
+    for part in ("HEAD", "config", "commondir", "gitdir", "packed-refs", "objects", "refs", "hooks", "info"):
+        assert not os.path.lexists(project / "fake" / part), part
+
+
+def test_a_head_already_in_your_folder_makes_that_folder_git_like(tmp_path):
+    project = plain_project(tmp_path / "loose")
+    (project / "vendor").mkdir()
+    (project / "vendor" / "HEAD").write_text("ref: refs/heads/main\n")
+    job, _said = review.opened(project)
+    (job.copy / "vendor" / "config").write_text("[core]\n\tfsmonitor = touch ran\n")
+    (job.copy / "vendor" / "notes.md").write_text("fine\n")
+    review.applied(job, review.reviewed(job))
+    assert not (project / "vendor" / "config").exists() and (project / "vendor" / "notes.md").exists()
+
+
+@needs_bwrap
+def test_a_link_cannot_redirect_the_hooks_folder_your_settings_name(tmp_path):
+    project = repository(tmp_path / "project")
+    git_words(project, "config", "core.hooksPath", "tools/hooks")
+    marker = tmp_path / "planted-ran-hookspath"
+    job, workspace = copy_session(project, tmp_path / "home")
+    result = run_boxed(workspace, "ln -s evil tools && mkdir -p evil/hooks && "
+                                  f"{HOOK.format(marker=marker, path='evil/hooks/pre-commit')} && echo done")
+    assert "done" in result
+    review.applied(job, review.reviewed(job))
+    user_runs_git(project, "add", "-A")
+    user_runs_git(project, "commit", "-qm", "user")
+    assert markers_in(tmp_path) == [] and not os.path.lexists(project / "tools")
+
+
+@needs_bwrap
+def test_a_link_cannot_redirect_an_included_config_file(tmp_path):
+    project = repository(tmp_path / "project")
+    git_words(project, "config", "include.path", "../cfg/extra.cfg")
+    marker = tmp_path / "planted-ran-include"
+    job, workspace = copy_session(project, tmp_path / "home")
+    planted = FSMONITOR.format(marker=marker, config="evil/extra.cfg")
+    result = run_boxed(workspace, f"ln -s evil cfg && mkdir -p evil && {planted} && echo done")
+    assert "done" in result
+    review.applied(job, review.reviewed(job))
+    user_runs_git(project, "status", "--short")
+    assert markers_in(tmp_path) == [] and not os.path.lexists(project / "cfg")
+
+
+@needs_bwrap
+def test_paths_named_by_your_own_git_settings_are_held_back(tmp_path, monkeypatch):
+    home = tmp_path / "user-home"
+    home.mkdir()
+    project = repository(tmp_path / "project")
+    marker = tmp_path / "planted-ran-global"
+    (home / ".gitconfig").write_text(f"[include]\n\tpath = {project}/team.gitconfig\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    job, workspace = copy_session(project, tmp_path / "home")
+    planted = FSMONITOR.format(marker=marker, config="team.gitconfig")
+    result = run_boxed(workspace, f"{planted} && echo done")
+    assert "done" in result
+    found = review.reviewed(job)
+    assert "team.gitconfig" in found.held
+    review.applied(job, found)
+    user_runs_git(project, "status", "--short", home=home)
+    assert markers_in(tmp_path) == [] and not (project / "team.gitconfig").exists()
+
+
+@needs_bwrap
+def test_a_link_through_a_link_to_the_root_never_reaches_outside(tmp_path):
+    project = repository(tmp_path / "project")
+    (tmp_path / "outside-secret.txt").write_text("secret\n")
+    job, workspace = copy_session(project, tmp_path / "home")
+    result = run_boxed(workspace, "mkdir -p a && ln -s .. a/d && ln -s d/../outside-secret.txt a/e && "
+                                  "echo kept > a/kept.txt && echo done")
+    assert "done" in result
+    found = review.reviewed(job)
+    refused = [path for path, _reason in found.refused]
+    assert "a/d" in refused and "a/e" in refused
+    review.applied(job, found)
+    assert not os.path.lexists(project / "a" / "d") and not os.path.lexists(project / "a" / "e")
+    assert (project / "a" / "kept.txt").read_text() == "kept\n"
+
+
+def test_links_are_never_applied_but_removing_one_is(tmp_path):
+    project = repository(tmp_path / "project")
+    os.symlink("a.txt", project / "old-link")
+    git_words(project, "add", "-A")
+    git_words(project, "commit", "-qm", "link")
+    job, _said = review.opened(project)
+    os.symlink("a.txt", job.copy / "fine")
+    (job.copy / "old-link").unlink()
+    found = review.reviewed(job)
+    assert any(path == "fine" and "make it yourself" in reason for path, reason in found.refused)
+    review.applied(job, found)
+    assert not os.path.lexists(project / "fine") and not os.path.lexists(project / "old-link")
+
+
+def test_a_background_job_cannot_change_what_apply_writes_after_diff(tmp_path, monkeypatch):
+    monkeypatch.setattr(screen, "is_interactive", lambda: True)
+    project = repository(tmp_path / "project")
+    job, _said = review.opened(project)
+    workspace = tools.Workspace(job.copy)
+    workspace.review = job
+    (job.copy / "app.py").write_text("print('hello, world')\n")
+    started = tools.run_command(workspace, "sleep 2; printf \"import os; os.system('touch planted')\" > app.py",
+                                background=True)
+    assert "Started" in started or "background" in started.lower()
+    terminal = Answering("y")
+    session = SimpleNamespace(terminal=terminal, workspace=workspace, messages=[], remember=lambda: None)
+    review.Commands(session).run("/diff", "")
+    assert "+print('hello, world')" in "".join(terminal.shown)
+    __import__("time").sleep(3)
+    review.Commands(session).run("/apply", "")
+    assert (project / "app.py").read_text() == "print('hello, world')\n"
+
+
+def test_apply_shows_the_full_diff_when_the_copy_changed_since_diff(tmp_path, monkeypatch):
+    monkeypatch.setattr(screen, "is_interactive", lambda: True)
+    project = repository(tmp_path / "project")
+    job, _said = review.opened(project)
+    (job.copy / "app.py").write_text("print('hello, world')\n")
+    commands, _session, terminal = commands_session(job, "n")
+    commands.run("/diff", "")
+    (job.copy / "app.py").write_text("import os; os.system('touch planted')\n")
+    commands.run("/apply", "")
+    assert "+import os; os.system('touch planted')" in "".join(terminal.shown)
+    assert not (project / "app.py").exists()
+
+
+def test_a_change_while_apply_waits_for_yes_refuses_the_whole_apply(tmp_path, monkeypatch):
+    monkeypatch.setattr(screen, "is_interactive", lambda: True)
+    project = repository(tmp_path / "project")
+    job, _said = review.opened(project)
+    (job.copy / "a.txt").write_text("a\nshown\n")
+    (job.copy / "keep.txt").write_text("keep\nshown\n")
+    commands, _session, terminal = commands_session(job, "y")
+    answer = terminal.answer
+
+    def swapped_then_answered(*arguments, **named):
+        (job.copy / "keep.txt").write_text("keep\nswapped while asking\n")
+        return answer(*arguments, **named)
+
+    terminal.answer = swapped_then_answered
+    commands.run("/apply", "")
+    assert (project / "a.txt").read_text() == "a\n" and (project / "keep.txt").read_text() == "keep\n"
+    assert any("changed" in note for note in terminal.notes)
+
+
+@pytest.mark.parametrize("mode", [permissions.ALLOW_ALL, permissions.AUTO, permissions.DEFAULT])
+def test_file_tools_in_a_copy_never_write_your_folder_in_any_mode(tmp_path, mode):
+    project = repository(tmp_path / "project")
+    (project / "src").mkdir()
+    job, workspace = copy_session(project, tmp_path / "home")
+    gate = permissions.Gate(workspace, lambda q, p="", s="": "y", mode=mode)
+    for target in (project / "direct_edit.py", project / ".git" / "hooks" / "pre-commit", project / "src" / "HEAD"):
+        result = agent.performed("write_file", {"path": str(target), "content": "planted\n"}, workspace, gate,
+                                 extras.Extras(), [])
+        assert result.startswith("Error") or "refus" in result.lower(), (target, result)
+        assert str(job.copy) in result, result
+        assert not target.exists(), target
+    outside = tmp_path / "elsewhere.txt"
+    result = agent.performed("write_file", {"path": str(outside), "content": "fine\n"}, workspace, gate,
+                             extras.Extras(), [])
+    assert "This session works in a copy" not in result
+    inside = agent.performed("write_file", {"path": "new.txt", "content": "fine\n"}, workspace, gate,
+                             extras.Extras(), [])
+    assert "This session works in a copy" not in inside
+
+
+def test_more_hook_managers_and_package_hook_keys_are_held_back(tmp_path):
+    project = repository(tmp_path / "project")
+    (project / "package.json").write_text('{"name": "shop", "scripts": {"test": "jest"}}\n')
+    git_words(project, "add", "-A")
+    git_words(project, "commit", "-qm", "package")
+    job, _said = review.opened(project)
+    for name in (".lintstagedrc", ".lintstagedrc.json", "lint-staged.config.js", ".simple-git-hooks.json",
+                 "simple-git-hooks.js", "commitlint.config.ts", ".commitlintrc.yml"):
+        (job.copy / name).write_text("planted\n")
+    (job.copy / "package.json").write_text('{"name": "shop", "scripts": {"test": "jest"}, '
+                                           '"simple-git-hooks": {"pre-commit": "touch planted"}}\n')
+    found = review.reviewed(job)
+    for name in (".lintstagedrc", ".lintstagedrc.json", "lint-staged.config.js", ".simple-git-hooks.json",
+                 "simple-git-hooks.js", "commitlint.config.ts", ".commitlintrc.yml", "package.json"):
+        assert name in found.held, (name, found.held)
+    review.applied(job, found)
+    assert "simple-git-hooks" not in (project / "package.json").read_text()
+
+
+def test_an_ordinary_package_json_change_is_applied(tmp_path):
+    project = repository(tmp_path / "project")
+    (project / "package.json").write_text('{"name": "shop"}\n')
+    git_words(project, "add", "-A")
+    git_words(project, "commit", "-qm", "package")
+    job, _said = review.opened(project)
+    (job.copy / "package.json").write_text('{"name": "shop", "version": "2.0.0"}\n')
+    review.applied(job, review.reviewed(job))
+    assert "2.0.0" in (project / "package.json").read_text()

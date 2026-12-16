@@ -4,7 +4,6 @@ import errno
 import hashlib
 import json
 import os
-import posixpath
 import re
 import secrets
 import shutil
@@ -57,13 +56,19 @@ HELD_NAMES = frozenset(name.casefold() for name in (
     ".pre-commit-config.yaml", ".pre-commit-hooks.yaml", "lefthook.yml", "lefthook.yaml", ".lefthook.yml",
     ".lefthook.yaml", "lefthook-local.yml", "lefthook-local.yaml", ".lefthook-local.yml", ".lefthook-local.yaml",
     ".lefthook", ".lefthook-local", ".overcommit.yml"))
+HELD_NAME_PATTERN = re.compile(r"\.lintstagedrc(\..+)?|lint-staged\.config\..+|\.?simple-git-hooks(\..+)?"
+                               r"|commitlint\.config\..+|\.commitlintrc(\..+)?", re.IGNORECASE)
+PACKAGE_FILE = "package.json"
+PACKAGE_HOOK_KEYS = ("simple-git-hooks", "lint-staged", "husky", "pre-commit", "commitlint", "gitHooks")
 GIT_PARTS = frozenset({"HEAD", "config", "config.worktree", "commondir", "gitdir", "objects", "refs", "hooks", "info",
                        "worktrees", "modules", "packed-refs", "index", "logs", "reftable", "shallow", "FETCH_HEAD",
                        "ORIG_HEAD", "description", "branches"})
-GIT_FOLDER_SIGNS = ("objects", "refs")
 GIT_HEAD = "HEAD"
 SETTING_PATHS = re.compile(r"core\.hookspath|include\.path|includeif\..*\.path", re.IGNORECASE | re.DOTALL)
 HOOKS_SETTING = "core.hookspath"
+COMMAND_SCOPE = "command"
+FILE_ORIGIN = "file:"
+CONFIG_FIELDS = 3
 TOOL_CACHES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
 SUMMARY_MARKS = {"added": "A", "changed": "M", "deleted": "D"}
 MAX_SUMMARY_LINES = 40
@@ -114,8 +119,13 @@ HELD_HEADING = ("Never applied (they can make programs run when git or ArtyCode 
                 "want them):")
 REFUSED_HEADING = "Not applied:"
 IGNORED_LINE = "{count} new file{s} git ignores (build output and the like) are left in the copy."
-LINK_OUT = "a link pointing outside the project"
-LINK_HELD = "a link into git's or ArtyCode's own files"
+LINK_NEVER = "a link (links are never applied; make it yourself if you want it)"
+COPY_MOVED = ("The copy changed after these changes were shown (a command still running?), so nothing was applied. "
+              "Look again with /diff, then /apply.")
+SHOWN_AGAIN = "The copy changed since /diff (or /diff wasn't run), so this is everything /apply would bring in:"
+WRITE_IN_REAL = ("Error: {path} is in your project folder or its git folder ({place}). This session works in a copy "
+                 "of the project, so change {suggested} instead; /apply brings the copy's changes into your folder "
+                 "after you look at them with /diff.")
 NOT_PLAIN = "not a plain file or link"
 LINKED_ON_THE_WAY = "a folder on its way in your project is a link or a file"
 FOLDER_IN_THE_WAY = "a folder is in the way in your project"
@@ -157,6 +167,8 @@ class Job:
     worktree: str
     base: str
     entries: dict
+    shown: tuple = ()
+    guarded: tuple = ()
 
     @property
     def branch(self) -> str:
@@ -558,73 +570,103 @@ def blocked_on_the_way(root: Path, path: str) -> bool:
 def held_root(path: str, named: list[str], git_like: set[str]) -> str:
     parts = path.split("/")
     for at, part in enumerate(parts):
-        if part.casefold() in HELD_NAMES:
+        if part.casefold() in HELD_NAMES or HELD_NAME_PATTERN.fullmatch(part):
             return "/".join(parts[:at + 1])
     for prefix in named:
-        if path == prefix or path.startswith(f"{prefix}/"):
-            return prefix
-    for folder in git_like:
-        rest = path[len(folder) + 1:] if folder else path
-        if (not folder or path.startswith(f"{folder}/")) and rest.split("/")[0] in GIT_PARTS:
-            return f"{folder}/{rest.split('/')[0]}" if folder else rest.split("/")[0]
+        if path == prefix or path.startswith(f"{prefix}/") or prefix.startswith(f"{path}/"):
+            return path if prefix.startswith(f"{path}/") else prefix
+    for at in range(len(parts) - 1, -1, -1):
+        folder = "/".join(parts[:at])
+        if folder in git_like and parts[at] in GIT_PARTS:
+            return "/".join(parts[:at + 1])
     return ""
 
 
-def git_like_folders(job: Job, current: dict) -> set[str]:
-    heads = ["/".join(split(path)[0]) for path, entry in current.items()
-             if split(path)[1] == GIT_HEAD and entry.kind == FILE]
-    return {folder for folder in heads
-            if any(looks_like_git_part(job, current, folder, sign) for sign in GIT_FOLDER_SIGNS)}
+def folders_above(path: str) -> list[str]:
+    parts = path.split("/")
+    return ["/".join(parts[:end]) for end in range(len(parts))]
 
 
-def looks_like_git_part(job: Job, current: dict, folder: str, sign: str) -> bool:
-    path = f"{folder}/{sign}" if folder else sign
-    if path in current and current[path].kind == FOLDER:
-        return True
-    state = state_at(job.real, path)
-    return isinstance(state, Entry) and state.kind == FOLDER
+def git_like_folders(job: Job, current: dict, changes: list) -> set[str]:
+    found = {"/".join(split(path)[0]) for path in current if split(path)[1] == GIT_HEAD}
+    asked = {folder for change in changes for folder in folders_above(change.path)} - found
+    for folder in asked:
+        state = state_at(job.real, f"{folder}/{GIT_HEAD}" if folder else GIT_HEAD)
+        if isinstance(state, Entry):
+            found.add(folder)
+    return found
 
 
-def link_problem(path: str, target: str, named: list[str]) -> str:
-    if not target or os.path.isabs(target):
-        return LINK_OUT
-    joined = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
-    if joined == ".." or joined.startswith("../"):
-        return LINK_OUT
-    if joined != "." and held_root(joined, named, set()):
-        return LINK_HELD
-    return ""
-
-
-def change_problem(job: Job, change: Change, named: list[str]) -> str:
+def change_problem(job: Job, change: Change) -> str:
     after = change.after
     if after is not None and after.kind == OTHER:
         return NOT_PLAIN
     if after is not None and after.kind == LINK:
-        problem = link_problem(change.path, after.digest, named)
-        if problem:
-            return problem
+        return LINK_NEVER
     return LINKED_ON_THE_WAY if blocked_on_the_way(job.real, change.path) else ""
 
 
-def setting_named_paths(job: Job) -> list[str]:
+def work_top(job: Job) -> Path:
     if not job.worktree:
+        return job.real
+    top = checked_git(job.real, "rev-parse", "--path-format=absolute", "--show-toplevel").strip()
+    return Path(top) if top else job.real
+
+
+def config_records(job: Job) -> list[tuple[str, str, str, str]]:
+    if not admin.system_program(admin.GIT_PROGRAM, job.real):
         return []
-    places = checked_git(job.real, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir").splitlines()
-    if len(places) < 2:
+    listed = git(job.real, "config", "--list", "--show-scope", "--show-origin", "--null")
+    if listed.returncode != 0:
         return []
-    top, git_folder = Path(places[0]), Path(places[1])
-    listed = git(job.real, "config", "--local", "--null", "--list")
+    fields = (listed.stdout or "").split("\0")
+    records = []
+    for at in range(0, len(fields) - CONFIG_FIELDS + 1, CONFIG_FIELDS):
+        scope, origin, pair = fields[at:at + CONFIG_FIELDS]
+        name, _, value = pair.partition("\n")
+        records.append((scope, origin, name, value))
+    return records
+
+
+def named_place(top: Path, origin: str, name: str, value: str) -> Path | None:
+    if not value or not SETTING_PATHS.fullmatch(name):
+        return None
+    if name.lower() == HOOKS_SETTING:
+        base = top
+    elif origin.startswith(FILE_ORIGIN):
+        base = Path(origin[len(FILE_ORIGIN):]).parent
+    else:
+        return None
+    return Path(os.path.normpath(base / os.path.expanduser(value)))
+
+
+def setting_named_paths(job: Job) -> list[str]:
+    top = work_top(job)
     found = []
-    for record in (listed.stdout or "").split("\0"):
-        name, _, value = record.partition("\n")
-        if not SETTING_PATHS.fullmatch(name) or not value:
+    for scope, origin, name, value in config_records(job):
+        place = None if scope == COMMAND_SCOPE else named_place(top, origin, name, value)
+        if place is None:
             continue
-        base = top if name.lower() == HOOKS_SETTING else git_folder
-        named = Path(os.path.normpath(base / os.path.expanduser(value)))
-        if named.is_relative_to(job.real) and named != job.real:
-            found.append(named.relative_to(job.real).as_posix())
-    return found
+        for seen in (place, Path(os.path.realpath(place))):
+            if seen.is_relative_to(job.real) and seen != job.real:
+                found.append(seen.relative_to(job.real).as_posix())
+    return list(dict.fromkeys(found))
+
+
+def package_hooks(root: Path, entry) -> object:
+    if not isinstance(entry, Entry) or entry.kind != FILE:
+        return None
+    try:
+        table = json.loads(read_limited(root, PACKAGE_FILE, SHOWN_BYTES))
+    except (OSError, ReviewError, ValueError):
+        return None
+    return {key: table.get(key) for key in PACKAGE_HOOK_KEYS} if isinstance(table, dict) else None
+
+
+def hooks_in_package_changed(job: Job, change: Change) -> bool:
+    if change.path != PACKAGE_FILE or change.after is None:
+        return False
+    return package_hooks(job.copy, change.after) != package_hooks(job.real, state_at(job.real, PACKAGE_FILE))
 
 
 def ignored_paths(job: Job, paths: list[str], notes: list[str]) -> set[str]:
@@ -653,11 +695,14 @@ def changes_between(base: dict, current: dict) -> list[Change]:
 def reviewed(job: Job) -> Review:
     current = scanned(job.copy, job.entries)
     named = setting_named_paths(job)
-    git_like = git_like_folders(job, current)
+    changes = changes_between(job.entries, current)
+    git_like = git_like_folders(job, current, changes)
     notes, held, refused, kept = [], [], [], []
-    for change in changes_between(job.entries, current):
+    for change in changes:
         root = held_root(change.path, named, git_like)
-        problem = "" if root else change_problem(job, change, named)
+        if not root and hooks_in_package_changed(job, change):
+            root = PACKAGE_FILE
+        problem = "" if root else change_problem(job, change)
         if root:
             held.append((root, change))
         elif problem:
@@ -714,12 +759,18 @@ def side(root: Path, change: Change, entry: Entry | None) -> bytes | None:
         return None
 
 
+def is_not_what_was_scanned(data: bytes, entry: Entry | None) -> bool:
+    return entry is not None and len(data) <= SHOWN_BYTES and hashlib.sha256(data).hexdigest() != entry.digest
+
+
 def file_diff(job: Job, change: Change) -> list[str]:
     path = change.path
     before = side(job.real, change, change.before)
     after = side(job.copy, change, change.after)
     if before is None or after is None:
         return [f"{path}: can't be read to show it ({change.kind})"]
+    if is_not_what_was_scanned(after, change.after):
+        raise ReviewError(CHANGED_IN_COPY.format(path=path))
     old_lines, new_lines = shown_text(before), shown_text(after)
     if old_lines is None or new_lines is None:
         both = change.before is not None and change.after is not None
@@ -818,12 +869,6 @@ def copied_into(source: int, folder: int, name: str, change: Change) -> None:
     os.replace(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)
 
 
-def linked_into(folder: int, name: str, target: str) -> None:
-    temporary = f"{TEMP_LEAD}{secrets.token_hex(TEMP_TOKEN_BYTES)}"
-    os.symlink(target, temporary, dir_fd=folder)
-    os.replace(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)
-
-
 def copy_source(job: Job, change: Change) -> int:
     folders, name = split(change.path)
     try:
@@ -838,31 +883,8 @@ def copy_source(job: Job, change: Change) -> int:
         os.close(folder)
 
 
-def copy_link(job: Job, change: Change) -> str:
-    folders, name = split(change.path)
-    try:
-        folder = opened_folder(job.copy, folders)
-        try:
-            target = os.readlink(name, dir_fd=folder)
-        finally:
-            os.close(folder)
-    except OSError:
-        raise ReviewError(CHANGED_IN_COPY.format(path=change.path)) from None
-    if target != change.after.digest:
-        raise ReviewError(CHANGED_IN_COPY.format(path=change.path))
-    return target
-
-
 def written(job: Job, change: Change) -> None:
     folders, name = split(change.path)
-    if change.after.kind == LINK:
-        target = copy_link(job, change)
-        folder = made_folder(job.real, folders)
-        try:
-            linked_into(folder, name, target)
-        finally:
-            os.close(folder)
-        return
     source = copy_source(job, change)
     try:
         folder = made_folder(job.real, folders)
@@ -919,7 +941,17 @@ def remembered(job: Job, done: list[Change]) -> None:
     saved(job)
 
 
+def snapshot_of(found: Review) -> tuple:
+    def key(entry):
+        return None if entry is None else (entry.kind, entry.digest, entry.executable)
+
+    changes = tuple((change.path, key(change.before), key(change.after)) for change in found.changes)
+    return changes, tuple(found.held), tuple(found.refused)
+
+
 def applied(job: Job, found: Review) -> list[str]:
+    if snapshot_of(reviewed(job)) != snapshot_of(found):
+        raise ReviewError(COPY_MOVED)
     conflicts = unsaved(job, found)
     if conflicts:
         template = UNSAVED_GIT if job.worktree else UNSAVED_PLAIN
@@ -998,6 +1030,33 @@ def headless_end(workspace, wanted_result: str, answered: bool) -> tuple[str, bo
     return "\n".join([f"Applied to {job.real}:", *lines, *tail_lines(found)]), True
 
 
+def guarded_places(job: Job) -> tuple:
+    if not job.guarded:
+        places = [job.real]
+        if job.worktree:
+            common = git(job.real, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir",
+                         "--git-common-dir")
+            places += [Path(line) for line in (common.stdout or "").splitlines() if line]
+        job.guarded = tuple(dict.fromkeys(Path(os.path.realpath(place)) for place in places))
+    return job.guarded
+
+
+def write_refusal(workspace, path: str) -> str:
+    job = getattr(workspace, "review", None)
+    if job is None or not path:
+        return ""
+    written_path = workspace.as_written(path)
+    seen = (written_path, Path(os.path.realpath(written_path)))
+    if all(place.is_relative_to(job.top) for place in seen):
+        return ""
+    for guarded in guarded_places(job):
+        if any(place.is_relative_to(guarded) for place in seen):
+            inside = next((place for place in seen if place.is_relative_to(job.real)), None)
+            suggested = job.copy / inside.relative_to(job.real) if inside is not None else job.copy
+            return WRITE_IN_REAL.format(path=written_path, place=guarded, suggested=suggested)
+    return ""
+
+
 def left_note(job: Job) -> str:
     try:
         return "" if reviewed(job).is_empty() else LEFT_PENDING.format(copy=job.copy, real=job.real)
@@ -1024,19 +1083,29 @@ class Commands:
         return True
 
     def show_diff(self, job: Job) -> None:
+        self.workspace.stop_jobs()
         found = reviewed(job)
         if found.is_empty():
             self.terminal.note(NO_CHANGES)
             return
-        self.terminal.show_output(diff_text(job, found) + "\n")
+        text = diff_text(job, found)
+        job.shown = snapshot_of(found)
+        self.terminal.show_output(text + "\n")
 
     def apply(self, job: Job) -> None:
+        self.workspace.stop_jobs()
         found = reviewed(job)
         if not found.changes:
             self.terminal.note("\n".join([NOTHING_TO_APPLY, *tail_lines(found)]).strip())
             return
-        for line in summary_lines(found):
-            self.terminal.note(f"  {line}")
+        if snapshot_of(found) != job.shown:
+            text = diff_text(job, found)
+            self.terminal.note(SHOWN_AGAIN)
+            self.terminal.show_output(text + "\n")
+            job.shown = snapshot_of(found)
+        else:
+            for line in summary_lines(found):
+                self.terminal.note(f"  {line}")
         count = len(found.changes)
         question = f"Apply these {count} change{'' if count == 1 else 's'} to {job.real}?"
         if asked(self.terminal, question, APPLY_CHOICES) != permissions.YES:

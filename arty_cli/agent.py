@@ -7,7 +7,7 @@ import threading
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
 from arty_cli import (auto_watch, checks, claims, context, finish, hooks, offering, permissions, prune, receipts,
-                      remote, repair, sandbox, tools, worktrees)
+                      remote, repair, review, sandbox, tools, worktrees)
 from arty_cli import settings as settings_module
 
 STUCK_REPEATS = 3
@@ -445,6 +445,10 @@ def gate_refusal(name: str, arguments: dict, gate, extras, decision: str = "", r
 
 
 def reason_not_to_run(name: str, arguments: dict, workspace, gate, extras, decision: str, reason: str) -> str | None:
+    changes_files = name in tools.CHANGING_TOOLS
+    in_real_folder = review.write_refusal(workspace, str(arguments.get("path") or "")) if changes_files else ""
+    if in_real_folder:
+        return in_real_folder
     denied = gate.rule_refusal(name, arguments)
     if denied:
         return denied
