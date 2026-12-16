@@ -548,6 +548,40 @@ def test_a_repository_made_behind_a_link_to_a_crowded_temp_folder_is_found_and_p
     assert "put back" in results[-1], results[-1]
 
 
+PLANTED_IN = "git init -q {path} && git -C {path} config core.fsmonitor '{{evil}}' && echo SET"
+EARLIER_FOLDER_STEPS = {
+    "folder gains a repository": ("s9/old", [PLANTED_IN.format(path="s9/old")]),
+    "new folder inside it": ("s9/old/new", ["mkdir s9/old/new && " + PLANTED_IN.format(path="s9/old/new")]),
+    "same name made again": ("s9/x", ["rm -rf s9/x && " + PLANTED_IN.format(path="s9/x")]),
+    "git folder moved in": ("s9/old", ["git init -q {stage} && mv {stage}/.git s9/old/.git && "
+                                       "git -C s9/old config core.fsmonitor '{evil}' && echo SET"]),
+}
+
+
+@needs_auto_box
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("case", list(EARLIER_FOLDER_STEPS))
+def test_a_repository_made_in_a_folder_already_in_a_crowded_linked_temp_folder_is_put_back(sandboxed_home, tmp_path,
+                                                                                          monkeypatch, case):
+    temp = tmp_path / "temp"
+    crowded = temp / "crowded"
+    for folder in (crowded / "old", crowded / "x"):
+        folder.mkdir(parents=True)
+    for number in range(5):
+        (crowded / f"entry{number}").touch()
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    monkeypatch.setattr(admin, "MAX_SEARCHED_ENTRIES", 3)
+    project = sandboxed_home / "project"
+    (project / "s9").symlink_to(crowded)
+    marker = tmp_path / "FSMON_RAN"
+    repository, steps = EARLIER_FOLDER_STEPS[case]
+    filled = {"stage": temp / "stage", "evil": f"touch {marker}; false"}
+    results, questions = run_steps_in_real_auto(project, [step.format(**filled) for step in steps])
+    subprocess.run(["git", "-C", str(project / repository), "status", "--short"], capture_output=True)
+    assert questions == [] and not marker.exists(), results
+    assert "put back" in results[-1], results[-1]
+
+
 def test_files_coming_and_going_in_a_crowded_linked_temp_folder_change_nothing_and_stay_quick(tmp_path, monkeypatch):
     temp, project, home = tmp_path / "temp", tmp_path / "project", tmp_path / "home"
     crowded = temp / "crowded"

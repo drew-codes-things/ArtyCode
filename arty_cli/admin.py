@@ -1521,6 +1521,15 @@ def known_names(search: RepositorySearch, folder: str, had_marker: bool) -> froz
     return frozenset(children | ({GIT_FOLDER} if had_marker else set()))
 
 
+def registered_subfolders(search: RepositorySearch, entries: list[os.DirEntry]) -> None:
+    for entry in entries:
+        if len(search.folders) >= MAX_SEARCHED_FOLDERS:
+            return
+        changed = folder_time(entry.path) if is_searched_folder(entry) and entry.path not in search.folders else None
+        if changed is not None:
+            search.folders[entry.path] = (changed, time.time_ns())
+
+
 def newly_named(search: RepositorySearch, folder: str, seen_before: bool, had_marker: bool) -> list[str]:
     entries = None if is_within(Path(folder), search.root) else all_entries(folder)
     if entries is None or len(entries) > MAX_TRACKED_NAMES:
@@ -1528,6 +1537,8 @@ def newly_named(search: RepositorySearch, folder: str, seen_before: bool, had_ma
         return []
     names = frozenset(entry.name for entry in entries)
     known = search.names.get(folder)
+    if known is None and not seen_before:
+        registered_subfolders(search, entries)
     if known is None:
         known = known_names(search, folder, had_marker) if seen_before else names
     search.names[folder] = names
