@@ -164,3 +164,23 @@ def test_a_submodule_config_runs_nothing_for_diff(place):
     top = superproject(place)
     assert commands.git_output(top, "diff", "HEAD") is not None
     assert fired(place) == set()
+
+
+@posix_only
+def test_an_include_of_standard_input_reads_nothing_planted(place):
+    repo = repository(place)
+    git(repo, "config", "include.path", "/dev/stdin")
+    planted = place / "planted.config"
+    planted.write_text(f"[filter \"planted\"]\n\tclean = {trap(place, 'stdin-clean', 'exec cat')}\n")
+    (repo / ".gitattributes").write_text("*.txt filter=planted\n")
+    (repo / "a.txt").write_text("changed\n")
+    kept = os.dup(0)
+    opened = os.open(planted, os.O_RDONLY)
+    try:
+        os.dup2(opened, 0)
+        commands.git_output(repo, "add", "a.txt")
+    finally:
+        os.dup2(kept, 0)
+        os.close(kept)
+        os.close(opened)
+    assert fired(place) == set()

@@ -114,4 +114,6 @@ def run(start: list[str], words, run=subprocess.run, environ=os.environ, **optio
         return subprocess.CompletedProcess([*start, *words], 1, "", REFUSED.format(subcommand=subcommand, name=blocked))
     lazy = [NO_LAZY_FETCH] if is_partial_clone(names) else []
     overrides = settings_environment(neutral_settings(names))
+    if "input" not in options:
+        options.setdefault("stdin", subprocess.DEVNULL)
     return run([*start, *lazy, *without_programs(words)], env={**quiet, **overrides}, **options)
