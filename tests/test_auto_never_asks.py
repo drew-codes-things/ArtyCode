@@ -603,6 +603,45 @@ def test_a_linked_temp_folder_growing_past_what_can_be_listed_puts_its_link_back
     assert put_back_first in results[1] and ("put back" in results[1] or "put back" in results[2]), results
 
 
+CROWDED_HERE = "mkdir -p s9/D && for number in 1 2 3 4 5; do : > s9/D/f$number; done"
+NEW_CROWDED_STEPS = {
+    "repository in a new folder of a new crowded folder": (
+        "s9/D/old", ["ln -s {small} s9", f"{CROWDED_HERE} && mkdir s9/D/old && " + PLANTED_IN.format(path="s9/D/old")]),
+    "two levels down": (
+        "s9/D/old/deep", ["ln -s {small} s9",
+                          f"{CROWDED_HERE} && mkdir -p s9/D/old/deep && " + PLANTED_IN.format(path="s9/D/old/deep")]),
+    "crowded first, repository later": (
+        "s9/D/old/deep", ["ln -s {small} s9", f"{CROWDED_HERE} && mkdir -p s9/D/old",
+                          PLANTED_IN.format(path="s9/D/old/deep")]),
+    "crowded with folders first, repository later": (
+        "s9/D/old/deep", ["ln -s {small} s9", f"{CROWDED_HERE} && mkdir -p s9/D/old/deep",
+                          PLANTED_IN.format(path="s9/D/old/deep")]),
+    "link to a folder made crowded later": (
+        "s9/old", ["ln -s {later} s9", "mkdir -p {later}/old && for number in 1 2 3 4 5; do : > {later}/f$number; done "
+                   "&& " + PLANTED_IN.format(path="s9/old")]),
+}
+
+
+@needs_auto_box
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("case", list(NEW_CROWDED_STEPS))
+def test_a_repository_in_a_folder_crowded_during_the_session_behind_a_link_is_put_back(sandboxed_home, tmp_path,
+                                                                                       monkeypatch, case):
+    temp = tmp_path / "temp"
+    small = temp / "small"
+    small.mkdir(parents=True)
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    monkeypatch.setattr(admin, "MAX_SEARCHED_ENTRIES", 3)
+    project = sandboxed_home / "project"
+    marker = tmp_path / "FSMON_RAN"
+    repository, steps = NEW_CROWDED_STEPS[case]
+    filled = {"small": small, "later": temp / "later", "evil": f"touch {marker}; false"}
+    results, questions = run_steps_in_real_auto(project, [step.format(**filled) for step in steps] + ["true"])
+    subprocess.run(["git", "-C", str(project / repository), "status", "--short"], capture_output=True)
+    assert questions == [] and not marker.exists(), results
+    assert any("put back" in result for result in results), results
+
+
 def test_files_coming_and_going_in_a_crowded_linked_temp_folder_change_nothing_and_stay_quick(tmp_path, monkeypatch):
     temp, project, home = tmp_path / "temp", tmp_path / "project", tmp_path / "home"
     crowded = temp / "crowded"

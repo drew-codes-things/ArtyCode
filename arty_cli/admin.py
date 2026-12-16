@@ -1491,16 +1491,16 @@ def is_fully_tracked(search: RepositorySearch, target: Path) -> bool:
     return all(folder in search.names for folder in search.unsearched if is_within(Path(folder), target))
 
 
-def linked_states(search: RepositorySearch) -> frozenset[tuple[str, str, bool]]:
+def linked_states(search: RepositorySearch) -> frozenset[tuple[str, str, bool, bool]]:
     found = set()
     for link in search.links:
         if os.path.islink(link):
             target = real_place(link)
-            found.add((link, str(target), is_fully_tracked(search, target)))
+            found.add((link, str(target), target.is_dir(), is_fully_tracked(search, target)))
     return frozenset(found)
 
 
-def unwatched_links(search: RepositorySearch) -> frozenset[tuple[str, str, bool]]:
+def unwatched_links(search: RepositorySearch) -> frozenset[tuple[str, str, bool, bool]]:
     return frozenset(state for state in linked_states(search) if is_unwatched_link(search, state[0]))
 
 
@@ -1546,10 +1546,13 @@ def newly_named(search: RepositorySearch, folder: str, seen_before: bool, had_ma
         return []
     names = frozenset(entry.name for entry in entries)
     known = search.names.get(folder)
-    if known is None and not seen_before:
+    if known is None and seen_before:
+        known = known_names(search, folder, had_marker)
+    elif known is None and os.path.dirname(folder) in search.folders:
+        known = frozenset()
+    elif known is None:
         registered_subfolders(search, entries)
-    if known is None:
-        known = known_names(search, folder, had_marker) if seen_before else names
+        known = names
     search.names[folder] = names
     fresh = [entry for entry in entries if entry.name not in known or (had_marker and entry.name == GIT_FOLDER)]
     marker = next((git_marker_folder(entry) for entry in fresh if entry.name == GIT_FOLDER), None)

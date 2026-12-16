@@ -108,14 +108,17 @@ same `bwrap`.
   write outside the project) is followed, so a repository made there and linked in counts as one inside the project,
   even when the link was made first and the repository later. A folder with more than 2,000 entries is not searched,
   and the status line warns about it. For such a folder reached through a link (a crowded `/tmp`, say) the names in
-  it are remembered (up to 200,000) and every name that appears later is searched. The folders already in it when it
-  is first seen are watched too: when one of them changes it is searched in full, so a repository made in it, in a new
-  folder inside it, under its name after it was removed, or by moving a `.git` into it is found and put back like any
-  other, whether the link is new or was there before ArtyCode started. Not covered: a repository made deeper inside a
-  folder that was already there, while the folder directly above it has not changed since; and, past 200,000 folders
-  searched in all, the folders not reached (the status line keeps warning). A link made, pointed somewhere else or
-  whose folder grew past 200,000 names during the session, that leads to a temp folder itself or to a folder the
-  search could not fully cover, counts as a change that can run code later: it is put back (moved aside, with a note), since what was in that folder before can't be told apart from what the command made. A linked worktree's `config.worktree` outside the project is read-only with the rest of your home folder.
+  it are remembered (up to 200,000) and every name that appears later is searched. A crowded folder that appears
+  inside a folder already being watched (one made by a command, say) is searched in full. The folders already in a
+  crowded link target when it is first seen are watched too: when one of them changes it is searched in full, so a
+  repository made in it, in a new folder inside it, under its name after it was removed, or by moving a `.git` into it
+  is found and put back like any other, whether the link is new or was there before ArtyCode started. Not covered: a
+  repository made deeper inside a folder that was already in such a target when it was first seen, while the folder
+  directly above it has not changed since; and, past 200,000 folders searched in all, the folders not reached (the
+  status line keeps warning). A link made, pointed somewhere else, whose missing target was made, or whose folder
+  grew past 200,000 names during the session, that leads to a temp folder itself or to a folder the search could not
+  fully cover, counts as a change that can run code later: it is put back (moved aside, with a note), since what was
+  in that folder before can't be told apart from what the command made. A linked worktree's `config.worktree` outside the project is read-only with the rest of your home folder.
   Every folder between the project or a temp folder and one of these places is mounted onto itself, so it can't be
   renamed or replaced (`mv .git .old` fails with "Device or resource busy"). Because the project's git settings are
   read-only, `git config core.autocrlf false` and `git remote add` fail in the sandbox and are reported as blocked
