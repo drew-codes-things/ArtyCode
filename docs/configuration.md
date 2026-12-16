@@ -29,7 +29,7 @@ the server speaks the Messages API or is OpenAI-compatible, and saves it as one 
 settings file (name, url, key, protocol; an empty protocol means OpenAI-compatible). Run it again with an existing name to
 update that server. `arty-cli login outside list` shows the saved servers without their keys and
 `arty-cli login outside remove <name>` removes one. Several servers can be saved at once and `/model` lists the models of
-all of them as `outside/<name>/<model>`; a server that can't be reached shows as unreachable without hiding the others.
+all of them as `outside/<name>/<model>`; a server that can't be reached is left out without hiding the others.
 
 A file written before servers had names, with `outside_url` and `outside_key` (and `ARTY_OUTSIDE_URL`,
 `ARTY_OUTSIDE_KEY`, `ARTY_OUTSIDE_PROTOCOL`), keeps working as one server named `outside` whose models are listed as
@@ -41,8 +41,8 @@ For every model on every server ArtyCode asks the server what it can do and uses
 (used unless `context_tokens` is set, and explained by `/context`), the reply size (the model's output limit, never
 above 64000), whether it thinks and at which effort levels, whether it takes images, and whether it takes tools. Tools
 are left out for a model that can't take them and images are replaced by a short note for a model that can't see them.
-Thinking shows through the same live thinking line as for any model, and the effort you pick applies to each model that
-has effort levels. When a server reports nothing, ArtyCode uses a 12288 token window, a 16000 token reply and no thinking
+Thinking shows through the same live thinking line as for any model. For now the effort level of a remote model comes
+from the `thinking` level in its `model_overrides` entry (below), sent only where the server accepts an effort. When a server reports nothing, ArtyCode uses a 12288 token window, a 16000 token reply and no thinking
 or effort fields. When a server answers that it doesn't know a field, ArtyCode remembers that for that model on that
 server, leaves the field out from then on and repeats the request once; when it answers that the conversation is longer
 than a context window it states, ArtyCode remembers that window for the model and the usual summarising follows. `/model` shows a short line of features next to each model.
