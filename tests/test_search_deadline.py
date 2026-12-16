@@ -34,12 +34,18 @@ def test_the_stopped_matcher_does_not_linger(tmp_path, workspace, monkeypatch):
 
 
 def test_stopping_with_the_stop_key_ends_the_matcher(tmp_path, workspace, monkeypatch):
+    import _thread
     (tmp_path / "slow.txt").write_text("x" * 60 + "\n")
     started = []
     real = tools.start_matcher
-    monkeypatch.setattr(tools, "start_matcher", lambda *arguments: started.append(real(*arguments)) or started[-1])
-    import _thread
-    threading.Timer(0.5, _thread.interrupt_main).start()
+
+    def start_then_interrupt(*arguments):
+        process = real(*arguments)
+        started.append(process)
+        threading.Timer(0.3, _thread.interrupt_main).start()
+        return process
+
+    monkeypatch.setattr(tools, "start_matcher", start_then_interrupt)
     with pytest.raises(KeyboardInterrupt):
         tools.run("search", {"pattern": NESTED_REPEATS}, workspace)
     assert started[0].poll() is not None
