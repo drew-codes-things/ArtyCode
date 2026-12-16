@@ -1622,16 +1622,16 @@ DEFINITIONS = [
              ["pattern"]),
     function("run_command", "Run a shell command in the project folder (bash on Linux, PowerShell on Windows). "
                             "Returns the output with stderr included, and the exit code; long output is trimmed to "
-                            "its start and end, so there is no need for 2>&1 or tail. To run it in a subfolder pass "
+                            "its start and end, so no 2>&1 or tail is needed. To run it in a subfolder pass "
                             "cwd instead of cd. It is stopped after timeout_seconds "
                             f"(default {DEFAULT_COMMAND_SECONDS}); give long installs and builds more. Servers and "
                             "watchers never end, so start them with background: true. Instead of polling "
-                            "command_output add wake_on_exit, wake_on_match (text in a line) or "
-                            f"wake_when_quiet (seconds); -p waits {wake.PRINT_WAIT_SECONDS} s at most.",
+                            "command_output add wake_on_exit, wake_on_match (text) or wake_when_quiet "
+                            f"(seconds); one-shot (print) runs wait {wake.PRINT_WAIT_SECONDS} s at most.",
              {"command": TEXT, "timeout_seconds": NUMBER,
               "background": {"type": "boolean"},
               "wake_on_exit": {"type": "boolean"}, "wake_on_match": TEXT, "wake_when_quiet": NUMBER,
-              "cwd": {**TEXT, "description": "folder inside the project"}},
+              "cwd": {**TEXT, "description": "folder in the project"}},
              ["command"]),
     function("command_output", "Read new output from a background job. Waits up to "
                                f"wait_seconds (default {DEFAULT_OUTPUT_WAIT_SECONDS}) for the job to finish first; "

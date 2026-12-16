@@ -153,6 +153,7 @@ class Conversation:
         self.cleared_changes = []
         self.auto_wakes = 0
         self.held_wakes = []
+        self.first_answer, self.wake_failed = "", False
         self.listing = models.Listing(lambda: models.listed_for(self.client, self.client.model))
         self.turns = []
         self.request, self.done = "", []
@@ -428,9 +429,11 @@ class Conversation:
                                offered=self.sent_definitions())
         except KeyboardInterrupt:
             self.abandon_turn(self.done, (self.remote.stop_reason() if self.remote else "") or "Stopped.")
+            self.keep_dropped_wakes(held)
             return False
         except providers.ERRORS as error:
             self.abandon_turn(self.done, str(error) if is_lasting(error) else f"{error} {ASK_AGAIN}")
+            self.keep_dropped_wakes(held)
             return False
         finally:
             self.terminal.stopped_listening()
@@ -481,6 +484,10 @@ class Conversation:
         if note:
             self.held_wakes.append(wake.message_of(note))
 
+    def keep_dropped_wakes(self, held: str) -> None:
+        if held and len(self.messages) <= self.turn_start:
+            self.held_wakes.insert(0, held)
+
     def forget_wakes(self) -> None:
         self.workspace.stop_watching()
         self.held_wakes, self.auto_wakes = [], 0
@@ -503,13 +510,14 @@ class Conversation:
 
     def carry_on_after_wakes(self) -> None:
         started = time.monotonic()
+        self.wake_failed = False
         try:
             for _ in range(wake.MAX_PRINT_WAKES):
                 note = wake.wait_for_note(self.workspace, wake.PRINT_WAIT_SECONDS - (time.monotonic() - started))
                 if not note:
                     break
                 self.terminal.note(note, "accent")
-                self.ask(wake.message_of(note), program=True)
+                self.wake_failed = not self.ask(wake.message_of(note), program=True) or self.wake_failed
         except KeyboardInterrupt:
             self.terminal.note("Stopped.", "error")
         if wake.is_watching(self.workspace):
@@ -675,7 +683,7 @@ class Conversation:
         for message in messages:
             content = message.get("content")
             if message.get("role") == "user" and isinstance(content, str) and not content.startswith(PROGRAM_LEADS):
-                return content
+                return wake.user_text(content)
         return self.request
 
     def handoff_note(self, messages: list[dict], instructions: str, room: int) -> str:

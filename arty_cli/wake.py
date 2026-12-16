@@ -1,3 +1,4 @@
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -24,6 +25,12 @@ MAX_PRINT_WAKES = 5
 PRINT_WAIT_SECONDS = 120
 WAIT_POLL_SECONDS = 0.1
 EXIT_OUTPUT_GRACE_SECONDS = 0.5
+
+ESCAPE_SEQUENCE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]")
+UNSEEN = re.compile("[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e"
+                    "\u2060-\u2064\u2066-\u2069\ufeff]")
+WINDOW_LEAD = "..."
+WINDOW_BEFORE_CHARS = 30
 
 MORE_LINE = "\n... and {count} more"
 
@@ -56,9 +63,32 @@ class Event:
     lines: list[str]
 
 
-def quoted(lines: list[str]) -> str:
-    kept = [line.replace("\r", "").rstrip("\n")[:EXCERPT_LINE_CHARS] for line in lines if line.strip()]
-    return "\n".join(f"{QUOTE}{line}" for line in kept)[:MAX_EXCERPT_CHARS]
+def cleaned(text: str) -> str:
+    return UNSEEN.sub("", ESCAPE_SEQUENCE.sub("", text))
+
+
+def pieces_of(lines: list[str]) -> list[str]:
+    return [cleaned(piece) for line in lines for piece in line.splitlines()]
+
+
+def window_around(line: str, literal: str) -> str:
+    if len(line) <= EXCERPT_LINE_CHARS:
+        return line
+    found = line.lower().find(literal)
+    if found < EXCERPT_LINE_CHARS - len(literal):
+        return line[:EXCERPT_LINE_CHARS]
+    start = found - WINDOW_BEFORE_CHARS
+    return WINDOW_LEAD + line[start:start + EXCERPT_LINE_CHARS - len(WINDOW_LEAD)]
+
+
+def quoted(lines: list[str], literal: str = "") -> str:
+    kept = [piece for piece in pieces_of(lines) if piece.strip()]
+    shown = [window_around(piece, literal) if literal else piece[:EXCERPT_LINE_CHARS] for piece in kept]
+    return "\n".join(f"{QUOTE}{line}" for line in shown)[:MAX_EXCERPT_CHARS]
+
+
+def user_text(content: str) -> str:
+    return content.split(f"\n\n{WAKE_LEAD}", 1)[0] if not content.startswith(WAKE_LEAD) else ""
 
 
 def state_of(job) -> str:
@@ -189,7 +219,7 @@ def describe(event: Event, job_id: str, job) -> str:
     else:
         lead = f"job {job_id} has printed no output for {job.wake.quiet_seconds} s ({state_of(job)})"
         label = "Its last output:"
-    shown = quoted(event.lines)
+    shown = quoted(event.lines, job.wake.literal if event.kind == "match" else "")
     return f"{lead}. {label}\n{shown}" if shown else lead
 
 

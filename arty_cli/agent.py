@@ -254,7 +254,7 @@ def helper_definition(found: dict) -> dict:
 def request_of(messages: list[dict]) -> str:
     last = messages[-1] if messages else {}
     shown = remote.shown_content(last.get("content")).strip() if last.get("role") == "user" else ""
-    return "" if shown.startswith(wake.WAKE_LEAD) else shown
+    return wake.user_text(shown)
 
 
 def updates_checklist(calls: list[dict]) -> bool:

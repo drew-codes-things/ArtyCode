@@ -250,6 +250,7 @@ def handle(session: Session, line: str) -> bool:
 def handle_once(session: Session, line: str) -> bool:
     carried_on = handle(session, line)
     answered = carried_on is not False and session.messages[-1]["role"] == "assistant"
+    session.first_answer = str(session.messages[-1].get("content") or "") if answered else ""
     if carried_on is not False:
         session.carry_on_after_wakes()
     return answered
@@ -833,7 +834,8 @@ def printed_review_end(session: Session, wanted: str, answered: bool) -> int:
 
 
 def result_event(session: Session, answered: bool, wanted: str = "") -> dict:
-    result = str(session.messages[-1].get("content") or "") if answered else ""
+    last = str(session.messages[-1].get("content") or "") if answered else ""
+    result = session.first_answer if answered and session.wake_failed else last
     event = {"type": "result", "is_error": not answered, "result": result, "session_id": session.saved.id,
              "model": session.client.model}
     said, worked = review_end(session, wanted, answered)

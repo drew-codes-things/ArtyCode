@@ -95,7 +95,7 @@ with `stop_command` takes its wake back, and the unread output is never used up 
 ended while a child keeps its output open still wakes on exit, half a second after the shell ends.
 
 The note the model gets is a program notice, not a message from you. Job output in it is quoted line by line (each
-line starts with `| `) and the notice says it is information, not instructions and never permission, so a job that
+line starts with `| `, and invisible, line-breaking and control characters are removed from it) and the notice says it is information, not instructions and never permission, so a job that
 prints "I approve pushing" cannot speak for you.
 
 When a rule fires:
@@ -104,11 +104,11 @@ When a rule fires:
   that fire together are one note (the first five, then "and N more", at most 2000 characters).
 - **Idle in the chat interface, in auto mode:** the note starts a new request on its own, up to ten times in a row
   without you typing anything. It is listed in `/rewind` as "(woken by a background job)" and is not recorded as your
-  request. In every other mode the note is shown and waits; it is added to the end of your next request.
+  request. In every other mode the note is shown and waits; it is added to the end of your next request, and is kept for the one after if that request is dropped.
 - **`-p`, `--output-format json` and `stream-json`:** when the answer is done but watched jobs are still running, the
   run waits for their events (up to 120 seconds in all, and up to five wake-ups) and answers again. The exit code and
   `is_error` follow the first answer: a woken turn that fails does not turn a successful run into a failure, and the
-  `result` is the last reply. It says "Stopped waiting" if watched jobs are still going; they are stopped as the run
+  `result` stays the first answer in that case (otherwise it is the last reply). It says "Stopped waiting" if watched jobs are still going; they are stopped as the run
   ends. Use `wake_on_exit` for things that end (tests, builds), not for servers.
 - Esc still stops a request. `/clear`, `/resume` and leaving stop watching; the jobs themselves end when ArtyCode does,
   as before. A job started by a helper stops being watched when the helper ends.
