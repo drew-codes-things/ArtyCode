@@ -69,7 +69,8 @@ reported as blocked, with the reason, when it ends with an error. What counts as
 
 On Linux with bubblewrap (`bwrap`), every command runs in the **auto sandbox**, so the operating system holds the line
 as well. `bwrap` itself is found once, when ArtyCode starts, and only in a `PATH` folder your account can't change
-(such as `/usr/bin`), so a `bwrap` written into a project's `.venv/bin` is never used; if the one found disappears,
+(such as `/usr/bin`) and only when your account can't change the `bwrap` file itself either, so a `bwrap` written
+into a project's `.venv/bin` is never used; if the one found disappears,
 each command stops with a message saying so instead of running outside. The sandbox `"sandbox"` switches on uses the
 same `bwrap`.
 
@@ -252,7 +253,8 @@ Known limits of auto mode:
 - A program named through something other than a plain variable, substitution or wildcard (an `eval` of a string
   built from pieces, a program name read from a file) is not caught.
 - Without bubblewrap (Windows, macOS, or Linux without `bwrap`) commands are not confined, so auto runs every
-  command directly. The same holds when `bwrap` is only in a folder your account can change, and when ArtyCode runs
+  command directly. The same holds when `bwrap` is only in a folder your account can change or is a file your
+  account can change, and when ArtyCode runs
   as root, since root can change every folder.
 - Inside the auto sandbox your files stay readable, secret files included (only secret-looking variables are left
   out), and the network stays on, so a command could read a file and send it somewhere. ArtyCode no longer asks before

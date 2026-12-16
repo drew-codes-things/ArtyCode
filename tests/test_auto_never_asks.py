@@ -326,6 +326,16 @@ def test_bwrap_is_only_found_where_neither_you_nor_a_command_can_change_it(tmp_p
     assert found == "" or not Path(found).is_relative_to(tmp_path)
 
 
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs a user that file modes apply to")
+@pytest.mark.parametrize("mode, used", [(0o755, False), (0o775, False), (0o555, True)])
+def test_a_bwrap_in_a_trusted_folder_is_used_only_when_you_cannot_change_the_file(tmp_path, monkeypatch, mode, used):
+    planted = planted_bwrap(tmp_path / "bin")
+    planted.chmod(mode)
+    monkeypatch.setenv("PATH", str(planted.parent))
+    monkeypatch.setattr(admin, "trusted_program", lambda path, project=None: path)
+    assert sandbox.trusted_bwrap(tmp_path / "project") == (str(planted) if used else "")
+
+
 @needs_auto_box
 def test_a_bwrap_that_vanished_stops_the_command_with_a_clear_reason(sandboxed_home, monkeypatch):
     project = sandboxed_home / "project"
