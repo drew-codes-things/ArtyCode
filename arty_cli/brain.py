@@ -990,8 +990,12 @@ class Brain:
     def reply_tokens(self) -> int | None:
         return self.reported_size(REPLY_MARK)
 
+    def saved_window_is_used(self) -> bool:
+        chosen = settings_module.positive_number(self.settings, "context_tokens")
+        return bool(chosen) and (is_outside_model(self.model) or self.sent_window() == chosen)
+
     def context_origin(self) -> str:
-        if settings_module.positive_number(self.settings, "context_tokens"):
+        if self.saved_window_is_used():
             return SETTINGS_ORIGIN
         if not self.reported_size(CONTEXT_MARK):
             return ""

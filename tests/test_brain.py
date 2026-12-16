@@ -738,3 +738,11 @@ def test_the_compaction_budget_of_an_outside_model_keeps_the_saved_window():
     client = brain.Brain(settings.Settings(context_tokens="65536", model="outside/m"))
     client.outside_size = lambda mark: 8192
     assert client.context_tokens() == 65536
+
+
+@pytest.mark.parametrize("saved, origin", [("65536", brain.BRAIN_ORIGIN), ("4096", brain.SETTINGS_ORIGIN)])
+def test_the_window_origin_is_the_brain_when_it_caps_the_saved_window(saved, origin):
+    client = brain.Brain(settings.Settings(context_tokens=saved))
+    client.sized_models, client.sized_at = [{"id": client.model, brain.CONTEXT_MARK: 8192}], 0.0
+    client.clock = lambda: 0.0
+    assert client.context_origin() == origin
