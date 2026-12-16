@@ -1,6 +1,5 @@
 import ast
 import difflib
-import hashlib
 import io
 import os
 import re
@@ -8,7 +7,7 @@ import shlex
 import subprocess
 import threading
 import tokenize
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from arty_cli import admin, contract, finish, rules, safe_git, tools
@@ -47,10 +46,14 @@ MAX_SHOWN_CHARS = 120
 MAX_COMMENT_SEND_BACKS = 3
 GIT_LISTING_SECONDS = 5
 GIT_ALL_WORDS = ("--no-optional-locks", "ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard")
-GIT_INDEX_WORDS = ("--no-optional-locks", "ls-files", "-z", "-s")
+GIT_INDEX_WORDS = ("--no-optional-locks", "ls-files", "-z", "-s", "-v")
 GIT_DIRTY_WORDS = ("--no-optional-locks", "diff", "--name-only", "-z", "--relative")
+GIT_IGNORE_STAT_WORDS = ("config", "--bool", "--get", "core.ignoreStat")
+GIT_HASH_WORDS = ("hash-object", "--stdin-paths")
+GIT_HASHING_SECONDS = 30
 UNTRACKED_TAG = "?"
-MAX_HASHED_BYTES = 5_000_000
+SKIP_WORKTREE_TAG = "S"
+SYMLINK_MODE = "120000"
 GIT_RECORDS = ".arty/"
 MAX_GIT_FILES = 50000
 MAX_TREE_FILES = 5000
@@ -123,7 +126,7 @@ class Watched:
     before: str | None
     cwd: str = ""
     tree: tuple | None = None
-    blobs: dict | None = None
+    baseline: tuple | None = None
     background: bool = False
     job: str = ""
 
@@ -311,30 +314,29 @@ def stat_of(path: Path) -> tuple | None:
     return info.st_mtime_ns, info.st_size
 
 
-def git_output(root: Path, words: tuple) -> str | None:
+def git_output(root: Path, words: tuple, text: str | None = None, seconds: int = GIT_LISTING_SECONDS) -> str | None:
     git = admin.system_program(admin.GIT_PROGRAM, Path(root))
     if not git:
         return None
+    extra = {} if text is None else {"input": text}
     try:
         finished = safe_git.run([git], words, cwd=str(root), capture_output=True, text=True, errors="replace",
-                                timeout=GIT_LISTING_SECONDS)
+                                timeout=seconds, **extra)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return finished.stdout if finished.returncode == 0 else None
 
 
+@dataclass(frozen=True)
+class Listing:
+    stats: dict
+    index: dict
+    unwatched: frozenset
+    symlinks: frozenset
+
+
 def is_kept(name: str) -> bool:
     return bool(name) and not name.startswith(GIT_RECORDS)
-
-
-def blob_id(path: Path) -> str | None:
-    try:
-        if path.stat().st_size > MAX_HASHED_BYTES:
-            return None
-        data = path.read_bytes()
-    except OSError:
-        return None
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
 def all_git_files(root: Path) -> dict | None:
@@ -346,30 +348,75 @@ def all_git_files(root: Path) -> dict | None:
     return {name: stat_of(Path(root) / name) for name in names[:MAX_GIT_FILES]}
 
 
-def tracked_git_files(root: Path) -> tuple[dict, dict] | None:
-    listed, dirty = git_output(root, GIT_INDEX_WORDS), git_output(root, GIT_DIRTY_WORDS)
-    if listed is None or dirty is None:
+def is_unwatched(tag: str) -> bool:
+    return tag.islower() or tag == SKIP_WORKTREE_TAG
+
+
+def git_listing(root: Path) -> Listing | None:
+    listed = git_output(root, GIT_INDEX_WORDS)
+    if listed is None:
         return None
-    index = {entry.partition("\t")[2]: entry.split()[1] for entry in listed.split("\0") if "\t" in entry}
-    index = {name: sha for name, sha in index.items() if is_kept(name)}
-    blobs = {**index, **{name: blob_id(Path(root) / name) for name in dirty.split("\0") if name in index}}
-    return {name: stat_of(Path(root) / name) for name in list(index)[:MAX_GIT_FILES]}, blobs
-
-
-def content_changed(root: Path, before: dict, after: dict, blobs: dict) -> bool:
-    for name in before.keys() | after.keys():
-        if before.get(name) == after.get(name):
+    index, unwatched, symlinks = {}, set(), set()
+    for entry in listed.split("\0"):
+        head, _, name = entry.partition("\t")
+        fields = head.split()
+        if len(fields) < 3 or not is_kept(name):
             continue
-        earlier, now = blobs.get(name), blob_id(Path(root) / name)
-        if earlier is None or now is None or earlier != now:
-            return True
-    return False
+        index[name] = fields[2]
+        if is_unwatched(fields[0]):
+            unwatched.add(name)
+        if fields[1] == SYMLINK_MODE:
+            symlinks.add(name)
+    kept = list(index)[:MAX_GIT_FILES]
+    return Listing({name: stat_of(Path(root) / name) for name in kept}, index, frozenset(unwatched),
+                   frozenset(symlinks))
 
 
-def workspace_snapshot(root: Path, is_check: bool) -> tuple[tuple | None, dict | None]:
+def git_hashes(root: Path, names: list[str]) -> dict | None:
+    hashable = [name for name in names if "\n" not in name]
+    if not hashable:
+        return {}
+    printed = git_output(root, GIT_HASH_WORDS, "\n".join(hashable) + "\n", GIT_HASHING_SECONDS)
+    ids = printed.split() if printed is not None else []
+    return dict(zip(hashable, ids)) if len(ids) == len(hashable) else None
+
+
+def dirty_hashes(root: Path, names: list[str]) -> dict | None:
+    present = [name for name in names if os.path.lexists(Path(root) / name)]
+    hashed = git_hashes(root, present)
+    return {**{name: None for name in names}, **hashed} if hashed is not None else None
+
+
+def git_baseline(root: Path) -> tuple[Listing, dict | None] | None:
+    listing = git_listing(root)
+    if listing is None:
+        return None
+    ignores_stat = (git_output(root, GIT_IGNORE_STAT_WORDS) or "").strip() == "true"
+    if ignores_stat:
+        listing = replace(listing, unwatched=frozenset(listing.index))
+    dirty = git_output(root, GIT_DIRTY_WORDS)
+    names = [name for name in dirty.split("\0") if name in listing.index] if dirty is not None else None
+    return listing, dirty_hashes(root, names) if names is not None else None
+
+
+def content_changed(root: Path, before: tuple, after: Listing) -> bool:
+    earlier, dirty_hashes = before
+    moved = [name for name in earlier.stats.keys() | after.stats.keys()
+             if earlier.stats.get(name) != after.stats.get(name)]
+    if not moved:
+        return False
+    if dirty_hashes is None or any(name in earlier.unwatched | after.unwatched | after.symlinks | earlier.symlinks
+                                   or name not in earlier.index or name not in after.stats for name in moved):
+        return True
+    now = git_hashes(root, moved)
+    return now is None or any(now.get(name) != dirty_hashes.get(name, earlier.index[name]) for name in moved)
+
+
+def workspace_snapshot(root: Path, is_check: bool, before: bool = True) -> tuple[tuple | None, object]:
     if is_check:
-        found = tracked_git_files(root)
-        return (("git", found[0]), found[1]) if found is not None else (None, None)
+        found = git_baseline(root) if before else git_listing(root)
+        listing = found[0] if before and found is not None else found
+        return (("git", listing.stats), found) if listing is not None else (None, None)
     listed = all_git_files(root)
     return (("git", listed) if listed is not None else ("files", tree_of(root))), None
 
@@ -390,8 +437,8 @@ def watch(workspace, name: str, arguments: dict) -> Watched | None:
     if name == "run_command":
         background = bool(arguments.get("background"))
         command = str(arguments.get("command") or "")
-        tree, blobs = (None, None) if background else snapshot_for(workspace, command)
-        return Watched(name, command, None, None, project_folder(workspace, arguments.get("cwd")), tree, blobs,
+        tree, baseline = (None, None) if background else snapshot_for(workspace, command)
+        return Watched(name, command, None, None, project_folder(workspace, arguments.get("cwd")), tree, baseline,
                        background)
     if name == "command_output":
         job = workspace.jobs.get(str(arguments.get("job")))
@@ -454,17 +501,17 @@ def started_job(turn: Turn, result: str) -> None:
             turn.jobs[started.group(1)] = turn.next_step()
 
 
-def snapshot_for(workspace, command: str) -> tuple[tuple | None, dict | None]:
-    return workspace_snapshot(workspace.root, bool(contract.kind_of(command)))
+def snapshot_for(workspace, command: str, before: bool = True) -> tuple[tuple | None, object]:
+    return workspace_snapshot(workspace.root, bool(contract.kind_of(command)), before)
 
 
 def command_changed_files(workspace, watched: Watched) -> bool:
-    after, _blobs = snapshot_for(workspace, watched.command)
+    after, listing = snapshot_for(workspace, watched.command, before=False)
     if watched.tree is None or after is None or after == watched.tree:
         return False
-    if watched.blobs is None:
+    if watched.baseline is None:
         return True
-    return content_changed(workspace.root, watched.tree[1], after[1], watched.blobs)
+    return content_changed(workspace.root, watched.baseline, listing)
 
 
 def changed_by_command(turn: Turn, watched: Watched, workspace) -> None:

@@ -701,3 +701,51 @@ def test_when_there_are_too_many_files_the_untracked_ones_are_dropped_first(tmp_
     monkeypatch.setattr(checks, "MAX_GIT_FILES", 3)
     kept = checks.all_git_files(tmp_path)
     assert {"app.py", ".github/workflows/ci.yml"} <= set(kept) and len(kept) == 3
+
+
+REVERTS_APP = "open('app.py', 'w').write('x = 1\\n')\nprint('=== 1 passed ===')\n"
+CRLF_SNAP_A = "open('snap_a.txt', 'wb').write(b'A\\r\\n')\nprint('=== 1 passed ===')\n"
+CRLF_SNAP_B = "open('snap_b.txt', 'wb').write(b'B\\r\\n')\n"
+
+
+def hidden_edit(tmp_path, mode):
+    git_args = {"assume-unchanged": ["update-index", "--assume-unchanged", "app.py"],
+                "skip-worktree": ["update-index", "--skip-worktree", "app.py"]}
+    if mode == "ignore-stat":
+        in_git(tmp_path, "config", "core.ignoreStat", "true")
+        in_git(tmp_path, "add", "app.py")
+    (tmp_path / "app.py").write_text("x = 2\n")
+    if mode in git_args:
+        in_git(tmp_path, *git_args[mode])
+    if mode == "absent-skip-worktree":
+        in_git(tmp_path, "update-index", "--skip-worktree", "app.py")
+        (tmp_path / "app.py").unlink()
+
+
+@NEEDS_GIT
+@pytest.mark.parametrize("mode", ["assume-unchanged", "skip-worktree", "ignore-stat", "absent-skip-worktree"])
+def test_a_check_that_rewrites_a_file_git_does_not_watch_counts_as_a_change(tmp_path, mode):
+    workspace = git_project(tmp_path, pytest=REVERTS_APP, build=PASSING)
+    hidden_edit(tmp_path, mode)
+    answer, _messages, _brain = turn_in(workspace, run(BUILD_COMMAND), run(TEST_COMMAND), ("Done.", []),
+                                        ("Done.", []), ("Done.", []), ("Done.", []))
+    assert "-m build" in not_done_line(answer) and contract.NOT_RUN in not_done_line(answer)
+
+
+@NEEDS_GIT
+def test_a_check_that_recreates_a_deleted_tracked_file_counts_as_a_change(tmp_path):
+    workspace = git_project(tmp_path, pytest=REVERTS_APP, build=PASSING)
+    (tmp_path / "app.py").unlink()
+    answer, _messages, _brain = turn_in(workspace, run(BUILD_COMMAND), run(TEST_COMMAND), ("Done.", []),
+                                        ("Done.", []), ("Done.", []), ("Done.", []))
+    assert "-m build" in not_done_line(answer)
+
+
+@NEEDS_GIT
+def test_crlf_rewrites_of_committed_files_stay_green_with_autocrlf(tmp_path):
+    (tmp_path / "snap_a.txt").write_text("A\n")
+    (tmp_path / "snap_b.txt").write_text("B\n")
+    workspace = git_project(tmp_path, pytest=CRLF_SNAP_A, build=CRLF_SNAP_B)
+    in_git(tmp_path, "config", "core.autocrlf", "true")
+    answer, _messages, _brain = turn_in(workspace, *alternating_runs(3), ("All good.", []))
+    assert finished_green(workspace, answer, "All good.")
