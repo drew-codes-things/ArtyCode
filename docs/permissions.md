@@ -113,9 +113,9 @@ same `bwrap`.
   folder inside it, under its name after it was removed, or by moving a `.git` into it is found and put back like any
   other, whether the link is new or was there before ArtyCode started. Not covered: a repository made deeper inside a
   folder that was already there, while the folder directly above it has not changed since; and, past 200,000 folders
-  searched in all, the folders not reached (the status line keeps warning). A link made or pointed somewhere else
-  during the session that leads to a temp folder itself or to a folder the search could not fully cover counts as a
-  change that can run code later: it is put back (moved aside, with a note), since what was in that folder before can't be told apart from what the command made. A linked worktree's `config.worktree` outside the project is read-only with the rest of your home folder.
+  searched in all, the folders not reached (the status line keeps warning). A link made, pointed somewhere else or
+  whose folder grew past 200,000 names during the session, that leads to a temp folder itself or to a folder the
+  search could not fully cover, counts as a change that can run code later: it is put back (moved aside, with a note), since what was in that folder before can't be told apart from what the command made. A linked worktree's `config.worktree` outside the project is read-only with the rest of your home folder.
   Every folder between the project or a temp folder and one of these places is mounted onto itself, so it can't be
   renamed or replaced (`mv .git .old` fails with "Device or resource busy"). Because the project's git settings are
   read-only, `git config core.autocrlf false` and `git remote add` fail in the sandbox and are reported as blocked

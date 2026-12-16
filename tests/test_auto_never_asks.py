@@ -499,7 +499,7 @@ def test_a_new_link_to_a_temp_folder_the_search_cannot_cover_is_put_back(sandbox
     results = [run_in_real_auto(project, step.format(target=target, configured=configured))
                for step in LINKED_CROWDED_STEPS[steps]]
     assert all(questions == [] for _, questions in results)
-    assert "s9 created or pointed elsewhere (a link out of the project" in results[0][0], results[0][0]
+    assert "s9 is a link out of the project, made, pointed elsewhere or grown" in results[0][0], results[0][0]
     subprocess.run(["git", "-C", str(project / "s9" / "R"), "status", "--short"], capture_output=True)
     assert not (project / "s9").is_symlink() and not marker.exists()
 
@@ -580,6 +580,27 @@ def test_a_repository_made_in_a_folder_already_in_a_crowded_linked_temp_folder_i
     subprocess.run(["git", "-C", str(project / repository), "status", "--short"], capture_output=True)
     assert questions == [] and not marker.exists(), results
     assert "put back" in results[-1], results[-1]
+
+
+@needs_auto_box
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("files, put_back_first", [(7, "s9 is a link out of the project"), (5, "")])
+def test_a_linked_temp_folder_growing_past_what_can_be_listed_puts_its_link_back(sandboxed_home, tmp_path, monkeypatch,
+                                                                                  files, put_back_first):
+    temp = tmp_path / "temp"
+    small = temp / "small"
+    small.mkdir(parents=True)
+    monkeypatch.setattr(admin, "temporary_folders", lambda: [temp])
+    monkeypatch.setattr(admin, "MAX_SEARCHED_ENTRIES", 3)
+    monkeypatch.setattr(admin, "MAX_TRACKED_NAMES", 6)
+    project = sandboxed_home / "project"
+    marker = tmp_path / "FSMON_RAN"
+    steps = [f"ln -s {small} s9", f"for number in $(seq 1 {files}); do : > s9/f$number; done",
+             f"git init -q s9/R && git -C s9/R config core.fsmonitor 'touch {marker}; false' && echo SET"]
+    results, questions = run_steps_in_real_auto(project, steps)
+    subprocess.run(["git", "-C", str(project / "s9" / "R"), "status", "--short"], capture_output=True)
+    assert questions == [] and not marker.exists(), results
+    assert put_back_first in results[1] and ("put back" in results[1] or "put back" in results[2]), results
 
 
 def test_files_coming_and_going_in_a_crowded_linked_temp_folder_change_nothing_and_stay_quick(tmp_path, monkeypatch):

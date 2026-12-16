@@ -1487,12 +1487,21 @@ def is_unwatched_link(search: RepositorySearch, link: str) -> bool:
             or any(is_within(Path(folder), target) for folder in search.unsearched))
 
 
-def linked_pairs(search: RepositorySearch) -> frozenset[tuple[str, str]]:
-    return frozenset((link, str(real_place(link))) for link in search.links if os.path.islink(link))
+def is_fully_tracked(search: RepositorySearch, target: Path) -> bool:
+    return all(folder in search.names for folder in search.unsearched if is_within(Path(folder), target))
 
 
-def unwatched_links(search: RepositorySearch) -> frozenset[tuple[str, str]]:
-    return frozenset(pair for pair in linked_pairs(search) if is_unwatched_link(search, pair[0]))
+def linked_states(search: RepositorySearch) -> frozenset[tuple[str, str, bool]]:
+    found = set()
+    for link in search.links:
+        if os.path.islink(link):
+            target = real_place(link)
+            found.add((link, str(target), is_fully_tracked(search, target)))
+    return frozenset(found)
+
+
+def unwatched_links(search: RepositorySearch) -> frozenset[tuple[str, str, bool]]:
+    return frozenset(state for state in linked_states(search) if is_unwatched_link(search, state[0]))
 
 
 def linked_folder_to_search(search: RepositorySearch, link: str) -> str | None:
