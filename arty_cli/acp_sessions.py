@@ -79,7 +79,8 @@ class Factory:
         trusted = cli.project_notes_allowed(workspace, personal, terminal)
         nested_trusted = trusted and cli.nested_notes_trusted(workspace, personal)
         approved = cli.approved_nested_notes(workspace, personal) if nested_trusted else {}
-        loaded = cli.equipped(workspace, gate, client, config, terminal, trusted, self.options)
+        loaded = cli.equipped(workspace, gate, client, config, terminal, trusted, self.options,
+                              {server.name for server in editor_servers})
         closer = Closer(workspace, gate, loaded, terminal)
         try:
             start_editor_servers(loaded.hub, editor_servers, terminal)
@@ -101,11 +102,6 @@ class Factory:
 
 
 def start_editor_servers(hub, wanted, terminal) -> None:
-    for config in wanted:
-        if config.name in hub.servers or config.name in hub.trouble:
-            terminal.note(f"The MCP server {config.name} from the editor replaces the one of that name in your settings "
-                          f"for this session.", "error")
-            hub.drop(config.name)
     for problem in hub.start(list(wanted)):
         terminal.note(problem, "error")
 

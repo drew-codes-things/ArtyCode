@@ -1466,6 +1466,15 @@ BAD_SERVER_LISTS = [
     ([{"name": "a", "command": "x", "env": [{"name": "A", "value": 1}]}], "env"),
     ([{"name": "a", "command": "x", "env": [{"value": "1"}]}], "env"),
     ([{"name": "a", "command": "x", "env": [{"name": "A=B", "value": "1"}]}], "env"),
+    ([{"name": "a", "command": "x", "env": [{"name": "A", "value": "\ud800"}]}], "env"),
+    ([{"name": "a", "command": "x", "args": ["\ud800"]}], "args"),
+    ([{"name": "a", "command": "\ud800"}], "command"),
+    ([{"name": "a" * 41, "command": "x"}], "needs a name"),
+    ([{"name": "a b", "command": "x"}, {"name": "a_b", "command": "y"}], "same tool names"),
+    ([{"name": "a", "type": "http", "url": "http://[::1", "headers": []}], "url"),
+    ([{"name": "a", "type": "http", "url": "http://127.0.0.1:1/", "headers": [{"name": "X Bad:", "value": "1"}]}], "headers"),
+    ([{"name": "a", "type": "http", "url": "http://127.0.0.1:1/", "headers": [{"name": "A", "value": "Bearer x\n"}]}], "headers"),
+    ([{"name": "a", "type": "http", "url": "http://127.0.0.1:1/", "headers": [{"name": "A", "value": "caf\u20ac"}]}], "headers"),
     ([{"name": "a", "command": "x\x00y"}], "command"),
     ([{"name": "a", "type": "sse", "url": "http://127.0.0.1:1/sse", "headers": []}], "sse"),
     ([{"name": "a", "type": "carrier-pigeon"}], "type"),
@@ -1527,11 +1536,12 @@ def test_an_editor_server_replaces_a_configured_one_of_the_same_name_in_that_ses
     client = recorded_client([])
     client.initialize()
     with_editor = open_with(client, project, [editor_stdio(FAKE_MCP_LOG=editor_log)])["result"]["sessionId"]
+    assert not configured_log.exists()
     without = client.new_session(project)
     assert hub_of(client, with_editor).servers[EDITOR_MCP_NAME].config.source == "the editor"
     assert hub_of(client, without).servers[EDITOR_MCP_NAME].config.source == "yours"
-    assert "replaces" in text_of(client)
-    assert len([name for name in hub_of(client, with_editor).servers]) == 1
+    assert "isn't started in this session" in text_of(client)
+    assert len(hub_of(client, with_editor).servers) == 1
 
 
 def test_an_editor_server_beside_a_configured_one_with_another_name_keeps_both(recorded_client, project):
@@ -1566,3 +1576,28 @@ def test_an_http_server_from_the_editor_is_started_with_its_headers_and_stopped_
     assert {"mcp__notes__lookup", "mcp__notes__save"} <= set(tool_names_offered(client))
     client.call("session/close", {"sessionId": session_id})
     assert recorded.deleted == [fake_http_mcp.SESSION]
+
+
+def test_a_refused_header_value_is_never_echoed(made, project):
+    entry = {"name": "web", "type": "http", "url": "http://127.0.0.1:9/mcp",
+             "headers": [{"name": "Authorization", "value": "Bearer TOPSECRET123\n"}]}
+    client = made([])
+    client.initialize()
+    answer = open_with(client, project, [editor_stdio(), entry])
+    assert answer["error"]["code"] == acp_wire.INVALID_PARAMS
+    assert "TOPSECRET123" not in json.dumps(answer) and "TOPSECRET123" not in client.log.getvalue()
+
+
+def test_an_editor_http_server_answering_401_is_not_told_to_log_in(recorded_client, project):
+    recorded = fake_http_mcp.Recorded()
+    server, url = fake_http_mcp.serving(recorded)
+    try:
+        entry = {"name": "web", "type": "http", "url": url, "headers": [{"name": "Authorization", "value": "Bearer wrong"}]}
+        client = recorded_client([])
+        client.initialize()
+        open_with(client, project, [entry])
+        message = text_of(client)
+        assert "didn't start" in message and "401" in message
+        assert "login" not in message and "sign in" not in message.lower()
+    finally:
+        server.shutdown()

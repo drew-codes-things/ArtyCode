@@ -127,14 +127,18 @@ tools that are not marked read-only.
 
 Checks, all answered with an invalid params error (and nothing is opened) when they fail:
 
-- `mcpServers` must be a list of objects, each with a name of 1 to 64 characters.
+- `mcpServers` must be a list of objects, each with a name of 1 to 40 characters.
 - `command` must be a non-empty text, `args` a list of texts, and `env` or `headers` a list of pairs whose names are
   non-empty texts (an `env` name cannot hold `=`) and whose values are texts. No text may hold a NUL character.
 - `type` is `stdio` (the default when it is missing), `http` or `sse`; `http` needs an `http://` or `https://` url.
-- Two entries with the same name are refused.
+- Two entries with the same name, or names that become the same tool names once symbols other than letters, digits,
+  dashes and underscores are replaced (`a b` and `a_b`), are refused.
+- Header names must be valid HTTP names, and header and `env` values must be printable text; header values must also
+  fit latin-1. Values are never repeated in an error or a note.
 
-Names: a server from the editor wins over a server of the same name in your settings, for that thread only. The one
-from your settings is stopped for the thread, a note says so, and other threads still have it. Names are not
+Names: a server from the editor wins over a server of the same name in your settings or in the project's
+`.arty/mcp.json`, for that thread only. The one from your settings is not started for the thread, a note says so, and
+other threads still have it. Names are not
 prefixed, so use a name that is not one of your own if you want both.
 
 A server that cannot start (a missing program, no answer in time, a bad address) is not an error for the thread: a

@@ -44,6 +44,7 @@ AUTH_ERROR_CODES = (401, "invalid_token")
 PLAIN_ENTRY_KEYS = {"type", "url"}
 PLAIN_TYPE = "http"
 READ_CHUNK_BYTES = 8192
+YOURS = "yours"
 CONNECTED, NEEDS_SIGN_IN, NOT_STARTED = "connected", "needs sign-in again", "didn't start"
 
 
@@ -369,7 +370,7 @@ class WebServer:
 
     def refused(self, error: urllib.error.HTTPError) -> HttpAnswer:
         challenge = error.headers.get(CHALLENGE_HEADER, "") if error.headers else ""
-        if error.code == UNAUTHORISED and self.credentials is None and self.config.plain:
+        if error.code == UNAUTHORISED and self.credentials is None and self.config.plain and self.config.source == YOURS:
             self.needs_sign_in = True
             return AuthRequired(f"{self.config.name} now asks for a sign-in: run arty mcp login {self.config.name} "
                                 f"(the server answered {error.code} {error.reason})", error.code, challenge)
@@ -610,6 +611,14 @@ class Hub:
                 problems.append(self.troubled(config, f"MCP server {config.name} didn't start: {error}",
                                               isinstance(error, SignInNeeded)))
                 continue
+            except ValueError:
+                server.close()
+                problems.append(self.troubled(config, f"MCP server {config.name} didn't start: its settings hold a "
+                                                      f"value that can't be sent", False))
+                continue
+            except BaseException:
+                server.close()
+                raise
             problems += [notice for notice in (server.take_notice(),) if notice]
             self.servers[config.name] = server
             for tool in listed:
