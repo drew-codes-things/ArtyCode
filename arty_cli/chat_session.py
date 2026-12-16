@@ -3,8 +3,8 @@ import sys
 from pathlib import Path
 
 from arty_cli import (commands, context, context_slider, context_view, helpers, hooks, mcp, mcp_sign_in, memory, models, oauth, permissions,
-                      providers, remote, replay, rules, sandbox, screen, sessions, settings, sign_ins, skills, slider_prompt, suggest,
-                      tools, view, worktrees)
+                      providers, remote, replay, review, rules, sandbox, screen, sessions, settings, sign_ins, skills, slider_prompt,
+                      suggest, tools, view, worktrees)
 from arty_cli.conversation import NOTE_ACK, RESUME, SUMMARY_ACK, SUMMARY_LEADS, TODO_MARKS, Conversation
 
 SESSIONS_FOLDER = "sessions"
@@ -15,7 +15,7 @@ NOTE_LEAD = "(I added this note to the project's ARTY.md; follow it from now on:
 UNDO_LEAD = "(I undid your last file change with /undo:)"
 REDO_LEAD = "(I put back the change I had undone with /redo:)"
 SHELL_LEAD = "(I ran `"
-ASIDE_LEADS = (NOTE_LEAD, UNDO_LEAD, REDO_LEAD, SHELL_LEAD)
+ASIDE_LEADS = (NOTE_LEAD, UNDO_LEAD, REDO_LEAD, SHELL_LEAD, review.APPLY_LEAD, review.DISCARD_LEAD)
 AUTOMATIC_WORD = "auto"
 HELP_GROUPS = (
     ("Asking", {
@@ -26,6 +26,7 @@ HELP_GROUPS = (
         "/init": "look through the project and write ARTY.md",
         "/review": "review the uncommitted changes",
         "/worktree [new|open|finish] [name]": "list git worktrees, start a task in its own one, or merge one back",
+        "/diff, /apply, /discard": "in a sandbox copy: see its changes, bring them into your folder, or throw them away",
     }),
     ("Going back", {
         "/undo": "put back the last file change Arty made (again for the one before)",
@@ -583,6 +584,8 @@ class Session(Conversation):
             return False
         if name == "/worktree":
             return worktrees.Commands(self).run(rest.strip())
+        if name in review.COMMANDS:
+            return review.Commands(self).run(name, rest.strip())
         if name in actions:
             try:
                 actions[name]()

@@ -9,6 +9,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 from arty_cli import extras as extras_module
 from arty_cli import local_servers
@@ -17,8 +18,8 @@ from arty_cli import claims, finish
 from arty_cli import rules
 
 from arty_cli import (__version__, agent, auto_watch, brain, commands, context, helpers, hooks, lint, mcp, mcp_sign_in,
-                      memory, permissions, prompt_line, providers, remote, repomap, sandbox, screen, sessions, settings,
-                      sign_ins, skills, speed, tools, websearch, worktrees, wrap)
+                      memory, permissions, prompt_line, providers, remote, repomap, review, sandbox, screen, sessions,
+                      settings, sign_ins, skills, speed, tools, websearch, worktrees, wrap)
 from arty_cli import serve, update, upkeep
 from arty_cli import look, notify, view
 from arty_cli.chat_session import SESSIONS_FOLDER, Session
@@ -51,6 +52,8 @@ OUTPUT_FORMATS = (TEXT_OUTPUT, JSON_OUTPUT, STREAM_JSON_OUTPUT)
 REMOTE_ONLY_IN_CHAT = "--remote works in the chat, not with a single question."
 NOTICE_GRACE_SECONDS = 1.0
 ACP_COMMAND = "acp"
+REVIEW_RESULT_UNUSED = ("--review-result does nothing here: this run isn't working in a sandbox copy of the project "
+                        "(it needs the sandbox on Linux, see --sandbox).")
 
 
 def parse_arguments(argv):
@@ -85,7 +88,14 @@ def parse_arguments(argv):
     parser.add_argument("--rules", choices=rules.LEVELS, default=None,
                         help="built-in working rules for this run: on (told and checked), tell-only or off")
     parser.add_argument("--sandbox", action="store_true",
-                        help="run commands in a sandbox: only the project folder is writable, no network")
+                        help="run commands in a sandbox, no network; on Linux commands and edits work in a copy of "
+                             "the project that /diff shows and /apply brings back (\"sandboxReview\": false in "
+                             "settings.json works directly in the folder instead)")
+    parser.add_argument("--sandbox-review", action="store_true",
+                        help="like --sandbox, and always work in a copy of the project, whatever settings.json says")
+    parser.add_argument("--review-result", choices=review.RESULTS, default=None,
+                        help="with -p in a sandbox copy: when the answer is done, print the copy's changes as a diff "
+                             "(diff) or bring them into the project if the answer finished (apply)")
     parser.add_argument("--plain", action="store_true",
                         help="keep the plain line-at-a-time prompt instead of the full terminal interface")
     parser.add_argument("--version", action="version", version=f"ArtyCode {__version__}")
@@ -529,13 +539,14 @@ def main_session(arguments, terminal: Terminal | None = None) -> int:
         if arguments.worktree is not None:
             arguments.project = worktree_folder(arguments, terminal)
         while True:
+            arguments.review = review_copy(arguments, terminal)
             code = session_in_folder(arguments, config, terminal)
             moved = getattr(arguments, "moving_to", None)
             if moved is None:
                 return code
             arguments.project, arguments.moving_to = moved, None
             arguments.carry_on, arguments.resume = False, None
-    except (*providers.ERRORS, settings.SettingsError, worktrees.WorktreeError) as error:
+    except (*providers.ERRORS, settings.SettingsError, worktrees.WorktreeError, review.ReviewError) as error:
         terminal.note(str(error), "error")
         return FAILED
 
@@ -548,8 +559,55 @@ def worktree_folder(arguments, terminal: Terminal) -> Path:
     return worktrees.repository(root).inside(worktree.path)
 
 
+def sandbox_asked(arguments) -> bool:
+    return bool(getattr(arguments, "sandbox", False) or getattr(arguments, "sandbox_review", False))
+
+
+def folder_setup(folder: Path) -> SimpleNamespace:
+    return SimpleNamespace(root=Path(folder).resolve())
+
+
+def already_trusted(folder: Path) -> bool:
+    found = folder_setup(folder)
+    return memory.is_trusted(settings.config_dir(), found.root, setup_fingerprint(found))
+
+
+def review_copy(arguments, terminal: Terminal) -> review.Job | None:
+    real = Path(arguments.project or Path.cwd()).resolve()
+    forced = bool(getattr(arguments, "sandbox_review", False))
+    if not review.possible() or not review.wanted(settings.config_dir(), forced):
+        return None
+    choice = sandbox.chosen(settings.config_dir(), real, already_trusted(real), sandbox_asked(arguments))
+    if choice.mode == sandbox.OFF or sandbox.platform_problem(real):
+        return None
+    try:
+        job, said = review.opened(real)
+    except review.CopyImpossible as error:
+        if forced:
+            raise
+        terminal.note(str(error), "error")
+        return None
+    terminal.note(said, "green")
+    carry_trust(real, job.copy)
+    return job
+
+
+def carry_trust(real: Path, copy: Path) -> None:
+    personal = settings.config_dir()
+    fingerprint = setup_fingerprint(folder_setup(real))
+    if memory.trust_state(personal, real, fingerprint) != memory.TRUSTED:
+        return
+    if setup_fingerprint(folder_setup(copy)) != fingerprint:
+        return
+    notes = {str(copy / Path(path).relative_to(real)): digest
+             for path, digest in memory.approved_notes(personal, real).items() if Path(path).is_relative_to(real)}
+    memory.trust(personal, copy, fingerprint, notes)
+
+
 def session_in_folder(arguments, config, terminal: Terminal) -> int:
-    workspace = tools.Workspace(arguments.project or Path.cwd())
+    job = getattr(arguments, "review", None)
+    workspace = tools.Workspace(job.copy if job is not None else arguments.project or Path.cwd())
+    workspace.review = job
     workspace.max_command_seconds = settings.positive_number(config, "max_command_seconds") or tools.MAX_COMMAND_SECONDS
     workspace.finish_check = finish.FinishCheck(enabled=settings.is_on(config, "finish_check"))
     workspace.claim_check = claims.ClaimCheck(enabled=settings.is_on(config, "finish_check"))
@@ -560,6 +618,10 @@ def session_in_folder(arguments, config, terminal: Terminal) -> int:
         workspace.stop_jobs()
         agent.settle_watch(workspace, kept_by(terminal), terminal,
                            wording=workspace.watch_wording or auto_watch.ASKING)
+        if workspace.review is not None:
+            left = review.left_note(workspace.review)
+            if left:
+                terminal.note(left)
 
 
 def kept_by(terminal: Terminal):
@@ -577,8 +639,10 @@ def equipped(workspace, gate, client, config, terminal: Terminal, trusted: bool,
         gate.rule_file = project_rule_file(workspace, terminal)
     for problem in problems:
         terminal.note(problem, "error")
-    choice = sandbox.chosen(settings.config_dir(), workspace.root, trusted, arguments.sandbox)
-    workspace.sandbox = sandbox.Sandbox(workspace.root, choice, secret_paths=(settings.config_dir(),))
+    in_copy = getattr(workspace, "review", None) is not None
+    choice = sandbox.chosen(settings.config_dir(), workspace.root, trusted, sandbox_asked(arguments) or in_copy)
+    workspace.sandbox = sandbox.Sandbox(workspace.root, choice, secret_paths=(settings.config_dir(),),
+                                        copy_of=review.real_of(workspace))
     if lint.wanted(settings.config_dir(), workspace.root, trusted):
         workspace.lint = lint.Checker(workspace.root, confine=workspace.sandbox.confined_program,
                                       diagnostics=lint.diagnostics_wanted(settings.config_dir(), workspace.root, trusted),
@@ -618,6 +682,8 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
             terminal.note(workspace.repo_map.problem, "error")
         if once:
             tell_sandbox_state(workspace, terminal)
+        if once and getattr(arguments, "review_result", None) and workspace.review is None:
+            terminal.note(REVIEW_RESULT_UNUSED, "error")
         warning = sandbox.auto_warning(workspace) if gate.mode == permissions.AUTO else ""
         terminal.tell_mode_entered(gate.mode, warning if once else "")
         session.start_hook(RESUME if saved.messages else STARTUP)
@@ -628,11 +694,12 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
             terminal.note(REMOTE_ONLY_IN_CHAT, "error")
             return FAILED
         if once and arguments.output_format == JSON_OUTPUT:
-            return answered_as_json(session, once)
+            return answered_as_json(session, once, review_result(arguments, workspace))
         if once and arguments.output_format == STREAM_JSON_OUTPUT:
-            return answered_as_stream(session, once)
+            return answered_as_stream(session, once, review_result(arguments, workspace))
         if once:
-            return 0 if handle(session, once) is not False and session.messages[-1]["role"] == "assistant" else FAILED
+            answered = handle(session, once) is not False and session.messages[-1]["role"] == "assistant"
+            return printed_review_end(session, review_result(arguments, workspace), answered)
         try:
             chat(session, share=arguments.remote, plain=arguments.plain, notice=started_update_notice(config))
         finally:
@@ -670,11 +737,14 @@ def notifying(ask, extras, terminal: Terminal, kind: str = PERMISSION_PROMPT):
 class TrustKeepingRuleFile:
     def __init__(self, workspace, terminal: Terminal):
         self.workspace = workspace
+        self.job = getattr(workspace, "review", None)
+        self.folder = folder_setup(self.job.real if self.job is not None else workspace.root)
         self.tell = terminal.note
-        self.rules = permissions.RuleFile(workspace.root / permissions.PROJECT_SETTINGS, terminal.note, workspace.root)
+        self.rules = permissions.RuleFile(self.folder.root / permissions.PROJECT_SETTINGS, terminal.note,
+                                          self.folder.root)
 
     def setup_still_trusted(self) -> bool:
-        state = memory.trust_state(settings.config_dir(), self.workspace.root, setup_fingerprint(self.workspace))
+        state = memory.trust_state(settings.config_dir(), self.folder.root, setup_fingerprint(self.folder))
         return state == memory.TRUSTED
 
     def add_allow(self, rule: str) -> bool:
@@ -682,10 +752,21 @@ class TrustKeepingRuleFile:
         if not self.rules.add_allow(rule):
             return False
         if trusted_before:
-            memory.trust(settings.config_dir(), self.workspace.root, setup_fingerprint(self.workspace))
+            memory.trust(settings.config_dir(), self.folder.root, setup_fingerprint(self.folder))
         else:
             self.tell(SETUP_CHANGED_BEFORE_SAVE)
+        if self.job is not None:
+            self.mirrored_into_copy()
         return True
+
+    def mirrored_into_copy(self) -> None:
+        try:
+            review.mirrored(self.job, permissions.PROJECT_SETTINGS.as_posix())
+        except (review.ReviewError, OSError) as error:
+            self.tell(f"Couldn't copy the new rule into the copy at {self.job.copy} ({error}); it counts from the "
+                      "next start.")
+            return
+        carry_trust(self.job.real, self.job.copy)
 
 
 def project_rule_file(workspace, terminal: Terminal) -> TrustKeepingRuleFile:
@@ -701,19 +782,40 @@ def answered_quietly(session: Session, request: str) -> bool:
         session.terminal.out = shown
 
 
-def result_event(session: Session, answered: bool) -> dict:
+def review_result(arguments, workspace) -> str:
+    wanted = getattr(arguments, "review_result", None)
+    return wanted if wanted and getattr(workspace, "review", None) is not None else ""
+
+
+def review_end(session: Session, wanted: str, answered: bool) -> tuple[str, bool]:
+    return review.headless_end(session.workspace, wanted, answered) if wanted else ("", True)
+
+
+def printed_review_end(session: Session, wanted: str, answered: bool) -> int:
+    said, worked = review_end(session, wanted, answered)
+    if said:
+        session.terminal.show_output(said + "\n")
+    return 0 if answered and worked else FAILED
+
+
+def result_event(session: Session, answered: bool, wanted: str = "") -> dict:
     result = str(session.messages[-1].get("content") or "") if answered else ""
-    return {"type": "result", "is_error": not answered, "result": result, "session_id": session.saved.id,
-            "model": session.client.model}
+    event = {"type": "result", "is_error": not answered, "result": result, "session_id": session.saved.id,
+             "model": session.client.model}
+    said, worked = review_end(session, wanted, answered)
+    if wanted:
+        event.update({"review_result": wanted, "review": said, "is_error": not (answered and worked)})
+    return event
 
 
-def answered_as_json(session: Session, request: str) -> int:
+def answered_as_json(session: Session, request: str, wanted: str = "") -> int:
     answered = answered_quietly(session, request)
-    JsonLines(session.terminal.out).write(result_event(session, answered))
-    return 0 if answered else FAILED
+    event = result_event(session, answered, wanted)
+    JsonLines(session.terminal.out).write(event)
+    return FAILED if event["is_error"] else 0
 
 
-def answered_as_stream(session: Session, request: str) -> int:
+def answered_as_stream(session: Session, request: str, wanted: str = "") -> int:
     events = JsonLines(session.terminal.out)
     offered = [definition["function"]["name"] for definition in session.offered()]
     events.write({"type": "system", "subtype": "init", "session_id": session.saved.id, "model": session.client.model,
@@ -723,8 +825,9 @@ def answered_as_stream(session: Session, request: str) -> int:
         answered = answered_quietly(session, request)
     finally:
         session.terminal.events = None
-    events.write(result_event(session, answered))
-    return 0 if answered else FAILED
+    event = result_event(session, answered, wanted)
+    events.write(event)
+    return FAILED if event["is_error"] else 0
 
 
 def chosen_search(client, config, terminal: Terminal):

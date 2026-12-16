@@ -368,6 +368,8 @@ class Helpers:
         return self.helped_in_worktree(helper.name, prompt, task, offered)
 
     def helped_in_worktree(self, name: str, prompt: str, task: str, offered: list[dict]) -> str:
+        if getattr(self.workspace, "review", None) is not None:
+            return worktrees.HELPER_IN_COPY
         if self.gate.runs_like_auto():
             return worktrees.HELPER_IN_AUTO
         try:

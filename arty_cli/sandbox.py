@@ -5,7 +5,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from arty_cli import admin, sandbox_windows, settings, switches, tools
@@ -38,6 +38,14 @@ GIT_SETTINGS_WARNING = ("it cannot stop a command from planting git settings tha
 STATUS_ON = "on: commands run in a sandbox, only the project folder is writable, {network}; " + GIT_SETTINGS_WARNING
 STATUS_REQUIRED = ("required: commands only run in the sandbox, only the project folder is writable, {network}; "
                    + GIT_SETTINGS_WARNING)
+STATUS_ON_COPY = ("on: commands and edits work in a copy of {project} ({copy}), only the copy is writable, {network}; "
+                  "/diff shows the changes and /apply brings them back")
+STATUS_REQUIRED_COPY = ("required: commands only run in the sandbox, and they and edits work in a copy of {project} "
+                        "({copy}), only the copy is writable, {network}; /diff shows the changes and /apply brings "
+                        "them back")
+COPY_DESCRIPTION = ("Commands run in a sandbox and edits go to a copy of the project ({copy}); your folder {project} "
+                    "stays as it is until you look at the changes with /diff and bring them in with /apply (/discard "
+                    "throws them away). Only the copy is writable, {network}.")
 STATUS_FELL_BACK = "on, but fell back: {reason}, so commands run without the sandbox"
 STATUS_REFUSING = "required, but can't run here: {reason}, so commands are refused"
 AUTO_SANDBOXED = ("commands run in the auto sandbox: the project, temp folders and what is in your home folder are "
@@ -195,6 +203,7 @@ class LinkedGit:
     top: Path
     common: Path
     own: Path
+    read_only: bool = False
 
 
 def nearest_git_marker(root: Path) -> Path | None:
@@ -245,6 +254,8 @@ def verified_worktree_git(root: Path) -> LinkedGit | None:
 def worktree_git_mounts(linked: LinkedGit | None) -> list[tuple[Path, str]]:
     if linked is None:
         return []
+    if linked.read_only:
+        return [(linked.common, READ_ONLY_BIND), (linked.top / GIT_FOLDER, READ_ONLY_BIND)]
     common, own = linked.common, linked.own
     writable = [common / name for name in WORKTREE_SHARED_WRITABLE]
     guarded = [own / part for part in PROTECTED_GIT_PARTS] + [common / "objects" / "info"]
@@ -606,8 +617,9 @@ def auto_warning(workspace) -> str:
 
 
 class Sandbox:
-    def __init__(self, project_root, choice: Choice, home=None, secret_paths: tuple = ()):
+    def __init__(self, project_root, choice: Choice, home=None, secret_paths: tuple = (), copy_of=None):
         self.root = Path(project_root).resolve()
+        self.copy_of = Path(copy_of).resolve() if copy_of is not None else None
         self.choice = choice
         self.home = Path(home) if home else Path.home()
         self.secret_paths = tuple(secret_paths)
@@ -619,7 +631,8 @@ class Sandbox:
         self.problem = self.note()
         self.auto_reason = None
         self.repository_search = None
-        self.linked_git = verified_worktree_git(self.root)
+        found = verified_worktree_git(self.root)
+        self.linked_git = replace(found, read_only=True) if found is not None and self.copy_of is not None else found
 
     def repositories(self) -> admin.RepositorySearch:
         if self.repository_search is None:
@@ -653,6 +666,9 @@ class Sandbox:
         network = "network allowed" if self.choice.network else "no network"
         if self.choice.mode == OFF:
             return STATUS_OFF
+        if self.active and self.copy_of is not None:
+            template = STATUS_REQUIRED_COPY if self.choice.mode == REQUIRED else STATUS_ON_COPY
+            return template.format(project=self.copy_of, copy=self.root, network=network)
         if self.active and self.choice.mode == REQUIRED:
             return STATUS_REQUIRED.format(network=network)
         if self.active:
@@ -665,6 +681,8 @@ class Sandbox:
         if not self.active:
             return ""
         network = "network allowed" if self.choice.network else "no network"
+        if self.copy_of is not None:
+            return COPY_DESCRIPTION.format(copy=self.root, project=self.copy_of, network=network)
         return (f"Commands run in a sandbox: the project folder is writable, the rest is read-only, {network}. "
                 f"Note: {GIT_SETTINGS_WARNING}.")
 
