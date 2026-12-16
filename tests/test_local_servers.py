@@ -9,7 +9,6 @@ from anthropic import Anthropic as MessagesClient
 
 from arty_cli import brain, cli, local_servers, login_flow, settings
 from arty_cli.screen import Terminal
-from tests.test_cli import FakeBrain
 
 REAL_SCAN = local_servers.scan
 SDK_PREFIX = MessagesClient.__module__.split(".")[0].upper()

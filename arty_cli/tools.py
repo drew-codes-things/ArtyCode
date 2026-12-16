@@ -199,7 +199,6 @@ class Workspace:
         self.watched = None
         self.unsettled = frozenset()
         self.watch_wording = None
-        self.git_commits = False
 
     def lint_note(self, path: Path, text: str) -> str:
         if self.lint is None:

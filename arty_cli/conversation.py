@@ -7,7 +7,7 @@ from pathlib import Path
 from arty_cli import extras as extras_module
 from arty_cli import rules
 
-from arty_cli import (agent, brain, claims, commits, context, memory, mentions, models, offering, permissions, prompts,
+from arty_cli import (agent, brain, claims, context, memory, mentions, models, offering, permissions, prompts,
                       providers, prune, receipts, remote, sandbox, settings, skills, speed, tools)
 from arty_cli.screen import ERROR_MARK
 
@@ -147,7 +147,6 @@ class Conversation:
         self.compacted_in_turn = False
         self.listing = models.Listing(lambda: models.listed_for(self.client, self.client.model))
         self.turns = []
-        self.unfinished_changes, self.told_once = {}, set()
         self.request, self.done = "", []
         self.last_checkpoint = None
         client.on_thinking = terminal.count_thinking
@@ -364,22 +363,18 @@ class Conversation:
         self.turns.append(Turn(self.turn_start, len(self.workspace.checkpoints), text, content,
                                  claims.steps_so_far(self.workspace)))
         self.request, self.done = text, []
-        before_turn = None
         self.last_checkpoint = self.workspace.checkpoints[-1] if self.workspace.checkpoints else None
         self.terminal.start_turn()
         try:
             with self.running(remote.IN_TURN), self.terminal.interruptible():
-                before_turn = self.snapshot_for_commit()
                 agent.run_turn(self.messages, self.client, self.workspace, self.gate, self.terminal, done=self.done,
                                squeeze=self.squeeze, extras=self.extras, steer=self.steering_messages,
                                on_round=self.after_round,
                                offered=self.sent_definitions())
         except KeyboardInterrupt:
-            self.carry_changes_over(before_turn)
             self.abandon_turn(self.done, (self.remote.stop_reason() if self.remote else "") or "Stopped.")
             return False
         except providers.ERRORS as error:
-            self.carry_changes_over(before_turn)
             self.abandon_turn(self.done, str(error) if is_lasting(error) else f"{error} {ASK_AGAIN}")
             return False
         finally:
@@ -389,63 +384,13 @@ class Conversation:
             self.tell_mode()
         self.terminal.end_line()
         self.terminal.finish_turn()
-        self.commit_turn(before_turn)
         self.keep_history(str(self.messages[-1].get("content") or "") if self.messages else "")
         self.remember()
         return True
 
-    def snapshot_for_commit(self):
-        if not self.workspace.git_commits:
-            return None
-        try:
-            self.unfinished_changes = commits.refreshed_carried(self.unfinished_changes)
-            return commits.snapshot_before(self.workspace.root)
-        except (OSError, ValueError) as error:
-            return commits.Snapshot(problem=commits.TROUBLE_NOTE.format(reason=error))
-
-    def merged_changes(self, before_turn) -> dict:
-        return commits.merge_changes(self.workspace.root, self.changes_this_request(), before_turn,
-                                     self.unfinished_changes)
-
-    def carry_changes_over(self, before_turn) -> None:
-        if before_turn is not None:
-            self.unfinished_changes = self.merged_changes(before_turn)
-
-    def forget_unfinished_changes(self) -> None:
-        self.unfinished_changes = {}
-
-    def commit_turn(self, before_turn) -> None:
-        if before_turn is None:
-            return
-        try:
-            merged = self.merged_changes(before_turn)
-        except (OSError, ValueError) as error:
-            self.show_commit_notes(commits.Outcome([commits.TROUBLE_NOTE.format(reason=error)]))
-            return
-        try:
-            outcome = commits.commit_changes(self.workspace.root, list(merged.values()), before_turn)
-        except KeyboardInterrupt:
-            self.unfinished_changes = merged
-            self.terminal.note("Stopped before committing; the changes stay for the next commit.", "error")
-            return
-        except (OSError, ValueError) as error:
-            self.unfinished_changes = merged
-            self.show_commit_notes(commits.Outcome([commits.TROUBLE_NOTE.format(reason=error)]))
-            return
-        refused = any(note.startswith(commits.NOT_COMMITTING) for note in outcome.notes)
-        self.unfinished_changes = merged if refused else {}
-        self.show_commit_notes(outcome)
-
-    def show_commit_notes(self, outcome) -> None:
-        for note in outcome.notes:
-            if note.startswith(commits.NOT_COMMITTING) and note in self.told_once:
-                continue
-            self.told_once.add(note)
-            self.terminal.note(note, "green" if outcome.committed and note.startswith("Committed") else "error")
-
     def changes_this_request(self) -> list:
         checkpoints = self.workspace.checkpoints
-        start = next((number + 1 for number, kept in enumerate(checkpoints) if kept is self.last_checkpoint), 0)
+        start = checkpoints.index(self.last_checkpoint) + 1 if self.last_checkpoint in checkpoints else 0
         return checkpoints[start:]
 
     def changed_in_turn(self) -> list[str]:
@@ -551,7 +496,6 @@ class Conversation:
         self.terminal.note("Go back to before one with /rewind <number>.")
 
     def files_back_to(self, checkpoints: int) -> None:
-        self.forget_unfinished_changes()
         while len(self.workspace.checkpoints) > checkpoints:
             outcome = self.workspace.undo_last()
             undone = outcome.startswith("Undid")

@@ -508,7 +508,6 @@ def main_session(arguments) -> int:
         workspace.max_command_seconds = settings.positive_number(config, "max_command_seconds") or tools.MAX_COMMAND_SECONDS
         workspace.finish_check = finish.FinishCheck(enabled=settings.is_on(config, "finish_check"))
         workspace.claim_check = claims.ClaimCheck(enabled=settings.is_on(config, "finish_check"))
-        workspace.git_commits = settings.is_enabled(config, "git_commits")
         settings.is_on(config, "update_notice")
         try:
             return run_session(arguments, config, workspace, terminal)

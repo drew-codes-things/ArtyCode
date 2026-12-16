@@ -4,7 +4,7 @@
 
 These environment variables override the file: `ARTY_URL`, `ARTY_REMOTE_URL`, `ARTY_API_KEY`,
 `ARTY_ACCESS_CLIENT_ID`, `ARTY_ACCESS_CLIENT_SECRET`, `ARTY_OUTSIDE_URL`, `ARTY_OUTSIDE_KEY` (a remote
-server's address and key, `outside_url` and `outside_key` in the file), `ARTY_CLI_MODEL`, `ARTY_CLI_FINISH_CHECK` and `ARTY_CLI_GIT_COMMITS`
+server's address and key, `outside_url` and `outside_key` in the file), `ARTY_CLI_MODEL` and `ARTY_CLI_FINISH_CHECK`
 (`on` or `off`, the [finish check](long-jobs.md#long-jobs)). Two optional limits can be set the same way,
 as `context_tokens` and `max_command_seconds` in the file or `ARTY_CLI_CONTEXT_TOKENS` and
 `ARTY_CLI_MAX_COMMAND_SECONDS`: the model's context window (unless set, the `context_length` ArtyEngine reports for the model in use when the brain's model list carries it with a `context_origin` (never above the size the brain itself reports for that model, and asked again after a minute), else the size the brain's model list reports for the model in use, else the smallest it lists, or 12288 tokens for a brain that doesn't say; ArtyEngine works that length out from the free memory when nothing asked for a size, and `/context` says which of these gave the number) and the
@@ -23,21 +23,6 @@ back. For an `outside/` model the messages name that server by its short name an
 a minute. `/model` marks a model the server lists as `"available": false` with "(offline)" (Arty's models too, when
 Arty's brain says one is offline), and a chat with a model the server answers with 503 `model_unavailable` says the model
 is offline right now instead of waiting and retrying.
-
-## Committing for you
-
-`git_commits` in the settings file (or `ARTY_CLI_GIT_COMMITS`) is off unless set to `on`; `/commits on` and `/commits
-off` switch it and remember the choice. When on, after each request that changed files in a git project, ArtyCode
-commits just the files it changed, with a short message such as `Update app.py`, under your own git name and email (it
-does nothing if git has none set), and never pushes. It only commits files inside the project folder, not on a
-detached HEAD, not in your home folder's own repository, and not while a merge, rebase, cherry-pick or revert is in
-progress. It leaves out ignored files, files git is told to ignore changes in, files in nested repositories, and a
-file you already had uncommitted changes in (it says so) so your own edits are not committed for you. Your staged work
-stays staged. Git runs with the project's hooks and program settings switched off, as for every git command ArtyCode
-runs. Commits carry no attribution lines. Changes from a request you stopped (or that failed) are committed at the
-next finished request, unless you changed those files since, had uncommitted work in them to begin with, or used /undo
-or /rewind. Only files git already tracks, or ArtyCode created itself, are committed. Files changed by a command it
-ran (rather than its edit tools) are not committed.
 
 ## A model server on this computer
 
