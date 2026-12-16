@@ -105,7 +105,8 @@ setting that names a program ArtyCode can't switch off stops the command. ArtyCo
 uses `--force`, and never deletes a branch that holds work not merged into the branch it was made from (recorded
 when the worktree is made).
 
-With the sandbox on, or in auto mode, a session in a worktree ArtyCode made may write the parts of the repository's
+With the sandbox on, or in auto mode, a session in a worktree ArtyCode made (other than the sandbox's copy, below) may
+write the parts of the repository's
 shared git data a commit needs: objects, branches (`refs`), logs and its own worktree's entry (its index and `HEAD`),
 so `git add` and `git commit` work there, also from a subfolder of the worktree. Everything else in the shared git
 folder stays read-only: hooks, `config`, `info`, `HEAD` and the rest of the main folder's state, submodules, the other
@@ -118,3 +119,13 @@ a recorded base, in the `<project>.worktrees` folder) whose entry in the reposit
 written later, in a folder that isn't a git repository or in a subfolder, gives a sandboxed command no access to
 another repository's git data. If one of the shared parts is a link to somewhere else, the shared git data stays
 read-only as a whole, and commits in the worktree fail with a read-only error.
+
+## The sandbox's copy
+
+With the sandbox on Linux, a session works in a copy of the project, which in a git repository is a worktree made
+the same way, named `review-<key>` on the branch `arty/review-<key>` ([Working in a copy](checks-and-sandbox.md#working-in-a-copy-review-then-apply)).
+It differs from the worktrees above: the shared git data stays read-only as a whole inside the sandbox, so nothing is
+committed there; its changes come back with `/apply` as plain file changes, never by a merge run in it; and ArtyCode
+removes it itself (its folder first, then `git worktree remove --force` for the entry and `git branch -D` for its
+branch, only while the branch still points where the copy started) when you `/discard` it or when a copy with no
+changes is made again at the next start. A branch that moved on is left alone and the start stops with a note.

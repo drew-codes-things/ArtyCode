@@ -15,6 +15,8 @@ arty --resume <id>                           # an earlier one (/resume picks one
 arty --remote                                # chat, shared with your phone and starfire.ai (see Remote control)
 arty acp                                     # serve an editor over the Agent Client Protocol (see Using it from an editor)
 arty --worktree=fix-login                    # chat in a git worktree on its own branch (see Worktrees)
+arty --sandbox                               # commands in a sandbox, work in a copy you /diff and /apply
+arty --sandbox -p "fix the build" --review-result apply  # bring the copy's changes in when the answer finished
 arty serve                                   # a local HTTP API for other programs (see Local API)
 ```
 
@@ -37,6 +39,11 @@ along:
 
 Notes and questions still go to standard error, so standard output is only the JSON lines.
 
+With the sandbox working in a copy, `--review-result diff` prints the copy's changes after the answer and
+`--review-result apply` brings them into the project when the answer finished; the exit code is 1 when the apply was
+refused, and with `json` or `stream-json` the result object carries `review_result` and `review` (the diff or what
+was applied) instead.
+
 Programs that want a session to keep going, send it more requests and answer its questions can use the
 [local API](serve.md) instead: `arty serve` streams the same events over HTTP.
 
@@ -56,6 +63,7 @@ Programs that want a session to keep going, send it more requests and answer its
 | `/model <number or name>` | Switch to that model (`/model 3`, `/model arty/qwen2.5:72b`). Remembered for next time |
 | `/init` | Look through the project and write `ARTY.md` (notes read every session) |
 | `/worktree`, `/worktree new [name]`, `/worktree open <name>`, `/worktree finish [name]` | List this repository's ArtyCode worktrees, start a task in a new one on its own branch, carry on in one, or merge one back by fast-forward (or keep its branch) and remove its folder after you say yes ([Worktrees](worktrees.md)) |
+| `/diff`, `/apply`, `/discard` | With the sandbox working in a copy of the project: show what the copy changed, bring those changes into your folder after you say yes (refused when a file it touches has unsaved changes there; git settings, hooks and `.arty` files are never applied, only listed), or throw them away and start the copy again ([Working in a copy](checks-and-sandbox.md#working-in-a-copy-review-then-apply)) |
 | `/review` | Review the uncommitted changes. If the project has a `REVIEW.md` on its default branch (`origin/HEAD`, or `main` or `master`), it is read from there, not from your working folder, so the change being reviewed can't rewrite its own checklist; the review says which branch and commit it came from. Only in a trusted folder; with no `REVIEW.md` it works as before |
 | `/context` | Why a turn was slow, in numbers: the model and what it can do, the context limit (and where that number came from: your settings, the brain, or ArtyEngine, which says whether it was asked for, set for the model, or worked out from the free memory), roughly how many tokens go to the instructions, the tool list and the conversation, the room kept for the reply, and for the last turn the tokens the brain had already cached against the new ones it read, the time spent reading the prompt, the time spent writing, the time to the first token and the total. Anything the brain doesn't report says `not reported`; nothing is guessed. It also lists the rule files in use. In a terminal it then opens a slider for the window: left/right or `h`/`l` move between the steps (4096, 6144, 8192, 12288 and so on up to the most the model reports, or 131072 when it reports nothing; a larger window saved earlier is shown as it is and brought down to that most when you save), PageUp and PageDown jump four steps, Home is `Auto` (the setting is cleared and the number above applies), End is the most, Enter saves it as `context_tokens` and Esc leaves it as it was. `/context 16384`, `/context 16k` and `/context auto` do the same without the slider (a number above the window the model reports is set to that window, and a note says so; only plain digits are read), and without a terminal `/context` only shows the numbers. A window set this way is also asked of ArtyEngine as `num_ctx` in each request, where the server decides whether to honour it |
 | `/compact` | Swap the conversation for a summary (also done automatically when it gets long) |

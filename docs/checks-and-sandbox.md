@@ -36,7 +36,8 @@ library and cached in the config folder's `repomap/`, so only changed files are 
 `"repoMap": false`.
 
 `--sandbox`, or `"sandbox": true` in `settings.json`, runs every command in a sandbox as well as asking first as
-usual:
+usual. On Linux it also works in a copy of the project, so nothing a command plants reaches your folder
+([Working in a copy](#working-in-a-copy-review-then-apply) below):
 
 - Linux: bubblewrap (`bwrap`, install it with your package manager). The system is read-only, the project folder is
   writable except the parts that make programs run later (`.git/config`, `.git/hooks`, `.git/info`, the same parts of
@@ -57,8 +58,10 @@ usual:
   made a new repository, look at `.git/config` and `.git/hooks` before you run git there yourself.
   Even in a project that has them, a sandboxed command can still plant git settings that run a program the next
   time you use git there, for example a nested repository or a `.git` file in a subfolder that points at a folder
-  it controls. The sandbox doesn't look for those, so the welcome screen and `/status` say so. For repositories that
-  matter use auto mode, which watches the files that can run code later after every command and puts changes back.
+  it controls. Working in a copy (the default, below) closes that gap. With `"sandboxReview": false` the sandbox works
+  directly in your folder, doesn't look for those, and the welcome screen and `/status` say so; for repositories that
+  matter then use auto mode, which watches the files that can run code later after every command and puts changes
+  back.
 - Windows: an AppContainer and a Job Object. The command can change only the project folder (it starts in a
   `Project:` drive there), can't read your user folder, and everything it started ends with it. A project folder that
   holds your whole user folder is refused. A program only runs inside it when app containers may read its folder
@@ -76,3 +79,51 @@ edits don't.
 The welcome screen and `/status` show a Sandbox line: `off`, `on`, `required`, `on, but fell back` (switched on, but it
 can't run here, so commands run without it) or `required, but can't run here` (commands are refused), with the reason
 when there is one.
+
+## Working in a copy (review, then apply)
+
+With the sandbox on Linux, ArtyCode doesn't let commands or edits touch your project folder. It works in a copy, and
+you bring the changes back once you have looked at them:
+
+- In a git repository with at least one commit the copy is a git worktree beside the project, in
+  `<project>.worktrees/review-<key>`, on its own branch `arty/review-<key>`, made from the last commit (uncommitted
+  changes in your folder are not in it). Anywhere else it is a plain copy of the folder in ArtyCode's state folder
+  (`~/.local/state/arty-cli/review/`). The start note says where it is. Inside the sandbox only the copy is writable;
+  your folder and its git folder are read-only, so git can read the history in the copy (`git status`, `git diff`,
+  `git log`) but can't commit there, and nothing written in the copy can change git's settings or hooks for your
+  folder.
+- `/diff` shows what the copy changed against your folder: a unified diff for text, one line for binary files, links
+  and files that only became runnable, and renames as one line. `/apply` lists the changes, asks, and writes them into
+  your folder as uncommitted changes (a patch: you look at them with your own `git diff` and commit them yourself).
+  `/discard` throws every change away and starts the copy again from your folder. With `-p`,
+  `--review-result diff` prints the diff when the answer is done and `--review-result apply` brings the changes in
+  when the answer finished (exit code 1 when it was refused); with `--output-format json` or `stream-json` the result
+  object gets `review_result` and `review` fields instead.
+- ArtyCode brings changes back itself, outside the sandbox, by comparing file contents with a record of where the copy
+  started (kept in the state folder, where commands can't write). It never runs git in the copy to do it, so the
+  copy's git settings, hooks and attributes play no part. The only git it runs is on your folder (to make and remove
+  the worktree, and to ask which new files your `.gitignore` leaves out), with hooks and fsmonitor switched off and
+  every `GIT_` variable taken out of its environment.
+- Never applied, only listed: anything under a `.git` file or folder at any depth (a nested repository or a `.git`
+  file pointing elsewhere), `.arty`, `.gitattributes`, `.gitmodules`, `.gitconfig`, `.lfsconfig`, hook managers'
+  files (`.githooks`, `.husky`, `.pre-commit-config.yaml`, `lefthook.yml` and its kin, `.overcommit.yml`), the hooks
+  folder and included config files your repository's own settings name (`core.hooksPath`, `include.path`), and the
+  git parts (`HEAD`, `config`, `commondir`, `objects`, `refs`, `hooks` and the like) of any folder that would look like
+  a git folder (a `HEAD` file beside `objects` or `refs`). Links that point outside the project or into those files
+  are refused, and so is anything that would have to be written through a link or a file in your folder. Nothing is
+  read or written by following a link: a folder swapped for a link while `/apply` runs stops it.
+- `/apply` refuses, changing nothing, when a file it would touch has unsaved changes in your folder (in a git
+  repository: it differs from the commit the copy started from; elsewhere: it changed since the copy was made), or
+  when a new file would land where your folder already has one. A file that changes in the copy between being read
+  and being written is not written. New files git ignores (build output) stay in the copy; outside git, Python's
+  cache folders do.
+- The copy stays between sessions while it holds changes you haven't applied or thrown away, and ArtyCode with the
+  sandbox in that folder carries on in it (`--continue` finds the conversation, as the copy's path doesn't change).
+  A copy with no changes left is made again from your folder at the next start. A project you trusted is trusted in
+  its copy too while their `.arty` setup is the same, and a permission rule you save for the project goes into your
+  folder's `.arty/settings.json` and its copy.
+- Helpers can't take their own worktree from a copy (their changes would skip `/diff` and `/apply`).
+- `"sandboxReview": false` in your own `settings.json` (a project's settings can't) makes the sandbox work directly in
+  your folder as before, with the warning above; `--sandbox-review` works in a copy whatever that setting says. A
+  project that holds ArtyCode's state folder (your home folder, say) can't be copied, so the sandbox works directly
+  there and says so. Editors (`arty acp`) and Windows use the sandbox directly in the folder.
