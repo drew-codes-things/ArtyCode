@@ -50,7 +50,7 @@ HELP_GROUPS = (
         "/todos": "the current checklist",
         "/last": "everything the last step gave back (only a few lines are shown)",
         "/memory": "which ARTY.md and AGENTS.md notes are loaded",
-        "/learned [forget <number|all>]": "short facts Arty learned about this repo from earlier sessions, and forget them",
+        "/learned [forget <number|all>|tools]": "short facts Arty learned about this repo, forgetting them, or offering dropped tools again",
         "/context [tokens|auto]": "the model, its context limit, what fills it, and a slider to set the window by hand (or give a number, or auto)",
         "/mcp, /skills": "MCP servers and skills",
         "/mcp add [service]": "pick an online service and sign in to it in the browser",
@@ -226,6 +226,11 @@ class Session(Conversation):
         if action == "forget":
             self.forget_learned(learner, which.strip())
             return
+        if action == "tools" and not which:
+            learner.restore_tools()
+            self.notice_situational_tools("")
+            self.terminal.note(learned.TOOLS_BACK_NOTE)
+            return
         if action:
             self.terminal.note(learned.USAGE_NOTE, "error")
             return
@@ -234,6 +239,9 @@ class Session(Conversation):
             self.terminal.note(f"{number}. {fact.line()}")
         if not stated:
             self.terminal.note(learned.EMPTY_NOTE)
+        dropped = sorted(learner.dropped_tools())
+        if dropped:
+            self.terminal.note(learned.DROPPED_NOTE.format(sessions=learned.MAX_TOOL_SESSIONS, names=", ".join(dropped)))
 
     def forget_learned(self, learner, which: str) -> None:
         if which != learned.FORGET_ALL and not which.isdigit():

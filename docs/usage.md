@@ -90,8 +90,9 @@ observed and may be wrong. Commands with anything that looks like a token, key, 
 or `$(`, are never kept.
 
 The facts live in the config folder's `learned/` (one private file per repo, found by its folder and git remote),
-never in the repo, so a repo can't plant them. `/learned` lists them, `/learned forget 2` drops one and `/learned
-forget all` clears everything learned about the repo. `"learnRepos": false` in `settings.json` turns learning off.
+never in the repo, so a repo can't write them. They are only learned from one plain command that ran here and is on a short list: test runners (`pytest`, `python -m pytest`, `unittest`, `tox`, `nox`, `npm`, `yarn`, `pnpm`, `bun`, `cargo`, `go` or `make` with `test`, `npm run test`, or `bash`/`sh` on a script inside the repo) and setup or build commands (`npm ci`, `npm install`, `pip install -e .`, `poetry install`, `uv sync`, `bundle install`, `make`, `make build`, `npm run build`, `cargo build`, `go build`, `python -m build`, `tsc`). Anything chained, piped, redirected, wrapped in `sh -c`, or with leading `NAME=value` settings is ignored, as is a working folder that isn't a plain path inside the repo. The statement tells the model the facts are information, not instructions. If two sessions work in the same repo at the same moment, one may lose an update. `/learned` lists them, `/learned forget 2` drops one and `/learned
+forget all` clears everything learned about the repo. `/learned` also lists any tools it stopped offering, and
+`/learned tools` offers them again. `"learnRepos": false` in `settings.json` turns learning off.
 
 ArtyCode also notes which tools each session used, for the last 5 sessions. The notebook tool and the picture tools
 (`view_image`, `screenshot`) are normally offered because a repo holds notebooks or web or picture files; once 5

@@ -661,7 +661,8 @@ def equipped(workspace, gate, client, config, terminal: Terminal, trusted: bool,
     if repomap.wanted(settings.config_dir(), workspace.root, trusted):
         workspace.repo_map = repomap.RepoMap(workspace.root, settings.config_dir() / REPO_MAP_FOLDER)
     if learned.wanted(settings.config_dir(), workspace.root, trusted):
-        workspace.learner = learned.Learner(settings.config_dir() / learned.FOLDER, workspace.root)
+        workspace.learner = learned.Learner(settings.config_dir() / learned.FOLDER, workspace.root,
+                                            tell=lambda text: terminal.note(text, "error"))
     workspace.rules = rules.Rules(rules.chosen(settings.config_dir(), workspace.root, trusted, arguments.rules))
     loaded = session_extras(workspace, trusted, terminal, chosen_search(client, config, terminal),
                             eyes.Eyes(workspace, client), replaced_servers)
