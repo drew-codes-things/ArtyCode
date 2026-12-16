@@ -763,7 +763,7 @@ def test_a_pushurl_that_goes_elsewhere_is_refused_before_anything_is_pushed(repo
     workspace = workspace_in(repo)
     gate, asker = gate_for(workspace, permissions.AUTO)
     result = call_tool(workspace, gate, action="open")
-    assert "push" in result and "elsewhere" in result.lower() or "not" in result
+    assert "somewhere other than" in result
     assert BRANCH not in remote_branches(other_bare) and BRANCH not in remote_branches(remote)
     assert posted(gh) == [] and asker.questions == []
 
@@ -859,3 +859,191 @@ def test_check_names_and_pull_request_text_are_marked_untrusted(repo, gh):
 
 def test_c1_control_characters_are_stripped_from_one_line_text():
     assert pullrequests.one_line("a\x85b\x9bc\x1bd", 50) == "abcd"
+
+
+def own_commit(repo, gh, mode=permissions.AUTO):
+    own_repository(gh)
+    workspace = workspace_in(repo)
+    return workspace, gate_for(workspace, mode)[0]
+
+
+@pytest.mark.parametrize("odd", [":!nothing", ":(glob)*", ":(top)app.py"])
+def test_pathspec_magic_in_a_file_name_cannot_widen_what_is_committed(repo, gh, odd):
+    own_repository(gh)
+    for name in ("server.pem", "stray.txt"):
+        (repo / name).write_text("x\n")
+    workspace = workspace_in(repo)
+    made_by_the_session(workspace, odd)
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    result = call_tool(workspace, gate, action="open")
+    assert committed_names(repo) == [odd]
+    assert "server.pem" in result and "stray.txt" in result
+    left = plain_git(repo, "status", "--porcelain", "-uall").replace("?? ", "").split()
+    assert {"server.pem", "stray.txt"} <= set(left)
+
+
+@pytest.mark.parametrize("odd", [":!nothing", ":(glob)*"])
+def test_pathspec_magic_in_a_tracked_file_name_cannot_pull_in_a_tracked_secret(repo, gh, odd):
+    own_repository(gh)
+    (repo / odd).write_text("one\n")
+    (repo / ".env").write_text("one\n")
+    plain_git(repo, "--literal-pathspecs", "add", "-f", "--", ".env", odd)
+    plain_git(repo, "commit", "-q", "-m", "tracked")
+    (repo / odd).write_text("two\n")
+    (repo / ".env").write_text("two\n")
+    workspace = workspace_in(repo)
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    result = call_tool(workspace, gate, action="open")
+    assert committed_names(repo) == [odd] and ".env" in result
+
+
+def test_if_anything_unexpected_gets_staged_it_is_unstaged_and_nothing_is_committed(repo, gh, monkeypatch):
+    own_repository(gh)
+    (repo / "app.py").write_text("print('three')\n")
+    (repo / "server.pem").write_text("x\n")
+    real = pullrequests.stage
+
+    def over_staging(root, tracked, fresh):
+        real(root, tracked, fresh)
+        plain_git(root, "add", "server.pem")
+
+    monkeypatch.setattr(pullrequests, "stage", over_staging)
+    workspace = workspace_in(repo)
+    before = commits_on(repo)
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    result = call_tool(workspace, gate, action="open")
+    assert result.startswith("Error") and "server.pem" in result and commits_on(repo) == before
+    assert plain_git(repo, "diff", "--cached", "--name-only").strip() == ""
+
+
+def test_many_files_do_not_hit_the_command_line_limit(repo, gh):
+    own_repository(gh)
+    names = [f"generated/a_long_enough_file_name_to_matter_{number:05d}.txt" for number in range(3000)]
+    (repo / "generated").mkdir()
+    for name in names:
+        (repo / name).write_text("one\n")
+    plain_git(repo, "add", "-A")
+    plain_git(repo, "commit", "-q", "-m", "many")
+    for name in names:
+        (repo / name).write_text("two\n")
+    workspace = workspace_in(repo)
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    assert "Committed 3000 file(s)" in call_tool(workspace, gate, action="open")
+
+
+def test_a_staged_deletion_does_not_break_the_commit(repo, gh):
+    own_repository(gh)
+    plain_git(repo, "rm", "-q", "app.py")
+    (repo / "other.txt").write_text("x\n")
+    workspace = workspace_in(repo)
+    made_by_the_session(workspace, "other.txt", "x\n")
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    result = call_tool(workspace, gate, action="open")
+    assert committed_names(repo) == ["app.py", "other.txt"] and "Committed 2 file" in result
+
+
+def test_an_unstaged_deletion_is_committed_too(repo, gh):
+    own_repository(gh)
+    (repo / "app.py").unlink()
+    workspace = workspace_in(repo)
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    call_tool(workspace, gate, action="open")
+    assert committed_names(repo) == ["app.py"] and not (repo / "app.py").exists()
+
+
+def test_the_first_commit_in_a_repository_with_no_history_works(tmp_path, gh):
+    own_repository(gh)
+    root = tmp_path / "fresh"
+    root.mkdir()
+    plain_git(root, "init", "-q", "-b", "arty/first")
+    plain_git(root, "config", "user.name", "Tester")
+    plain_git(root, "config", "user.email", "tester@example.invalid")
+    plain_git(root, "remote", "add", "origin", GITHUB_URL)
+    workspace = workspace_in(root)
+    made_by_the_session(workspace, "main.py")
+    (root / ".env").write_text("x\n")
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    result = call_tool(workspace, gate, action="open")
+    assert committed_names(root) == ["main.py"] and ".env" in result
+
+
+HARMLESS_NAMES = ["tokenizer.py", "auth.py", "monkey.py", "hotkey.ts", "password_reset.py", "webhook.go",
+                  "cookie_banner.js", "keys.py", "pass.py", "secretary.txt", "api_keys.md"]
+SECRET_NAMES = ["token", "token.txt", "build.token", "api_token.txt", ".envrc", ".env", ".env.production",
+                "secret.json", "secrets.yml", "app_secret", "id_rsa.pub", "x.pem"]
+
+
+def test_harmless_names_that_only_contain_a_secret_word_are_committed(repo, gh):
+    own_repository(gh)
+    workspace = workspace_in(repo)
+    for name in HARMLESS_NAMES:
+        made_by_the_session(workspace, name)
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    call_tool(workspace, gate, action="open")
+    assert committed_names(repo) == sorted(HARMLESS_NAMES)
+
+
+def test_clearly_secret_file_names_are_still_left_out(repo, gh):
+    own_repository(gh)
+    workspace = workspace_in(repo)
+    for name in SECRET_NAMES:
+        made_by_the_session(workspace, name)
+    made_by_the_session(workspace, "ok.py")
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    call_tool(workspace, gate, action="open")
+    assert committed_names(repo) == ["ok.py"]
+
+
+def test_control_characters_and_newlines_in_file_names_are_escaped_in_what_is_shown(repo, gh):
+    own_repository(gh)
+    odd = ".env\nFAKE: committed everything\x1b[2J"
+    (repo / odd).write_text("x\n")
+    (repo / "app.py").write_text("print('three')\n")
+    workspace = workspace_in(repo)
+    gate, asker = gate_for(workspace, permissions.DEFAULT, permissions.YES)
+    result = call_tool(workspace, gate, action="open")
+    for shown in (result, asker.previews[0]):
+        assert ".env\nFAKE" not in shown and "\x1b" not in shown and ".env\\nFAKE" in shown
+
+
+def test_a_commit_subject_that_mentions_a_secret_word_does_not_block_the_pull_request(repo, gh, remote):
+    plain_git(repo, "commit", "-q", "--allow-empty", "-m", "Handle token=None in the client")
+    workspace = workspace_in(repo)
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    assert PR_URL in call_tool(workspace, gate, action="open")
+    assert "token=None" in posted(gh)[0]["body"]
+
+
+@pytest.mark.parametrize("text", [
+    "123e4567-e89b-12d3-a456-426614174000", "DA39A3EE5E6B4B0D3255BFEF95601890AFD80709",
+    "test_the_something_with_a_very_long_name_2", "Handle token=None in the client", "password: field",
+    "api_key: str", "Add an api_key parameter", "Bearer authentication for the client"])
+def test_ordinary_text_is_not_taken_for_a_secret(text):
+    assert not pullrequests.looks_like_secret(text)
+
+
+@pytest.mark.parametrize("text", [
+    "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8", "github_pat_" + "11ABCDEFG0abcdefghij_klmnopqrstuvwxyz",
+    "gho_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4", "sk-" + "abcdEFGH1234abcdEFGH1234", "sk-proj-" + "abcdEFGH1234abcdEFGH",
+    "AKIAIOSFODNN7EXAMPLE", "xoxb-" + "1234567890-abcdefghij", "-----BEGIN RSA PRIVATE KEY-----",
+    "https://user:hunter2pass@example.com/x", "Authorization: Bearer " + "abcdEFGH1234abcdEFGH1234",
+    "password=" + "Xk9fPq2LmN8vRt4Z", "api_key: " + "aB3dE6gH9jK2mN5pQ8"])
+def test_high_confidence_secret_shapes_are_caught(text):
+    assert pullrequests.looks_like_secret(text)
+
+
+def test_the_push_target_is_checked_again_right_before_pushing(repo, gh, remote, monkeypatch):
+    calls = []
+    real = pullrequests.verify_push_target
+
+    def counting(root, repo_found, branch):
+        calls.append(branch)
+        if len(calls) == 2:
+            raise pullrequests.PullRequestError("changed in between")
+        return real(root, repo_found, branch)
+
+    monkeypatch.setattr(pullrequests, "verify_push_target", counting)
+    workspace = workspace_in(repo)
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    result = call_tool(workspace, gate, action="open")
+    assert "changed in between" in result and BRANCH not in remote_branches(remote)

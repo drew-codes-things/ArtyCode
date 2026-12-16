@@ -97,8 +97,13 @@ owner of `origin` is compared with `gh api user`, ignoring case), `/pr open` and
 and do not open a pull request. They make a normal commit on the current branch (never an amend, never forced, with
 the title you give or one made from the branch name) and say so; you push it yourself. Only some files go in: changes
 to files git already tracks, and new files this session created or edited itself. Anything that looks like a secret is
-always left out, tracked or not: names such as `.env*`, `id_rsa*`, `id_ed25519*`, `credentials*.json`, `*.pem`, `*.key`,
-`*.p12`, `*.jks`, names with token or secret in them, and everything under `.arty/`. New files the session did not make
+always left out, tracked or not. The match is on the whole file name, not on words inside it: `.env*` (so `.envrc` too),
+`*.env`, `id_rsa*`, `id_ed25519*` and the other key names, `credentials*.json`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+`*.jks`, `*.keystore`, `token`, `token.*`, `*.token`, `*_token`, `*_token.*`, the same shapes for `secret` and `secrets`,
+`password`, and everything under `.arty/`. So `tokenizer.py`, `auth.py`, `monkey.py`, `keys.py` and `password_reset.py`
+are committed. File names are handed to git as literal paths, so a name like `:!x` cannot widen the selection, and
+after staging ArtyCode compares what git staged with what it chose and unstages and refuses if anything else, or
+anything secret-looking, got in. A commit may start a repository that has no commits yet. New files the session did not make
 are left out too. The question and the result list what was left out, and the count is taken from what git staged. A
 secret-looking file you staged yourself stops the commit. The project's own git hooks do not run for this commit
 (ArtyCode runs git without them, the same as everywhere else), so run your own pre-commit checks before you push.
@@ -116,7 +121,7 @@ approval.
 force. ArtyCode refuses a detached HEAD, a branch called `main`, `master`, `trunk` or starting with `release`, the
 repository's default branch, a branch GitHub marks protected, and a branch with no commits the default branch lacks.
 Uncommitted changes are not pushed (the question says how many there are). The title is the one you give, else the
-commit's subject (one commit) or the branch name; the body is the one given plus the list of commits; either is refused if it looks like it holds a secret. git runs through
+commit's subject (one commit) or the branch name; the body is the one given plus the list of commits; the title and body you give (not the commit list) are refused if they hold a high-confidence secret shape such as a `ghp_` or `sk-` key, an `AKIA` id, a private key header, a password in a URL or a long mixed `token=` value. git runs through
 the same safe wrapper as everywhere else in ArtyCode.
 
 **Review text is data.** Review comments and CI logs are written by other people. They are shown quoted line by
