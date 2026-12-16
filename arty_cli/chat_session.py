@@ -140,6 +140,8 @@ class Session(Conversation):
             self.change_window(rest)
         except context_slider.SliderError as error:
             self.terminal.note(str(error), "error")
+        except (settings.SettingsError, OSError) as error:
+            self.terminal.note(f"The context window couldn't be saved: {error}", "error")
 
     def can_slide(self) -> bool:
         return bool(self.terminal.console) or (screen.is_interactive() and sys.stdout.isatty())
@@ -148,7 +150,7 @@ class Session(Conversation):
         if rest.lower() == AUTOMATIC_WORD:
             self.apply_window(None)
         elif rest:
-            self.apply_window(context_slider.parse_size(rest))
+            self.apply_typed_window(context_slider.parse_size(rest))
         else:
             self.slide_window()
 
@@ -162,6 +164,12 @@ class Session(Conversation):
             self.apply_window(slider.value)
         elif not saved:
             self.terminal.note("Context window left as it was.")
+
+    def apply_typed_window(self, size: int) -> None:
+        allowed, note = context_slider.within_reported(self.client, size)
+        if note:
+            self.terminal.note(note)
+        self.apply_window(allowed)
 
     def apply_window(self, size: int | None) -> None:
         self.terminal.note(context_slider.apply_window(self.client, size))

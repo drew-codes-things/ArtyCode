@@ -1,4 +1,5 @@
 import os
+import re
 from dataclasses import dataclass, replace
 
 from arty_cli import context, settings as settings_module
@@ -15,6 +16,8 @@ KILO = 1024
 HINT = "left/right or h/l move, PageUp/PageDown jump, Home is Auto, End is the most, Enter saves, Esc cancels"
 SETTINGS_ORIGIN = "set by you with /context"
 ENVIRONMENT_WINS = f" {settings_module.ENVIRONMENT_NAMES[SETTING_NAME]} is set, so it wins next time."
+CAPPED_NOTE = "{asked:,} is more than the {reported:,} tokens the model reports, so the window is set to {reported:,}."
+PLAIN_DIGITS = re.compile(r"[0-9]+")
 
 
 class SliderError(Exception):
@@ -104,11 +107,18 @@ def takes_a_chosen_window(client) -> bool:
     return getattr(client, "settings", None) is not None
 
 
+def largest_size(automatic: int | None, current: int | None) -> int:
+    if automatic:
+        return max(automatic, MIN_TOKENS)
+    return max(FALLBACK_CEILING_TOKENS, current or 0)
+
+
 def slider_for(client) -> Slider:
     automatic, current = automatic_window(client), chosen_window(client)
-    largest = max(automatic or FALLBACK_CEILING_TOKENS, current or 0, MIN_TOKENS)
-    sizes = stops_between(MIN_TOKENS, largest, (current,) if current else ())
-    index = 0 if current is None else sizes.index(current) + 1
+    largest = largest_size(automatic, current)
+    starting = min(current, largest) if current else None
+    sizes = stops_between(MIN_TOKENS, largest, (starting,) if starting else ())
+    index = 0 if starting is None else sizes.index(starting) + 1
     return Slider(sizes, index, automatic, automatic_origin(client), current)
 
 
@@ -116,13 +126,20 @@ def parse_size(text: str) -> int:
     word = text.strip().lower().replace(",", "").replace("_", "")
     multiplier = KILO if word.endswith("k") else 1
     digits = word.removesuffix("k")
-    if not digits.isdigit():
+    if not PLAIN_DIGITS.fullmatch(digits):
         raise SliderError(f"{text!r} is not a number of tokens. Try /context 16384, /context 16k or /context auto.")
     size = int(digits) * multiplier
     if not MIN_TOKENS <= size <= LARGEST_ACCEPTED_TOKENS:
         raise SliderError(f"A context window has to be between {MIN_TOKENS:,} and {LARGEST_ACCEPTED_TOKENS:,} "
                           f"tokens, not {size:,}.")
     return size
+
+
+def within_reported(client, size: int) -> tuple[int, str]:
+    reported = automatic_window(client)
+    if reported is None or size <= reported:
+        return size, ""
+    return reported, CAPPED_NOTE.format(asked=size, reported=reported)
 
 
 def apply_window(client, size: int | None) -> str:

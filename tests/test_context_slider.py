@@ -124,6 +124,57 @@ def test_a_size_that_is_not_a_sensible_number_of_tokens_is_refused(typed):
         context_slider.parse_size(typed)
 
 
+@pytest.mark.parametrize("typed", ["²", "１６k", "٣٢٧٦٨", "16k²"])
+def test_a_size_in_digits_other_than_plain_ascii_is_refused_with_a_message(typed):
+    with pytest.raises(context_slider.SliderError):
+        context_slider.parse_size(typed)
+
+
+def test_a_superscript_digit_is_explained_and_the_session_carries_on(project, saved_settings):
+    session = session_for(project, WindowedBrain())
+    assert session.command("/context ²") is True
+    assert "is not a number of tokens" in shown(session)
+    assert not saved_settings.exists()
+
+
+@pytest.mark.parametrize("problem", [settings.SettingsError("the settings file is not valid JSON"),
+                                     PermissionError("permission denied")])
+def test_a_window_that_cannot_be_saved_is_explained_and_the_session_carries_on(project, saved_settings, monkeypatch,
+                                                                               problem):
+    def failing(*_given, **_changes):
+        raise problem
+
+    monkeypatch.setattr(settings, "remember", failing)
+    session = session_for(project, WindowedBrain())
+    assert session.command("/context 16k") is True
+    assert "couldn't be saved" in shown(session) and str(problem) in shown(session)
+    assert session.client.context_tokens() == 32768
+
+
+def test_a_typed_size_above_the_reported_window_is_capped_with_a_message(project, saved_settings):
+    session = session_for(project, WindowedBrain(reported=32768))
+    session.command("/context 4096k")
+    assert stored_value(saved_settings) == "32768"
+    assert "4,194,304 is more than the 32,768 tokens the model reports" in shown(session)
+    assert "Context window set to 32,768 tokens" in shown(session)
+
+
+def test_a_typed_size_is_not_capped_when_no_window_is_reported(project, saved_settings):
+    session = session_for(project, WindowedBrain(reported=None))
+    session.command("/context 256k")
+    assert stored_value(saved_settings) == "262144"
+
+
+def test_the_slider_ends_at_the_reported_window_and_clamps_a_larger_saved_setting(project, saved_settings):
+    slider = context_slider.slider_for(WindowedBrain(reported=32768, chosen="1000000"))
+    assert slider.sizes[-1] == 32768 and slider.value == 32768
+    assert "Now: 1,000,000 tokens" in slider.current_text()
+    session = session_for(project, WindowedBrain(reported=32768, chosen="1000000"))
+    session.terminal.console = SliderConsole([])
+    session.command("/context")
+    assert stored_value(saved_settings) == "32768"
+
+
 def test_a_number_saves_the_window_to_the_settings_and_applies_it_now(project, saved_settings):
     session = session_for(project, WindowedBrain())
     session.command("/context 16k")
