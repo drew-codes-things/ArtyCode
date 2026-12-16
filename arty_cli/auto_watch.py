@@ -89,6 +89,7 @@ class Snapshot:
     folder_identities: dict = field(default_factory=dict)
     repositories: admin.RepositorySearch | None = field(default=None, compare=False)
     links: frozenset = frozenset()
+    own_git_folders: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -241,45 +242,57 @@ def expected_places(home: Path) -> list[Path]:
 
 
 def snapshot_of(root: Path, home: Path, files, folders, git_files: frozenset[str], budget: Budget,
-                repositories: admin.RepositorySearch | None = None) -> Snapshot:
+                repositories: admin.RepositorySearch | None = None,
+                own_git_folders: frozenset[str] = frozenset()) -> Snapshot:
     files, folders = tuple(dict.fromkeys(files)), tuple(dict.fromkeys(folders))
     presence = folder_identities((*files, *folders, *expected_places(home)))
     entries = entries_of(files, folders, git_files, budget)
     links = admin.linked_states(repositories) if repositories is not None else frozenset()
     return Snapshot(Path(root), Path(home), files, folders, git_files, entries, frozenset(budget.overflow),
-                    presence, repositories, links)
+                    presence, repositories, links, own_git_folders)
 
 
 def config_files(places: list[Path]) -> frozenset[str]:
     return frozenset(str(place) for place in places if place.name in (admin.GIT_CONFIG, admin.GIT_WORKTREE_CONFIG))
 
 
-def current_git_places(root: Path, repositories: admin.RepositorySearch | None) -> tuple[list[Path], list[Path]]:
+def current_git_folders(root: Path, repositories: admin.RepositorySearch | None) -> list[Path]:
     if repositories is not None:
         admin.refreshed(repositories)
-    return admin.git_places(root, repositories)
+    return admin.git_folders_in_reach(root, repositories)
+
+
+def is_own_git_folder(folder: Path, root: Path, known: frozenset[str]) -> bool:
+    return str(folder) in known or Path(os.path.realpath(folder)).is_relative_to(os.path.realpath(root))
+
+
+def own_git_folders(root: Path, repositories: admin.RepositorySearch | None, known: frozenset[str]) -> list[Path]:
+    return [folder for folder in current_git_folders(root, repositories) if is_own_git_folder(folder, root, known)]
 
 
 def taken(root: Path, home: Path | None = None, environ=os.environ,
           repositories: admin.RepositorySearch | None = None) -> Snapshot:
     home = Path(home) if home else Path.home()
     budget = Budget(MAX_TOTAL_KEPT_BYTES)
-    hooks, git_files = current_git_places(root, repositories)
+    known = current_git_folders(root, repositories)
+    hooks, git_files = admin.places_in_git_folders(known)
     reading = admin.read_start_files(home)
     files = (*(home / name for name in admin.LATER_RUNNING_FILES), *reading.files,
              *capped_python_files(home, budget), *git_files)
     folders = (*(home / name for name in admin.LATER_RUNNING_FOLDERS), *admin.home_path_folders(home, root, environ),
                *(folder for folder in reading.folders if folder != home), *hooks)
-    return snapshot_of(root, home, files, folders, config_files(git_files), budget, repositories)
+    return snapshot_of(root, home, files, folders, config_files(git_files), budget, repositories,
+                       frozenset(str(folder) for folder in known))
 
 
 def taken_again(earlier: Snapshot) -> Snapshot:
     budget = Budget(MAX_TOTAL_KEPT_BYTES)
-    hooks, git_files = current_git_places(earlier.root, earlier.repositories)
+    hooks, git_files = admin.places_in_git_folders(own_git_folders(earlier.root, earlier.repositories,
+                                                                   earlier.own_git_folders))
     files = (*earlier.files, *capped_python_files(earlier.home, budget), *git_files)
     folders = (*earlier.folders, *hooks)
     return snapshot_of(earlier.root, earlier.home, files, folders, earlier.git_files | config_files(git_files), budget,
-                       earlier.repositories)
+                       earlier.repositories, earlier.own_git_folders)
 
 
 def changed_settings(old: Entry | None, new: Entry | None) -> list[str]:

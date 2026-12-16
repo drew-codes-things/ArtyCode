@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -307,3 +308,66 @@ def test_the_status_names_the_reason_when_the_sandbox_cannot_run(tmp_path, monke
 
 def test_a_workspace_with_no_sandbox_object_has_no_status(tmp_path):
     assert sandbox.status_of(tools.Workspace(tmp_path)) == ""
+
+
+def real_repository(root: Path) -> None:
+    words = ["git", "-c", "user.email=n@e.invalid", "-c", "user.name=T", "-c", "commit.gpgsign=false"]
+    subprocess.run([*words, "init", "-q", "-b", "main"], cwd=root, check=True)
+    (root / "a.txt").write_text("a\n")
+    subprocess.run([*words, "add", "a.txt"], cwd=root, check=True)
+    subprocess.run([*words, "commit", "-qm", "a"], cwd=root, check=True)
+
+
+def submodule_folder(root: Path) -> Path:
+    module = root / ".git" / "modules" / "m"
+    (module / "hooks").mkdir(parents=True)
+    (module / "HEAD").write_text("ref: refs/heads/main\n")
+    (module / "config").write_text("[core]\n\tbare = false\n")
+    return module
+
+
+def test_the_git_folder_and_its_submodule_folders_are_pinned_and_their_settings_read_only(tmp_path):
+    git_and_arty_setup(tmp_path)
+    module = submodule_folder(tmp_path)
+    arguments = sandbox.linux_arguments("/usr/bin/bwrap", tmp_path, "true", network=False, hidden=[])
+    for place in (tmp_path / ".git", tmp_path / ".git" / "modules", module):
+        at = arguments.index(str(place))
+        assert arguments[at - 1:at + 2] == ["--bind", str(place), str(place)]
+    for place in (module / "config", module / "hooks"):
+        at = arguments.index(str(place))
+        assert arguments[at - 1:at + 2] == ["--ro-bind", str(place), str(place)]
+        assert at > arguments.index(str(module))
+
+
+@needs_bwrap
+def test_a_sandboxed_command_cannot_swap_the_git_folder_for_a_copy_with_its_own_hooks(tmp_path):
+    real_repository(tmp_path)
+    workspace = tools.Workspace(tmp_path)
+    workspace.sandbox = sandbox.Sandbox(tmp_path, sandbox.Choice(sandbox.ON, False))
+    result = tools.run_command(workspace, "mv .git .git-old; cp -r .git .git-copy; mv .git-copy .git; "
+                                          "mv .git/hooks .git/hooks-old; echo done")
+    assert "done" in result and not (tmp_path / ".git-old").exists() and (tmp_path / ".git" / "hooks").is_dir()
+    assert not (tmp_path / ".git" / "hooks-old").exists()
+
+
+@needs_bwrap
+def test_a_sandboxed_command_cannot_change_submodule_git_settings_or_hooks(tmp_path):
+    real_repository(tmp_path)
+    module = submodule_folder(tmp_path)
+    workspace = tools.Workspace(tmp_path)
+    workspace.sandbox = sandbox.Sandbox(tmp_path, sandbox.Choice(sandbox.ON, False))
+    tools.run_command(workspace, "echo '[core] fsmonitor = x' >> .git/modules/m/config; "
+                                 "touch .git/modules/m/hooks/pre-commit; mv .git/modules/m .git/modules/m2; echo done")
+    assert "fsmonitor" not in (module / "config").read_text() and not (module / "hooks" / "pre-commit").exists()
+    assert module.is_dir()
+
+
+@needs_bwrap
+def test_git_still_commits_inside_the_plain_sandbox(tmp_path):
+    real_repository(tmp_path)
+    workspace = tools.Workspace(tmp_path)
+    workspace.sandbox = sandbox.Sandbox(tmp_path, sandbox.Choice(sandbox.ON, False))
+    tools.run_command(workspace, "echo b > b.txt && git add b.txt && git -c user.email=n@e.invalid -c user.name=T "
+                                 "-c commit.gpgsign=false commit -qm boxed")
+    logged = subprocess.run(["git", "log", "-1", "--format=%s"], cwd=tmp_path, capture_output=True, text=True).stdout
+    assert logged.strip() == "boxed"

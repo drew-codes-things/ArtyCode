@@ -203,7 +203,9 @@ was blocked by the auto sandbox and put back, and says where the changed version
 to make it yourself with `!command` or in `allow-all`. A hook or git setting written by an ordinary tool
 (`pre-commit install`, a hooks path set by a package manager) is put back the same way. Repositories
 made after the session started are looked for again before each sandboxed command, so their hooks and settings are
-read-only from the next command on. If you leave auto while a job is still being watched, the question
+read-only from the next command on. The watch only puts back files of git folders that were in reach when the session
+started or that sit inside the project: a `.git` file a command writes that points at another repository's git folder
+never makes ArtyCode move anything in that repository. If you leave auto while a job is still being watched, the question
 `Keep this change? (y/N)` is asked as in the other modes. No or Enter puts the change back (moving the new version into
 `put-back` in ArtyCode's config folder, the last 20 are kept). When a change can't be put back (a folder on the way
 was swapped for a link, say), the note and the notice name it; in auto they say it will be put back again at the next

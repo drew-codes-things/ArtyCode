@@ -1632,7 +1632,10 @@ def git_folders_in_reach(root: Path, search: RepositorySearch | None = None) -> 
 
 
 def git_places(root: Path, search: RepositorySearch | None = None) -> tuple[list[Path], list[Path]]:
-    folders = git_folders_in_reach(root, search)
+    return places_in_git_folders(git_folders_in_reach(root, search))
+
+
+def places_in_git_folders(folders: list[Path]) -> tuple[list[Path], list[Path]]:
     running = [folder / name for folder in folders for name in GIT_RUNNING_FOLDERS]
     return running, [folder.joinpath(*part) for folder in folders for part in GIT_RUNNING_PARTS]
 

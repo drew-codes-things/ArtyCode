@@ -164,11 +164,25 @@ def session_paths(environ) -> list[Path]:
     return [path for path in found if not any(path != other and path.is_relative_to(other) for other in found)]
 
 
+def git_folders_held(git: Path) -> list[Path]:
+    if git.is_file() or git.is_symlink() or not git.is_dir():
+        return []
+    return [git, *admin.inner_git_folders(git)]
+
+
 def protected_places(root: Path) -> list[Path]:
     git = Path(root) / GIT_FOLDER
-    candidates = [git] if git.is_file() else [git / part for part in PROTECTED_GIT_PARTS]
+    candidates = [git] if git.is_file() else [folder / part for folder in git_folders_held(git)
+                                               for part in PROTECTED_GIT_PARTS]
     candidates.append(Path(root) / ARTY_FOLDER)
-    return [path for path in candidates if path.exists() and not path.is_symlink()]
+    return [path for path in dict.fromkeys(candidates) if path.exists() and not path.is_symlink()]
+
+
+def plain_mounts(root: Path) -> list[tuple[Path, str]]:
+    protected = protected_places(root)
+    pinned = pinned_folders(protected, [(Path(root), WRITABLE_BIND)])
+    mounts = [*((place, WRITABLE_BIND) for place in pinned), *((place, READ_ONLY_BIND) for place in protected)]
+    return sorted(mounts, key=lambda mount: len(mount[0].parts))
 
 
 def linked_worktree_git(root: Path) -> tuple[Path, Path] | None:
@@ -202,8 +216,8 @@ def worktree_git_places(root: Path, kind: str) -> list[Path]:
 def linux_arguments(bwrap: str, root: Path, command: str, network: bool, hidden: list[Path]) -> list[str]:
     arguments = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
     arguments += ["--bind", str(root), str(root)]
-    for place in protected_places(root):
-        arguments += ["--ro-bind", str(place), str(place)]
+    for place, kind in plain_mounts(root):
+        arguments += [kind, str(place), str(place)]
     for place, kind in sorted(worktree_git_mounts(root), key=lambda mount: len(mount[0].parts)):
         arguments += [kind, str(place), str(place)]
     for path in hidden:
