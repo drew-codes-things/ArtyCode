@@ -87,7 +87,7 @@ def test_an_openai_style_list_answered_to_any_key_is_not_taken_for_messages():
 
 def test_a_refused_key_is_still_reported_by_the_openai_compatible_check():
     with messages_server() as (url, _):
-        with pytest.raises(brain.BrainError):
+        with pytest.raises(brain.SetupProblem, match="Messages API server at"):
             brain.detected_outside(url, "wrong-key")
 
 

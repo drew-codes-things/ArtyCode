@@ -59,11 +59,14 @@ def test_a_model_with_a_slash_in_its_name_still_reaches_its_server():
     assert (target.server.name, target.model) == ("east", "remote/model")
 
 
-def test_a_server_that_is_down_is_shown_as_unreachable_and_the_others_still_list():
+def test_a_server_that_is_down_is_named_as_unreachable_and_not_pickable_while_the_others_still_list():
     with outside_server() as (east, _):
         servers = (settings.RemoteServer("gone", DEAD_URL, "k", "messages"), servers_of("http://x", east)[1])
-        listed = dict(client_for(servers, "outside/east/x").available_models())
-    assert "unreachable" in listed["outside/gone/"] and listed[f"outside/east/{OPENAI_MODEL}"].startswith("on ")
+        client = client_for(servers, "outside/east/x")
+        listed = dict(client.available_models())
+    assert list(client.unreachable_servers()) == ["gone"]
+    assert not any(model.startswith("outside/gone") for model in listed)
+    assert listed[f"outside/east/{OPENAI_MODEL}"].startswith("on ")
 
 
 def test_a_server_that_refuses_its_key_is_unreachable_for_the_list_but_names_itself_when_asked():
@@ -73,7 +76,7 @@ def test_a_server_that_refuses_its_key_is_unreachable_for_the_list_but_names_its
         listed = dict(client.available_models())
         with pytest.raises(brain.SetupProblem) as caught:
             client.reply([{"role": "user", "content": "hi"}], [], lambda t: None)
-    assert all("unreachable" in about for about in listed.values())
+    assert listed == {} and set(client.unreachable_servers()) == {"east", "gone"}
     assert "(east)" in str(caught.value) and "wrong-key" not in str(caught.value)
 
 

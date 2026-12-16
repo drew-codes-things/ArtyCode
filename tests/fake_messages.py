@@ -27,7 +27,8 @@ def model_info(name: str, window=200_000, output=128_000, adaptive=True, effort=
 
 
 class MessagesServer:
-    def __init__(self, models=None, posts=None, key=GOOD_KEY):
+    def __init__(self, models=None, posts=None, key=GOOD_KEY, x_key_only=False):
+        self.x_key_only = x_key_only
         self.models = {MODEL: model_info(MODEL)} if models is None else models
         self.posts = list(posts or [])
         self.key = key
@@ -89,7 +90,8 @@ def handler_for(server: MessagesServer):
                                     "body": body})
 
         def refused(self) -> bool:
-            if server.key in (self.headers.get("x-api-key"), (self.headers.get("Authorization") or "")[7:]):
+            bearer = (self.headers.get("Authorization") or "")[7:]
+            if server.key == self.headers.get("x-api-key") or (server.key == bearer and not server.x_key_only):
                 return False
             self.send(401, error_body("authentication_error", "invalid key"))
             return True
