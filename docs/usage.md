@@ -101,7 +101,8 @@ in the conversation); a question waiting for your answer reads keys normally. Ct
 
 ## What could this break, and one search for code
 
-Two read-only tools let the model check a change before it makes it and find code without guessing the exact word. Both
+Two read-only tools let the model check a change before it makes it and find code without guessing the exact word. They
+are offered once the project has 25 or more source files (a tiny project is better served by `search`). Both
 work from the same cached project map as the map at the start of a conversation (the config folder's `repomap/`), which
 now also keeps, for every function, class and method, where it is defined and who calls it. Only files whose size or
 modification time changed are read again, so after the first build an answer takes well under a second on a project like

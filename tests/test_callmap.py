@@ -314,3 +314,14 @@ def test_odd_queries_do_not_break_the_exact_search(tmp_path):
 def test_impact_without_a_depth_uses_the_default(tmp_path):
     write(tmp_path, "a.py", "def start():\n    pass\n\n\ndef boot():\n    start()\n")
     assert "a.py:6" in tools.run("impact", {"target": "start", "depth": None}, workspace_for(tmp_path))
+
+
+def test_the_code_tools_are_offered_only_to_projects_big_enough_to_need_them(tmp_path):
+    from arty_cli import offering
+    for number in range(offering.MIN_SOURCE_FILES_FOR_CODE_TOOLS - 1):
+        write(tmp_path, f"m{number}.py", "x = 1\n")
+    assert not set(offering.CODE_TOOLS) & offering.wanted_tools(tmp_path)
+    write(tmp_path, "one_more.py", "x = 1\n")
+    assert set(offering.CODE_TOOLS) <= offering.wanted_tools(tmp_path)
+    names = {definition["function"]["name"] for definition in offering.kept(tools.DEFINITIONS, set())}
+    assert not set(offering.CODE_TOOLS) & names
