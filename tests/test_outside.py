@@ -122,7 +122,7 @@ def test_login_outside_checks_the_key_and_saves_it_privately(home, monkeypatch):
     saved = settings.load()
     assert result == 0
     assert asked == [login_flow.OUTSIDE_NAME_PROMPT, login_flow.OUTSIDE_ADDRESS_PROMPT, login_flow.OUTSIDE_KEY_PROMPT]
-    assert saved.remote_servers == (settings.RemoteServer("home", url, GOOD_KEY, ""),)
+    assert saved.remote_servers == (settings.RemoteServer("home", url, GOOD_KEY, "openai"),)
     assert saved.model == "outside/home/Qwen3-14B-Q4_K_M"
     assert server.requests[-1]["path"] == "/v1/models"
     if os.name != "nt":

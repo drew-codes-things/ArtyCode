@@ -135,7 +135,8 @@ def test_a_reasoning_effort_field_is_sent_when_asked_and_dropped_for_good_when_t
     listing = json.dumps({"data": [{"id": "m"}]})
     with serving([(200, listing), (400, refusal), (200, lines_of("fine")), (200, lines_of("again"))],
                  "text/event-stream") as (url, server):
-        client = brain.Brain(settings.Settings(outside_url=f"{url}/v1", outside_key="k", model="outside/m"))
+        client = brain.Brain(settings.Settings(outside_url=f"{url}/v1", outside_key="k", outside_protocol="openai",
+                                                model="outside/m"))
         client.effort = "high"
         first = talk(client)
         talk(client)

@@ -24,7 +24,7 @@ class FakeClient:
     listing_fails = False
     window = 24_576
 
-    def __init__(self, config):
+    def __init__(self, config, config_file=None):
         self.settings = config
 
     def pick_route(self):

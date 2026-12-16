@@ -146,7 +146,7 @@ def skipped(why: str) -> list[Check]:
 def brain_checks(world: World, config: settings.Settings) -> list[Check]:
     if not config.is_ready():
         return [missing(f"Arty's brain: no address and key yet: {LOG_IN}"), *skipped("ArtyCode isn't logged in")]
-    client = world.make_client(config)
+    client = world.make_client(config, settings.config_path(world.environ))
     try:
         route = client.pick_route()
     except brain.BrainError as error:

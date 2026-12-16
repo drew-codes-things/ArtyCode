@@ -8,7 +8,8 @@ import socket
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from urllib.parse import quote_plus, urlparse
 
 from arty_cli import __version__, capabilities, messages_api, remote_model, retry, speed
@@ -43,7 +44,11 @@ REMOTE_MODEL_PREFIX = MODEL_PREFIX + "remote/"
 OUTSIDE_PREFIX = "outside/"
 OUTSIDE_MODELS = "/models"
 MESSAGES_PROTOCOL = messages_api.MESSAGES_PROTOCOL
-OPENAI_PROTOCOL = ""
+OPENAI_PROTOCOL = "openai"
+UNDETECTED = ("Couldn't tell whether the server at {url} ({name}) speaks the Messages API or is OpenAI-compatible: "
+              "{reason}. Nothing was saved; ArtyCode asks it again when it is used next.")
+UNSAVED_PROTOCOL = ("Found that this is {who}, but couldn't save that in the settings file ({reason}). It is used "
+                    "until ArtyCode closes and checked again next time.")
 OUTSIDE_NOT_SET = ("No server is set up for outside/ models. Run `arty-cli login outside` to give its name, "
                    "address and key.")
 UNKNOWN_SERVER = ("{model} doesn't name one of your servers ({names}). /model lists the models of each; "
@@ -284,9 +289,26 @@ def outside_target(config, model: str) -> Target:
     raise SetupProblem(UNKNOWN_SERVER.format(model=model, names=", ".join(server.name for server in servers)))
 
 
+def masked(text: str, key: str) -> str:
+    return text.replace(key, "***") if key else text
+
+
 def short_reason(error: Exception, key: str) -> str:
-    first = str(error).replace(key, "***").split(". ")[0].rstrip(".")
+    first = masked(str(error), key).split(". ")[0].rstrip(".")
     return first if len(first) <= UNREACHABLE_CHARS else first[:UNREACHABLE_CHARS - 1] + "…"
+
+
+def detection_reason(error: Exception, key: str) -> str:
+    if isinstance(error, SetupProblem):
+        return masked(str(error), key).rstrip(".")
+    shown = short_reason(error, key)
+    return shown.rpartition(": ")[2] or shown
+
+
+def undetected_problem(error: BrainError, server: settings_module.RemoteServer) -> BrainError:
+    kind = SetupProblem if isinstance(error, SetupProblem) else BrainError
+    return kind(UNDETECTED.format(url=server.url.rstrip("/"), name=server.name,
+                                  reason=detection_reason(error, server.key)))
 
 
 def override_names(model: str) -> list[str]:
@@ -607,8 +629,10 @@ def is_token_count(value) -> bool:
 class Brain:
     name = "arty"
 
-    def __init__(self, settings):
+    def __init__(self, settings, config_file: Path | None = None):
         self.settings = settings
+        self.config_file = config_file
+        self.undetected: dict[tuple[str, str], tuple[BrainError, float]] = {}
         self.model = settings.model
         self.route = None
         self.reached = ""
@@ -660,13 +684,37 @@ class Brain:
         target = outside_target(self.settings, self.model)
         if not target.model:
             raise SetupProblem(EMPTY_MODEL.format(model=self.model))
-        return target
+        return Target(self.with_protocol(target.server), target.model)
 
     def known_target(self) -> Target | None:
         try:
             return self.outside_target()
-        except SetupProblem:
+        except BrainError:
             return None
+
+    def with_protocol(self, server: settings_module.RemoteServer) -> settings_module.RemoteServer:
+        if server.protocol:
+            return server
+        found = replace(server, protocol=self.detected_protocol(server))
+        self.settings = self.settings.with_server(found)
+        try:
+            settings_module.remember_protocol(found, self.config_file)
+        except (settings_module.SettingsError, OSError) as error:
+            raise BrainError(UNSAVED_PROTOCOL.format(who=server_label(found), reason=masked(str(error), found.key))) \
+                from None
+        return found
+
+    def detected_protocol(self, server: settings_module.RemoteServer) -> str:
+        identity = (server.name, server.url)
+        failed = self.undetected.get(identity)
+        if failed and self.clock() - failed[1] <= SIZE_REFRESH_SECONDS:
+            raise failed[0]
+        try:
+            return detected_outside(server.url.rstrip("/"), server.key)[0]
+        except BrainError as error:
+            problem = undetected_problem(error, server)
+            self.undetected[identity] = (problem, self.clock())
+            raise problem from None
 
     def outside_request(self, route: Route, body: dict) -> urllib.request.Request:
         headers = {"Authorization": f"Bearer {route.key}", "Content-Type": "application/json",
@@ -703,7 +751,7 @@ class Brain:
         self.unreachable = {}
         for server in servers:
             try:
-                listed += self.server_models(server)
+                listed += self.server_models(self.with_protocol(server))
             except BrainError as error:
                 if len(servers) == 1:
                     raise

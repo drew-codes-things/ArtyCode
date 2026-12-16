@@ -26,8 +26,12 @@ is offline right now instead of waiting and retrying.
 
 `arty-cli login outside` asks for a short name (letters, digits, `-` and `_`), an address and a key, works out whether
 the server speaks the Messages API or is OpenAI-compatible, and saves it as one entry of `remote_servers` in the
-settings file (name, url, key, protocol; an empty protocol means OpenAI-compatible). Run it again with an existing name to
-update that server. `arty-cli login outside list` shows the saved servers without their keys and
+settings file (name, url, key, protocol; the protocol is `messages` or `openai`). Run it again with an existing name to
+update that server. A server saved without a protocol (by an older ArtyCode, or in the `outside_url` fields below) is
+checked the same way the first time it is used, by a chat, `/model` or `arty doctor`, and the answer is written into
+that server's entry in the settings file, which stays private; nothing else in the file changes and the key is never
+shown. If the server can't be reached the message says so, nothing is saved and it is checked again next time (at most
+once a minute). A server given only by environment variables is checked the same way but nothing is written. `arty-cli login outside list` shows the saved servers without their keys and
 `arty-cli login outside remove <name>` removes one. Several servers can be saved at once and `/model` lists the models of
 all of them as `outside/<name>/<model>`; a server that can't be reached shows as a line `outside/<name>: unreachable (<reason>)` that cannot be picked, without hiding the others.
 
