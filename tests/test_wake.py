@@ -43,7 +43,7 @@ def test_the_tool_text_tells_the_model_to_wait_for_a_wake_instead_of_polling():
     described = {found["function"]["name"]: found["function"] for found in tools.DEFINITIONS}
     run_command = described["run_command"]
     assert {"wake_on_exit", "wake_on_match", "wake_when_quiet"} <= set(run_command["parameters"]["properties"])
-    assert "instead of sleeping" in run_command["description"]
+    assert "polling" in run_command["description"]
     assert "command_output" in run_command["description"]
 
 

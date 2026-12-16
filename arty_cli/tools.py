@@ -1621,30 +1621,19 @@ DEFINITIONS = [
              {"pattern": TEXT, "path": TEXT, "glob": {**TEXT, "description": "file name filter, e.g. *.py"}},
              ["pattern"]),
     function("run_command", "Run a shell command in the project folder (bash on Linux, PowerShell on Windows), "
-                            "e.g. tests, builds, git. Returns the output with stderr included, and the exit code; "
+                            "Returns the output with stderr included, and the exit code; "
                             "long output is trimmed to its start and end, so there is no need for 2>&1 or tail. "
-                            "To run it in a subfolder pass cwd instead of cd. It is stopped after "
-                            f"timeout_seconds (default {DEFAULT_COMMAND_SECONDS}); give long installs and builds "
-                            "more. Servers and watchers never end, so start them with background: true. A long "
-                            "build, test run or dev server should run in the background with a wake rule instead of "
-                            "sleeping and polling command_output: you are told when the rule fires, and meanwhile "
-                            "you can carry on or finish. wake_on_exit tells you when it ends (with the exit code and "
-                            "last lines), wake_on_match when an output line matches a simple regular expression "
-                            f"(e.g. Listening on|ready; up to {wake.MAX_PATTERN_CHARS} characters, no nested "
-                            "repeats or back-references), wake_when_quiet when it has printed nothing for that many "
-                            "seconds. Each rule fires once.",
+                            f"It is stopped after timeout_seconds (default {DEFAULT_COMMAND_SECONDS}); give long installs and "
+                            "builds more. Servers and watchers never end: background: true, with wake_on_exit, "
+                            "wake_on_match (regex) or wake_when_quiet (seconds) to be told, not polling command_output.",
              {"command": TEXT, "timeout_seconds": NUMBER,
-              "background": {"type": "boolean", "description": "start it and return at once, e.g. a dev server"},
-              "wake_on_exit": {"type": "boolean", "description": "background only: tell me when it ends"},
-              "wake_on_match": {**TEXT, "description": "background only: tell me when a line matches this regex"},
-              "wake_when_quiet": {**NUMBER, "description": "background only: tell me after this many quiet seconds"},
-              "cwd": {**TEXT, "description": "folder inside the project to run it in, default the project folder"}},
+              "background": {"type": "boolean", "description": "start it and return at once"},
+              "wake_on_exit": {"type": "boolean"}, "wake_on_match": TEXT, "wake_when_quiet": NUMBER,
+              "cwd": {**TEXT, "description": "folder inside the project, default the project folder"}},
              ["command"]),
     function("command_output", "Read new output from a background job started by run_command. Waits up to "
                                f"wait_seconds (default {DEFAULT_OUTPUT_WAIT_SECONDS}) for the job to finish first; "
-                               "pass more to wait for a long build. Don't call it in a loop to wait: start the job "
-                               "with a wake rule (wake_on_exit, wake_on_match, wake_when_quiet) and you are told "
-                               "when it fires.",
+                               "pass more to wait for a long build.",
              {"job": TEXT, "wait_seconds": NUMBER}, ["job"]),
     function("stop_command", "Stop a background job.", {"job": TEXT}, ["job"]),
     function("todo_write", "Keep a short checklist for a job with several steps; send the whole list each time "

@@ -46,10 +46,8 @@ def system_prompt(workspace, notes: str = "") -> str:
         section("Commands:",
                 "Use run_command for tests, builds and git. Commands stop after timeout_seconds "
                 f"(default {tools.DEFAULT_COMMAND_SECONDS}): give long installs and builds more.",
-                "Start servers and watchers with background: true and a wake rule (wake_on_exit, wake_on_match, "
-                "wake_when_quiet) instead of sleeping and polling: you are told when it fires. Check them with "
-                "command_output (a request with curl shows a web app works), and stop them with stop_command when "
-                "you are done.",
+                "Start servers and watchers with background: true, check them with command_output (a request with "
+                "curl shows a web app works), and stop them with stop_command when you are done.",
                 "Most edits and commands need the user's OK; if they say no, don't try another way round it."),
         section("Working through a job:",
                 "When asked to build something new (a calculator, a web front end for yt-dlp, a small game or tool), "
