@@ -94,23 +94,29 @@ yourself and ArtyCode relies on gh's own login. The tool is only offered to the 
 
 **Your own repository: commit, no pull request.** When the repository belongs to the account `gh` is signed in as (the
 owner of `origin` is compared with `gh api user`, ignoring case), `/pr open` and the tool's `open` action do not push
-and do not open a pull request. They commit the work on the current branch (`git add -A`, then a normal commit with
-the title you give or one made from the branch name; never an amend, never forced) and say so; you push it yourself.
-Nothing to commit is said plainly. For a repository owned by someone else the branch is pushed and a pull request
-opened as described below. If ArtyCode can't tell who owns the repository (`gh api user` failed), it treats it as
-someone else's and says so in the question.
+and do not open a pull request. They make a normal commit on the current branch (never an amend, never forced, with
+the title you give or one made from the branch name) and say so; you push it yourself. Only some files go in: changes
+to files git already tracks, and new files this session created or edited itself. Anything that looks like a secret is
+always left out, tracked or not: names such as `.env*`, `id_rsa*`, `id_ed25519*`, `credentials*.json`, `*.pem`, `*.key`,
+`*.p12`, `*.jks`, names with token or secret in them, and everything under `.arty/`. New files the session did not make
+are left out too. The question and the result list what was left out, and the count is taken from what git staged. A
+secret-looking file you staged yourself stops the commit. The project's own git hooks do not run for this commit
+(ArtyCode runs git without them, the same as everywhere else), so run your own pre-commit checks before you push.
+Nothing eligible to commit is said plainly. For a repository owned by someone else the branch is pushed and a pull
+request opened as described below. If ArtyCode can't tell who owns the repository (`gh api user` failed), it treats it
+as someone else's, says so in the question, and in `auto` and `allow-all` (which never ask) refuses and pushes nothing.
 
 **Permissions.** Pushing and opening a pull request, like committing, follow the permission mode as any other outward
 action does: `auto` and `allow-all` never ask, `default` and `auto-edit` ask first (showing the repository, branch,
-target branch, title, body and commits, and remembering an "always" for the session), plan mode refuses it, and
+target branch, title, body and commits, and remembering an "always" for the session, separately for commits and pushes), plan mode refuses it, and
 with no terminal to answer in a mode that asks, nothing is published. Reading status, checks and comments needs no
 approval.
 
-**What is pushed.** Only the current branch, as `refs/heads/<branch>:refs/heads/<branch>` to `origin`, never with
+**What is pushed.** Before pushing, ArtyCode asks git where `origin` would push (`git remote get-url --push --all origin`, which applies `pushurl` and the `insteadOf` rewrites) and refuses unless every address is the same GitHub repository it checked. It then pushes by remote name, so your credential helper and ssh settings still apply. Only the current branch, as `refs/heads/<branch>:refs/heads/<branch>` to `origin`, never with
 force. ArtyCode refuses a detached HEAD, a branch called `main`, `master`, `trunk` or starting with `release`, the
 repository's default branch, a branch GitHub marks protected, and a branch with no commits the default branch lacks.
 Uncommitted changes are not pushed (the question says how many there are). The title is the one you give, else the
-commit's subject (one commit) or the branch name; the body is the one given plus the list of commits. git runs through
+commit's subject (one commit) or the branch name; the body is the one given plus the list of commits; either is refused if it looks like it holds a secret. git runs through
 the same safe wrapper as everywhere else in ArtyCode.
 
 **Review text is data.** Review comments and CI logs are written by other people. They are shown quoted line by

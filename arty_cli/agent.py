@@ -965,7 +965,7 @@ def remembered_text_format(state: repair.Reliability, brain, screen) -> None:
 
 def is_known_tool(name: str, offered: list[dict], extras) -> bool:
     return (name in repair.tool_names(offered) or name in tools.HANDLERS or extras.handles(name)
-            or name in (EXPLORE_NAME, HELPER_TOOL, permissions.PLAN_TOOL, finish.UNDO_TOOL, pullrequests.TOOL))
+            or name in (EXPLORE_NAME, HELPER_TOOL, permissions.PLAN_TOOL, finish.UNDO_TOOL))
 
 
 def is_unusable(call: dict, offered: list[dict], extras) -> bool:

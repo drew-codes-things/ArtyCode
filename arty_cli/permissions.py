@@ -2274,10 +2274,14 @@ class Gate:
     def confirm_once(self, question: str) -> str | None:
         return None if self.ask(question, "") in AGREEING else self.refused()
 
-    def confirm_outward(self, question: str, preview: str = "") -> str | None:
-        if self.mode in QUIET_MODES or pullrequests.TOOL in self.always:
+    def confirm_outward(self, question: str, preview: str = "", kind: str = pullrequests.PUSH,
+                        owner_known: bool = True) -> str | None:
+        if self.mode in QUIET_MODES:
+            return None if owner_known else pullrequests.UNKNOWN_OWNER_REFUSAL
+        remembered = f"{pullrequests.TOOL}:{kind}"
+        if owner_known and remembered in self.always:
             return None
-        return self.confirm(question, preview, remember=pullrequests.TOOL)
+        return self.confirm(question, preview, remember=remembered if owner_known else "")
 
     def check_pull_request(self, arguments: dict) -> str | None:
         if self.mode == PLAN and pullrequests.publishes(arguments):
