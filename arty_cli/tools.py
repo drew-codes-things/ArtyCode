@@ -190,6 +190,7 @@ class Workspace:
         self.jobs = {}
         self.seen = {}
         self.checkpoints = []
+        self.evicted_paths = {}
         self.undone = []
         self.lint = None
         self.repo_map = None
@@ -221,8 +222,13 @@ class Workspace:
         if self.seen[path] != digest_of(current):
             raise ToolError(f"{self.shown(path)} changed on disk since you last read it; read it again first")
 
+    def keep_checkpoints(self, listed: list) -> None:
+        for evicted in listed[:-MAX_CHECKPOINTS]:
+            self.evicted_paths[evicted.path] = None
+        self.checkpoints = listed[-MAX_CHECKPOINTS:]
+
     def record_change(self, path: Path, before: str | None, after: str) -> None:
-        self.checkpoints = (self.checkpoints + [Checkpoint(path, before, after)])[-MAX_CHECKPOINTS:]
+        self.keep_checkpoints(self.checkpoints + [Checkpoint(path, before, after)])
         self.undone = []
         self.note_seen(path, after)
 
@@ -268,7 +274,7 @@ class Workspace:
         except (OSError, ToolError) as error:
             return f"Didn't redo the change to {shown}: {error}"
         self.undone.pop()
-        self.checkpoints = (self.checkpoints + [last])[-MAX_CHECKPOINTS:]
+        self.keep_checkpoints(self.checkpoints + [last])
         self.note_seen(last.path, last.after)
         return f"Redid the {'creation of' if last.before is None else 'change to'} {shown}."
 

@@ -56,7 +56,8 @@ def test_instructions_that_fill_the_room_skip_the_automatic_handoff_say_so_once_
     brain = OverflowBrain(["Fine."] * 25, window=8_192, summary=SIX_HEADINGS)
     session = session_for(project, brain)
     assert ask_many(session, 2_000, 15) == 15
-    assert session.terminal.err.getvalue().count(handoff.DECLINED_NOTE) == 1
+    said = session.terminal.err.getvalue().count(handoff.DECLINED_NOTE)
+    assert 1 <= said <= brain.log.count(SUMMARY_MARK) + 1
 
 
 @pytest.mark.parametrize("window", [6_144, 8_192, 24_576, 40_960])
@@ -130,3 +131,61 @@ def test_the_changes_cleared_by_clear_are_saved_with_the_session_and_stay_cleare
 
 def test_the_note_request_says_the_changed_files_list_covers_file_tools_only():
     assert "file tools only" in handoff.REQUEST
+
+
+def newest_prompt(brain):
+    return next(prompt for prompt in reversed(brain.prompts) if not is_summary_request(prompt))
+
+
+def whole_in(prompt, asked):
+    return any(isinstance(message.get("content"), str) and asked in message["content"] for message in prompt)
+
+
+def request_of(number, chars):
+    body = ("please change the parser so that every field is validated before it is stored " * 600)[:chars]
+    return f"BEGIN{number} {body} END{number}"
+
+
+@pytest.mark.parametrize("window, instruction_tokens, chars", [
+    (8_192, 0, 7_000), (8_192, 1_200, 4_000), (6_144, 0, 2_000), (12_288, 0, 16_000), (24_576, 0, 45_000)])
+def test_the_current_request_is_carried_whole_through_an_overflow_handoff(project, window, instruction_tokens, chars):
+    if instruction_tokens:
+        (project / "ARTY.md").write_text(("Follow the house style for every change you make. " * 400)[:int(instruction_tokens * 3.5)])
+    brain = OverflowBrain(["Fine."] * 20, window=window, summary=SIX_HEADINGS)
+    session = session_for(project, brain)
+    fitted = 0
+    for number in range(3):
+        asked = request_of(number, chars)
+        session.ask(asked)
+        fitted += whole_in(newest_prompt(brain), asked)
+    assert fitted == 3
+
+
+def test_a_request_too_big_for_the_window_is_not_silently_cut(project):
+    brain = OverflowBrain(["Fine."] * 4, window=6_144, summary=SIX_HEADINGS)
+    session = session_for(project, brain)
+    asked = request_of(0, 40_000)
+    session.ask(asked)
+    sent = [str(message.get("content")) for prompt in brain.prompts for message in prompt]
+    assert not any("BEGIN0" in text and "END0" not in text for text in sent)
+
+
+def test_an_undone_file_is_not_listed_after_another_write(project):
+    session = session_for(project, ScriptedBrain(["Fine."], window=24_576, summary=SIX_HEADINGS))
+    tools.write_file(session.workspace, "undone.py", "x")
+    session.after_round()
+    session.workspace.undo_last()
+    tools.write_file(session.workspace, "other.py", "x")
+    session.after_round()
+    listed = session.changed_files(session.messages)
+    assert "other.py" in listed and "undone.py" not in listed
+
+
+def test_a_rewound_file_is_not_listed(project):
+    session = session_for(project, ScriptedBrain(["Fine."] * 3, window=24_576, summary=SIX_HEADINGS))
+    session.ask("first")
+    tools.write_file(session.workspace, "rewound.py", "x")
+    session.after_round()
+    session.rewind("1")
+    session.ask("say hi")
+    assert "rewound.py" not in session.changed_files(session.messages)

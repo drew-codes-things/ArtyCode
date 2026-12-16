@@ -150,8 +150,6 @@ class Conversation:
         self.handoff_floor = None
         self.declined_told = False
         self.cleared_changes = []
-        self.seen_checkpoints = []
-        self.dropped_paths = {}
         self.listing = models.Listing(lambda: models.listed_for(self.client, self.client.model))
         self.turns = []
         self.request, self.done = "", []
@@ -211,8 +209,7 @@ class Conversation:
         self.workspace.todos = list(getattr(saved, "todos", None) or [])
         self.workspace.checkpoints = list(getattr(saved, "checkpoints", None) or [])
         self.cleared_changes = list(getattr(saved, "cleared_changes", None) or [])
-        self.seen_checkpoints = list(self.workspace.checkpoints)
-        self.dropped_paths = {}
+        self.workspace.evicted_paths = {}
         self.workspace.undone = []
         kept = list(saved.messages or [])
         self.scoped_loads = scoped_loads_from(list(getattr(saved, "scoped_loads", None) or []))
@@ -294,7 +291,6 @@ class Conversation:
             self.terminal.note(FOLLOWING_NOTE.format(path=self.workspace.shown(path), folder=folder))
 
     def after_round(self) -> None:
-        self.sync_changes()
         self.load_scoped_notes()
         self.remember()
 
@@ -569,7 +565,7 @@ class Conversation:
         self.messages = self.fresh()
         self.goal, self.handoff_floor, self.declined_told = "", None, False
         self.cleared_changes = list(self.workspace.checkpoints)
-        self.seen_checkpoints, self.dropped_paths, self.originals = [], {}, {}
+        self.workspace.evicted_paths, self.originals = {}, {}
         self.turns = []
         self.touched = set()
         claims.forget(self.workspace)
@@ -606,17 +602,9 @@ class Conversation:
         return fitted
 
     def changed_files(self, messages: list[dict]) -> list[str]:
-        self.sync_changes()
         live = [kept.path for kept in self.workspace.checkpoints if kept not in self.cleared_changes]
-        return list(dict.fromkeys(self.workspace.shown(path) for path in [*self.dropped_paths, *live]
+        return list(dict.fromkeys(self.workspace.shown(path) for path in [*self.workspace.evicted_paths, *live]
                                   if not rules.is_record_path(self.workspace, path)))
-
-    def sync_changes(self) -> None:
-        now = {id(kept) for kept in self.workspace.checkpoints} | {id(kept) for kept in self.workspace.undone}
-        for kept in self.seen_checkpoints:
-            if id(kept) not in now and kept not in self.cleared_changes:
-                self.dropped_paths[kept.path] = None
-        self.seen_checkpoints = list(self.workspace.checkpoints)
 
     def goal_of(self, messages: list[dict]) -> str:
         if self.goal:
@@ -676,6 +664,7 @@ class Conversation:
         if saved:
             self.situational.add(handoff.TRANSCRIPT_TOOL)
         self.handoff_floor = context.estimated_tokens(messages, self.client)
+        self.declined_told = False
         self.remember()
         self.terminal.note(handoff.compacted_line(before - self.handoff_floor, self.handoff_floor, limit, saved,
                                                   why_not))
@@ -692,9 +681,10 @@ class Conversation:
             index = self.install_handoff(messages, f"{SUMMARY_LEAD}\n{note}", acknowledged=True)
             self.tell_remote(remote.compacted_event(note, SUMMARY_LEADS, handoff.POINTER_LEAD))
             return index
-        carried = "\n\n".join(part for part in (self.work_so_far(), self.carried_state(messages)) if part)
-        spare = max(room - context.text_tokens(note), 0)
-        parts = (COMPACTED_LEAD, f"{SUMMARY_HEADING}\n{note}", tools.clipped(carried, int(spare * context.CHARS_PER_TOKEN)))
+        work = self.work_so_far()
+        spare = max(room - context.text_tokens(note) - context.text_tokens(work), 0)
+        state = tools.clipped(self.carried_state(messages), int(spare * context.CHARS_PER_TOKEN))
+        parts = (COMPACTED_LEAD, f"{SUMMARY_HEADING}\n{note}", work, state)
         carry_on = "\n\n".join(part for part in parts if part)
         index = self.install_handoff(messages, carry_on, acknowledged=False)
         self.tell_remote(remote.compacted_event(carry_on, SUMMARY_LEADS, handoff.POINTER_LEAD))
