@@ -682,3 +682,31 @@ def test_reasoning_the_brain_streams_apart_from_the_answer_is_passed_on_but_not_
 
 def test_reasoning_is_ignored_when_nothing_listens_for_it():
     assert brain.read_reply(sse({"reasoning": "hm"}, {"content": "4"}), lambda text: None)["content"] == "4"
+
+
+def test_a_context_size_set_by_hand_is_asked_of_the_engine_in_the_request(remote):
+    config = settings.Settings(remote_url=remote, api_key="key", context_tokens="16384")
+    brain.Brain(config).reply([{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
+    assert FakeBrain.seen[0]["body"]["options"] == {"num_ctx": 16384}
+
+
+def test_without_a_context_size_set_by_hand_the_request_leaves_the_size_to_the_engine(remote):
+    brain.Brain(settings.Settings(remote_url=remote, api_key="key")).reply(
+        [{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
+    assert "options" not in FakeBrain.seen[0]["body"]
+
+
+def test_a_request_to_an_outside_model_never_carries_a_context_size(remote):
+    config = settings.Settings(remote_url=remote, api_key="key", context_tokens="16384", outside_url=remote,
+                               outside_key="outside-key")
+    client = brain.Brain(config)
+    client.model = "outside/some-model"
+    client.reply([{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
+    assert FakeBrain.seen and "options" not in FakeBrain.seen[-1]["body"]
+
+
+def test_a_saved_context_size_above_the_reported_window_is_capped_when_sent(remote):
+    client = brain.Brain(settings.Settings(remote_url=remote, api_key="key", context_tokens="1000000"))
+    client.reported_size = lambda mark: 32768 if mark == brain.CONTEXT_MARK else None
+    client.reply([{"role": "user", "content": "hi"}], tools=[], on_text=lambda text: None)
+    assert FakeBrain.seen[-1]["body"]["options"] == {"num_ctx": 32768}

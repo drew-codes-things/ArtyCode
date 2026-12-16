@@ -27,14 +27,14 @@ OUTCOME_MARK = "└"
 ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "n": permissions.NO, "no": permissions.NO,
            "a": permissions.ALWAYS, "always": permissions.ALWAYS}
 SAVE_ANSWERS = {"s": permissions.SAVE, "save": permissions.SAVE}
-ONE_TIME_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "n": permissions.NO, "no": permissions.NO}
-KEEP_ANSWERS = {**ONE_TIME_ANSWERS, "": permissions.NO}
+KEEP_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "n": permissions.NO, "no": permissions.NO,
+                "": permissions.NO}
 PLAN_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "a": permissions.ALWAYS, "auto-edit": permissions.ALWAYS,
                 "u": permissions.AUTO_ANSWER, "auto": permissions.AUTO_ANSWER, "n": permissions.NO, "no": permissions.NO}
 PLAN_QUESTION = "Approve the plan?"
 PLAN_CHOICES = (("y", "Yes, carry it out, asking before each change"),
                 ("a", "Yes, and make its edits without asking (auto-edit)"),
-                ("u", "Yes, and ask only before sudo or administrator rights (auto)"),
+                ("u", "Yes, and never ask: commands run in the sandbox where there is one (auto)"),
                 ("n", "No, keep planning"))
 PLAN_FEEDBACK_QUESTION = "What should change? (Enter to skip) "
 YES_CHOICE = ("y", "Yes")
@@ -43,7 +43,6 @@ SAVE_CHOICE = ("s", "Yes, and save it as an allow rule for this project")
 SCOPED_ALWAYS = "Yes, and don't ask again for {scope} commands until you quit"
 SCOPED_SAVE = "Yes, and save an allow rule for {scope} commands in this project"
 NO_CHOICE = ("n", "No, and tell Arty what to do instead")
-ONE_TIME_NO_CHOICE = ("n", "No")
 KEEP_CHOICES = (("y", "Yes, keep it"), ("n", "No, put it back (Enter)"))
 NOT_ASKED = {permissions.KEEP_OR_PUT_BACK: "Put back without asking (no terminal to ask in): {question}"}
 REFUSED_NOT_ASKED = "Refused without asking (no terminal to ask in): {question}"
@@ -326,9 +325,7 @@ class Terminal:
         self.end_line()
         if preview:
             self.show_diff(preview)
-        if scope == permissions.ONE_TIME:
-            answers, choices = ONE_TIME_ANSWERS, (YES_CHOICE, ONE_TIME_NO_CHOICE)
-        elif scope == permissions.KEEP_OR_PUT_BACK:
+        if scope == permissions.KEEP_OR_PUT_BACK:
             answers, choices = KEEP_ANSWERS, KEEP_CHOICES
         else:
             answers = {**ANSWERS, **SAVE_ANSWERS} if self.offers_rules else ANSWERS

@@ -65,9 +65,9 @@ def parse_arguments(argv):
     parser.add_argument("--model", help="model for this session, e.g. arty/qwen3:14b")
     parser.add_argument("--project", type=Path, default=None, help="project folder (default: here)")
     parser.add_argument("--permission-mode", choices=permissions.MODES, default=permissions.DEFAULT,
-                        help="how much to ask first (auto asks only before sudo, runas and other commands that need "
-                             "elevated rights, or changes to its own settings; allow-all asks only before a command it can't read: only in a "
-                             "throwaway folder)")
+                        help="how much to ask first (auto never asks: commands run in a sandbox where there is one, "
+                             "and what it blocks is reported, not run outside; allow-all runs commands outside it and "
+                             "asks only before a command it can't read: only in a throwaway folder)")
     parser.add_argument("--auto-edit", action="store_true", help="same as --permission-mode auto-edit")
     parser.add_argument("--remote", action="store_true",
                         help="share the chat with Arty on your phone or starfire.ai from the start (same as /remote)")
@@ -443,14 +443,20 @@ def leave_on_signal(number, _frame) -> None:
     raise SystemExit(SIGNAL_EXIT_BASE + number)
 
 
+def is_chat_session(arguments) -> bool:
+    return screen.is_interactive() and not arguments.once and not arguments.words
+
+
 @contextlib.contextmanager
-def signals_end_cleanly():
+def signals_end_cleanly(takes_interrupt_back: bool = False):
     previous = {}
     if threading.current_thread() is threading.main_thread():
         for name in ENDING_SIGNALS:
             number = getattr(signal, name, None)
             if number is not None:
                 previous[number] = signal.signal(number, leave_on_signal)
+        if takes_interrupt_back and signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+            previous[signal.SIGINT] = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
         yield
     finally:
@@ -465,8 +471,9 @@ def main(argv=None) -> int:
         return upkeep.run(argv)
     if mcp_sign_in.handles(argv):
         return mcp_sign_in.run(argv)
-    with signals_end_cleanly():
-        return main_session(parse_arguments(argv))
+    arguments = parse_arguments(argv)
+    with signals_end_cleanly(takes_interrupt_back=is_chat_session(arguments)):
+        return main_session(arguments)
 
 
 def main_session(arguments) -> int:
@@ -502,8 +509,7 @@ def main_session(arguments) -> int:
 
 
 def kept_by(terminal: Terminal):
-    return lambda question, elevating=False: (terminal.ask(question, "", permissions.KEEP_OR_PUT_BACK)
-                                               in permissions.AGREEING)
+    return lambda question: terminal.ask(question, "", permissions.KEEP_OR_PUT_BACK) in permissions.AGREEING
 
 
 def brains_coding_model(client) -> str | None:

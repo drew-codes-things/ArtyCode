@@ -1,6 +1,6 @@
 import threading
 
-from arty_cli import stopkey
+from arty_cli import chat_session, stopkey
 
 
 class Keys:
@@ -85,3 +85,8 @@ def test_console_keys_give_up_quietly_when_nothing_is_typed_and_collect_what_is(
     assert keys.read(0.5) == "" and clock.now >= 0.5
     waiting.extend([stopkey.ESCAPE])
     assert keys.read(0.5) == stopkey.ESCAPE
+
+
+def test_the_help_lists_escape_as_the_way_to_stop_a_request_and_carry_on():
+    keys = dict(chat_session.HELP_GROUPS)["Keys"]
+    assert "stop the current request" in keys["Esc"] and "/remote" in keys["Esc"]

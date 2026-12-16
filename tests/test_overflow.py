@@ -83,10 +83,11 @@ def asked(client):
 
 
 def test_a_413_for_length_is_an_overflow_naming_the_window():
-    with serving([(413, json.dumps({"error": DETAILS}))], "text/event-stream") as (url, recorder):
+    listing = json.dumps({"data": [{"id": MODEL, "context_tokens": WINDOW}]})
+    with serving([(200, listing), (413, json.dumps({"error": DETAILS}))], "text/event-stream") as (url, recorder):
         with pytest.raises(brain.WindowOverflow) as raised:
             asked(brain_at(url))
-    assert len(recorder.requests) == 1
+    assert [sent["path"] for sent in recorder.requests] == ["/v1/models?all=1", "/v1/chat/completions"]
     assert raised.value.window == WINDOW and str(raised.value) == REFUSAL
 
 

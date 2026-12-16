@@ -890,6 +890,13 @@ class Brain:
             return chosen
         return self.reported_size(CONTEXT_MARK)
 
+    def sent_window(self) -> int | None:
+        chosen = settings_module.positive_number(self.settings, "context_tokens")
+        if not chosen or is_outside_model(self.model):
+            return None
+        reported = self.reported_size(CONTEXT_MARK)
+        return min(chosen, reported) if reported else chosen
+
     def reply_tokens(self) -> int | None:
         return self.reported_size(REPLY_MARK)
 
@@ -1048,6 +1055,9 @@ class Brain:
         chosen = facts.effort_to_send(self.effort, when_unreported=True) if is_outside_model(self.model) else None
         if chosen:
             body["reasoning_effort"] = chosen
+        chosen_window = self.sent_window()
+        if chosen_window:
+            body["options"] = {"num_ctx": chosen_window}
         return body
 
     def reply(self, messages, tools, on_text) -> dict:

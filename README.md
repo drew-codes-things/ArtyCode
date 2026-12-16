@@ -162,12 +162,13 @@ arty --remote                                # chat, shared with your phone and 
 | `/undo` | Put back the last file change Arty made (again for the one before); a file Arty created is removed. Refused if the file changed again since |
 | `/model` | A numbered list of every model downloaded on your Arty brain, with small tags such as `[vision · tools · 32K]`, then the `outside/` models of an OpenAI-compatible server when one is logged in. The current one is marked with ●. Typing `/model` already shows them all in the menu. The list is fetched once and kept for a minute |
 | `/init` | Look through the project and write `ARTY.md` (notes read every session) |
-| `/context` | The model, its context limit, what fills the context, and how long the last turn spent reading the prompt, writing and waiting for the first token (`not reported` where the brain doesn't say) |
+| `/context` | The model, its context limit, what fills the context, and how long the last turn spent reading the prompt, writing and waiting for the first token (`not reported` where the brain doesn't say), then a slider to set the window by hand: left/right or h/l step it, PageUp/PageDown jump, Home is Auto, End is the most, Enter saves, Esc cancels |
+| `/context <tokens>` or `/context auto` | Set the window without the slider (`16384` or `16k`, from 4096 up) or go back to automatic. Without a terminal `/context` only shows the numbers |
 | `?` or `/help` | The commands and keys, in short groups (your own commands last) |
 | `/resume` | Pick an earlier conversation and carry on with it |
 | `/replay` | A timeline of the turns in this project's saved conversations and action journals, oldest first, each marked passed, failed or incomplete. `/replay 2` opens one: the command that went wrong, its exit code, the files it changed and the last passing check before it. `/replay export [number] [file] [overwrite]` writes the turns as JSON with secrets hidden, by default under ArtyCode's state folder, never over an existing file unless you add `overwrite` |
 | `/mcp add` | Pick an online service (Notion, Linear, Sentry, Stripe and more) and sign in to it in your browser (a server that needs no sign-in is added without one); its tools work straight away. Also `arty mcp add <service>` |
-| **Esc** | Stop the running request, keeping every step that finished |
+| **Esc** | Stop the running request, keeping every step that finished, and give the prompt back so `/remote` or anything else can be typed straight away |
 | **Shift+Tab** | Move on to the next mode: default, auto-edit, auto, plan, then default again |
 | **Ctrl-O** or `/last` | Everything the last step with output gave back |
 | **Ctrl-D** (on an empty line) or `/exit` | Leave |
@@ -181,18 +182,15 @@ Every command is in [Use](docs/usage.md#in-the-chat), and every key in
 - In the default mode every edit and command asks first, showing the diff or the command. Look-only commands such as
   `ls`, `cat`, `grep` and `git status` that stay inside the project run without a question.
 - `--permission-mode` (or `/mode`) sets how much is asked: `default`, `auto-edit` (edits inside the project without
-  asking, apart from `.arty` and `.git` folders), `auto` (runs commands and edits files without asking, and asks only before a
-  command that needs elevated rights or changes ArtyCode's own settings: `sudo`, `doas`, `pkexec`, `su` and the like,
-  root-equivalent containers, root over ssh, polkit, `curl ... | sh` and other downloads run straight away, a planted
-  `sudo` look-alike, and on Windows `runas`, `gsudo`, `Start-Process -Verb RunAs` (also escaped or from a variable),
-  `-EncodedCommand`, the UAC bypass registry keys and changes under `Program Files`, `Windows` or `HKLM`; on Linux it
-  runs the rest in a sandbox where only the project, the temp folders and the project's own private caches (pip, uv,
-  npm, cargo, Go, Gradle, Maven and others are pointed there) are writable, while `/`, your whole home folder,
-  ArtyCode's own settings and the project's git hooks and settings are read-only, agents are out of reach, root
-  can't be gained and nothing a command starts outlives it unless it is a tracked background job, and asks before
-  running a blocked command outside it (so `pip install --user`, `npm install -g` into your home and edits to your
-  dotfiles ask; background jobs are paused from that question until the command finishes, and during file edits); without that sandbox (Windows, macOS) auto
-  asks before every command that is not look-only; see [Auto mode](docs/permissions.md#auto-mode)), `plan` (look and plan
+  asking, apart from `.arty` and `.git` folders), `auto` (never asks; on Linux every command runs in a sandbox where only the project,
+  the temp folders and the project's own private caches (pip, uv, npm, cargo, Go, Gradle, Maven and others are pointed
+  there) are writable, while `/`, your whole home folder, ArtyCode's own settings and the project's git hooks and
+  settings are read-only, agents are out of reach, root can't be gained and nothing a command starts outlives it unless
+  it is a tracked background job; a command the sandbox blocks, sudo included, is reported to the model as blocked and
+  never run outside it, and the file tools change only what a sandboxed command could, leaving alone what runs later
+  and ArtyCode's own settings; run a blocked
+  command yourself with `!command`, or use `allow-all` to run commands outside the sandbox without questions; without
+  that sandbox (Windows, macOS) every command and edit simply runs; see [Auto mode](docs/permissions.md#auto-mode)), `plan` (look and plan
   only) and `allow-all` (only for a folder you can throw away).
 - Saved rules in `settings.json` or a trusted project's `.arty/settings.json` allow or forbid tools and commands. Deny
   wins over everything.

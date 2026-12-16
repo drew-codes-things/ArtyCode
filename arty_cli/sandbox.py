@@ -25,8 +25,8 @@ ARTY_FOLDER = ".arty"
 CONFIG_FOLDER = ".config"
 LINUX_ISOLATION = ["--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session"]
 SESSION_VARIABLES = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "DBUS_SESSION_BUS_ADDRESS", "GPG_AGENT_INFO")
-SECRET_NAME = re.compile(r"(^|_)(KEYS?|TOKENS?|SECRETS?|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|AUTH|COOKIE)(_|$)"
-                         r"|(KEY|TOKEN|SECRET|PASSWORD)$")
+SECRET_NAME = re.compile(r"(^|_)(KEYS?|TOKENS?|SECRETS?|PASSWORD|PASSWD|PASS|PASSPHRASE|CREDENTIALS?|AUTH|COOKIE|DSN"
+                         r"|WEBHOOK)(_|$)|(KEY|TOKEN|SECRET|PASSWORD)$|(^|_)DATABASE_URL$")
 BUS_PATH_PREFIX = "unix:path="
 FALLBACK_NOTE = ("The sandbox is switched on but can't run here ({reason}), so commands run without the sandbox, "
                  "behind the usual approvals.")
@@ -40,14 +40,18 @@ STATUS_REFUSING = "required, but can't run here: {reason}, so commands are refus
 AUTO_SANDBOXED = ("commands run in the auto sandbox: the project, temp folders and what is in your home folder are "
                   "writable apart from ArtyCode's own files and what runs later, the rest is read-only and admin "
                   "rights can't be gained")
-AUTO_UNSANDBOXED = "auto without the sandbox: every command that is not look-only asks ({reason})"
+AUTO_UNSANDBOXED = "auto without the sandbox: commands run directly, nothing asks ({reason})"
 AUTO_PLATFORM_PROBLEM = "there is no auto sandbox for {platform}"
-BLOCKED_NOTE = ("it failed in the auto sandbox with a message that looks like a sandbox block, and the user did not run "
-                "it outside the sandbox")
+BWRAP_MISSING = "bubblewrap (bwrap) isn't installed"
+BWRAP_UNTRUSTED = ("bubblewrap (bwrap) was only found where you or a command can change it ({path}), so it isn't "
+                   "used")
+BWRAP_GONE = ("Not run: bubblewrap ({path}) is no longer there, so the sandbox can't start. Nothing ran outside it. "
+              "Say so; reinstall bubblewrap and start ArtyCode again.")
+BWRAP_NAME = "bwrap"
+BLOCKED_NOTE = ("blocked by the auto sandbox; not run outside{reason}. Tell the user they can run it outside the "
+                "sandbox by typing it at the prompt after ! (as !command) or by switching to allow-all")
 NOT_PAUSED = ("not run outside the sandbox: the background jobs could not be paused while it ran; stop them with "
               "stop_command first")
-CHANGED_DURING_QUESTION = ("not run outside the sandbox: files that run code later changed while it was waiting to run "
-                           "(see above); run it again if it is still wanted")
 MAX_BLOCKED_LINE = 160
 ENDED_WITH_COMMAND = ("auto sandbox: anything this command left running with & was stopped when it finished; start "
                       "servers and other long-running programs with background: true instead")
@@ -219,7 +223,8 @@ def named_install_places() -> list[Path]:
 def install_places(root: Path, writable: list[Path]) -> list[Path]:
     project = Path(os.path.realpath(root))
     found = unique_places(named_install_places())
-    return [place for place in found if is_inside_any(place, writable) and not place.is_relative_to(project)]
+    return [place for place in found if is_inside_any(place, writable) and not place.is_relative_to(project)
+            and not holds_project(place, project)]
 
 
 def named_private_folders(home: Path, environ=os.environ) -> list[Path]:
@@ -388,12 +393,29 @@ def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ, re
     return arguments + LINUX_ISOLATION + ["--chdir", str(root), LINUX_SHELL, "-c", command]
 
 
-def auto_problem(root: Path, home: Path, environ=os.environ, repositories=None) -> str:
+def trusted_bwrap(root: Path, environ=os.environ) -> str:
+    entries = [entry for entry in environ.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)]
+    for entry in entries:
+        found = admin.program_in(BWRAP_NAME, [entry], environ)
+        if found and admin.trusted_program(found, Path(root)):
+            return found
+    return ""
+
+
+def bwrap_problem(bwrap: str, environ=os.environ) -> str:
+    if bwrap:
+        return ""
+    found = shutil.which(BWRAP_NAME, path=environ.get("PATH"))
+    return BWRAP_UNTRUSTED.format(path=found) if found else BWRAP_MISSING
+
+
+def auto_problem(root: Path, home: Path, environ=os.environ, repositories=None, bwrap=None) -> str:
     if not sys.platform.startswith("linux"):
         return AUTO_PLATFORM_PROBLEM.format(platform=sys.platform)
-    bwrap = shutil.which("bwrap")
-    if not bwrap:
-        return "bubblewrap (bwrap) isn't installed"
+    bwrap = trusted_bwrap(root) if bwrap is None else bwrap
+    missing = bwrap_problem(bwrap)
+    if missing:
+        return missing
     linked = linked_own_place(root, home, environ)
     if linked is not None:
         return LINKED_OWN_PLACE.format(path=linked)
@@ -432,9 +454,13 @@ def is_blocked(line: str, home: Path | None, binds: list[tuple[Path, str]]) -> b
     return bool(missing and home is not None and is_read_only_home_place(missing.group(1), home, binds))
 
 
-def blocked_line(result: str, home: Path | None = None, binds: list[tuple[Path, str]] = ()) -> str:
+def failed(result: str) -> bool:
     ended = EXIT_CODE_LINE.search(result)
-    if not ended or ended.group(1) == "0":
+    return bool(ended) and ended.group(1) != "0"
+
+
+def blocked_line(result: str, home: Path | None = None, binds: list[tuple[Path, str]] = ()) -> str:
+    if not failed(result):
         return ""
     found = next((line for line in result.splitlines() if is_blocked(line, home, list(binds))), "")
     return found.strip()[:MAX_BLOCKED_LINE]
@@ -448,10 +474,11 @@ def auto_status_of(workspace) -> tuple[str, bool]:
     return found.auto_status()
 
 
-def linux_problem(root: Path) -> str:
-    bwrap = shutil.which("bwrap")
-    if not bwrap:
-        return "bubblewrap (bwrap) isn't installed"
+def linux_problem(root: Path, bwrap=None) -> str:
+    bwrap = trusted_bwrap(root) if bwrap is None else bwrap
+    missing = bwrap_problem(bwrap)
+    if missing:
+        return missing
     probe = linux_arguments(bwrap, root, "true", network=False, hidden=[])
     try:
         finished = subprocess.run(probe, capture_output=True, text=True, timeout=PROBE_SECONDS, errors="replace")
@@ -493,6 +520,7 @@ class Sandbox:
         self.choice = choice
         self.home = Path(home) if home else Path.home()
         self.secret_paths = tuple(secret_paths)
+        self.bwrap = trusted_bwrap(self.root) if sys.platform.startswith("linux") else ""
         self.reason = platform_problem(self.root) if choice.mode != OFF else ""
         if choice.mode != OFF and not self.reason and sys.platform == "win32":
             self.reason = sandbox_windows.prepared(self.root, self.home)
@@ -506,9 +534,12 @@ class Sandbox:
             self.repository_search = admin.searched(self.root)
         return self.repository_search
 
+    def fresh_repositories(self) -> admin.RepositorySearch:
+        return admin.refreshed(self.repositories())
+
     def auto_problem(self) -> str:
         if self.auto_reason is None:
-            self.auto_reason = auto_problem(self.root, self.home, os.environ, self.repositories())
+            self.auto_reason = auto_problem(self.root, self.home, os.environ, self.repositories(), self.bwrap)
         return self.auto_reason
 
     def auto_status(self) -> tuple[str, bool]:
@@ -544,13 +575,18 @@ class Sandbox:
         network = "network allowed" if self.choice.network else "no network"
         return f"Commands run in a sandbox: the project folder is writable, the rest is read-only, {network}."
 
+    def bwrap_program(self) -> str:
+        if not self.bwrap or not (os.path.isfile(self.bwrap) and os.access(self.bwrap, os.X_OK)):
+            raise tools.ToolError(BWRAP_GONE.format(path=self.bwrap or BWRAP_NAME))
+        return self.bwrap
+
     def wrapped(self, command: str) -> list[str] | None:
         if not self.active:
             if self.choice.mode == REQUIRED:
                 raise tools.ToolError(self.problem)
             return None
         hidden = hidden_paths(self.home, self.secret_paths + tuple(session_paths(os.environ)))
-        return linux_arguments(shutil.which("bwrap"), self.root, command, self.choice.network, hidden)
+        return linux_arguments(self.bwrap_program(), self.root, command, self.choice.network, hidden)
 
     def prepare_auto(self) -> None:
         prepared_places(self.root, self.home, os.environ)
@@ -558,8 +594,8 @@ class Sandbox:
     def confined_program(self, arguments: list[str]) -> tuple[list[str], dict] | None:
         if self.auto_problem():
             return None
-        wrapped = auto_arguments(shutil.which("bwrap"), self.root, shlex.join(arguments), self.home, os.environ,
-                                 self.repositories())
+        wrapped = auto_arguments(self.bwrap_program(), self.root, shlex.join(arguments), self.home, os.environ,
+                                 self.fresh_repositories())
         return wrapped, auto_environment(os.environ, self.root)
 
     def start(self, command: str, confined: bool = False, **options):
@@ -570,7 +606,7 @@ class Sandbox:
             return subprocess.Popen(arguments, start_new_session=True, env=sandbox_environment(os.environ), **options)
         if not confined or self.auto_problem():
             return None
-        confining = auto_arguments(shutil.which("bwrap"), self.root, command, self.home, os.environ,
-                                   self.repositories())
+        confining = auto_arguments(self.bwrap_program(), self.root, command, self.home, os.environ,
+                                   self.fresh_repositories())
         environment = auto_environment(os.environ, self.root)
         return subprocess.Popen(confining, start_new_session=True, env=environment, **options)

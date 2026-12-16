@@ -1641,3 +1641,43 @@ def test_doctor_with_its_output_in_a_file_on_windows_does_not_crash(tmp_path):
                               env={**kept, "APPDATA": str(tmp_path), "LOCALAPPDATA": str(tmp_path)}, timeout=120)
     assert b"Traceback" not in finished.stderr, finished.stderr.decode("utf-8", "replace")
     assert "✗".encode("utf-8") in finished.stdout
+
+
+INTERRUPT_SCRIPT = """
+import signal, subprocess, sys
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+from arty_cli import cli
+
+def child_ignores_interrupt():
+    found = subprocess.run(["grep", "SigIgn", "/proc/self/status"], capture_output=True, text=True).stdout.split()[1]
+    return bool(int(found, 16) & (1 << (signal.SIGINT - 1)))
+
+cli.main_session = lambda arguments: print("child ignores interrupt:", child_ignores_interrupt(), flush=True) or 0
+cli.main(sys.argv[1:])
+"""
+
+
+def interrupt_seen_by_a_child(arguments: list[str], stdin) -> str:
+    source_root = str(Path(cli.__file__).resolve().parents[1])
+    done = subprocess.run([sys.executable, "-c", INTERRUPT_SCRIPT, *arguments], stdin=stdin, capture_output=True,
+                          text=True, timeout=60, env={**os.environ, "PYTHONPATH": source_root})
+    return done.stdout.strip()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+@pytest.mark.parametrize("arguments", [["-p", "hello"], ["-p", "hello", "--output-format", "stream-json"],
+                                       ["hello"], []])
+def test_a_run_without_a_chat_keeps_an_ignored_interrupt_ignored_for_its_commands(arguments):
+    assert interrupt_seen_by_a_child(arguments, subprocess.DEVNULL) == "child ignores interrupt: True"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_an_interactive_chat_takes_the_interrupt_back_so_esc_works():
+    import pty
+    keyboard, terminal_end = pty.openpty()
+    try:
+        assert interrupt_seen_by_a_child([], terminal_end) == "child ignores interrupt: False"
+        assert interrupt_seen_by_a_child(["-p", "hello"], terminal_end) == "child ignores interrupt: True"
+    finally:
+        os.close(keyboard)
+        os.close(terminal_end)

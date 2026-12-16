@@ -15,6 +15,7 @@ AUTO_CACHES_FOLDER = "auto-caches"
 PROJECT_KEY_CHARS = 16
 PROJECT_NAME_CHARS = 40
 UNSAFE_NAME_CHARACTERS = re.compile(r"[^A-Za-z0-9._-]")
+WHOLE_NUMBER = re.compile(r"[0-9]{1,18}")
 CONFIG_NAME = "config.json"
 DEFAULT_MODEL = "arty/bonsai2.5-27b-ptq1:latest"
 RETIRED_DEFAULT_MODELS = ("arty/qwen2.5-coder:14b",)
@@ -114,7 +115,7 @@ def positive_number(settings: Settings, name: str) -> int | None:
     given = str(getattr(settings, name) or "").strip()
     if not given:
         return None
-    if not given.isdigit() or int(given) <= 0:
+    if not WHOLE_NUMBER.fullmatch(given) or int(given) <= 0:
         raise SettingsError(f"{name} should be a whole number above 0 (set it in {CONFIG_NAME} or "
                             f"{ENVIRONMENT_NAMES[name]}), not {given!r}.")
     return int(given)

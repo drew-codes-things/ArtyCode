@@ -36,6 +36,7 @@ MAX_SEARCH_MATCHES = 200
 MAX_SEARCHED_FILE_BYTES = 2_000_000
 OUTPUT_HEAD_SHARE = 0.4
 DEFAULT_COMMAND_SECONDS = 120
+WINDOWS_INTERRUPT_POLL_SECONDS = 0.25
 MAX_COMMAND_SECONDS = 1800
 DEFAULT_OUTPUT_WAIT_SECONDS = 5
 JOB_POLL_SECONDS = 0.1
@@ -194,7 +195,10 @@ class Workspace:
     def lint_note(self, path: Path, text: str) -> str:
         if self.lint is None:
             return ""
-        found = self.lint.problems(path, text)
+        try:
+            found = self.lint.problems(path, text)
+        except ToolError as error:
+            return f"\n{error}"
         return f"\n{found}" if found else ""
 
     def note_seen(self, path: Path, text: str) -> None:
@@ -1341,6 +1345,23 @@ def timed_out_note(seconds: int, most: int) -> str:
             f"again with a bigger timeout_seconds (up to {most}). Its output before it was stopped:]\n")
 
 
+def interrupt_poll_seconds() -> float | None:
+    return WINDOWS_INTERRUPT_POLL_SECONDS if sys.platform == "win32" else None
+
+
+def wait_for_output(process: subprocess.Popen, seconds: float, poll_seconds: float | None) -> tuple[str, str]:
+    if poll_seconds is None:
+        return process.communicate(timeout=seconds)
+    deadline = time.monotonic() + seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        try:
+            return process.communicate(timeout=max(min(poll_seconds, remaining), 0))
+        except subprocess.TimeoutExpired:
+            if remaining <= poll_seconds:
+                raise
+
+
 def run_command(workspace, command, timeout_seconds=DEFAULT_COMMAND_SECONDS, background=False, cwd=""):
     run_as = in_folder(command, command_folder(workspace, cwd) if cwd else "")
     if background:
@@ -1349,7 +1370,7 @@ def run_command(workspace, command, timeout_seconds=DEFAULT_COMMAND_SECONDS, bac
     seconds = min(max(int(timeout_seconds), 1), most)
     process = start_process(workspace, run_as)
     try:
-        output, _ = process.communicate(timeout=seconds)
+        output, _ = wait_for_output(process, seconds, interrupt_poll_seconds())
     except subprocess.TimeoutExpired:
         stop(process)
         return timed_out_note(seconds, most) + clipped(output_after_stop(process), workspace.result_chars)

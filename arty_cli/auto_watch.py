@@ -1,5 +1,4 @@
 import errno
-import fnmatch
 import os
 import shutil
 import stat
@@ -7,10 +6,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from arty_cli import admin, elevation, safe_git, settings
+from arty_cli import admin, safe_git, settings
 
 MAX_KEPT_BYTES = 256 * 1024
 MAX_FOLDER_ENTRIES = 5000
@@ -39,6 +38,9 @@ QUESTION = ("{lead}\n{changes}\nPutting it back:\n{moves}\nKeep this change? (y/
 WILL_MOVE = "will move {path} aside"
 ONLY_MAKES_AGAIN = "moves nothing aside, it only makes the earlier versions again"
 PUT_BACK_NOTE = "\n[auto: {changes}; it was put back, the changed versions are in {kept}]"
+BLOCKED_PUT_BACK_NOTE = ("\n[auto: {changes}; blocked by the auto sandbox and put back, the changed versions are in "
+                         "{kept}. Tell the user they can make this change by typing the command at the prompt after ! "
+                         "(as !command) or by switching to allow-all]")
 PROBLEM_NOTE = "\n[auto: {changes}; putting it back failed for {problems}, so it will be asked about again]"
 FAILED_NOTICE = "Putting a change back failed, so it will be asked about again: {problems}"
 STILL_THERE = ("Still not put back: {paths}. Move it away by hand to clear this, or answer y when it is asked about "
@@ -51,11 +53,6 @@ LINKED_FOLDER = "a folder on the way is now a link, so it was left alone"
 FOLDER_MOVED = "a folder on the way was swapped, so it was left alone"
 NOT_KEPT = "the earlier {kind} was not kept, so it can't be made again"
 NOT_COMPARED = "there were too many files to compare, so check it by hand"
-ELEVATING_LEAD = "Asks even in auto: this change {reason}."
-RUNS_LATER = "touches {path}, which runs code later outside the sandbox"
-PATH_PROGRAM_CHANGED = "touches {path}, a program on PATH"
-PYTHON_ALWAYS_RUN = ("*.pth", "sitecustomize.py", "usercustomize.py")
-PATH_PROGRAM_SHADOWS = "puts a program named {name} in front of {shadowed} on PATH"
 
 
 @dataclass(frozen=True)
@@ -524,97 +521,12 @@ def pruned_notice(removed: int) -> str:
     return PRUNED_NOTICE.format(count=removed, kept=KEPT_STAMPS) if removed else ""
 
 
-def is_under(key: str, places: list[Path]) -> bool:
-    return any(Path(key).is_relative_to(place) for place in places)
-
-
-def is_taken_in(key: str, entry: Entry | None, places: list[Path]) -> bool:
-    return is_under(key, places) and (entry is None or entry.kind != LINK)
-
-
-def with_entries_from(earlier: Snapshot, now: Snapshot, places: list[Path]) -> Snapshot:
-    keys = set(earlier.entries) | set(now.entries)
-    entries = {key: earlier.entries[key] for key in keys
-               if key in earlier.entries and not is_taken_in(key, now.entries.get(key), places)}
-    entries.update({key: now.entries[key] for key in keys
-                    if key in now.entries and is_taken_in(key, now.entries[key], places)})
-    return replace(earlier, entries=entries)
-
-
-def with_taken_in(earlier: Snapshot, places: list[Path]) -> Snapshot:
-    return with_entries_from(earlier, taken_again(earlier), places) if places else earlier
-
-
 def still_there(found: list[Change], earlier: Snapshot) -> str:
     return STILL_THERE.format(paths=", ".join(shown(change.path, earlier.root, earlier.home) for change in found))
 
 
-def text_of(entry: Entry | None) -> str:
-    return entry.content.decode("utf-8", errors="replace") if entry is not None and entry.content else ""
-
-
-def new_shim_definitions(change: Change, earlier: Snapshot, now: Snapshot) -> set[str]:
-    before = text_of(earlier.entries.get(str(change.path)))
-    after = text_of(now.entries.get(str(change.path)))
-    return set(elevation.SHIM_DEFINITION.findall(after)) - set(elevation.SHIM_DEFINITION.findall(before))
-
-
-def path_entries(environ=os.environ) -> list[Path]:
-    return [admin.real_place(entry) for entry in environ.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)]
-
-
-def shadowed_program(path: Path, folder: Path) -> str:
-    entries = path_entries()
-    later = entries[entries.index(folder) + 1:] if folder in entries else entries
-    return admin.program_in(path.name, [str(entry) for entry in later if entry != folder])
-
-
-def path_program_reason(change: Change, folder: Path, earlier: Snapshot) -> str:
-    if change.what != CREATED:
-        return PATH_PROGRAM_CHANGED.format(path=shown(change.path, earlier.root, earlier.home))
-    shadowed = shadowed_program(change.path, folder)
-    return PATH_PROGRAM_SHADOWS.format(name=change.path.name, shadowed=shadowed) if shadowed else ""
-
-
-def later_running_reason(change: Change, earlier: Snapshot) -> str:
-    folders = admin.home_path_folders(earlier.home, earlier.root)
-    parent = admin.real_place(str(change.path.parent))
-    holder = next((folder for folder in folders if parent == folder), None)
-    if holder is not None:
-        return path_program_reason(change, holder, earlier)
-    if any(change.path.is_relative_to(folder) for folder in folders):
-        return ""
-    sites = admin.python_user_sites(earlier.home)
-    if any(change.path.is_relative_to(site) for site in sites):
-        runs_at_start = change.path.parent in sites and any(fnmatch.fnmatch(change.path.name, pattern)
-                                                            for pattern in PYTHON_ALWAYS_RUN)
-        return RUNS_LATER.format(path=shown(change.path, earlier.root, earlier.home)) if runs_at_start else ""
-    return RUNS_LATER.format(path=shown(change.path, earlier.root, earlier.home))
-
-
-def elevating_reason(found: list[Change], earlier: Snapshot, now: Snapshot) -> str:
-    folders = elevation.program_folders(earlier.home)
-    later = ""
-    for change in found:
-        if change.what == REMOVED:
-            continue
-        if elevation.is_shim(change.path, folders):
-            return elevation.SHIM_PLANTED.format(name=change.path.name)
-        defined = new_shim_definitions(change, earlier, now)
-        if defined:
-            name = next(name for found_names in sorted(defined) for name in found_names if name)
-            return elevation.SHIM_DEFINED.format(name=name)
-        later = later or later_running_reason(change, earlier)
-    return later
-
-
-def asked(confirm, question: str, elevating: str) -> bool:
-    if not elevating:
-        return confirm(question)
-    return confirm(ELEVATING_LEAD.format(reason=elevating) + "\n" + question, True)
-
-
-def reviewed(earlier: Snapshot, confirm, lead: str = AFTER_COMMAND, asked_already: frozenset = frozenset()) -> Review:
+def reviewed(earlier: Snapshot, confirm, lead: str = AFTER_COMMAND, asked_already: frozenset = frozenset(),
+             put_back_note: str = PUT_BACK_NOTE) -> Review:
     found, now = changes_since(earlier)
     if not found:
         return Review("", earlier)
@@ -624,12 +536,12 @@ def reviewed(earlier: Snapshot, confirm, lead: str = AFTER_COMMAND, asked_alread
     base = settings.config_dir() / PUT_BACK_FOLDER
     question = QUESTION.format(lead=lead, changes=listed(found, earlier.root, earlier.home),
                                moves=moves_listed(found, earlier), kept=base)
-    if asked(confirm, question, elevating_reason(found, earlier, now)):
+    if confirm(question):
         return Review(KEPT_NOTE.format(changes=said), now)
     kept, removed = put_back_folder()
     failed = put_back(found, earlier, kept)
     if not failed:
-        return Review(PUT_BACK_NOTE.format(changes=said, kept=kept), earlier, pruned=pruned_notice(removed))
+        return Review(put_back_note.format(changes=said, kept=kept), earlier, pruned=pruned_notice(removed))
     problems = "; ".join(f"{shown(change.path, earlier.root, earlier.home)} ({change.what})" for change in failed)
     failed_paths = {change.path for change in failed}
     unsettled = frozenset(change for change in found if change.path in failed_paths or any(
