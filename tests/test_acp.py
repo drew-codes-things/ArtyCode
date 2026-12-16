@@ -1049,3 +1049,239 @@ def test_a_refused_new_session_runs_no_start_hook_and_opens_nothing(made, projec
     assert answer["error"]["code"] == acp_wire.INTERNAL_ERROR
     assert hooks == [] and closes == []
     assert len(client.server.open) == acp_server.MAX_OPEN_SESSIONS == len(client.server.flags)
+
+
+FULL_CHILD_HEAD = CHILD_HEAD + """
+from tests.acp_client import hang_forever
+project = Path(os.environ["HOME"]) / "proj"
+project.mkdir(exist_ok=True)
+allow = lambda p: {"outcome": {"outcome": "selected", "optionId": p["options"][0]["optionId"]}}
+"""
+
+
+def is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return open(f"/proc/{pid}/stat").read().split()[2] not in ("Z", "X")
+
+
+def test_a_terminate_signal_stops_the_command_a_terminal_chat_is_running(tmp_path):
+    pidfile = tmp_path / "pid"
+    body = f"""
+import os, signal, sys, threading, time
+from pathlib import Path
+from arty_cli import cli, tools
+workspace = tools.Workspace(Path(os.environ["HOME"]))
+threading.Thread(target=lambda: (time.sleep(1.0), os.kill(os.getpid(), signal.SIGTERM)), daemon=True).start()
+with cli.signals_end_cleanly():
+    tools.run_command(workspace, "echo $$ > {pidfile}; exec sleep 60", timeout_seconds=50)
+"""
+    code, _out, _err = run_child(body, tmp_path, 30)
+    pid = int(pidfile.read_text())
+    still = is_running(pid)
+    if still:
+        os.kill(pid, signal.SIGKILL)
+    assert code == 128 + signal.SIGTERM
+    assert not still
+
+
+def test_a_terminate_signal_stops_the_command_an_editor_session_is_running(tmp_path):
+    pidfile = tmp_path / "pid"
+    body = FULL_CHILD_HEAD + f"""
+command = "echo $$ > {pidfile}; exec sleep 60"
+client = FakeClient(StreamingBrain([[("run_command", {{"command": command, "timeout_seconds": 50}})], "done"]),
+                    mode="allow-all", answers={{"session/request_permission": allow}},
+                    interrupt=remote.interrupt_main_thread)
+def drive():
+    client.initialize()
+    sid = client.new_session(project)
+    client.start("session/prompt", {{"sessionId": sid, "prompt": [{{"type": "text", "text": "go"}}]}})
+    while not Path("{pidfile}").exists() or not Path("{pidfile}").read_text().strip():
+        time.sleep(0.02)
+    time.sleep(0.2)
+    os.kill(os.getpid(), signal.SIGTERM)
+threading.Thread(target=drive, daemon=True).start()
+try:
+    client.server.run_ending_on_signals()
+except SystemExit as stop:
+    print("EXIT", stop.code, flush=True)
+"""
+    _code, out, _err = run_child(body, tmp_path, 30)
+    pid = int(pidfile.read_text())
+    still = is_running(pid)
+    if still:
+        os.kill(pid, signal.SIGKILL)
+    assert f"EXIT {128 + signal.SIGTERM}" in out
+    assert not still
+
+
+def test_a_terminate_signal_during_the_teardown_after_end_of_input_does_not_cut_it_short(tmp_path):
+    body = FULL_CHILD_HEAD + """
+closed = []
+real = acp_sessions.Closer.close
+def slow_close(self):
+    closed.append("start")
+    time.sleep(0.4)
+    real(self)
+    closed.append("done")
+acp_sessions.Closer.close = slow_close
+client = FakeClient(StreamingBrain([]), interrupt=remote.interrupt_main_thread)
+def drive():
+    client.initialize()
+    for _ in range(3):
+        client.new_session(project)
+    client.stdin_of_server.close()
+    time.sleep(0.2)
+    os.kill(os.getpid(), signal.SIGTERM)
+threading.Thread(target=drive, daemon=True).start()
+try:
+    client.server.run_ending_on_signals()
+except SystemExit as stop:
+    print("EXIT", stop.code)
+print("closes", closed, "open", len(client.server.open), flush=True)
+"""
+    _code, out, _err = run_child(body, tmp_path, 30)
+    assert f"EXIT {128 + signal.SIGTERM}" in out
+    assert "closes ['start', 'done', 'start', 'done', 'start', 'done'] open 0" in out
+
+
+def test_an_interrupt_right_after_a_terminate_signal_still_ends_the_process(tmp_path):
+    body = FULL_CHILD_HEAD + """
+def step(_messages):
+    try:
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(1)
+    finally:
+        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+        time.sleep(0.2)
+    return "never"
+client = FakeClient(StreamingBrain([step]), interrupt=remote.interrupt_main_thread)
+def drive():
+    client.initialize()
+    sid = client.new_session(project)
+    print("PROMPT", client.prompt(sid, "go"), flush=True)
+threading.Thread(target=drive, daemon=True).start()
+try:
+    client.server.run_ending_on_signals()
+    print("RETURNED", flush=True)
+except SystemExit as stop:
+    print("EXIT", stop.code, flush=True)
+"""
+    code, out, _err = run_child(body, tmp_path, 20)
+    assert code == 0 and f"EXIT {128 + signal.SIGTERM}" in out and "PROMPT" not in out
+
+
+def test_a_message_after_a_write_cut_short_starts_on_a_fresh_line():
+    read_end, write_end = os.pipe()
+    writer = acp_wire.FrameWriter(os.fdopen(write_end, "wb"))
+    real_write = writer.stream.write
+    state = {"cut": True}
+
+    def cutting(data):
+        if state["cut"] and len(data) > 10:
+            state["cut"] = False
+            real_write(data[:10])
+            raise SystemExit(143)
+        return real_write(data)
+
+    writer.stream.write = cutting
+    with pytest.raises(SystemExit):
+        writer.notify("big", {"text": "x" * 100})
+    writer.notify("after", {"n": 1})
+    writer.stream.close()
+    lines = [line for line in os.fdopen(read_end, "rb").read().split(b"\n") if line]
+    assert json.loads(lines[-1])["method"] == "after"
+    assert len(lines) == 2
+
+
+def test_a_stalled_editor_cannot_hold_up_the_teardown_writes_forever():
+    read_end, write_end = os.pipe()
+    writer = acp_wire.FrameWriter(os.fdopen(write_end, "wb"))
+    writer.limit_each_write_to(0.3)
+    started = time.monotonic()
+    with pytest.raises(acp_wire.ClientGone):
+        writer.notify("big", {"text": "x" * 2_000_000})
+    assert time.monotonic() - started < 5
+    assert writer.abandoned
+    with pytest.raises(acp_wire.ClientGone):
+        writer.notify("more", {})
+    os.close(read_end)
+
+
+def test_a_prompt_counted_as_waiting_is_not_lost_when_a_settle_runs_between_the_count_and_the_queue(made, project):
+    client = made(["one", "two"])
+    client.initialize()
+    busy_id = client.new_session(project)
+    waiting_id = client.new_session(project)
+    server = client.server
+    flags = server.flags_for(waiting_id)
+    entered = threading.Event()
+    hold = threading.Event()
+    real_prompt = server.methods["session/prompt"]
+
+    def blocked_prompt(params):
+        entered.set()
+        hold.wait(10)
+        return real_prompt(params)
+
+    server.methods["session/prompt"] = blocked_prompt
+    client.start("session/prompt", {"sessionId": busy_id, "prompt": [{"type": "text", "text": "x"}]})
+    assert entered.wait(5)
+    real_put = server.inbox.put
+    placing = threading.Event()
+
+    def slow_put(message, *arguments, **keywords):
+        placing.set()
+        time.sleep(0.5)
+        return real_put(message, *arguments, **keywords)
+
+    server.inbox.put = slow_put
+    client.start("session/prompt", {"sessionId": waiting_id, "prompt": [{"type": "text", "text": "y"}]})
+    assert placing.wait(5)
+    server.settle_after_interrupt(flags, waiting_id)
+    server.inbox.put = real_put
+    client.notify("session/cancel", {"sessionId": waiting_id})
+    client.wait_until(flags.cancel.is_set)
+    hold.set()
+
+
+def test_a_session_with_a_prompt_waiting_is_never_evicted(made, project):
+    client = made([])
+    client.initialize()
+    session_id = client.new_session(project)
+    for _ in range(acp_server.MAX_OPEN_SESSIONS - 1):
+        client.new_session(project)
+    client.server.flags_for(session_id).queued = 1
+    client.new_session(project)
+    assert session_id in client.server.open
+
+
+@pytest.mark.parametrize("real, literal", [
+    ("a\x01b", "a\\x01b"),
+    ("a\u202eb", "a\\u202eb"),
+    ("\\\x01", "\\x01"),
+    ("\x1b]0;\U0001f600\x07", "\x1b]0;\\U0001f600\x07"),
+    ("\U0001f600", "\\U0001f600"),
+])
+def test_marked_text_is_never_the_same_for_a_hidden_character_and_the_text_that_spells_it(real, literal):
+    assert view.marked_exactly(real) != view.marked_exactly(literal)
+
+
+@pytest.mark.parametrize("hidden", ["\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad", "\U000e0041", "\u180e",
+                                    "\u2028", "\u202a"])
+def test_zero_width_and_format_characters_are_shown(hidden):
+    shown = view.marked_exactly(f"a{hidden}b")
+    assert hidden not in shown and shown.startswith("a\\") and shown != "ab"
+
+
+def test_ordinary_backslashes_and_text_are_left_alone():
+    assert view.marked_exactly("C:\\new\\path and x = 'tab\\t'") == "C:\\new\\path and x = 'tab\\t'"
+
+
+def test_marking_the_largest_diff_stays_fast():
+    for text in ("\x01\u202e" * 100_000, "\x1bP" * 100_000, "\x1b[" * 100_000, "\\" * 200_000):
+        started = time.perf_counter()
+        view.marked_exactly(text)
+        assert time.perf_counter() - started < 3.0

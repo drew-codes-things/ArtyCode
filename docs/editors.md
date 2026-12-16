@@ -99,9 +99,15 @@ The editor can never widen what the session allows:
   start them there.
 
 Titles, text and tool output sent to the editor have terminal control codes removed and secrets hidden, as in the
-terminal. Diffs are your own files, so they are sent in full, except that hidden, direction-changing and other
-control characters in them are shown as escapes such as `\u202e` or `\x01`, each one different, so a diff can't
-hide a change; a Windows line ending is not shown.
+terminal. Diffs are your own files, so they are sent in full, except that control characters, zero-width and
+invisible characters, soft hyphens, direction-changing characters and tag characters in them are shown as `\xNN`,
+`\uNNNN` or `\UNNNNNNNN` escapes. A backslash that is followed by what looks like an escape (another backslash,
+`x`, `u` or `U` with hex digits, or a hidden character) is doubled, so text that spells an escape never reads the same
+as the character it spells. A Windows line ending is not shown.
+
+When the editor stops reading or the process is told to end, the open sessions are still closed, each message the
+agent sends while ending is given a short deadline, and the exit status is 128 plus the signal number. A command a
+session was running is stopped.
 
 ## What it does not do
 

@@ -111,13 +111,46 @@ class FrameWriter:
     def __init__(self, stream):
         self.stream = stream
         self.lock = threading.Lock()
+        self.dirty = False
+        self.limit_seconds: float | None = None
+        self.abandoned = False
+
+    def limit_each_write_to(self, seconds: float) -> None:
+        self.limit_seconds = seconds
 
     def write(self, message: dict) -> None:
         data = (json.dumps(without_lone_surrogates({"jsonrpc": JSONRPC_VERSION, **message}), ensure_ascii=True) + "\n").encode(ENCODING)
+        if self.abandoned:
+            raise ClientGone("the client stopped reading")
+        if self.limit_seconds is None:
+            self.send(data)
+            return
+        failure = []
+        sender = threading.Thread(target=self.send_noting, args=(data, failure), daemon=True)
+        sender.start()
+        sender.join(self.limit_seconds)
+        if sender.is_alive():
+            self.abandoned = True
+            raise ClientGone("the client did not read a message in time")
+        if failure:
+            raise failure[0]
+
+    def send_noting(self, data: bytes, failure: list) -> None:
+        try:
+            self.send(data)
+        except ClientGone as error:
+            failure.append(error)
+
+    def send(self, data: bytes) -> None:
         with self.lock, interrupts_held():
             try:
+                if self.dirty:
+                    self.stream.write(b"\n")
+                    self.dirty = False
+                self.dirty = True
                 self.stream.write(data)
                 self.stream.flush()
+                self.dirty = False
             except (BrokenPipeError, ValueError, OSError) as error:
                 raise ClientGone(f"the client closed the connection: {error}") from None
 

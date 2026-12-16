@@ -23,6 +23,7 @@ PROTOCOL_VERSION = 1
 AGENT_NAME = "arty-cli"
 AGENT_TITLE = "ArtyCode"
 POLL_SECONDS = 0.05
+TEARDOWN_WRITE_SECONDS = 2.0
 STOP_END_TURN, STOP_CANCELLED = "end_turn", "cancelled"
 CLOSED = object()
 FILE_SCHEME = "file"
@@ -218,9 +219,11 @@ class Server:
         self.inbox: queue.Queue = queue.Queue()
         self.open: dict[str, Open] = {}
         self.flags: dict[str, Flags] = {}
-        self.flag_lock = threading.Lock()
+        self.flag_lock = threading.RLock()
         self.client_capabilities: dict = {}
         self.ending = False
+        self.exit_code = 0
+        self.handling_signals = False
         self.replied = True
         self.initialized = False
         self.methods = {"initialize": self.initialize, "session/new": self.new_session,
@@ -237,8 +240,25 @@ class Server:
         try:
             self.serve()
         finally:
+            self.defer_ending_signals()
+            self.writer.limit_each_write_to(TEARDOWN_WRITE_SECONDS)
             self.close_sessions()
         return 0
+
+    def defer_ending_signals(self) -> None:
+        if not self.handling_signals:
+            return
+        for name in cli.ENDING_SIGNALS:
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), self.record_signal)
+
+    def record_signal(self, number, _frame) -> None:
+        self.ending = True
+        self.exit_code = self.exit_code or cli.SIGNAL_EXIT_BASE + number
+
+    def exit_if_ending(self) -> None:
+        if self.ending and self.exit_code:
+            raise SystemExit(self.exit_code)
 
     def read_loop(self) -> None:
         try:
@@ -275,8 +295,9 @@ class Server:
             self.reply_error(message.get("id") if is_valid_id(message.get("id")) else None,
                              RpcError(INVALID_REQUEST, "the message has no method"))
         else:
-            self.note_queued_prompt(message)
-            self.inbox.put(message)
+            with self.flag_lock:
+                self.note_queued_prompt(message)
+                self.inbox.put(message)
 
     def reply_error(self, request_id, error: RpcError) -> None:
         with contextlib.suppress(ClientGone):
@@ -324,6 +345,7 @@ class Server:
                 with interrupts_held():
                     outcome.append(action())
             except KeyboardInterrupt:
+                self.exit_if_ending()
                 if not outcome:
                     continue
             return outcome[0]
@@ -336,6 +358,7 @@ class Server:
 
     def serve(self) -> None:
         while True:
+            self.exit_if_ending()
             try:
                 message = self.inbox.get()
             except KeyboardInterrupt:
@@ -346,6 +369,7 @@ class Server:
             try:
                 self.handle(message)
             except KeyboardInterrupt:
+                self.exit_if_ending()
                 with contextlib.suppress(KeyboardInterrupt):
                     self.answer_interrupted(message)
             except ClientGone:
@@ -364,7 +388,7 @@ class Server:
         if handler is None:
             self.drop_queued_prompt(message)
             if is_request:
-                self.writer.error(request_id, RpcError(METHOD_NOT_FOUND, f"unknown method: {method}"))
+                self.send_error(request_id, RpcError(METHOD_NOT_FOUND, f"unknown method: {method}"))
             return
         if not is_request:
             self.drop_queued_prompt(message)
@@ -465,7 +489,8 @@ class Server:
 
     def is_busy(self, found: Open) -> bool:
         with self.flag_lock:
-            return found.flags.running or found.flags.interruptible or found.terminal.is_asking()
+            return (found.flags.running or found.flags.interruptible or found.flags.queued > 0
+                    or found.terminal.is_asking())
 
     def used(self, session_id: str) -> None:
         if session_id in self.open:
@@ -598,6 +623,7 @@ class Server:
             pass
         finally:
             was_cancelled = self.uninterrupted(lambda: self.end_turn(flags))
+        self.exit_if_ending()
         return {"stopReason": STOP_CANCELLED if was_cancelled else STOP_END_TURN}
 
     def close_sessions(self) -> None:
@@ -609,14 +635,20 @@ class Server:
             if hasattr(signal, name):
                 signal.signal(getattr(signal, name), signal.SIG_IGN)
         self.ending = True
-        raise SystemExit(cli.SIGNAL_EXIT_BASE + number)
+        self.exit_code = cli.SIGNAL_EXIT_BASE + number
+        self.writer.limit_each_write_to(TEARDOWN_WRITE_SECONDS)
+        raise SystemExit(self.exit_code)
 
     def run_ending_on_signals(self) -> int:
         with cli.signals_end_cleanly(takes_interrupt_back=True):
             for name in cli.ENDING_SIGNALS:
                 if hasattr(signal, name):
                     signal.signal(getattr(signal, name), self.end_on_signal)
-            return self.run()
+            self.handling_signals = True
+            returned = self.run()
+        if self.exit_code:
+            raise SystemExit(self.exit_code)
+        return returned
 
 
 def private_streams():
@@ -633,4 +665,11 @@ def private_streams():
 def run(argv: list[str]) -> int:
     options = parsed_options(argv[1:])
     source, sink = private_streams()
-    return Server(source, sink, Factory(options)).run_ending_on_signals()
+    server = Server(source, sink, Factory(options))
+    try:
+        return server.run_ending_on_signals()
+    except SystemExit as stop:
+        if server.writer.abandoned:
+            sys.stderr.flush()
+            os._exit(stop.code if isinstance(stop.code, int) else 1)
+        raise
