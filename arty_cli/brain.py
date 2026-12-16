@@ -933,10 +933,10 @@ class Brain:
         return facts.max_input_tokens if mark == CONTEXT_MARK else facts.output_tokens()
 
     def context_tokens(self) -> int | None:
+        if not is_outside_model(self.model):
+            return self.sent_window() or self.reported_size(CONTEXT_MARK)
         chosen = settings_module.positive_number(self.settings, "context_tokens")
-        if chosen:
-            return chosen
-        return self.reported_size(CONTEXT_MARK)
+        return chosen or self.reported_size(CONTEXT_MARK)
 
     def sent_window(self) -> int | None:
         chosen = settings_module.positive_number(self.settings, "context_tokens")

@@ -726,3 +726,15 @@ def test_a_brain_without_a_model_list_is_asked_for_it_once_a_minute_not_on_every
     assert asked == [brain.DOWNLOADED_MODELS] * 2
     assert FakeBrain.seen[-1]["body"]["options"] == {"num_ctx": 16384}
 
+
+def test_the_compaction_budget_of_an_arty_model_is_the_window_the_engine_gets():
+    client = brain.Brain(settings.Settings(context_tokens="65536"))
+    client.sized_models, client.sized_at = [{"id": client.model, brain.CONTEXT_MARK: 8192}], 0.0
+    client.clock = lambda: 0.0
+    assert client.context_tokens() == client.sent_window() == 8192
+
+
+def test_the_compaction_budget_of_an_outside_model_keeps_the_saved_window():
+    client = brain.Brain(settings.Settings(context_tokens="65536", model="outside/m"))
+    client.outside_size = lambda mark: 8192
+    assert client.context_tokens() == 65536
