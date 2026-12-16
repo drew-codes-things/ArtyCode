@@ -1,6 +1,7 @@
 import contextlib
 import hashlib
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -8,7 +9,7 @@ from arty_cli import extras as extras_module
 from arty_cli import rules
 
 from arty_cli import (agent, brain, claims, context, handoff, memory, mentions, models, offering, permissions, prompts,
-                      providers, prune, receipts, remote, sandbox, settings, skills, speed, tools)
+                      providers, prune, receipts, remote, sandbox, settings, skills, speed, tools, wake)
 from arty_cli.screen import ERROR_MARK
 
 NOTE_MARK = "#"
@@ -54,7 +55,7 @@ UNUSABLE_SAVED_PATH = "Ignored a saved rules file that can't be used: {path!r}."
 FOLLOWING_NOTE = "Following {path} for files under {folder}/"
 TODO_MARKS = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}
 SUMMARY_LEADS = (COMPACTED_LEAD, SUMMARY_LEAD, SUMMARY_HEADING, NO_SUMMARY_LEAD)
-PROGRAM_LEADS = SUMMARY_LEADS + (SCOPED_LEAD, START_CONTEXT_LEAD, STEER_LEAD)
+PROGRAM_LEADS = SUMMARY_LEADS + (SCOPED_LEAD, START_CONTEXT_LEAD, STEER_LEAD, wake.WAKE_LEAD)
 
 
 def saved_calls_in(messages: list) -> int:
@@ -150,6 +151,8 @@ class Conversation:
         self.handoff_floor = None
         self.declined_told = False
         self.cleared_changes = []
+        self.auto_wakes = 0
+        self.held_wakes = []
         self.listing = models.Listing(lambda: models.listed_for(self.client, self.client.model))
         self.turns = []
         self.request, self.done = "", []
@@ -392,17 +395,24 @@ class Conversation:
         finally:
             self.terminal.stopped_listening()
 
-    def ask(self, text: str) -> bool:
-        self.notice_situational_tools(text)
+    def ask(self, text: str, program: bool = False) -> bool:
+        if not program:
+            self.notice_situational_tools(text)
         self.compact_before_asking()
-        allowed = self.prompt_hook(text)
+        allowed = text if program else self.prompt_hook(text)
         if allowed is None:
             return False
+        if not program:
+            self.auto_wakes = 0
+        self.keep_wakes_that_fired()
+        self.messages.extend({"role": "user", "content": held} for held in self.held_wakes)
+        self.held_wakes = []
         self.turn_start, self.compacted_in_turn = len(self.messages), False
         speed.begin_turn(self.client)
         self.refresh_budget()
-        self.touched |= {path for _name, path in mentions.mentioned_files(allowed, self.workspace)}
-        content = mentions.expand(allowed, self.workspace)
+        if not program:
+            self.touched |= {path for _name, path in mentions.mentioned_files(allowed, self.workspace)}
+        content = allowed if program else mentions.expand(allowed, self.workspace)
         self.messages.append({"role": "user", "content": content})
         self.turns.append(Turn(self.turn_start, len(self.workspace.checkpoints), text, content,
                                  claims.steps_so_far(self.workspace)))
@@ -460,7 +470,53 @@ class Conversation:
         except (tools.ToolError, OSError) as error:
             self.terminal.note(f"Couldn't add to {rules.HISTORY.as_posix()}: {error}", "error")
 
+    def show_wake_note(self) -> str:
+        note = wake.take_note(self.workspace)
+        if note:
+            self.terminal.note(note, "accent")
+        return note
+
+    def keep_wakes_that_fired(self) -> None:
+        note = self.show_wake_note()
+        if note:
+            self.held_wakes.append(wake.message_of(note))
+
+    def wake_ready(self) -> bool:
+        return wake.ready(self.workspace)
+
+    def is_watching_jobs(self) -> bool:
+        return wake.is_watching(self.workspace)
+
+    def meet_wake(self) -> None:
+        note = self.show_wake_note()
+        if not note:
+            return
+        if self.gate.runs_like_auto() and self.auto_wakes < wake.MAX_AUTO_WAKES:
+            self.auto_wakes += 1
+            self.ask(wake.message_of(note), program=True)
+            return
+        self.held_wakes.append(wake.message_of(note))
+
+    def carry_on_after_wakes(self) -> None:
+        started = time.monotonic()
+        try:
+            for _ in range(wake.MAX_PRINT_WAKES):
+                note = wake.wait_for_note(self.workspace, wake.PRINT_WAIT_SECONDS - (time.monotonic() - started))
+                if not note:
+                    break
+                self.terminal.note(note, "accent")
+                self.ask(wake.message_of(note), program=True)
+        except KeyboardInterrupt:
+            self.terminal.note("Stopped.", "error")
+        if wake.is_watching(self.workspace):
+            self.terminal.note(wake.GAVE_UP.format(seconds=round(time.monotonic() - started)), "error")
+
     def steering_messages(self) -> list[dict]:
+        note = self.show_wake_note()
+        woken = [{"role": "user", "content": wake.message_of(note)}] if note else []
+        return woken + self.typed_steering()
+
+    def typed_steering(self) -> list[dict]:
         taking = getattr(self.terminal.console, "take_queued", None)
         if taking is None:
             return []
@@ -565,6 +621,8 @@ class Conversation:
         self.messages = self.fresh()
         self.goal, self.handoff_floor, self.declined_told = "", None, False
         self.cleared_changes = list(self.workspace.checkpoints)
+        self.workspace.stop_watching()
+        self.held_wakes, self.auto_wakes = [], 0
         self.workspace.evicted, self.originals = {}, {}
         self.turns = []
         self.touched = set()

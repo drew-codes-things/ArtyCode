@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import admin, settings, webfetch
+from arty_cli import admin, settings, wake, webfetch
 
 DEFAULT_RESULT_CHARS = 16_000
 TRANSCRIPT_TOOL = "search_transcripts"
@@ -44,6 +44,8 @@ MAX_COMMAND_SECONDS = 1800
 DEFAULT_OUTPUT_WAIT_SECONDS = 5
 JOB_POLL_SECONDS = 0.1
 STILL_RUNNING = "still running"
+NO_WAKE = (False, "", None)
+WAKE_NEEDS_BACKGROUND = "wake_on_exit, wake_on_match and wake_when_quiet need background: true"
 STOPPED_OUTPUT_SECONDS = 3
 STRAY_OUTPUT_NOTE = "\n[a process it started is still running and holding the output, so the rest wasn't read]"
 MAX_JOB_OUTPUT_CHARS = 200_000
@@ -142,9 +144,10 @@ def change_key(checkpoint: Checkpoint) -> tuple:
 
 
 class Job:
-    def __init__(self, command: str, process: subprocess.Popen):
+    def __init__(self, command: str, process: subprocess.Popen, watching: "wake.Wake | None" = None):
         self.command = command
         self.process = process
+        self.wake = watching
         self.output = collections.deque()
         self.kept_chars = 0
         self.read_upto = 0
@@ -157,6 +160,12 @@ class Job:
         for line in self.process.stdout:
             with self.lock:
                 self.keep(line)
+            if self.wake is not None:
+                self.wake.saw_line(line)
+
+    def tail(self, count: int) -> list[str]:
+        with self.lock:
+            return list(self.output)[-count:]
 
     def keep(self, line: str) -> None:
         self.output.append(line)
@@ -300,7 +309,13 @@ class Workspace:
     def shown(self, path: Path) -> str:
         return path.relative_to(self.root).as_posix() if path.is_relative_to(self.root) else str(path)
 
+    def stop_watching(self) -> None:
+        wake.disarm_all(self)
+        for inner in list(self.helper_workspaces):
+            inner.stop_watching()
+
     def stop_jobs(self) -> None:
+        self.stop_watching()
         for job in self.jobs.values():
             if job.process.poll() is None:
                 stop(job.process)
@@ -1425,9 +1440,12 @@ def in_folder(command: str, folder: str) -> str:
     return f"cd -- {shlex.quote(folder)} && {command}"
 
 
-def start_job(workspace, command: str, run_as: str = "") -> str:
+def start_job(workspace, command: str, run_as: str = "", rules: tuple = NO_WAKE) -> str:
     job_id = str(len(workspace.jobs) + 1)
-    workspace.jobs[job_id] = Job(command, start_process(workspace, run_as or command))
+    watching = wake.for_job(job_id, *rules)
+    if watching is not None:
+        wake.check_room(workspace)
+    workspace.jobs[job_id] = Job(command, start_process(workspace, run_as or command), watching)
     return f"Job {job_id} started in the background. Read it with command_output, end it with stop_command."
 
 
@@ -1441,6 +1459,8 @@ def job_of(workspace, job) -> Job:
 def command_output(workspace, job, wait_seconds=DEFAULT_OUTPUT_WAIT_SECONDS):
     running = job_of(workspace, job)
     running.wait_for_end(min(max(float(wait_seconds), 0), workspace.max_command_seconds))
+    if running.wake is not None:
+        running.wake.model_read(running.state() != STILL_RUNNING)
     return clipped(running.unread(), workspace.result_chars) + f"\n[job {job} {running.state()}]"
 
 
@@ -1449,6 +1469,8 @@ def stop_command(workspace, job):
     if running.process.poll() is None:
         stop(running.process)
         running.process.wait()
+    if running.wake is not None:
+        running.wake.disarm()
     return clipped(running.unread(), workspace.result_chars) + f"\n[job {job} stopped]"
 
 
@@ -1509,10 +1531,14 @@ def wait_for_output(process: subprocess.Popen, seconds: float, poll_seconds: flo
                 raise
 
 
-def run_command(workspace, command, timeout_seconds=DEFAULT_COMMAND_SECONDS, background=False, cwd=""):
+def run_command(workspace, command, timeout_seconds=DEFAULT_COMMAND_SECONDS, background=False, cwd="",
+                wake_on_exit=False, wake_on_match="", wake_when_quiet=None):
     run_as = in_folder(command, command_folder(workspace, cwd) if cwd else "")
+    rules = (wake_on_exit, wake_on_match, wake_when_quiet)
     if background:
-        return start_job(workspace, command, run_as)
+        return start_job(workspace, command, run_as, rules)
+    if rules != NO_WAKE:
+        raise ToolError(WAKE_NEEDS_BACKGROUND)
     most = workspace.max_command_seconds
     seconds = min(max(int(timeout_seconds), 1), most)
     process = start_process(workspace, run_as)
@@ -1599,14 +1625,26 @@ DEFINITIONS = [
                             "long output is trimmed to its start and end, so there is no need for 2>&1 or tail. "
                             "To run it in a subfolder pass cwd instead of cd. It is stopped after "
                             f"timeout_seconds (default {DEFAULT_COMMAND_SECONDS}); give long installs and builds "
-                            "more. Servers and watchers never end, so start them with background: true.",
+                            "more. Servers and watchers never end, so start them with background: true. A long "
+                            "build, test run or dev server should run in the background with a wake rule instead of "
+                            "sleeping and polling command_output: you are told when the rule fires, and meanwhile "
+                            "you can carry on or finish. wake_on_exit tells you when it ends (with the exit code and "
+                            "last lines), wake_on_match when an output line matches a simple regular expression "
+                            f"(e.g. Listening on|ready; up to {wake.MAX_PATTERN_CHARS} characters, no nested "
+                            "repeats or back-references), wake_when_quiet when it has printed nothing for that many "
+                            "seconds. Each rule fires once.",
              {"command": TEXT, "timeout_seconds": NUMBER,
               "background": {"type": "boolean", "description": "start it and return at once, e.g. a dev server"},
+              "wake_on_exit": {"type": "boolean", "description": "background only: tell me when it ends"},
+              "wake_on_match": {**TEXT, "description": "background only: tell me when a line matches this regex"},
+              "wake_when_quiet": {**NUMBER, "description": "background only: tell me after this many quiet seconds"},
               "cwd": {**TEXT, "description": "folder inside the project to run it in, default the project folder"}},
              ["command"]),
     function("command_output", "Read new output from a background job started by run_command. Waits up to "
                                f"wait_seconds (default {DEFAULT_OUTPUT_WAIT_SECONDS}) for the job to finish first; "
-                               "pass more to wait for a long build.",
+                               "pass more to wait for a long build. Don't call it in a loop to wait: start the job "
+                               "with a wake rule (wake_on_exit, wake_on_match, wake_when_quiet) and you are told "
+                               "when it fires.",
              {"job": TEXT, "wait_seconds": NUMBER}, ["job"]),
     function("stop_command", "Stop a background job.", {"job": TEXT}, ["job"]),
     function("todo_write", "Keep a short checklist for a job with several steps; send the whole list each time "

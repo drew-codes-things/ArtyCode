@@ -12,7 +12,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from prompt_toolkit.output import DummyOutput
 
-from arty_cli import context, context_slider, permissions, prompt_line, tui, view
+from arty_cli import context, context_slider, permissions, prompt_line, tui, view, wake
 
 COMMANDS = {"/model": "switch model", "/mode": "how much is asked", "/help": "this list"}
 MODELS = {"arty/qwen3:14b": "14B, all tools", "arty/big-35b:latest": "35B, sees images"}
@@ -1324,3 +1324,15 @@ def test_the_slider_panel_shows_the_window_the_automatic_value_and_the_keys(star
         assert "Esc cancels" in shown
         typed.send_text(ESCAPE)
         assert until(lambda: outcome == [False])
+
+
+def test_an_idle_wait_ends_with_the_wake_marker_when_the_check_says_so(started):
+    interface, _typed = started
+    checks = iter([False, False, True])
+    assert interface.next_message(lambda: next(checks)) is wake.WOKEN
+
+
+def test_a_typed_line_wins_over_the_wake_check(started):
+    interface, _typed = started
+    interface.messages.put("hello")
+    assert interface.next_message(lambda: True) == "hello"

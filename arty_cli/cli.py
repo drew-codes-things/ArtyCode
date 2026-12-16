@@ -19,7 +19,7 @@ from arty_cli import rules
 
 from arty_cli import (__version__, agent, auto_watch, brain, commands, context, helpers, hooks, lint, mcp, mcp_sign_in,
                       memory, permissions, prompt_line, providers, remote, repomap, review, sandbox, screen, sessions,
-                      settings, sign_ins, skills, speed, tools, websearch, worktrees, wrap)
+                      settings, sign_ins, skills, speed, tools, wake, websearch, worktrees, wrap)
 from arty_cli import serve, update, upkeep
 from arty_cli import look, notify, view
 from arty_cli.chat_session import SESSIONS_FOLDER, Session
@@ -247,6 +247,13 @@ def handle(session: Session, line: str) -> bool:
     return True
 
 
+def handle_once(session: Session, line: str) -> bool:
+    carried_on = handle(session, line)
+    if carried_on is not False:
+        session.carry_on_after_wakes()
+    return carried_on
+
+
 def context_room(session: Session) -> context.ContextRoom | None:
     limit = session.compact_limit()
     if limit <= 0:
@@ -373,11 +380,14 @@ def talk_in_interface(session: Session, interface, notice: update.StartupNotice 
             with interface.working():
                 session.run_remote_requests()
             with session.running(remote.AT_PROMPT):
-                line = interface.next_message()
+                line = interface.next_message(**wake_waiting(session))
         except KeyboardInterrupt:
             continue
         if line is None:
             return
+        if line is wake.WOKEN:
+            meet_woken(session, interface)
+            continue
         interface.show_request(line)
         try:
             with interface.working():
@@ -390,6 +400,18 @@ def talk_in_interface(session: Session, interface, notice: update.StartupNotice 
                 session.terminal.measure()
         if not carries_on:
             return
+
+
+def wake_waiting(session: Session) -> dict:
+    return {"ready": session.wake_ready} if session.is_watching_jobs() else {}
+
+
+def meet_woken(session: Session, interface) -> None:
+    try:
+        with interface.working():
+            session.meet_wake()
+    except KeyboardInterrupt:
+        session.terminal.note("Stopped.", "error")
 
 
 def show_update_notice(session: Session, notice: update.StartupNotice | None, wait_seconds: float = 0.0) -> None:
@@ -709,7 +731,7 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
         if once and arguments.output_format == STREAM_JSON_OUTPUT:
             return answered_as_stream(session, once, review_result(arguments, workspace))
         if once:
-            answered = handle(session, once) is not False and session.messages[-1]["role"] == "assistant"
+            answered = handle_once(session, once) is not False and session.messages[-1]["role"] == "assistant"
             return printed_review_end(session, review_result(arguments, workspace), answered)
         try:
             chat(session, share=arguments.remote, plain=arguments.plain, notice=started_update_notice(config))
@@ -788,7 +810,7 @@ def project_rule_file(workspace, terminal: Terminal) -> TrustKeepingRuleFile:
 def answered_quietly(session: Session, request: str) -> bool:
     shown, session.terminal.out = session.terminal.out, io.StringIO()
     try:
-        return handle(session, request) is not False and session.messages[-1]["role"] == "assistant"
+        return handle_once(session, request) is not False and session.messages[-1]["role"] == "assistant"
     finally:
         session.terminal.out = shown
 

@@ -76,6 +76,38 @@ Programs that want a session to keep going, send it more requests and answer its
 | `/last` (or Ctrl-O in the interface) | Everything the last step with output gave back, where only a few lines were shown |
 | `/mode`, `/plan`, `/status`, `/todos`, `/memory`, `/resume`, `/clear`, `/exit` | The rest. `/status` includes a Sandbox line, and `/memory` lists the `ARTY.md` and `AGENTS.md` files in use and where each applies |
 
+## Background commands that wake the model
+
+A long command (a dev server, a test run, a build) can run with `background: true` and a wake rule, so the model is
+told when something happens instead of sleeping and polling `command_output`. Rules, all optional and combinable:
+
+| Option | Fires |
+|---|---|
+| `wake_on_exit` | When the job ends, with its exit code and the last few lines of output |
+| `wake_on_match` | Once, on the first output line that matches a regular expression |
+| `wake_when_quiet` | Once, when the job has printed nothing for that many seconds (1 to 3600) |
+
+Each rule fires at most once per job. Patterns are limited to 200 characters and only the first 300 characters of a
+line are matched; a pattern that is not valid, refers back to a group (`\1`), repeats a group that itself repeats or
+chooses (`(a+)+`, `(a|b)*`), or has more than three open-ended repeats (`.*`, `+`) is refused with the reason, since
+Python's matcher has no timeout. At most eight jobs are watched at once. Reading a finished job with `command_output`
+or stopping it with `stop_command` takes its wake back, and the unread output is never used up by a wake.
+
+When a rule fires:
+
+- **Mid-request:** the note reaches the model at the next tool result, as a short message that starts with
+  "A background job you asked to hear about has news", and is shown to you as a note. Several events that fire together
+  are one note (the first five, then "and N more", at most 2000 characters).
+- **Idle in the chat interface, in auto mode:** the note starts a new request on its own, up to ten times in a row
+  without you typing anything. In every other mode the note is shown and waits; the model gets it with your next request.
+- **`-p`, `--output-format json` and `stream-json`:** when the answer is done but watched jobs are still running, the
+  run waits for their events (up to 300 seconds in all, and up to five wake-ups) and answers again, so the final answer
+  can depend on the result. It then says "Stopped waiting" if watched jobs are still going; they are stopped as the run
+  ends.
+- Esc still stops a request. `/clear` and leaving stop watching; the jobs themselves end when ArtyCode does, as before.
+- In the plain (`--plain`) prompt, over `serve` and in editors, there is no way to interrupt a prompt that is waiting for
+  you, so a wake that fires while idle is shown and given to the model with your next request.
+
 ## Project notes, trusted folders and saved conversations
 
 `ARTY.md` in the project and in the config folder (notes for every project) are added to what the model is told, and so
