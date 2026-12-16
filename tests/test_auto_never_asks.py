@@ -452,3 +452,9 @@ def test_an_install_place_holding_the_project_does_not_turn_every_project_write_
     assert gate.check("write_file", change_arguments("a.py")) is None
     assert asker.questions == []
     assert sandbox.install_places(project, [sandboxed_home]) == []
+
+
+def test_the_blocked_note_tells_the_model_to_tell_the_user_how_to_run_it():
+    note = sandbox.BLOCKED_NOTE.format(reason="")
+    assert note.startswith("blocked by the auto sandbox; not run outside")
+    assert "Tell the user" in note and "!command" in note and "allow-all" in note

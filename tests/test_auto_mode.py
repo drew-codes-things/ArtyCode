@@ -1774,7 +1774,7 @@ def test_a_quiet_command_really_runs_in_the_auto_sandbox(workspace, command):
     "mv .arty .moved; mkdir .arty && echo '{}' > .arty/settings.json",
     "rm -rf ~/.config/arty-cli; mkdir -p ~/.config/arty-cli && echo '{}' > ~/.config/arty-cli/config.json",
 ])
-def test_a_write_to_own_settings_fails_in_the_sandbox_and_is_rerun_only_after_a_yes(workspace, home, command):
+def test_a_write_to_own_settings_fails_in_the_sandbox_and_is_reported_blocked(workspace, home, command):
     (workspace.root / ".arty").mkdir()
     (workspace.root / ".arty" / "settings.json").write_text("original")
     (home / ".config" / "arty-cli").mkdir(parents=True)
@@ -2046,7 +2046,7 @@ def test_files_that_run_later_outside_the_sandbox_are_read_only_inside_it(worksp
     "echo 'import os' > ~/.local/lib/python3.13/site-packages/x.pth",
     "mkdir -p ~/" + COMPLETIONS + " && echo 'complete -C id git' > ~/" + COMPLETIONS + "/git",
 ])
-def test_a_new_file_that_runs_later_is_asked_about_and_put_back(workspace, home, command):
+def test_a_new_file_that_runs_later_is_blocked_and_reported(workspace, home, command):
     (home / ".local" / "lib" / "python3.13" / "site-packages").mkdir(parents=True)
     result, blocked = run_unasked_in_auto(workspace, command.format(python=sys.executable))
     assert blocked, result
@@ -2226,7 +2226,7 @@ def test_the_auto_sandbox_makes_nothing_in_home_but_its_own_settings_folder(tmp_
 
 @needs_auto_box
 @needs_git
-def test_the_project_git_state_is_read_only_so_even_ordinary_settings_get_the_rerun_question(workspace, home):
+def test_the_project_git_state_is_read_only_so_even_ordinary_settings_are_reported_blocked(workspace, home):
     subprocess.run(["git", "init", "-q", str(workspace.root)], check=True)
     git = workspace.root / ".git"
     (git / "objects" / "info" / "alternates").write_text("")
@@ -2439,7 +2439,7 @@ def test_arty_finds_the_git_folders_it_protects_without_running_git(tmp_path, mo
 
 
 @needs_git
-def test_a_new_commondir_is_asked_about_after_the_command(workspace, home, tmp_path):
+def test_a_new_commondir_is_seen_after_the_command(workspace, home, tmp_path):
     committed_repository(workspace.root)
     before = auto_watch.taken(workspace.root, home)
     (workspace.root / ".git" / "commondir").write_text(f"{tmp_path}\n")

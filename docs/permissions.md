@@ -68,7 +68,10 @@ reported as blocked, with the reason, when it ends with an error. What counts as
 - Changes to ArtyCode's own settings (the project's `.arty` folder and ArtyCode's config folder).
 
 On Linux with bubblewrap (`bwrap`), every command runs in the **auto sandbox**, so the operating system holds the line
-as well:
+as well. `bwrap` itself is found once, when ArtyCode starts, and only in a `PATH` folder your account can't change
+(such as `/usr/bin`), so a `bwrap` written into a project's `.venv/bin` is never used; if the one found disappears,
+each command stops with a message saying so instead of running outside. The sandbox `"sandbox"` switches on uses the
+same `bwrap`.
 
 - `/` is read-only, and so is your whole home folder, your own caches included (`~/.cache`, `~/.npm`, `~/.cargo`,
   `~/go`, `~/.gradle`, `~/.m2`). Only these are writable: the project, the temp folders (`/tmp`, `/var/tmp`,
@@ -153,10 +156,11 @@ as well:
   actually held is checked against the folder expected (on Linux), so a folder swapped or moved while the write is under way
   makes it fail with nothing written.
 
-Every command runs inside the sandbox, and one the sandbox blocked is reported, never run again outside it. Helpers
-the model starts for an auto session (the explorer and read-only helpers included) run their commands in the same
-sandbox, and refuse, without a question, to look outside the project or to run git where the repository's settings
-name a program for git to run. ArtyCode's own helpers also keep out of reach of what a quiet command writes: the linter it runs after an edit runs inside the auto sandbox, and
+Every command runs inside the sandbox, and one the sandbox blocked is reported, never run again outside it. Every
+helper the model starts for an auto session runs its commands in the same sandbox and never asks. The explorer and
+read-only helpers also refuse, without a question, to look outside the project or to run git where the repository's
+settings name a program for git to run. A custom helper that may change files runs in auto like the session itself:
+its file tools keep to the same places, but it reads files anywhere the session can, `~/.ssh` included. ArtyCode's own helpers also keep out of reach of what a quiet command writes: the linter it runs after an edit runs inside the auto sandbox, and
 otherwise (the linter without a sandbox, `notify-send`, the `git` behind `/review`, the git check of look-only commands,
 the watch's own git and `ssh -G`) programs are taken only from `PATH` folders outside your home folder, the temp
 folders, the project and the current folder, which your account can't change (so a project's `.venv/bin` or a
@@ -188,9 +192,10 @@ read-only from the next command on. If you leave auto while a job is still being
 
 When a sandboxed command fails with a message that looks like a sandbox block (a read-only file system, a busy mount
 point, a hidden bus or socket, `no new privileges`), or fails and needs elevated rights, ArtyCode never runs it again
-outside the sandbox. Its result ends with `[blocked by the auto sandbox; not run outside. To run it outside the
-sandbox, type it at the prompt after ! (as !command) or switch to allow-all]` (with the elevation reason when there is
-one), so the model reports what was blocked instead of trying another way round it. A command that prints a block
+outside the sandbox. Its result ends with `[blocked by the auto sandbox; not run outside. Tell the user they can run
+it outside the sandbox by typing it at the prompt after ! (as !command) or by switching to allow-all]` (with the
+elevation reason when there is one), so the model reports what was blocked, and how you can run it, instead of trying
+another way round it. A command that prints a block
 message on purpose gains nothing: it has already run once, in the sandbox, with secret-looking variables left out.
 When `"sandbox"` is switched on, its stricter sandbox is used instead.
 
@@ -243,7 +248,8 @@ Known limits of auto mode:
 - A program named through something other than a plain variable, substitution or wildcard (an `eval` of a string
   built from pieces, a program name read from a file) is not caught.
 - Without bubblewrap (Windows, macOS, or Linux without `bwrap`) commands are not confined, so auto runs every
-  command directly.
+  command directly. The same holds when `bwrap` is only in a folder your account can change, and when ArtyCode runs
+  as root, since root can change every folder.
 - Inside the auto sandbox your files stay readable, secret files included (only secret-looking variables are left
   out), and the network stays on, so a command could read a file and send it somewhere. ArtyCode no longer asks before
   reading `.env`, `~/.ssh` and the like in auto. Command lines shown in the receipts and logs still have secret values

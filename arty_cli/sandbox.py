@@ -48,8 +48,8 @@ BWRAP_UNTRUSTED = ("bubblewrap (bwrap) was only found where you or a command can
 BWRAP_GONE = ("Not run: bubblewrap ({path}) is no longer there, so the sandbox can't start. Nothing ran outside it. "
               "Say so; reinstall bubblewrap and start ArtyCode again.")
 BWRAP_NAME = "bwrap"
-BLOCKED_NOTE = ("blocked by the auto sandbox; not run outside{reason}. To run it outside the sandbox, type it at the "
-                "prompt after ! (as !command) or switch to allow-all")
+BLOCKED_NOTE = ("blocked by the auto sandbox; not run outside{reason}. Tell the user they can run it outside the "
+                "sandbox by typing it at the prompt after ! (as !command) or by switching to allow-all")
 NOT_PAUSED = ("not run outside the sandbox: the background jobs could not be paused while it ran; stop them with "
               "stop_command first")
 MAX_BLOCKED_LINE = 160
