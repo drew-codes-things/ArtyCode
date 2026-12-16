@@ -37,6 +37,15 @@ GOAL_LABEL = "Goal:"
 POINTER_LEAD = "The full conversation up to here is saved"
 TRANSCRIPT_POINTER = (f"{POINTER_LEAD} as a transcript of this project. Search it for details you no longer have "
                       f"with {TRANSCRIPT_TOOL}.")
+MAX_FIXED_SHARE = 0.6
+MIN_GROWTH_SHARE = 0.15
+LAND_SHARE = 0.7
+NOTE_SHARE = 0.15
+DECLINED_NOTE = ("The conversation is near its limit, but a handoff would free almost nothing (the instructions "
+                 "alone fill most of it, or the last handoff has not been outgrown), so it carries on as it is. "
+                 "/compact still hands it off, and /context can widen the window.")
+STOPPED_NOTE = "Stopped the handoff; carrying on with the conversation as it is."
+WORKING_NOTE = "The conversation is long, so it is being handed off first (Esc stops it)."
 NO_TRANSCRIPTS = "No transcripts have been saved for this project yet."
 NO_STORE = "this session is not stored"
 EMPTY_QUERY = "give some text to look for"
@@ -84,14 +93,25 @@ def facts_message(facts: Facts) -> str:
     return f"{FACTS_LEAD}\n{facts.rendered(MAX_FACT_CALLS, NONE_RECORDED)}"
 
 
-def note_with_facts(written: str, facts: Facts) -> str:
-    recorded = facts.rendered(FALLBACK_CALLS)
-    return f"{written.strip()}\n\n{recorded}" if recorded else written.strip()
+def note_chars(limit: int) -> int:
+    return int(limit * NOTE_SHARE * context.CHARS_PER_TOKEN)
 
 
-def mechanical_note(goal: str, facts: Facts) -> str:
-    recorded = facts.rendered(FALLBACK_CALLS, NONE_RECORDED)
-    return f"{MECHANICAL_LEAD}\n{GOAL_LABEL} {tools.clipped(goal, MAX_GOAL_CHARS)}\n\n{recorded}"
+def note_with_facts(written: str, facts: Facts, max_chars: int) -> str:
+    recorded = tools.clipped(facts.rendered(FALLBACK_CALLS), max_chars // 3)
+    shown = tools.clipped(written.strip(), max_chars - len(recorded))
+    return f"{shown}\n\n{recorded}" if recorded else shown
+
+
+def mechanical_note(goal: str, facts: Facts, max_chars: int) -> str:
+    recorded = tools.clipped(facts.rendered(FALLBACK_CALLS, NONE_RECORDED), max_chars // 2)
+    shown = tools.clipped(goal, min(MAX_GOAL_CHARS, max_chars // 3))
+    return f"{MECHANICAL_LEAD}\n{GOAL_LABEL} {shown}\n\n{recorded}"
+
+
+def tail_budget(limit: int, fixed_tokens: int, reserved_tokens: int) -> int:
+    room = int(limit * LAND_SHARE) - fixed_tokens - reserved_tokens
+    return max(min(kept_budget(limit), room), 0)
 
 
 def unit_starts(messages: list[dict], first: int) -> list[int]:
@@ -110,6 +130,8 @@ def kept_budget(limit: int) -> int:
 
 
 def tail_start(messages: list[dict], budget: int, client) -> int:
+    if budget <= 0:
+        return len(messages)
     first = 1 if messages and messages[0].get("role") == "system" else 0
     chosen = len(messages)
     for start in reversed(unit_starts(messages, first)[1:]):

@@ -144,6 +144,12 @@ made, Current state of the files touched, What is next, Open questions and Comma
 carries ArtyCode's own record of the files changed and of the latest tool results, and the note ends with that same
 record, so the list of files in it is never the model's guess.
 
+- The list of files changed is ArtyCode's live record of changes (so a refused write, a write in plan mode or one
+  you `/undo`ne is not in it, and `/clear` starts it afresh). The note itself is cut to 15% of the room, and what is
+  kept word for word is sized so the conversation lands under 70% of the room.
+- An automatic handoff is skipped, with one line saying why, when the instructions and pinned notes alone take 60% of
+  the room or the last handoff has not been outgrown by 15% of the room; `/compact` still works. While it runs
+  before a request it says so and Esc stops it. Tool results the pruner shortened are saved in full in the transcript.
 - If that call fails or comes back empty, a plain note is made from the records instead: the goal (your first
   request), the files changed and the last 10 tool calls with what each showed. The work carries on either way.
 - The newest messages stay word for word, up to 6,000 tokens or a quarter of the room, whichever is less (never

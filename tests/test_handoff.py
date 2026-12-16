@@ -372,12 +372,12 @@ def test_the_serve_event_for_a_compaction_keeps_its_shape(project):
 
 
 def test_an_editor_prompt_that_compacts_still_ends_cleanly_with_valid_updates(project, monkeypatch):
-    monkeypatch.setattr(conversation.Conversation, "compact_limit", lambda self: 400)
+    monkeypatch.setattr(conversation.Conversation, "compact_limit", lambda self: 1_800)
     client = FakeClient(StreamingBrain(["First answer is here.", "Second answer is here."]))
     try:
         client.initialize()
         session_id = client.new_session(project)
-        assert client.prompt(session_id, "first " * 120)["result"] == {"stopReason": "end_turn"}
+        assert client.prompt(session_id, "first " * 800)["result"] == {"stopReason": "end_turn"}
         assert client.prompt(session_id, "second")["result"] == {"stopReason": "end_turn"}
         kinds = {update["params"]["update"]["sessionUpdate"] for update in client.updates}
         assert kinds <= {"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan",

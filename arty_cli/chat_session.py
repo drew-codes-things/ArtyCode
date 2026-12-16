@@ -234,6 +234,8 @@ class Session(Conversation):
             self.terminal.note(f"No conversation {wanted} in this project; /resume lists them.", "error")
             return
         self.saved = found
+        self.transcripts = self.workspace.transcripts = handoff.Transcripts.beside(found)
+        self.goal, self.handoff_floor = "", None
         self.messages = self.restored(found)
         self.settle_unfinished_actions()
         self.turns = []
