@@ -105,3 +105,18 @@ def test_a_tool_call_with_end_turn_says_it_ended_without_finishing_and_is_not_ru
             talk(speaking(url), tools=[WRITE_FILE])
     assert "did not finish properly, so it was not run" in str(raised.value)
     assert "middle of" not in str(raised.value)
+
+
+@pytest.mark.parametrize("detail", [
+    "messages.1.content.0.thinking.signature: Invalid `signature` in `thinking` block",
+    "messages.3.content.2.thinking: Extra inputs are not permitted",
+    "tools.3.input_schema: Extra inputs are not permitted",
+    "tools.0.custom.input_schema.properties: Input should be a valid dictionary",
+    "tools.2.function.parameters: Extra inputs are not permitted",
+])
+def test_errors_about_one_message_or_one_tool_disable_nothing(detail):
+    assert learned(detail) == EMPTY
+
+
+def test_a_request_level_tools_refusal_still_disables_tools():
+    assert learned("tools: Extra inputs are not permitted").rejected == {"tools"}
