@@ -136,6 +136,11 @@ def digest_of(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
 
 
+def change_key(checkpoint: Checkpoint) -> tuple:
+    before = None if checkpoint.before is None else digest_of(checkpoint.before)
+    return checkpoint.path, before, digest_of(checkpoint.after)
+
+
 class Job:
     def __init__(self, command: str, process: subprocess.Popen):
         self.command = command
@@ -190,7 +195,7 @@ class Workspace:
         self.jobs = {}
         self.seen = {}
         self.checkpoints = []
-        self.evicted = []
+        self.evicted = {}
         self.undone = []
         self.lint = None
         self.repo_map = None
@@ -224,7 +229,7 @@ class Workspace:
 
     def keep_checkpoints(self, listed: list) -> None:
         for evicted in listed[:-MAX_CHECKPOINTS]:
-            self.evicted.append(evicted)
+            self.evicted[change_key(evicted)] = None
         self.checkpoints = listed[-MAX_CHECKPOINTS:]
 
     def record_change(self, path: Path, before: str | None, after: str) -> None:

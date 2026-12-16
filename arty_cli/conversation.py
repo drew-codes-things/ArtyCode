@@ -209,7 +209,7 @@ class Conversation:
         self.workspace.todos = list(getattr(saved, "todos", None) or [])
         self.workspace.checkpoints = list(getattr(saved, "checkpoints", None) or [])
         self.cleared_changes = list(getattr(saved, "cleared_changes", None) or [])
-        self.workspace.evicted = []
+        self.workspace.evicted = {}
         self.workspace.undone = []
         kept = list(saved.messages or [])
         self.scoped_loads = scoped_loads_from(list(getattr(saved, "scoped_loads", None) or []))
@@ -565,7 +565,7 @@ class Conversation:
         self.messages = self.fresh()
         self.goal, self.handoff_floor, self.declined_told = "", None, False
         self.cleared_changes = list(self.workspace.checkpoints)
-        self.workspace.evicted, self.originals = [], {}
+        self.workspace.evicted, self.originals = {}, {}
         self.turns = []
         self.touched = set()
         claims.forget(self.workspace)
@@ -602,7 +602,8 @@ class Conversation:
         return fitted
 
     def changed_files(self, messages: list[dict]) -> list[str]:
-        stale = [kept.path for kept in self.workspace.evicted if kept not in self.cleared_changes]
+        cleared = {tools.change_key(kept) for kept in self.cleared_changes}
+        stale = [key[0] for key in self.workspace.evicted if key not in cleared]
         live = [kept.path for kept in self.workspace.checkpoints if kept not in self.cleared_changes]
         return list(dict.fromkeys(self.workspace.shown(path) for path in [*stale, *live]
                                   if not rules.is_record_path(self.workspace, path)))

@@ -213,6 +213,15 @@ def test_sixty_writes_then_a_clear_then_fifty_more_lists_only_the_fifty(project)
     assert session.changed_files(session.messages) == [f"b{number:03d}.txt" for number in range(50)]
 
 
+def test_changes_that_fall_off_the_cap_keep_no_file_text(project):
+    session = session_for(project, ScriptedBrain(["Fine."], window=24_576, summary=SIX_HEADINGS))
+    for number in range(150):
+        tools.write_file(session.workspace, "big.txt", f"BODYTEXT{number} " * 2000, overwrite=True)
+    assert len(session.workspace.checkpoints) == tools.MAX_CHECKPOINTS
+    assert "BODYTEXT" not in repr(session.workspace.evicted)
+    assert session.changed_files(session.messages) == ["big.txt"]
+
+
 def test_clipping_to_no_room_returns_nothing():
     assert tools.clipped("some output", 0) == ""
     assert tools.clipped("some output", -5) == ""
