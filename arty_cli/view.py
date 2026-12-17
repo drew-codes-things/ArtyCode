@@ -5,7 +5,8 @@ from dataclasses import dataclass
 
 from arty_cli import agent, look, notify, permissions, receipts, tools, wrap
 
-OUTPUT_TOOLS = ("run_command", "command_output", "search", "list_files")
+OUTPUT_TOOLS = ("run_command", "command_output", "search", "list_files", "terminal_start", "terminal_send",
+                "terminal_read", "terminal_handover")
 SHOWN_OUTPUT_ROWS = 3
 SHOWN_DIFF_ROWS = 12
 EXPAND_HINT = "ctrl+o or /last to see all"

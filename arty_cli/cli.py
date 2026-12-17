@@ -320,6 +320,9 @@ class SessionHost:
     def mode(self) -> str:
         return self.session.gate.mode
 
+    def docked_terminal(self):
+        return self.session.workspace.terminals.shown()
+
     def cycle_mode(self) -> None:
         self.session.gate.mode = prompt_line.next_mode(self.session.gate.mode)
         self.session.tell_mode()
@@ -444,6 +447,15 @@ def started_update_notice(config: settings.Settings) -> update.StartupNotice | N
 
 def chat(session: Session, share: bool = False, plain: bool = False,
          notice: update.StartupNotice | None = None) -> None:
+    terminals = session.workspace.terminals
+    terminals.keyboard = session.terminal if screen.is_interactive() else None
+    try:
+        chat_with_keyboard(session, share, plain, notice)
+    finally:
+        terminals.keyboard = None
+
+
+def chat_with_keyboard(session: Session, share: bool, plain: bool, notice: update.StartupNotice | None) -> None:
     interface = None if plain else started_interface(session)
     if interface is not None:
         chat_in_interface(session, interface, share, notice)

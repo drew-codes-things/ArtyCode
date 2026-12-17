@@ -242,6 +242,114 @@ When a rule fires:
 - In the plain (`--plain`) prompt, over `serve` and in editors, there is no way to interrupt a prompt that is waiting for
   you, so a wake that fires while idle is shown and given to the model with your next request.
 
+## The docked terminal
+
+Some programs need a keyboard: a Python or Node REPL, `psql`, a login, an installer that asks questions. `run_command`
+gives commands no keyboard (their input is empty), so the model uses a docked terminal for these instead. It is offered
+once a request mentions a REPL, a login, a password, a shell, ssh, a terminal, a wizard or the like, and stays offered
+for the rest of the session.
+
+- **Starting.** `terminal_start` runs the program under a pseudo-terminal (24 rows by 100 columns), in the project
+  folder or `cwd`, exactly where `run_command` would run it: in the sandbox when the sandbox is on, in the auto
+  sandbox in auto mode. It asks first with the same question as a background `run_command`, and every permission rule
+  for `run_command` applies to its command line. Plan mode refuses it.
+- **Watching.** In the full interface a panel above the status line shows the last eight lines of the running
+  terminal, so you see what the model types and what the program answers.
+- **Driving.** `terminal_send` types text and presses Enter (or one named key: `ctrl-c`, `ctrl-d`, `escape`, `tab`,
+  the arrows and a few more), then returns the new output once the program has been quiet for half a second, or when
+  the `until` text shows, or after `wait_seconds` (2 unless asked for more). `terminal_read` reads new output the
+  same way. Output comes back as plain text: colours, titles and cursor moves are removed and carriage returns and
+  backspaces are applied, so a full-screen program reads poorly; the last 5000 lines are kept and each read is cut to
+  the usual result size.
+- **What typing asks.** A shell's line editor, its key bindings, aliases, traps and prompt hooks can all change
+  what a typed line runs, so ArtyCode doesn't pretend to check a shell line the way it checks `run_command`. A shell
+  here is `bash`, `sh`, `zsh`, `fish`, PowerShell and similar, and also anything whose command line names one or
+  opens one: `env bash`, `exec bash`, `sudo -i`, `su`, `ssh host`, `docker exec -it box sh`, a Python one-liner that
+  spawns `bash`.
+  - In auto mode, allow-all, for a helper and wherever nobody is at a keyboard (`-p`, the JSON outputs, editors
+    (ACP), `serve`), the model types no line into a shell at all: it is told "this terminal is a shell; run commands
+    with run_command, or switch to default mode to drive this shell line by line". Only Ctrl-C, and Ctrl-D on an
+    empty line ArtyCode knows, still go through; Enter and every other key don't.
+  - In default and auto-edit mode, every line typed into a shell is asked about, every time, with only yes or no
+    (there is no "always" for a shell). The question shows the exact text, says whether Enter follows, and says
+    "Line editing in this shell can change what runs; this program runs what you type". Deny rules for
+    `run_command` refuse first. An extra warning is added for a line that changes how later lines are read or run
+    (`alias`, `unalias`, `bind`, `bindkey`, `zle`, `trap`, `set -o` or `+o`, `shopt`, `enable`, `hash -p`,
+    `complete -C` or `-F`, `source`, `.`, `eval`, `PROMPT_COMMAND`, `PS0` to `PS4`, `BASH_ENV`, `ENV`, `INPUTRC`,
+    `precmd` and `preexec`), for one ending in a backslash (the next line joins it), for history reruns (`!!`,
+    `!touch`, `^old^new`, `fc`, `r`), and, once you have typed in that terminal, for a line naming `sudo`, `doas`,
+    `su`, `pkexec` or the like, also when quotes or backslashes split the name ("you typed a password in this
+    terminal; this line may run as root").
+  - Text can't hold control characters or escape sequences (only `\n`, which presses Enter); keys go one at a time
+    as named keys. Text for a shell also can't hold characters that don't show (zero-width, direction, format and
+    private-use characters, unassigned code points, default-ignorable characters, blank-looking letters such as the
+    Hangul fillers or the blank Braille cell, or spaces other than a plain space), since the question has to show
+    what runs. A shell line (with the text typed before it) must stay 16 bytes under what the terminal keeps (4095
+    bytes on Linux, 1024 on macOS, 255 elsewhere), since a longer line would run cut short. Any key other than
+    Enter, Space, Ctrl-U and Ctrl-C (an arrow, Tab, Home, Backspace, Ctrl-Z, Ctrl-L and the rest), and every
+    handover, makes the line unknown: Enter is then refused until the model sends `ctrl-u`, which a shell gets as
+    Ctrl-E then Ctrl-U so the whole line goes. In the sandbox Ctrl-C doesn't clear the line (see below), so there
+    it makes the line unknown too. Ctrl-D hands an unfinished line to the shell without Enter, so it is sent only
+    on an empty line ArtyCode knows; if you left unfinished text in the shell during a handover, Ctrl-D stays
+    refused and the next question warns that the shell may still hold that text. The same holds when you pressed
+    Ctrl-V (which lets a typed line end into the line) or left the shell waiting for the rest of a command (its
+    `> ` prompt).
+  - ArtyCode notes the terminal's line settings before the shell starts. When they differ later (canonical mode
+    off, or the erase, kill, word-erase, end-of-file, end-of-line, literal-next, interrupt, reprint or discard
+    character changed, say by `stty kill @` or `stty -icanon`; or the signal keys, extended keys, case folding,
+    eighth-bit stripping or carriage-return handling switched, say by `stty -isig` or `stty iuclc`), or can't be
+    read, nothing but Ctrl-C is typed into that shell: the model is told to ask you to type `stty sane -istrip` yourself in
+    a handover, or to stop the terminal.
+    `stty` lines get the state-change warning, and text holding a character the terminal currently treats as a
+    control key is refused.
+  - A `bash` that ArtyCode starts gets `--noediting` (no readline, so keys go to the terminal's own line buffer),
+    and every docked shell starts with `HISTFILE=/dev/null` and `INPUTRC=/dev/null`. A shell with its own line
+    editor (`zsh`, `fish`), and a shell reached through `ssh`, `docker exec -it` or `sudo -i`, turns the terminal's
+    canonical mode off, so by the rule above the model can't type lines into it; it can still start it for you and
+    hand you the keyboard. Your own shell settings still apply where the shell reads them (an rc file that turns
+    on vi mode or binds keys), which is one more reason every line is asked.
+
+  A line typed into any other program (a REPL, `psql`) asks "Type into docked terminal N ... This program runs what
+  you type; always lets every later line typed into it run" in the asking modes: answering always gives the model a
+  free hand in that program until you quit, so it is as wide as it sounds. Deny and ask rules for `run_command` are
+  still checked against each line after that, by their words (REPL code isn't read as shell syntax), so code that
+  builds a command from pieces gets past them inside a REPL, as it does with `python -c`. In auto mode a line for a
+  program started outside the sandbox is asked about every time ("which runs outside the sandbox"), and refused for
+  a helper. Keys on their own are not asked about. Auto (for a program in the sandbox) and allow-all don't ask about
+  these lines; plan mode refuses all typing.
+- **Passwords and codes.** When the program turns echo off with its line still being edited (a password prompt such
+  as Python's `getpass`), the model is told the program waits for hidden input and its text is
+  refused. It hands you the keyboard with `terminal_handover` and a reason instead.
+- **Handing over.** The interface steps aside and the program has the whole terminal: a line names the terminal and
+  says why, the last lines are shown, and what you type goes straight to the program. **Esc** gives the keyboard
+  back; so does the program ending. While you hold the keyboard nothing you type and nothing the program shows is
+  kept for the model, written to the conversation, the receipts or any log, and the model can't type into that
+  terminal. Afterwards it gets "the user typed in the terminal and handed it back" and only the output that comes
+  after (ArtyCode waits until the program has been quiet for a moment, so the echo of your last keys stays hidden).
+  If the program later prints a whole line you typed with echo on (four characters or more), it is shown to the
+  model as `[hidden]`; single words are left alone, and text typed while echo is off (a password prompt, or a
+  program that reads keys one at a time with echo off) is never masked, since masking it would let the model find
+  it by printing guesses. So a program that prints a typed password back shows it to the model. The model can
+  still tell when a later echo of a typed line was hidden. When the keyboard comes back, the panel shows what the model sees (not what you typed), and mouse
+  reporting, bracketed paste, the kitty keyboard mode, application cursor keys and the alternate screen are switched
+  back off. In the full interface **Ctrl-T** takes the keyboard yourself whenever a docked terminal is running.
+- **Known gaps.** Esc is the only key that gives the keyboard back, so a program that needs Esc itself (vim, a
+  program using the kitty keyboard protocol) can't get it during a handover. A line you edit with the arrow keys
+  may not match what was masked; secrets of three characters or fewer aren't masked; a program that prints a secret
+  slowly, a character at a time, may show its first characters before the whole line is known.
+- **Ending.** At most three docked terminals run at once. They last between requests, so a REPL keeps its state, and
+  end with `terminal_stop`, with **Esc** while a request runs (stopping the request stops every docked program too),
+  or when ArtyCode ends. Stopping kills the program and everything it started, and the terminal leaves the list.
+  In the sandbox the program has no controlling terminal, so Ctrl-C reaches it as a key but raises no interrupt
+  signal. Outside the sandbox there is no parent-death signal: if ArtyCode itself is killed with SIGKILL, a docked
+  program started outside the sandbox keeps running (the sandbox ends its programs with ArtyCode).
+- **Where it works.** Linux; macOS has the same kind of pseudo-terminal but hasn't been tried. On Windows the docked terminal isn't offered yet: Windows has a pseudo-console
+  (ConPTY), but it isn't wired up and couldn't be tested, so `run_command` is the way there. `-p`, the JSON outputs,
+  editors (ACP) and `serve` can start and drive a docked terminal behind the same questions, but refuse a handover,
+  since nobody is at a keyboard. In the sandbox the program has the terminal for its input and output but not as its
+  controlling terminal, so a program that insists on opening `/dev/tty` (an ssh or sudo password prompt) fails there;
+  `getpass` and most REPLs work.
+
 ## Pull requests
 
 `/pr` and the `pull_request` tool the model can call work with the GitHub pull request of the current branch, for

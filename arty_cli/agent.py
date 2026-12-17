@@ -7,8 +7,9 @@ from pathlib import Path
 
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
-from arty_cli import (auto_watch, checks, claims, codemode, context, finish, hooks, learned, offering, permissions, plans,
-                      prune, pullrequests, receipts, remote, repair, review, rules, sandbox, tools, wake, worktrees)
+from arty_cli import (auto_watch, checks, claims, codemode, context, docked, finish, hooks, learned, offering,
+                      permissions, plans, prune, pullrequests, receipts, remote, repair, review, rules, sandbox, tools,
+                      wake, worktrees)
 from arty_cli import settings as settings_module
 
 STUCK_REPEATS = 3
@@ -92,7 +93,7 @@ NOTHING_CHANGED_YET = ("You haven't changed anything since the plan was approved
                        "Make the changes with your tools now, then say what you changed.")
 HELPER_TOOL = "helper"
 MAX_STEP_CHARS = 100
-STEP_TARGETS = ("path", "pattern", "command", "url", "query", "target", "task", "job", "name")
+STEP_TARGETS = ("path", "pattern", "command", "url", "query", "target", "task", "job", "name", "terminal")
 STEP_LABELS = {"read_file": "Read", "write_file": "Write", "edit_file": "Edit", "multi_edit": "Edit",
                "notebook_edit": "Edit the notebook", "list_files": "List", "search": "Search for", "search_code": "Search the code for",
                "impact": "Check what depends on", "run_command": "Run",
@@ -100,9 +101,15 @@ STEP_LABELS = {"read_file": "Read", "write_file": "Write", "edit_file": "Edit", 
                "todo_write": "Update the checklist", "web_fetch": "Fetch", "search_transcripts": "Search the transcripts for", "web_search": "Search the web for",
                "explore": "Explore", HELPER_TOOL: "Hand to the helper", "skill": "Load the skill",
                permissions.PLAN_TOOL: "Present the plan", plans.PROGRESS_TOOL: "Tick plan step",
-               codemode.TOOL: codemode.STEP_LABEL}
+               codemode.TOOL: codemode.STEP_LABEL,
+               docked.START_TOOL: "Start in a docked terminal", docked.SEND_TOOL: "Type into terminal",
+               docked.READ_TOOL: "Read terminal", docked.HANDOVER_TOOL: "Hand you the keyboard of terminal",
+               docked.STOP_TOOL: "Stop terminal"}
 STEP_JOINS = {"explore": ": "}
-ACTIVE_LEADS = (("Read the output of job", "Reading the output of job"), ("Search the web for", "Searching the web for"), ("Search the transcripts for", "Searching the transcripts for"),
+ACTIVE_LEADS = (("Start in a docked terminal", "Starting in a docked terminal"),
+                ("Type into terminal", "Typing into terminal"), ("Stop terminal", "Stopping terminal"),
+                ("Hand you the keyboard of terminal", "Handing you the keyboard of terminal"),
+                ("Read the output of job", "Reading the output of job"), ("Search the web for", "Searching the web for"), ("Search the transcripts for", "Searching the transcripts for"),
                 ("Update the checklist", "Updating the checklist"), ("Present the plan", "Presenting the plan"),
                 ("Tick plan step", "Ticking plan step"),
                 ("Hand to the helper", "Handing to the helper"), ("Edit the notebook", "Editing the notebook"),
@@ -170,6 +177,8 @@ def step_target(name: str, arguments: dict) -> str:
         return f"{arguments.get('pattern') or ''}{f' in {folder}' if folder else ''}"
     if name == HELPER_TOOL:
         return f"{arguments.get('name') or ''}: {arguments.get('task') or ''}"
+    if name == docked.SEND_TOOL:
+        return f"{arguments.get('terminal') or ''}: {arguments.get('text') or arguments.get('key') or 'enter'}"
     return str(next((arguments[key] for key in STEP_TARGETS if arguments.get(key)), ""))
 
 
@@ -367,6 +376,7 @@ class Helpers:
         found = permissions.Gate(workspace or self.workspace, agree_without_asking if auto_parented else self.ask,
                                  mode=mode)
         found.auto_parented = auto_parented
+        found.is_helper = True
         found.always = self.gate.always
         found.rules = self.gate.rules
         found.approved_servers = self.gate.approved_servers
@@ -506,7 +516,9 @@ def is_auto_sandboxed(workspace) -> bool:
 
 
 def has_running_jobs(workspace) -> bool:
-    return any(job.process.poll() is None for job in workspace.jobs.values())
+    terminals = getattr(workspace, "terminals", None)
+    running_terminals = bool(terminals.running_pids()) if terminals is not None else False
+    return running_terminals or any(job.process.poll() is None for job in workspace.jobs.values())
 
 
 def watch_review(workspace, confirm, lead: str, warn=None,
@@ -560,7 +572,7 @@ def confined_run(name: str, arguments: dict, workspace, gate) -> str:
     with tools.confined(True):
         result = tools.run(name, arguments, workspace)
     note = gate_watch_note(workspace, gate, auto_watch.AFTER_COMMAND)
-    if arguments.get("background"):
+    if arguments.get("background") or name == docked.START_TOOL:
         return result + note
     command = str(arguments.get("command") or "")
     ending = f"\n[{sandbox.ENDED_WITH_COMMAND}]" if leaves_processes_behind(command) else ""

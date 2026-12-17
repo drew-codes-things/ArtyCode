@@ -1,4 +1,6 @@
+import asyncio
 import bisect
+import codecs
 import contextlib
 import contextvars
 import hashlib
@@ -10,7 +12,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from prompt_toolkit.application import Application
+from prompt_toolkit.application import Application, run_in_terminal
+from prompt_toolkit.application.current import set_app
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import Completer, Completion, ThreadedCompleter
 from prompt_toolkit.filters import Condition, is_searching
@@ -29,7 +32,7 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar
 
-from arty_cli import agent, context, context_slider, conversation, input_queue, look, permissions, prompt_line, remote, suggest, tools, view, wake, waiting, wrap
+from arty_cli import agent, context, context_slider, conversation, docked, input_queue, look, permissions, prompt_line, remote, suggest, tools, view, wake, waiting, wrap
 
 HISTORY_FOLDER = "history"
 PROJECT_KEY_CHARS = 16
@@ -106,6 +109,9 @@ BRANCH_MARK = "⎇ "
 FOOTER_GAP = "  "
 JOIN = " · "
 QUESTION_TITLE = " Arty asks "
+TERMINAL_TITLE = " Terminal {number} · {state} · {command} "
+TERMINAL_ROWS = 8
+TERMINAL_HINT = "ctrl+t takes the keyboard, esc gives it back"
 PANEL_PADDING = 1
 PANEL_LEAST_ROWS = 4
 ACCENT = "#e5383b"
@@ -719,6 +725,7 @@ class Interface:
             Window(TranscriptControl(self.transcript, self.live_lines)),
             self.shown_when(self.scrolled_text, self.transcript.is_scrolled),
             self.shown_when(self.queued_text, lambda: bool(self.queued)),
+            self.shown_when(self.terminal_text, self.shows_terminal),
             self.shown_when(self.status_text, lambda: self.status is not None),
             self.shown_when(self.question_text, lambda: self.question is not None, wraps=True),
             self.shown_when(self.browser_text, lambda: self.browser is not None, wraps=True),
@@ -783,6 +790,7 @@ class Interface:
         keys.add("c-c", filter=~is_searching)(lambda event: self.control_c())
         keys.add("c-d", filter=typing & nothing_typed)(lambda event: self.quit())
         keys.add("c-o", filter=~is_searching)(lambda event: self.expand())
+        keys.add("c-t", filter=typing & Condition(self.shows_terminal))(lambda event: self.take_keyboard())
         keys.add("pageup", filter=~is_searching & ~browsing)(lambda event: self.transcript.page(-1))
         keys.add("pagedown", filter=~is_searching & ~browsing)(lambda event: self.transcript.page(1))
         shortcuts_open = Condition(lambda: self.shortcuts_open)
@@ -1023,6 +1031,63 @@ class Interface:
         shown = getattr(self.host, "expand", None)
         if shown is not None:
             threading.Thread(target=shown, daemon=True).start()
+
+    def docked_terminal(self) -> docked.DockedTerminal | None:
+        found = getattr(self.host, "docked_terminal", None)
+        return found() if found is not None else None
+
+    def shows_terminal(self) -> bool:
+        return self.docked_terminal() is not None
+
+    def terminal_text(self):
+        terminal = self.docked_terminal()
+        if terminal is None:
+            return []
+        width = self.room()
+        inner = max(width - 2 - 2 * PANEL_PADDING, 1)
+        title = TERMINAL_TITLE.format(number=terminal.number, command=docked.printable(terminal.command),
+                                      state=terminal.state())
+        body = [[("", clipped_cells(row, inner))] for row in terminal.screen_rows(TERMINAL_ROWS)]
+        body.append([("class:dim", clipped_cells(TERMINAL_HINT, inner))])
+        return lines_to_fragments(panel_lines(title, body, width))
+
+    def shown_raw(self):
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        output = self.app.output
+
+        def show(data: bytes) -> None:
+            output.write_raw(decoder.decode(data))
+            output.flush()
+
+        return show
+
+    async def handed_over(self, terminal: docked.DockedTerminal, reason: str) -> str:
+        keys = self.app.input.fileno()
+        with set_app(self.app):
+            return await run_in_terminal(lambda: docked.hand_over(terminal, keys, self.shown_raw(), reason),
+                                         in_executor=True)
+
+    def hand_over(self, terminal: docked.DockedTerminal, reason: str) -> str:
+        if self.app is None or not self.app.is_running or self.leaving:
+            raise docked.DockedError(docked.NO_KEYBOARD)
+        handing = asyncio.run_coroutine_threadsafe(self.handed_over(terminal, reason), self.app.loop)
+        try:
+            return handing.result()
+        except KeyboardInterrupt:
+            terminal.give_back.set()
+            raise
+
+    async def taken_by_user(self, terminal: docked.DockedTerminal) -> None:
+        try:
+            await self.handed_over(terminal, "")
+        except docked.DockedError as error:
+            self.transcript.add_line(str(error))
+            self.redraw()
+
+    def take_keyboard(self) -> None:
+        terminal = self.docked_terminal()
+        if terminal is not None:
+            self.app.create_background_task(self.taken_by_user(terminal))
 
     def ring(self) -> None:
         self.in_loop(self.bell)

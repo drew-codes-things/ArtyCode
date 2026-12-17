@@ -2,7 +2,7 @@ import contextlib
 import io
 import threading
 
-from arty_cli import agent, permissions, tools, view
+from arty_cli import agent, docked, permissions, tools, view
 from arty_cli.acp_wire import ClientGone
 from arty_cli.screen import ERROR_MARK, Terminal
 
@@ -21,7 +21,9 @@ PLAN_IN_PLAN_MODE = ("This session was started in plan mode, so a plan can't be 
                      "a wider --permission-mode to let a plan lead to changes.")
 KINDS = {"read_file": "read", "list_files": "read", "search": "search", "search_code": "search", "impact": "search", "search_transcripts": "search", "web_search": "search", "web_fetch": "fetch",
          "write_file": "edit", "edit_file": "edit", "multi_edit": "edit", "notebook_edit": "edit",
-         "run_command": "execute", permissions.PLAN_TOOL: "switch_mode"}
+         "run_command": "execute", permissions.PLAN_TOOL: "switch_mode",
+         docked.START_TOOL: "execute", docked.SEND_TOOL: "execute", docked.STOP_TOOL: "execute",
+         docked.READ_TOOL: "read"}
 PLAN_STATUSES = {"pending": "pending", "in_progress": "in_progress", "done": "completed"}
 MAX_DIFF_CHARS = 400_000
 MAX_RESULT_CHARS = 20_000

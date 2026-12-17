@@ -5,7 +5,7 @@ import os
 import sys
 import time
 
-from arty_cli import agent, context, permissions, prompt_line, remote, stopkey, view, waiting, wrap
+from arty_cli import agent, context, docked, permissions, prompt_line, remote, stopkey, view, waiting, wrap
 
 PERMISSION_PROMPT, PLAN_APPROVAL = "permission_prompt", "plan_approval"
 NOTIFICATION_LEADS = {PERMISSION_PROMPT: "ArtyCode needs your permission",
@@ -27,6 +27,7 @@ OUTCOME_MARK = "└"
 ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "n": permissions.NO, "no": permissions.NO,
            "a": permissions.ALWAYS, "always": permissions.ALWAYS}
 SAVE_ANSWERS = {"s": permissions.SAVE, "save": permissions.SAVE}
+EACH_TIME_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "n": permissions.NO, "no": permissions.NO}
 KEEP_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "n": permissions.NO, "no": permissions.NO,
                 "": permissions.NO}
 PLAN_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "a": permissions.ALWAYS, "auto-edit": permissions.ALWAYS,
@@ -172,6 +173,17 @@ class Terminal:
 
     def keys_paused(self):
         return self.stop_key.paused() if self.stop_key else contextlib.nullcontext()
+
+    def hand_over(self, terminal: docked.DockedTerminal, reason: str) -> str:
+        handing = getattr(self.console, "hand_over", None)
+        if handing is not None:
+            return handing(terminal, reason)
+        if not is_interactive():
+            raise docked.DockedError(docked.NO_KEYBOARD)
+        self.end_line()
+        self.err.flush()
+        with self.keys_paused():
+            return docked.hand_over(terminal, sys.stdin.fileno(), docked.writer_to(self.err.fileno()), reason)
 
     def paint(self, text: str, colour: str) -> str:
         return f"{self.colours[colour]}{text}{self.colours['reset']}" if self.colour else text
@@ -334,6 +346,8 @@ class Terminal:
             self.show_diff(preview)
         if scope == permissions.KEEP_OR_PUT_BACK:
             answers, choices = KEEP_ANSWERS, KEEP_CHOICES
+        elif scope == permissions.ASK_EACH_TIME:
+            answers, choices = EACH_TIME_ANSWERS, (YES_CHOICE, NO_CHOICE)
         else:
             answers = {**ANSWERS, **SAVE_ANSWERS} if self.offers_rules else ANSWERS
             saving = (scoped_choice(SAVE_CHOICE, SCOPED_SAVE, scope),) if self.offers_rules else ()
