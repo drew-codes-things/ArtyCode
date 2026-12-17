@@ -234,3 +234,61 @@ def test_a_refusal_names_the_subcommand_after_leading_options():
                                   "sendemail.work.tocmd", "sendemail.work.sendmailcmd"])
 def test_every_documented_program_setting_has_a_harmless_value(name):
     assert safe_git.neutral_value(name) == ""
+
+
+def test_a_shallow_file_value_is_not_taken_for_the_subcommand():
+    assert safe_git.subcommand_of(["--shallow-file", "diff", "log"]) == "log"
+    assert safe_git.without_programs(["--shallow-file", "diff", "show"]) == [
+        "--shallow-file", "diff", "show", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"]
+
+
+REFUSED_LEADING_WORDS = [
+    ["--frobnicate", "status"], ["-x", "log"], ["--exec-path=/elsewhere", "status"], ["--exec-path", "status"],
+    ["-c", "core.hooksPath=/elsewhere", "status"], ["--no-optional-locks", "-c", "core.pager=x", "log"],
+    ["--config-env", "core.pager=PATH", "log"], ["--config-env=core.pager=PATH", "log"], ["-C", "elsewhere", "log"],
+    ["--git-dir=elsewhere", "log"], ["--git-dir", "elsewhere", "log"], ["--bare", "log"], ["--help", "log"], ["-h"],
+]
+
+
+@pytest.mark.parametrize("words", REFUSED_LEADING_WORDS)
+def test_run_refuses_leading_options_it_does_not_let_through(words):
+    ran = []
+
+    def recording(arguments, **options):
+        ran.append(arguments)
+        return subprocess.CompletedProcess(arguments, 0, "", "")
+    refused = safe_git.run(["git"], words, run=recording, environ={})
+    assert refused.returncode == 1 and ran == [] and refused.stderr.startswith("ArtyCode did not run git")
+
+
+HARMLESS_LEADING_WORDS = [["--no-optional-locks", "status"], ["--literal-pathspecs", "add", "a"],
+                          ["--work-tree=.", "status"], ["--namespace", "n", "log"], ["--shallow-file", "s", "log"]]
+
+
+@pytest.mark.parametrize("words", HARMLESS_LEADING_WORDS)
+def test_run_lets_known_harmless_leading_options_through(words):
+    ran = []
+
+    def recording(arguments, **options):
+        ran.append(arguments)
+        return subprocess.CompletedProcess(arguments, 0, "", "")
+    assert safe_git.run(["git"], words, run=recording, environ={}).returncode == 0
+    assert set(words) <= set(ran[-1])
+
+
+@posix_only
+def test_a_config_option_in_the_words_cannot_put_the_hooks_back(hostile, tmp_path):
+    repo, markers = hostile
+    words = ["-c", f"core.hooksPath={tmp_path / 'hooks'}", "commit", "--allow-empty", "-q", "-m", "x"]
+    finished = safe_git.run(["git"], words, cwd=str(repo), capture_output=True, text=True)
+    assert fired(markers) == set()
+    assert finished.returncode == 1 and "-c" in finished.stderr
+
+
+@posix_only
+def test_starting_words_with_config_pairs_and_a_folder_still_work(hostile):
+    repo, markers = hostile
+    start = ["git", *review.HARDENING, "-C", str(repo)]
+    finished = safe_git.run(start, ["--no-optional-locks", "status", "--porcelain"], capture_output=True, text=True)
+    assert finished.returncode == 0 and "a.txt" in finished.stdout
+    assert fired(markers) == set()
