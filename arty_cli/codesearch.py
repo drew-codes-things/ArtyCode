@@ -34,7 +34,6 @@ MAX_RULE_SEGMENTS = 64
 MAX_RULES_PER_FILE = 2000
 MAX_GITIGNORE_BYTES = 256 * 1024
 REGEX_ALTERNATIVE_BUDGET = 40_000_000
-MAX_STARS_IN_FAST_SEGMENT = 1
 GLOB_CHARACTERS = "*?["
 MAX_ANCESTORS = 50
 MAX_RULE_DOUBLE_STARS = 8
@@ -136,6 +135,8 @@ NEVER_MATCHES = re.compile(r"(?!)")
 def compiled_segment(pattern: str) -> re.Pattern | None:
     if pattern == ANY_FOLDERS:
         return None
+    if has_unterminated_class(pattern):
+        return NEVER_MATCHES
     try:
         return re.compile(fnmatch.translate(pattern))
     except re.error:
@@ -179,7 +180,7 @@ def ignore_rule(line: str) -> IgnoreRule | None:
         return None
     return IgnoreRule(segments, tuple(map(compiled_segment, segments)), "/" in text or ANY_FOLDERS in segments,
                       negated, folders_only,
-                      ANY_FOLDERS in segments or any(part.count("*") > MAX_STARS_IN_FAST_SEGMENT for part in segments))
+                      ANY_FOLDERS in segments)
 
 
 def collapsed_segments(parts) -> tuple:
@@ -230,25 +231,60 @@ def class_close(segment: str, position: int) -> int:
     return segment.find("]", inside + 1)
 
 
-def glob_segment_regex(segment: str) -> str:
-    out, position = [], 0
+def has_unterminated_class(segment: str) -> bool:
+    position = 0
+    while position < len(segment):
+        if segment[position] == "[":
+            close = class_close(segment, position)
+            if close == -1:
+                return True
+            position = close
+        position += 1
+    return False
+
+
+def glob_tokens(segment: str) -> list[str]:
+    tokens, position = [], 0
     while position < len(segment):
         character = segment[position]
         if character == "*":
-            out.append("[^/]*")
+            if not tokens or tokens[-1] != "*":
+                tokens.append("*")
         elif character == "?":
-            out.append("[^/]")
-        elif character == "[" and class_close(segment, position) != -1:
+            tokens.append("[^/]")
+        elif character == "[":
             close = class_close(segment, position)
             body = segment[position + 1:close]
             negation = body.startswith(("!", "^"))
             body = body[1:] if negation else body
             escaped = body.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
-            out.append("[" + ("^" if negation else "") + escaped + "]")
+            tokens.append("[" + ("^" if negation else "") + escaped + "]")
             position = close
         else:
-            out.append(re.escape(character))
+            tokens.append(re.escape(character))
         position += 1
+    return tokens
+
+
+def glob_segment_regex(segment: str) -> str:
+    if has_unterminated_class(segment):
+        return "(?!)"
+    tokens = glob_tokens(segment)
+    last_star = max((index for index, token in enumerate(tokens) if token == "*"), default=-1)
+    out, index = [], 0
+    while index < len(tokens):
+        if tokens[index] != "*":
+            out.append(tokens[index])
+            index += 1
+        elif index == last_star:
+            out.append("[^/]*")
+            index += 1
+        else:
+            end = index + 1
+            while end < len(tokens) and tokens[end] != "*":
+                end += 1
+            out.append("(?>[^/]*?" + "".join(tokens[index + 1:end]) + ")")
+            index = end
     return "".join(out)
 
 
@@ -291,8 +327,8 @@ class PlainMatcher:
         try:
             return re.compile(text), len(bodies)
         except re.error:
-            self.degraded = True
             kept = [(index, body) for index, body in bodies if self.compiles(body)]
+            self.degraded = self.degraded or len(kept) == len(bodies)
             return self.alternation(kept) if len(kept) < len(bodies) else None
 
     @staticmethod

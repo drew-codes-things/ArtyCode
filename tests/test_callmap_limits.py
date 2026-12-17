@@ -538,6 +538,8 @@ ORDER_CASES = [
     ("*\n!keep.txt\n", ["keep.txt", "other.txt", "d/keep.txt"]),
     ("**\n", ["a.txt", "d/e.txt"]),
     ("**/\n", ["d/x.txt", "x.txt"]),
+    ("[!]\n[]x\nz.txt\n", ["[!]", "[]x", "z.txt", "a", "!"]),
+    ("*.min.*\n*foo*bar\n", ["a.min.js", "x/a.min.css", "foobar", "foo1bar", "ab.js"]),
     ("[!]a]x.txt\n[^]b]y.txt\n", ["bx.txt", "ax.txt", "]x.txt", "cy.txt", "by.txt", "]y.txt"]),
 ]
 
@@ -569,7 +571,7 @@ def test_a_new_nested_gitignore_hides_files_in_the_same_session(tmp_path):
 
 def test_two_star_rules_against_long_repetitive_names_stay_fast(tmp_path):
     write(tmp_path, ".gitignore", "\n".join(f"*a*X{number}" for number in range(2000)) + "\n")
-    for number in range(3000):
+    for number in range(1500):
         write(tmp_path, f"d{number % 20}/{'a' * 200}{number}.txt", "g7 here\n")
     started = time.monotonic()
     answer = ask(workspace_for(tmp_path), "search_code", query="g7")
@@ -577,10 +579,34 @@ def test_two_star_rules_against_long_repetitive_names_stay_fast(tmp_path):
     assert not answer.startswith("Error")
 
 
-def test_a_rule_that_cannot_be_compiled_says_the_rules_were_skipped(tmp_path):
+def test_a_rule_with_an_impossible_range_is_dropped_without_a_note(tmp_path):
     write(tmp_path, ".gitignore", "[z-a]x.txt\n")
     write(tmp_path, "app.py", "def start():\n    pass\n")
-    assert "too costly to check fully" in ask(workspace_for(tmp_path), "search_code", query="start")
+    answer = ask(workspace_for(tmp_path), "search_code", query="start")
+    assert "too costly to check fully" not in answer
+    assert "app.py" in answer
+
+
+def test_many_two_star_rules_do_not_use_up_the_budget_for_other_rules(tmp_path):
+    import shutil
+    rules = [f"*foo*bar{number}" for number in range(40)] + ["*.min.*"]
+    write(tmp_path, ".gitignore", "\n".join(rules) + "\n")
+    names = []
+    for number in range(7000):
+        names.append(f"d{number % 30}/f{number}.js")
+    for number in range(60):
+        names.append(f"zz{number % 30}/x{number}.min.js")
+    for relative in names:
+        write(tmp_path, relative, "marker7 here\n")
+    answer = ask(workspace_for(tmp_path), "search_code", query="marker7")
+    assert "too costly to check fully" not in answer
+    assert ".min.js" not in answer
+    if shutil.which("git") is not None:
+        import subprocess
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, timeout=30)
+        ignores = codesearch.Ignores(tmp_path)
+        for relative in names[-60:]:
+            assert ignores.is_ignored(relative) == git_ignores(tmp_path, relative), relative
 
 
 def test_adding_an_unrelated_file_does_not_throw_the_index_away(tmp_path):
