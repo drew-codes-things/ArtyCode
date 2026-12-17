@@ -694,6 +694,7 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
                           approved_notes=approved,
                           search_was_cut=not memory.scan_nested_notes(workspace.root).complete)
         once = arguments.once or " ".join(arguments.words)
+        workspace.auto_revert = workspace.auto_revert and not once
         if workspace.repo_map and workspace.repo_map.problem:
             terminal.note(workspace.repo_map.problem, "error")
         if once:

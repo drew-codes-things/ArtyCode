@@ -2,10 +2,11 @@ from pathlib import Path
 
 import pytest
 
-from arty_cli import agent, permissions, rules, sessions, settings, tools, turn_revert
+from arty_cli import agent, cli, permissions, rules, sessions, settings, tools, turn_revert
 from tests import scripted
 from tests.portable import python_call
 from tests.scripted import project
+from tests.test_cli import ready, started_workspaces
 from tests.test_checks import Screen, ScriptedBrain as ChecksBrain, call, ruled_workspace
 
 assert project
@@ -363,3 +364,16 @@ def test_auto_revert_is_on_unless_switched_off():
     assert settings.is_on(settings.Settings(auto_revert="off"), "auto_revert") is False
     assert settings.ENVIRONMENT_NAMES["auto_revert"] == "ARTY_CLI_AUTO_REVERT"
     assert tools.Workspace(Path(".")).auto_revert is True
+
+
+def test_a_one_shot_run_never_puts_anything_back(ready, monkeypatch):
+    made = started_workspaces(monkeypatch)
+    cli.main(["-p", "hello"])
+    assert made[0].auto_revert is False
+
+
+def test_a_chat_keeps_the_setting_on(ready, monkeypatch):
+    made = started_workspaces(monkeypatch)
+    monkeypatch.setattr(cli, "chat", lambda *args, **kwargs: None)
+    cli.main([])
+    assert made[0].auto_revert is True
