@@ -2,6 +2,7 @@ import ast
 import json
 import operator
 import re
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -25,7 +26,6 @@ CALLS_COUNT = re.compile(r"^Tool calls \((\d+)\):$", re.M)
 STOPPED_ERROR = "Error: the script stopped at line {line}: {problem}"
 STOPPED_REFUSED = "[The script stopped at line {line}: {call} was not allowed, so nothing after it ran.]"
 PRINTED_CUT = "... (more was printed and cut)"
-FAILED_INSIDE = "ArtyCode failed while running it"
 DESCRIPTION = (
     "Run a short script that calls several tools and gives back only its answer, instead of calling the tools one by "
     "one. The script is a small part of Python: variables, if, for and while, lists, dicts, text methods, f-strings, "
@@ -41,6 +41,8 @@ DEFINITION = tools.function(TOOL, DESCRIPTION, {SCRIPT_KEY: {**tools.TEXT, "desc
 PLAIN_CONSTANTS = (str, int, float, bool, type(None))
 SCALARS = (str, int, float, bool, type(None))
 NUMBERS = (int, float, bool)
+HASH_MODULUS = sys.hash_info.modulus
+PYTHON_HINT = re.compile(r";\s*use sys\..*$")
 TEXT_METHODS = frozenset({"lower", "upper", "strip", "lstrip", "rstrip", "split", "rsplit", "splitlines",
                           "startswith", "endswith", "find", "rfind", "index", "rindex", "count", "replace", "join",
                           "isdigit", "isalpha", "isalnum", "isspace", "isupper", "islower", "title", "capitalize",
@@ -72,7 +74,9 @@ NODE_WORDS = {ast.Import: "import", ast.ImportFrom: "import", ast.FunctionDef: "
               ast.ClassDef: "class", ast.Lambda: "lambda", ast.Try: "try", ast.With: "with", ast.Raise: "raise",
               ast.Global: "global", ast.Nonlocal: "nonlocal", ast.Delete: "del", ast.Assert: "assert",
               ast.NamedExpr: ":=", ast.Starred: "* unpacking", ast.Set: "a set", ast.SetComp: "a set",
-              ast.GeneratorExp: "a generator expression", ast.Yield: "yield", ast.Await: "await"}
+              ast.GeneratorExp: "a generator expression", ast.Yield: "yield", ast.Await: "await",
+              ast.LShift: "<<", ast.RShift: ">>", ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^", ast.Invert: "~",
+              ast.MatMult: "@"}
 
 
 @dataclass(frozen=True)
@@ -148,52 +152,53 @@ def node_word(node: ast.AST) -> str:
     return NODE_WORDS.get(type(node), type(node).__name__)
 
 
-def refuse_syntax(node: ast.AST, problem: str) -> None:
-    raise ScriptError(problem, getattr(node, "lineno", 0))
+def refuse_syntax(line: int, problem: str) -> None:
+    raise ScriptError(problem, line)
 
 
-def check_node(node: ast.AST, method_calls: set[int]) -> None:
+def check_node(node: ast.AST, method_calls: set[int], line: int) -> None:
     if not isinstance(node, ALLOWED_SYNTAX):
-        refuse_syntax(node, f"{node_word(node)} isn't allowed in a script")
+        refuse_syntax(line, f"{node_word(node)} isn't allowed in a script")
     if isinstance(node, ast.Name) and node.id.startswith("_"):
-        refuse_syntax(node, "names starting with _ aren't allowed in a script")
+        refuse_syntax(line, "names starting with _ aren't allowed in a script")
     if isinstance(node, ast.Attribute) and (id(node) not in method_calls or node.attr not in ALL_METHODS):
-        refuse_syntax(node, f"only text, list and dict methods can follow a dot, not .{node.attr}"
+        refuse_syntax(line, f"only text, list and dict methods can follow a dot, not .{node.attr}"
                             f"{METHOD_HINTS.get(node.attr, '')}")
     if isinstance(node, ast.Constant) and type(node.value) not in PLAIN_CONSTANTS:
-        refuse_syntax(node, f"{type(node.value).__name__} values aren't allowed in a script")
+        refuse_syntax(line, f"{type(node.value).__name__} values aren't allowed in a script")
     if isinstance(node, ast.Call) and not isinstance(node.func, (ast.Name, ast.Attribute)):
-        refuse_syntax(node, "only functions and tools can be called, by their names")
+        refuse_syntax(line, "only functions and tools can be called, by their names")
     if isinstance(node, ast.keyword) and node.arg is None:
-        refuse_syntax(node, "** unpacking isn't allowed in a script")
+        refuse_syntax(line, "** unpacking isn't allowed in a script")
     if isinstance(node, ast.Dict) and any(key is None for key in node.keys):
-        refuse_syntax(node, "** unpacking isn't allowed in a script")
+        refuse_syntax(line, "** unpacking isn't allowed in a script")
     if isinstance(node, (ast.For, ast.While)) and node.orelse:
-        refuse_syntax(node, "else after a loop isn't allowed in a script")
+        refuse_syntax(line, "else after a loop isn't allowed in a script")
     if isinstance(node, ast.comprehension) and node.is_async:
-        refuse_syntax(node, "async isn't allowed in a script")
+        refuse_syntax(line, "async isn't allowed in a script")
     if isinstance(node, ast.FormattedValue) and node.conversion not in CONVERSIONS:
-        refuse_syntax(node, "only !s and !r conversions are allowed in an f-string")
+        refuse_syntax(line, "only !s and !r conversions are allowed in an f-string")
     if isinstance(node, ast.Assign) and not all(isinstance(target, TARGETS) for target in node.targets):
-        refuse_syntax(node, "only names, items and lists of names can be assigned to")
+        refuse_syntax(line, "only names, items and lists of names can be assigned to")
     if isinstance(node, ast.AugAssign) and not isinstance(node.target, (ast.Name, ast.Subscript)):
-        refuse_syntax(node, "only a name or an item can be changed with an operator")
+        refuse_syntax(line, "only a name or an item can be changed with an operator")
 
 
 def checked_tree(tree: ast.Module, limits: Limits) -> ast.Module:
     method_calls: set[int] = set()
-    waiting, counted = [(tree, 1)], 0
+    waiting, counted = [(tree, 1, 0)], 0
     while waiting:
-        node, depth = waiting.pop()
+        node, depth, line = waiting.pop()
+        line = getattr(node, "lineno", line)
         counted += 1
         if counted > limits.syntax_nodes:
             raise ScriptError(f"the script is too long (more than {limits.syntax_nodes} pieces)")
         if depth > limits.syntax_depth:
-            refuse_syntax(node, f"the script nests too deeply (more than {limits.syntax_depth} levels)")
+            refuse_syntax(line, f"the script nests too deeply (more than {limits.syntax_depth} levels)")
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             method_calls.add(id(node.func))
-        check_node(node, method_calls)
-        waiting.extend((child, depth + 1) for child in reversed(list(ast.iter_child_nodes(node))))
+        check_node(node, method_calls, line)
+        waiting.extend((child, depth + 1, line) for child in reversed(list(ast.iter_child_nodes(node))))
     return tree
 
 
@@ -219,6 +224,29 @@ def as_plain(value):
 
 def json_safe(value):
     return json.loads(json.dumps(value))
+
+
+def check_key(key) -> None:
+    if not isinstance(key, SCALARS):
+        raise ScriptError("dict keys must be text, numbers, true, false or None")
+    if isinstance(key, int) and abs(key) >= HASH_MODULUS:
+        raise ScriptError(f"a whole number this big can't be a dict key (it must be under {HASH_MODULUS})")
+
+
+def bound_names(generators: list[ast.comprehension]) -> set[str]:
+    return {node.id for generator in generators for node in ast.walk(generator.target)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+
+
+def first_chars(pieces, room: int) -> tuple[str, bool]:
+    kept, left = [], room
+    for piece in pieces:
+        if len(piece) > left:
+            kept.append(piece[:left])
+            return "".join(kept), True
+        kept.append(piece)
+        left -= len(piece)
+    return "".join(kept), False
 
 
 class Interpreter:
@@ -256,8 +284,6 @@ class Interpreter:
             self.outcome.problem, self.outcome.line = error.problem, error.line or self.line
         except ScriptRefused as refused:
             self.outcome.refusal, self.outcome.refused_call, self.outcome.line = refused.refusal, refused.call, self.line
-        except Exception as error:
-            self.outcome.problem, self.outcome.line = f"{FAILED_INSIDE} ({type(error).__name__}: {error})", self.line
         return self.outcome
 
     def finished(self, tree: ast.Module) -> tuple[object, bool]:
@@ -365,6 +391,8 @@ class Interpreter:
         if not isinstance(container, (list, dict)) or isinstance(node.target.slice, ast.Slice):
             raise ScriptError("only an item of a list or dict can be changed with an operator")
         key = self.value_of(node.target.slice)
+        if isinstance(container, dict):
+            check_key(key)
         try:
             current = container[key]
         except PYTHON_PROBLEMS as error:
@@ -426,8 +454,8 @@ class Interpreter:
         self.put(container, self.value_of(target.slice), value)
 
     def put(self, container, key, value) -> None:
-        if isinstance(container, dict) and not isinstance(key, SCALARS):
-            raise ScriptError("dict keys must be text, numbers, true, false or None")
+        if isinstance(container, dict):
+            check_key(key)
         try:
             container[key] = value
         except PYTHON_PROBLEMS as error:
@@ -486,7 +514,7 @@ class Interpreter:
         if isinstance(node, ast.Call):
             return self.called(node)
         if isinstance(node, ast.JoinedStr):
-            return self.kept("".join(self.formatted(part) for part in node.values))
+            return self.kept(self.joined([self.formatted(part) for part in node.values]))
         if isinstance(node, ast.ListComp):
             return self.list_made(node)
         if isinstance(node, ast.DictComp):
@@ -508,8 +536,7 @@ class Interpreter:
         return self.kept(made)
 
     def set_key(self, made: dict, key, value) -> None:
-        if not isinstance(key, SCALARS):
-            raise ScriptError("dict keys must be text, numbers, true, false or None")
+        check_key(key)
         made[key] = value
         self.kept_size(made)
 
@@ -594,13 +621,27 @@ class Interpreter:
             shown = self.shown(value)
         if part.format_spec is None:
             return shown
-        spec = "".join(self.formatted(piece) for piece in part.format_spec.values)
+        spec = self.joined([self.formatted(piece) for piece in part.format_spec.values])
         if not FORMAT_SPEC.fullmatch(spec) or not isinstance(value, SCALARS):
             raise ScriptError(f"the format {spec!r} isn't allowed in a script")
         try:
             return format(value if part.conversion == -1 else shown, spec)
         except PYTHON_PROBLEMS as error:
             raise ScriptError(problem_text(error)) from None
+
+    def joined(self, pieces: list[str]) -> str:
+        self.check_length("", sum(len(piece) for piece in pieces))
+        return "".join(pieces)
+
+    def in_own_scope(self, generators: list[ast.comprehension], make) -> None:
+        names = bound_names(generators)
+        outside = {name: self.variables[name] for name in names if name in self.variables}
+        try:
+            self.comprehended(generators, make)
+        finally:
+            for name in names:
+                self.variables.pop(name, None)
+            self.variables.update(outside)
 
     def comprehended(self, generators: list[ast.comprehension], make) -> None:
         first, rest = generators[0], generators[1:]
@@ -621,7 +662,7 @@ class Interpreter:
             made.append(self.value_of(node.elt))
             self.kept_size(made)
 
-        self.comprehended(node.generators, add)
+        self.in_own_scope(node.generators, add)
         return self.kept(made)
 
     def dict_made(self, node: ast.DictComp) -> dict:
@@ -631,7 +672,7 @@ class Interpreter:
             key = self.value_of(node.key)
             self.set_key(made, key, self.value_of(node.value))
 
-        self.comprehended(node.generators, add)
+        self.in_own_scope(node.generators, add)
         return self.kept(made)
 
     def arguments_of(self, node: ast.Call) -> tuple[list, dict]:
@@ -707,6 +748,8 @@ class Interpreter:
         if name not in METHODS.get(type(receiver), ()):
             raise ScriptError(f"a {type(receiver).__name__} has no method {name} here")
         given, named = self.arguments_of(node)
+        if isinstance(receiver, dict):
+            given, named = self.dict_arguments(name, given, named)
         if (type(receiver), name) in COMPARING_METHODS:
             self.walked(receiver, *given)
         self.check_method_growth(receiver, name, given)
@@ -725,10 +768,19 @@ class Interpreter:
             return [[key, value] for key, value in result]
         return as_plain(result)
 
+    def dict_arguments(self, name: str, given: list, named: dict) -> tuple[list, dict]:
+        if name in ("get", "pop", "setdefault") and given:
+            check_key(given[0])
+        if name != "update":
+            return given, named
+        if len(given) > 1:
+            raise ScriptError("update takes one dict or list of [key, value] pairs")
+        return [self.mapping(*given, **named)], {}
+
     def check_method_growth(self, receiver, name: str, given: list) -> None:
         if isinstance(receiver, str) and name == "replace" and len(given) >= 2:
             self.check_replace(receiver, given)
-        elif isinstance(receiver, str) and name == "join" and given and isinstance(given[0], list):
+        elif isinstance(receiver, str) and name == "join" and given:
             self.check_join(receiver, given[0])
         elif isinstance(receiver, list) and name in ("append", "insert"):
             self.check_length(receiver, len(receiver) + 1)
@@ -744,9 +796,14 @@ class Interpreter:
             times = min(times, given[2])
         self.check_length(text, len(text) + times * (len(new) - len(old)))
 
-    def check_join(self, joiner: str, parts: list) -> None:
-        if all(isinstance(part, str) for part in parts):
-            self.check_length(joiner, sum(len(part) for part in parts) + len(joiner) * max(len(parts) - 1, 0))
+    def check_join(self, joiner: str, parts) -> None:
+        if isinstance(parts, str):
+            chars = len(parts)
+        elif isinstance(parts, (list, dict)) and all(isinstance(part, str) for part in parts):
+            chars = sum(len(part) for part in parts)
+        else:
+            return
+        self.check_length(joiner, chars + len(joiner) * max(len(parts) - 1, 0))
 
     def length(self, value) -> int:
         if not isinstance(value, (str, list, dict)):
@@ -780,7 +837,7 @@ class Interpreter:
             raise ScriptError(f"a {type(value).__name__} can't be made into a list")
         return list(value)
 
-    def mapping(self, value=None, **named) -> dict:
+    def mapping(self, value=None, /, **named) -> dict:
         if not isinstance(value, (dict, list, type(None))):
             raise ScriptError("dict needs a dict or a list of [key, value] pairs")
         made = {}
@@ -855,10 +912,14 @@ class Interpreter:
     def numbered(self, values, start=0) -> list:
         if not isinstance(start, int):
             raise ScriptError("enumerate starts at a whole number")
-        return [[start + position, item] for position, item in enumerate(self.iterated(values))]
+        items = self.iterated(values)
+        self.check_length([], len(items))
+        return [[start + position, item] for position, item in enumerate(items)]
 
     def paired(self, *lists) -> list:
-        return [list(group) for group in zip(*(self.iterated(each) for each in lists))]
+        each = [self.iterated(one) for one in lists]
+        self.check_length([], min((len(one) for one in each), default=0))
+        return [list(group) for group in zip(*each)]
 
     def any_true(self, values) -> bool:
         return any(self.is_true(item) for item in self.iterated(values))
@@ -869,14 +930,21 @@ class Interpreter:
     def printed(self, *values, sep=" ", end="\n") -> None:
         if not isinstance(sep, str) or not isinstance(end, str):
             raise ScriptError("sep and end should be text")
-        line = sep.join(self.shown(value) for value in values) + end.removesuffix("\n")
         room = self.limits.printed_chars - self.printed_chars
         if room <= 0:
             return None
-        kept = line if len(line) <= room else line[:room] + "\n" + PRINTED_CUT
+        line, is_cut = first_chars(self.print_pieces(values, sep, end.removesuffix("\n")), room)
+        kept = line + "\n" + PRINTED_CUT if is_cut else line
         self.printed_chars += len(kept)
         self.outcome.printed.append(kept)
         return None
+
+    def print_pieces(self, values: tuple, sep: str, end: str):
+        for position, value in enumerate(values):
+            if position:
+                yield sep
+            yield self.shown(value)
+        yield end
 
 
 def problem_text(error: BaseException) -> str:
@@ -886,7 +954,9 @@ def problem_text(error: BaseException) -> str:
         return "it nested too deeply"
     if isinstance(error, MemoryError):
         return "it ran out of memory"
-    return str(error) or type(error).__name__
+    if isinstance(error, OverflowError) and len(error.args) == 2 and isinstance(error.args[0], int):
+        return "a number grew too big"
+    return PYTHON_HINT.sub("", str(error)) or type(error).__name__
 
 
 def run(source: str, tool_parameters: dict[str, list[str]], call_tool, describe, blocked: frozenset[str] = frozenset(),

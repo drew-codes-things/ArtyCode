@@ -4,6 +4,7 @@ import os
 import sys
 import threading
 import time
+import tracemalloc
 
 import pytest
 
@@ -177,6 +178,139 @@ def test_hostile_scripts_stop_with_a_reason_and_call_no_tool(label, script, prob
     outcome, fake = run_alone(script)
     assert problem in outcome.problem
     assert fake.calls == [] and not outcome.returned
+
+
+SMALL_TEXT = codemode.Limits(text_chars=1_000)
+CHECKED_BEFORE_BUILT = "would grow past"
+CHECKED_JOINS = [
+    ("join over a text", "s = 'ab' * 10\nreturn s.join('b' * 100)"),
+    ("join over a dict", "parts = [str(n) for n in range(100)]\nreturn ('a' * 20).join(dict(zip(parts, parts)))"),
+    ("join over a list", "return ('a' * 20).join(['b'] * 100)"),
+]
+
+
+@pytest.mark.parametrize("label, script", CHECKED_JOINS, ids=[case[0] for case in CHECKED_JOINS])
+def test_a_join_is_checked_before_the_joined_text_is_built(label, script):
+    outcome, _fake = run_alone(script, limits=SMALL_TEXT)
+    assert f"{CHECKED_BEFORE_BUILT} 1000 characters" in outcome.problem
+
+
+def test_a_small_join_over_a_text_or_a_dict_still_works():
+    outcome, _fake = run_alone("return ['-'.join('abc'), ','.join({'x': 1, 'y': 2})]")
+    assert outcome.value == ["a-b-c", "x,y"]
+
+
+def test_an_f_string_is_checked_before_its_parts_are_joined():
+    outcome, _fake = run_alone("x = 'a' * 600\nreturn f'{x}{x}'", limits=SMALL_TEXT)
+    assert f"{CHECKED_BEFORE_BUILT} 1000 characters" in outcome.problem
+
+
+def test_print_builds_only_as_much_as_it_has_room_for():
+    script = "x = 'a' * 400000\nprint(" + ", ".join(["x"] * 20) + ")"
+    tracemalloc.start()
+    try:
+        outcome, _fake = run_alone(script)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert outcome.printed == ["a" * 4000 + "\n" + codemode.PRINTED_CUT]
+    assert peak < 2_000_000
+
+
+def test_print_with_a_long_separator_is_cut_to_its_room():
+    outcome, _fake = run_alone("print('a', 'b', sep='-' * 5000)\nprint('more')")
+    assert outcome.printed == ["a" + "-" * 3999 + "\n" + codemode.PRINTED_CUT]
+
+
+def test_print_still_joins_with_sep_and_end():
+    outcome, _fake = run_alone("print('a', 1, [2], sep=', ', end='!\\n')\nprint('b', end='')")
+    assert outcome.printed == ["a, 1, [2]!", "b"]
+
+
+HUGE_KEY = "M = 2305843009213693951\n"
+HUGE_KEYS = [
+    ("literal", "return {M: 1}"),
+    ("item", "d = {}\nd[M] = 1"),
+    ("negative item", "d = {}\nd[-M] = 1"),
+    ("changed item", "d = {M - 1: 0}\nd[M - 1] += 1\nd[M] += 1"),
+    ("dict of pairs", "return dict([[M, 1]])"),
+    ("dict of zip", "r = range(0, 3 * M, M)\nreturn dict(zip(r, r))"),
+    ("update", "r = range(0, 3 * M, M)\nd = {}\nd.update(zip(r, r))"),
+    ("setdefault", "d = {}\nd.setdefault(M, 1)"),
+    ("get", "return {}.get(M)"),
+    ("pop", "return {}.pop(M, 0)"),
+    ("comprehension", "return {k: 1 for k in [M]}"),
+]
+
+
+@pytest.mark.parametrize("label, script", HUGE_KEYS, ids=[case[0] for case in HUGE_KEYS])
+def test_a_whole_number_too_big_to_hash_apart_is_refused_as_a_dict_key(label, script):
+    outcome, _fake = run_alone(HUGE_KEY + script)
+    assert "can't be a dict key" in outcome.problem
+
+
+def test_update_and_dict_take_any_named_key():
+    outcome, _fake = run_alone("d = {'a': 1}\nd.update({'b': 2}, value=3)\nd.update([['c', 4]])\n"
+                               "return [d, dict(value=5)]")
+    assert outcome.value == [{"a": 1, "b": 2, "value": 3, "c": 4}, {"value": 5}]
+
+
+def test_whole_number_keys_below_the_hash_size_still_work():
+    outcome, _fake = run_alone(HUGE_KEY + "d = {M - 1: 1, -(M - 1): 2}\nd.update([[3, 4]])\nreturn d")
+    modulus = sys.hash_info.modulus
+    assert outcome.value == {modulus - 1: 1, 1 - modulus: 2, 3: 4}
+
+
+COUNTED_FIRST = [
+    ("enumerate over a text", "return enumerate('a' * 50)"),
+    ("zip over texts", "return zip('a' * 50, 'b' * 60)"),
+]
+
+
+@pytest.mark.parametrize("label, script", COUNTED_FIRST, ids=[case[0] for case in COUNTED_FIRST])
+def test_enumerate_and_zip_count_their_items_before_building_them(label, script):
+    outcome, _fake = run_alone(script, limits=codemode.Limits(items=10))
+    assert f"{CHECKED_BEFORE_BUILT} 10 items" in outcome.problem
+
+
+def test_enumerate_and_zip_still_pair_items():
+    outcome, _fake = run_alone("return [enumerate('ab', 1), zip([1, 2, 3], 'xy')]")
+    assert outcome.value == [[[1, "a"], [2, "b"]], [[1, "x"], [2, "y"]]]
+
+
+class ClientLeft(Exception):
+    pass
+
+
+def test_an_exception_from_a_tool_that_is_not_a_script_error_passes_through():
+    class Leaving(FakeTools):
+        def __call__(self, name, arguments):
+            raise ClientLeft("the client stopped reading")
+
+    with pytest.raises(ClientLeft):
+        run_alone("read_file('a')", Leaving())
+
+
+@pytest.mark.parametrize("script, word", [("x = 1\nreturn 1 << 2", "<<"), ("x = 1\nreturn ~x", "~"),
+                                          ("x = 1\nreturn x @ x", "@")])
+def test_a_refused_operator_names_its_line(script, word):
+    outcome, _fake = run_alone(script)
+    assert outcome.problem == f"{word} isn't allowed in a script" and outcome.line == 2
+
+
+def test_problems_say_nothing_about_python_internals():
+    digits, _fake = run_alone("return int('9' * 5000)")
+    overflow, _fake = run_alone("return 2.0 ** 10000")
+    assert "sys." not in digits.problem and "4300 digits" in digits.problem
+    assert overflow.problem == "a number grew too big"
+
+
+def test_comprehension_names_stay_inside_it_as_in_python():
+    outcome, _fake = run_alone("a = 'kept'\nx = [a for a in [1, 2]]\ny = {b: c for b, c in [[1, 2]]}\n"
+                               "return [a, x, y]")
+    assert outcome.value == ["kept", [1, 2], {1: 2}]
+    missing, _fake = run_alone("x = [b for b in [1]]\nreturn b")
+    assert "b isn't set" in missing.problem
 
 
 def test_a_script_that_keeps_its_own_time_is_stopped_by_the_clock():
@@ -389,6 +523,39 @@ def test_a_hook_that_blocks_a_call_inside_a_script_stops_it(tmp_path):
     assert asker.asked == [] and (tmp_path / "a.py").read_text() == "x = 1\n" and not (tmp_path / "after.txt").exists()
 
 
+def test_a_deny_rule_on_run_tools_stops_the_script_before_it_starts(tmp_path):
+    workspace = tools.Workspace(tmp_path)
+    gate = permissions.Gate(workspace, Asker(), mode=permissions.ALLOW_ALL)
+    gate.rules = permissions.Rules(deny=[codemode.TOOL])
+    result = run_script_turn(tmp_path, "write_file('after.txt', 'x')", gate=gate)
+    assert result == permissions.RULE_DENIED and not (tmp_path / "after.txt").exists()
+
+
+def test_an_ask_rule_on_run_tools_asks_before_the_script_starts(tmp_path):
+    workspace = tools.Workspace(tmp_path)
+    asker = Asker(permissions.NO)
+    gate = permissions.Gate(workspace, asker, mode=permissions.ALLOW_ALL)
+    gate.rules = permissions.Rules(ask=[codemode.TOOL])
+    result = run_script_turn(tmp_path, "write_file('after.txt', 'x')", gate=gate)
+    assert result.startswith(permissions.REFUSED_LEAD) and not (tmp_path / "after.txt").exists()
+    assert [question for question, _preview, _scope in asker.asked] == [
+        permissions.RULE_ASK_QUESTION.format(call=codemode.TOOL)]
+
+
+def test_a_hook_that_asks_about_run_tools_asks_before_the_script_starts(tmp_path):
+    workspace = tools.Workspace(tmp_path)
+    decide = tmp_path / "decide.py"
+    decide.write_text("import json\nprint(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', "
+                      "'permissionDecision': 'ask', 'permissionDecisionReason': 'scripts need a look'}}))\n")
+    hooked = extras.Extras(hooks=hooks.Hooks([hooks.Hook("PreToolUse", codemode.TOOL, python_call(decide), 30,
+                                                         "yours")], workspace))
+    asker = Asker(permissions.NO)
+    gate = permissions.Gate(workspace, asker, mode=permissions.ALLOW_ALL)
+    result = run_script_turn(tmp_path, "write_file('after.txt', 'x')", gate=gate, extra=hooked)
+    assert result.startswith(permissions.REFUSED_LEAD) and not (tmp_path / "after.txt").exists()
+    assert len(asker.asked) == 1 and "scripts need a look" in asker.asked[0][0]
+
+
 def test_plan_mode_refuses_a_change_inside_a_script(tmp_path):
     workspace = tools.Workspace(tmp_path)
     result = run_script_turn(tmp_path, "write_file('new.txt', 'x')", gate=permissions.Gate(workspace, Asker(),
@@ -448,6 +615,19 @@ def test_code_mode_is_set_per_model_in_your_own_settings_only(tmp_path):
         json.dumps({"model_overrides": [{"model": "outside/work/big", "code_mode": True}]}))
     trusted = settings.with_project_profiles(loaded, project_folder, trusted=True)
     assert trusted.code_mode_for("outside/work/big") is None
+
+
+def test_an_exact_entry_wins_and_between_patterns_the_higher_one_wins(tmp_path):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"model_overrides": [{"model": "outside/work/*", "code_mode": True},
+                                                      {"model": "outside/work/small*", "code_mode": False},
+                                                      {"model": "outside/work/small-7b", "code_mode": True}]}))
+    loaded = settings.load(config, environ={})
+    assert loaded.code_mode_for("outside/work/small-3b") is True
+    assert loaded.code_mode_for("outside/work/small-7b") is True
+    config.write_text(json.dumps({"model_overrides": [{"model": "outside/work/small*", "code_mode": False},
+                                                      {"model": "outside/work/*", "code_mode": True}]}))
+    assert settings.load(config, environ={}).code_mode_for("outside/work/small-3b") is False
 
 
 def test_a_code_mode_that_is_not_true_or_false_is_refused(tmp_path):

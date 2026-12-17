@@ -458,9 +458,24 @@ def gate_refusal(name: str, arguments: dict, gate, extras, decision: str = "", r
     if decision == hooks.ALLOW and gate.mode != permissions.PLAN:
         return gate.check_auto_change(name, arguments) if hook_allow_stays_checked(name, gate) else None
     if decision == hooks.ASK and not gate.runs_like_auto():
-        return gate.confirm(f"A hook asks you to confirm {activity_line(name, arguments)}"
-                            f"{f' ({reason})' if reason else ''}?")
+        return confirm_hook_ask(name, arguments, gate, reason)
     return extras.check(name, arguments, gate) if extras.handles(name) else gate.check(name, arguments)
+
+
+def confirm_hook_ask(name: str, arguments: dict, gate, reason: str) -> str | None:
+    return gate.confirm(f"A hook asks you to confirm {activity_line(name, arguments)}"
+                        f"{f' ({reason})' if reason else ''}?")
+
+
+def script_refusal(arguments: dict, gate, decision: str, reason: str) -> str | None:
+    denied = gate.rule_refusal(codemode.TOOL, arguments)
+    if denied:
+        return denied
+    if gate.rule_asks(codemode.TOOL, arguments):
+        return gate.confirm_rule_ask(codemode.TOOL, arguments)
+    if decision == hooks.ASK and not gate.runs_like_auto():
+        return confirm_hook_ask(codemode.TOOL, arguments, gate, reason)
+    return None
 
 
 def reason_not_to_run(name: str, arguments: dict, workspace, gate, extras, decision: str, reason: str) -> str | None:
@@ -697,7 +712,8 @@ def result_of(call: dict, helpers: Helpers, can_explore: bool, done: list, extra
 def tool_result(name: str, arguments: dict, helpers: Helpers, can_explore: bool, done: list, extras, before,
                 on_refused=None) -> str:
     if name == codemode.TOOL:
-        return script_result(arguments, helpers, done, extras)
+        refusal = script_refusal(arguments, helpers.gate, before.decision, before.feedback)
+        return refusal or script_result(arguments, helpers, done, extras)
     if name == "explore":
         if not can_explore:
             return "Error: a helper can't start another helper; look for it yourself"
