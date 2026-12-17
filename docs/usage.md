@@ -10,6 +10,7 @@ arty                                         # chat (arty-cli works too)
 arty -p "what does main.py do?"              # ask once and exit
 arty -p "list the TODOs" --output-format json  # ask once, one JSON object back
 arty -p "fix the build" --output-format stream-json  # one JSON line per step as it works
+arty -p "add a retry" --plan-then-build      # plan it, save the plan, build it in a fresh conversation (see Plan, then a fresh build)
 arty --continue                              # carry on with the last conversation here
 arty --resume <id>                           # an earlier one (/resume picks one in the chat)
 arty --remote                                # chat, shared with your phone and starfire.ai (see Remote control)
@@ -86,7 +87,64 @@ Programs that want a session to keep going, send it more requests and answer its
 | `/learned`, `/learned forget <number>`, `/learned forget all` | List the short facts ArtyCode has learned about this repo, or forget one or all of them ([Learned facts](#learned-facts-about-each-repo)) |
 | `?` or `/help` | The commands and keys, in short groups (your own commands last) |
 | `/last` (or Ctrl-O in the interface) | Everything the last step with output gave back, where only a few lines were shown |
-| `/mode`, `/plan`, `/status`, `/todos`, `/memory`, `/resume`, `/clear`, `/exit` | The rest. `/status` includes a Sandbox line, and `/memory` lists the `ARTY.md` and `AGENTS.md` files in use and where each applies |
+| `/plan`, `/plan save`, `/plan build [id]`, `/plan list`, `/plan models`, `/plan model <name\|off>`, `/plan build-model <name\|off>` | Plan mode on or off, and the plan-then-build commands in [Plan, then a fresh build](#plan-then-a-fresh-build) |
+| `/mode`, `/status`, `/todos`, `/memory`, `/resume`, `/clear`, `/exit` | The rest. `/status` includes a Sandbox line, and `/memory` lists the `ARTY.md` and `AGENTS.md` files in use and where each applies |
+
+## Plan, then a fresh build
+
+Planning and building can be two separate conversations, each with its own model.
+
+1. **Plan.** In plan mode (`/plan`, Shift+Tab, or `--permission-mode plan`) the model looks around and presents a plan
+   with `present_plan`. Besides the usual answers, **f** saves the plan and builds it in a fresh conversation; it then
+   asks which mode to build in (**y** asks before each change, **a** is auto-edit, **u** is auto). `/plan save` saves the
+   last plan the model presented, whatever you answered to it.
+2. **The plan file.** It is a Markdown file in ArtyCode's state folder, not in your project: `plans/<project>/<id>.md`
+   under `$XDG_STATE_HOME/arty-cli` (`~/.local/state/arty-cli`; `%LOCALAPPDATA%\arty-cli` on Windows), private to you.
+   It holds a status line, the models used, the original request, the files the planning looked at, the plan as the model
+   wrote it, and a checklist of steps (`- [ ] 1. ...`) taken from the plan's numbered list, or its bullets when it has no
+   numbered list (at most 40 steps). Edit it freely before building: change the plan text, reword, add or remove checklist
+   lines. `/plan list` shows the saved plans of the project, newest first, with their status and how many steps are
+   ticked.
+3. **Build.** The fresh conversation is a new saved conversation (the planning one stays as it was, so `/resume` still
+   lists both). Its first message holds only the plan file's path, the original request, the files the planning looked
+   at, the plan and the numbered checklist; nothing else from the planning chat is carried over (no earlier messages,
+   no file contents, no feedback you gave). It runs in the mode you picked, or in the current mode for `/plan build`
+   (default mode when you are still in plan mode). `/plan build` builds the newest saved plan, `/plan build <id>` a
+   chosen one. The conversation remembers its plan file, so `/resume` brings the checklist back too.
+4. **The checklist is ArtyCode's.** The build phase has one extra tool, `plan_progress`, that ticks a step by number;
+   ArtyCode rewrites that one line in the file. While a plan is being built, the file tools refuse to change anything in the plans folder, so the model
+   can't rewrite the file (commands can still reach it where the sandbox does not apply, as with any file outside the
+   project). When the build's answer comes back with steps still unticked, ArtyCode sends it back up to twice to finish
+   them or to say, with `Outcome: PARTIAL`, why not. Anything still unticked at the end is stated at the top of the
+   answer and recorded in the file's status line (`built`, or `unfinished (2 of 5 steps ticked)`). The plan file's status
+   is also the `plan` entry (`id`, `path`, `steps_done`, `steps_total`, `status`) in the `-p` JSON result.
+
+### A model for each phase
+
+Set `plan_model` and `build_model` in `config.json` (or `ARTY_CLI_PLAN_MODEL`, `ARTY_CLI_BUILD_MODEL`), or give
+`--plan-model` and `--build-model` for one run, or use `/plan model <name>` and `/plan build-model <name>` for the
+rest of the session (`off` goes back to the usual model, `/plan models` shows both). With none set, both phases use the
+current model. The plan model takes over whenever plan mode starts a request and the model you had comes back when plan
+mode ends (a model you pick by hand with `/model` in between is left alone). The build model is used for the fresh
+conversation. Each phase says which model it uses ("Planning with ...", "Building with ..."), and the plan file records
+both.
+
+A model is refused for a phase, with the reason, when the brain or the server reports that it can't use tools (both
+phases need them), or when the context window it reports is too small for the plan hand-off plus room to work. A
+refused plan model leaves the current model in place; a refused build model starts nothing and leaves the plan saved,
+so you can pick another with `/plan build-model` and run `/plan build`. A model nothing is known about is accepted.
+
+### In one command
+
+`arty -p "add a retry to the fetcher" --plan-then-build` runs the plan phase in plan mode, saves the plan when the model
+presents it, then builds it in a fresh conversation in the mode given by `--permission-mode` or `--auto-edit` (default
+mode asks, which a `-p` run can't answer, so give `--permission-mode auto-edit`, `auto` or `allow-all` for real work;
+plan mode builds in default mode). It works with `--output-format json` and `stream-json`, and `--plan-model` and
+`--build-model` apply. It exits with 1 when the models are refused (before anything is sent), when the model never
+presents a plan, or when either phase fails. `--plan-then-build` without `-p` is refused: use `/plan` in the chat.
+
+Over the Agent Client Protocol and the local API, plans are approved as before; the save-and-build answer and the plan
+commands are not offered there, so a plan file is made from the chat or `-p` only.
 
 ## Steering a running job
 

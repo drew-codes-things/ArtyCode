@@ -9,7 +9,7 @@ from arty_cli import extras as extras_module
 from arty_cli import rules
 
 from arty_cli import (agent, brain, checks, claims, context, contract, handoff, learned, memory, mentions, models, offering,
-                      permissions, prompts, providers, prune, receipts, remote, sandbox, sessions, settings, skills, speed,
+                      permissions, plan_build, plans, prompts, providers, prune, receipts, remote, sandbox, sessions, settings, skills, speed,
                       tools, turn_revert, wake)
 from arty_cli.screen import ERROR_MARK
 
@@ -53,6 +53,7 @@ CHANGED_NOTE_NOTICE = ("The rules file {path} changed since it was approved; it 
                        "approval next time ArtyCode starts here.")
 TOO_BIG_NOTICE = ("This folder is too big to search for rules files, so {path} was not loaded. Only notes found in "
                   "the first {limit:,} folders can be approved.")
+PLAN_FILE_GONE = "The plan file for this conversation ({id}) is gone, so its checklist can't be kept."
 UNUSABLE_SAVED_PATH = "Ignored a saved rules file that can't be used: {path!r}."
 FOLLOWING_NOTE = "Following {path} for files under {folder}/"
 TODO_MARKS = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}
@@ -138,8 +139,10 @@ def changes_after(count: int) -> str:
 
 class Conversation:
     def __init__(self, client, workspace, gate, terminal, saved, project_trusted=True, extras=None,
-                 approved_notes=None, search_was_cut=False):
+                 approved_notes=None, search_was_cut=False, phase_models=None):
         self.client = client
+        self.phase_models = phase_models or plans.PhaseModels()
+        self.phase = plan_build.PhaseState()
         self.extras = extras or extras_module.NONE
         self.workspace = workspace
         self.gate = gate
@@ -221,12 +224,42 @@ class Conversation:
         self.put_backs = [list(group) for group in getattr(saved, "put_backs", None) or []]
         self.workspace.evicted = {}
         self.workspace.undone = []
+        self.workspace.plan = self.saved_plan(saved)
         kept = list(saved.messages or [])
         self.scoped_loads = scoped_loads_from(list(getattr(saved, "scoped_loads", None) or []))
         self.scoped_from(kept)
         if not kept:
             return self.fresh()
         return self.fresh() + kept[1:] if kept[0].get("role") == "system" else self.fresh() + kept
+
+    def saved_plan(self, saved) -> plans.Plan | None:
+        wanted = getattr(saved, "plan", "")
+        if not wanted:
+            return None
+        found = plans.Store(plans.store_folder(self.workspace.root)).load(wanted)
+        if found is None:
+            self.terminal.note(PLAN_FILE_GONE.format(id=wanted), "error")
+            return None
+        found.checking = found.status == plans.BUILDING
+        return found
+
+    def start_fresh_for(self, plan: plans.Plan) -> None:
+        saved = sessions.Store(self.personal / sessions.SESSIONS_FOLDER).start(self.workspace.root)
+        saved.plan = plan.id
+        self.saved = saved
+        self.transcripts = self.workspace.transcripts = handoff.Transcripts.beside(saved)
+        self.handoff_floor, self.declined_told = None, False
+        self.messages = self.restored(saved)
+        self.settle_unfinished_actions()
+        self.forget_wakes()
+        self.workspace.evicted, self.originals, self.turns, self.touched = {}, {}, [], set()
+        claims.forget(self.workspace)
+        checks.forget_checks(self.workspace)
+        self.forget_scoped()
+        self.request = self.goal = plan.request
+        self.start_hook(CLEAR)
+        self.terminal.note(f"Fresh conversation {saved.id} for the plan.")
+        self.notice_situational_tools(plan.request)
 
     def usable_saved_files(self, load: ScopedLoad, content: str) -> tuple[Path, ...]:
         usable = []
@@ -332,7 +365,7 @@ class Conversation:
         return agent.offered_definitions(self.extras, self.situational)
 
     def sent_definitions(self) -> list[dict]:
-        return self.offered() + agent.planning_definitions(self.gate)
+        return self.offered() + agent.planning_definitions(self.gate) + plans.definitions_for(self.workspace)
 
     def notice_situational_tools(self, request: str) -> None:
         if set(offering.SITUATIONAL_TOOLS) <= self.situational:
@@ -403,7 +436,9 @@ class Conversation:
         finally:
             self.terminal.stopped_listening()
 
-    def ask(self, text: str, program: bool = False) -> bool:
+    def ask(self, text: str, program: bool = False, label: str = "") -> bool:
+        self.gate.build_plan = None
+        plan_build.settle_plan_phase(self)
         if not program:
             self.notice_situational_tools(text)
         self.compact_before_asking()
@@ -422,7 +457,7 @@ class Conversation:
         content = allowed if program else mentions.expand(allowed, self.workspace)
         content = f"{content}\n\n{held}" if held else content
         self.messages.append({"role": "user", "content": content})
-        self.turns.append(Turn(self.turn_start, len(self.workspace.checkpoints), wake.WOKEN_TURN if program else text,
+        self.turns.append(Turn(self.turn_start, len(self.workspace.checkpoints), label or (wake.WOKEN_TURN if program else text),
                                  content, claims.steps_so_far(self.workspace), checks.known_checks(self.workspace)))
         self.request, self.done = (self.request if program else text), []
         self.goal = self.goal or (self.request if program else text)
@@ -439,10 +474,12 @@ class Conversation:
         except KeyboardInterrupt:
             self.abandon_turn(self.done, (self.remote.stop_reason() if self.remote else "") or "Stopped.")
             self.keep_dropped_wakes(held)
+            plan_build.keep_pending(self)
             return False
         except providers.ERRORS as error:
             self.abandon_turn(self.done, str(error) if is_lasting(error) else f"{error} {ASK_AGAIN}")
             self.keep_dropped_wakes(held)
+            plan_build.keep_pending(self)
             return False
         finally:
             self.terminal.stopped_listening()
@@ -454,6 +491,7 @@ class Conversation:
         self.put_back_regression()
         self.keep_history(str(self.messages[-1].get("content") or "") if self.messages else "")
         self.remember()
+        plan_build.build_pending(self)
         return True
 
     def put_back_regression(self) -> None:
@@ -776,6 +814,7 @@ class Conversation:
         claims.forget(self.workspace)
         checks.forget_checks(self.workspace)
         self.forget_scoped()
+        self.workspace.plan = None
         self.start_hook(CLEAR)
         self.terminal.note("Fresh conversation.")
 

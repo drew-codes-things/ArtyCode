@@ -7,7 +7,7 @@ from pathlib import Path
 
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
-from arty_cli import (auto_watch, checks, claims, context, finish, hooks, learned, offering, permissions, prune, pullrequests,
+from arty_cli import (auto_watch, checks, claims, context, finish, hooks, learned, offering, permissions, plans, prune, pullrequests,
                       receipts, remote, repair, review, rules, sandbox, tools, wake, worktrees)
 from arty_cli import settings as settings_module
 
@@ -99,10 +99,11 @@ STEP_LABELS = {"read_file": "Read", "write_file": "Write", "edit_file": "Edit", 
                "command_output": "Read the output of job", "stop_command": "Stop job",
                "todo_write": "Update the checklist", "web_fetch": "Fetch", "search_transcripts": "Search the transcripts for", "web_search": "Search the web for",
                "explore": "Explore", HELPER_TOOL: "Hand to the helper", "skill": "Load the skill",
-               permissions.PLAN_TOOL: "Present the plan"}
+               permissions.PLAN_TOOL: "Present the plan", plans.PROGRESS_TOOL: "Tick plan step"}
 STEP_JOINS = {"explore": ": "}
 ACTIVE_LEADS = (("Read the output of job", "Reading the output of job"), ("Search the web for", "Searching the web for"), ("Search the transcripts for", "Searching the transcripts for"),
                 ("Update the checklist", "Updating the checklist"), ("Present the plan", "Presenting the plan"),
+                ("Tick plan step", "Ticking plan step"),
                 ("Hand to the helper", "Handing to the helper"), ("Edit the notebook", "Editing the notebook"),
                 ("Load the skill", "Loading the skill"), ("Search for", "Searching for"), ("Search the code for", "Searching the code for"),
                 ("Check what depends on", "Checking what depends on"), ("Stop job", "Stopping job"),
@@ -694,6 +695,8 @@ def tool_result(name: str, arguments: dict, helpers: Helpers, can_explore: bool,
         return helpers.custom(extras.helpers, arguments)
     if name == permissions.PLAN_TOOL and can_explore:
         return helpers.gate.review_plan(str(arguments.get("plan") or ""))
+    if name == plans.PROGRESS_TOOL and can_explore:
+        return plans.record_progress(helpers.workspace, arguments)
     return performed(name, arguments, helpers.workspace, helpers.gate, extras, done, before.decision,
                      before.feedback)
 
@@ -1045,6 +1048,7 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
         checks.start_turn(workspace)
         finish.start_request(workspace)
         claims.start_request(workspace)
+        plans.start_request(workspace)
     done = [] if done is None else done
     helpers = Helpers(brain, workspace, gate, screen, extras)
     request, since_anchor = request_of(messages), 0
@@ -1127,10 +1131,14 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
                 continue
             if stop_hooks and checks.contract_sent_back(workspace, gate.mode == permissions.PLAN, messages, content, screen):
                 continue
+            if stop_hooks and plans.sent_back(workspace, gate.mode == permissions.PLAN, messages, content, screen):
+                continue
             if stop_hooks and asked_to_carry_on(messages, extras, screen, continued):
                 continued += 1
                 continue
             statement = checks.contract_statement(workspace, gate.mode == permissions.PLAN, content) if stop_hooks else ""
+            plan_statement = plans.statement(workspace, gate.mode == permissions.PLAN, content) if stop_hooks else ""
+            statement = "\n\n".join(part for part in (statement, plan_statement) if part)
             if statement:
                 content = f"{statement}\n\n{content}"
                 messages[-1] = {"role": "assistant", "content": content}
