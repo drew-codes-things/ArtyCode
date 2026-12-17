@@ -1283,6 +1283,10 @@ class Brain:
         found = override_of(self.settings, self.model)
         return found is not None and found.tool_format == remote_model.TEXT_TOOL_FORMAT
 
+    def uses_code_mode(self) -> bool:
+        stated = [self.settings.code_mode_for(name) for name in override_names(self.model)]
+        return next((found for found in stated if found is not None), False)
+
     def remember_text_tool_format(self, model: str = "") -> None:
         model = model or self.model
         settings_module.remember_text_tool_format(model)

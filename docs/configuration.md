@@ -111,6 +111,9 @@ never hides a part you set for one model in your own settings. Every part is opt
   it out, because the SDK it uses takes no temperature.
 - `tool_format` is `text` for a model that needs its tools written as text; ArtyCode sets it itself after a model keeps failing
   tool calls (see [Tools](tools.md#when-a-model-gets-a-tool-call-wrong)), and you can set it by hand or remove it.
+- `code_mode` is `true` to offer the model `run_tools`, which runs a short script of several tool calls (see
+  [Code Mode](usage.md#code-mode-several-tool-calls-in-one-script)), or `false` to keep it off. It is off unless set,
+  and it is only read from your own settings: a project's `model_overrides` can't turn it on.
 
 Where the context window comes from, strongest first: the profile, then what the model's server reports (for a chat style
 server one of `context_length`, `context_window`, `max_context_length`, `max_model_len`, `max_context_tokens`,
