@@ -2,6 +2,7 @@ import fnmatch
 import math
 import os
 import re
+import threading
 from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,7 @@ BM25_B = 0.75
 NAME_WEIGHT = 3
 ANY_FOLDERS = "**"
 MAX_RULE_SEGMENTS = 64
+STORE_LOCK = threading.Lock()
 MAX_ANCESTORS = 50
 MAX_RULE_DOUBLE_STARS = 8
 IGNORE_WORK_BUDGET = 200_000
@@ -113,11 +115,19 @@ class IgnoreRule:
     negated: bool
     folders_only: bool
 
+    @property
+    def has_double_star(self) -> bool:
+        return ANY_FOLDERS in self.segments
+
     def matches(self, inside: str, spend) -> bool:
         parts = inside.split("/")
         if not self.anchored:
             return spend(1) and segment_matches(parts[-1], self.segments[0])
         return path_matches(self.segments, parts, spend)
+
+
+def free_work(steps: int) -> bool:
+    return True
 
 
 def segment_matches(name: str, pattern: str) -> bool:
@@ -219,13 +229,16 @@ class Ignores:
         return self.root / folder / ".gitignore" if folder else self.root / ".gitignore"
 
     def signature(self) -> tuple:
-        return tuple(sorted((place, file_stamp(Path(place))) for place in self.store))
+        with STORE_LOCK:
+            places = list(self.store)
+        return tuple(sorted((place, file_stamp(Path(place))) for place in places))
 
     def rules_in(self, folder: str) -> list[IgnoreRule]:
         if folder not in self.rules:
             place = self.gitignore_place(folder)
             stamp = file_stamp(place)
-            kept = self.store.get(str(place))
+            with STORE_LOCK:
+                kept = self.store.get(str(place))
             if kept is not None and kept[0] == stamp:
                 self.rules[folder] = kept[1]
             else:
@@ -234,7 +247,8 @@ class Ignores:
                 except OSError:
                     lines = []
                 self.rules[folder] = [rule for rule in map(ignore_rule, lines) if rule]
-                self.store[str(place)] = (stamp, self.rules[folder])
+                with STORE_LOCK:
+                    self.store[str(place)] = (stamp, self.rules[folder])
         return self.rules[folder]
 
     def matches(self, relative: str, is_folder: bool) -> bool:
@@ -242,17 +256,14 @@ class Ignores:
         if key in self.verdicts:
             return self.verdicts[key]
         parts, verdict = relative.split("/"), False
-        if self.exhausted:
-            return False
         for depth in range(len(parts)):
-            if self.exhausted:
-                break
             folder = "/".join(parts[:depth])
             inside = "/".join(parts[depth:])
             for rule in self.rules_in(folder):
-                if self.exhausted:
-                    break
-                if (is_folder or not rule.folders_only) and rule.matches(inside, self.spend):
+                if rule.has_double_star and self.exhausted:
+                    continue
+                spend = self.spend if rule.has_double_star else free_work
+                if (is_folder or not rule.folders_only) and rule.matches(inside, spend):
                     verdict = not rule.negated
         self.verdicts[key] = verdict
         return verdict

@@ -161,6 +161,12 @@ def dotted_chain(node) -> str:
     return ".".join([node.id, *reversed(parts)])[:MAX_RECEIVER_CHARS]
 
 
+def unsubscripted(node):
+    while isinstance(node, ast.Subscript):
+        node = node.value
+    return node
+
+
 def local_names(node) -> set[str]:
     found = {argument.arg for argument in ast.walk(node.args) if isinstance(argument, ast.arg)}
     found.update(child.id for child in ast.walk(node) if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store))
@@ -195,7 +201,7 @@ class PythonFacts(ast.NodeVisitor):
         self.scope.pop()
 
     def visit_ClassDef(self, node):
-        names = [dotted_chain(base).rpartition(".")[2] for base in node.bases]
+        names = [dotted_chain(unsubscripted(base)).rpartition(".")[2] for base in node.bases]
         self.bases[".".join([*self.scope, node.name])] = [name for name in names if name]
         self.enter(node, "c")
 

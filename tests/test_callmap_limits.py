@@ -382,3 +382,71 @@ def test_a_failed_save_of_any_kind_leaves_no_temporary_file_and_no_open_descript
         monkeypatch.undo()
         assert mapper.problem and list(cache.glob("*.tmp")) == []
         assert len(os.listdir("/proc/self/fd")) <= before
+
+
+PYTHON_TEMPLATE = "\n".join(["__pycache__/", "*.py[cod]", "*$py.class", "*.so", ".Python", "build/", "develop-eggs/", "dist/",
+                             "downloads/", "eggs/", ".eggs/", "lib64/", "parts/", "sdist/", "var/", "wheels/", "*.egg-info/",
+                             ".installed.cfg", "*.egg", "*.manifest", "*.spec", "pip-log.txt", "htmlcov/", ".tox/", ".coverage",
+                             ".cache", "nosetests.xml", "coverage.xml", "*.cover", "*.log", "*.mo", "*.pot", "local_settings.py",
+                             "db.sqlite3", "instance/", ".webassets-cache", "docs/_build/", "target/", ".ipynb_checkpoints",
+                             ".env", ".venv", "env/", "venv/", "ENV/", ".spyderproject", ".mypy_cache/", ".pytest_cache/"]) + "\n"
+NODE_TEMPLATE = "node_modules/\nout/\n.next/\n*.tsbuildinfo\nnpm-debug.log*\ncoverage/\n"
+
+
+def test_an_ordinary_monorepo_never_leaks_ignored_folders_or_shows_the_budget_note(tmp_path):
+    write(tmp_path, ".gitignore", PYTHON_TEMPLATE)
+    write(tmp_path, "packages/web/.gitignore", NODE_TEMPLATE)
+    for number in range(6000):
+        write(tmp_path, f"packages/api/m{number // 100}/f{number}.txt", "plain\n")
+    for number in range(300):
+        write(tmp_path, f"packages/web/out/o{number}.txt", "LEAKMARK\n")
+    write(tmp_path, "packages/web/src/ok.txt", "LEAKMARK kept\n")
+    answer = ask(workspace_for(tmp_path), "search_code", query="LEAKMARK")
+    assert "packages/web/out" not in answer and "packages/web/src/ok.txt" in answer
+    assert "too costly" not in answer
+
+
+def test_the_costly_rules_stay_fast_even_though_plain_rules_cost_nothing(tmp_path):
+    write(tmp_path, ".gitignore", "\n".join(alternating_rule(8, f"n{number}.py") for number in range(1000)) + "\nout/\n")
+    deep = "/".join(f"d{level}" for level in range(30))
+    for number in range(20):
+        write(tmp_path, f"{deep}/app{number}.py", f"def start{number}():\n    pass\n")
+    write(tmp_path, "out/hidden.py", "def start3():\n    pass\n")
+    started = time.monotonic()
+    answer = ask(workspace_for(tmp_path), "search_code", query="start3")
+    assert time.monotonic() - started < 3
+    assert "out/hidden.py" not in answer and "too costly" in answer
+
+
+def test_two_helpers_searching_one_workspace_never_trip_over_the_shared_rules(tmp_path):
+    for number in range(300):
+        write(tmp_path, f"m{number}.py", f"def f{number}():\n    pass\n")
+    for folder in range(300):
+        write(tmp_path, f"d{folder}/.gitignore", "*.log\n")
+        write(tmp_path, f"d{folder}/n.txt", "text\n")
+    errors = []
+
+    def loop(name, arguments):
+        try:
+            for _ in range(8):
+                answer = ask(workspace, name, **arguments)
+                assert not answer.startswith("Error"), answer
+        except BaseException as error:
+            errors.append(error)
+
+    for _ in range(8):
+        workspace = workspace_for(tmp_path)
+        threads = [threading.Thread(target=loop, args=("search_code", {"query": "text"})),
+                   threading.Thread(target=loop, args=("impact", {"target": "f1"}))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    assert errors == []
+
+
+def test_a_generic_base_class_counts_as_an_ancestor(tmp_path):
+    write(tmp_path, "a.py", "class Base:\n    def on_base(self):\n        pass\n\n\nclass Child(Base[int]):\n"
+                            "    def wire(self, bus):\n        bus.subscribe(self.on_base)\n")
+    answer = ask(workspace_for(tmp_path), "impact", target="Base.on_base", depth=1)
+    assert "Child.wire" in answer and "[likely]" in answer
