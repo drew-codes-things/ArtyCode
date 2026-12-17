@@ -122,8 +122,8 @@ LINE_TOO_LONG_REFUSAL = ("a shell line can't reach {most} bytes: the terminal ke
                          "line would run cut short; write long commands to a file instead")
 SETTINGS_CHANGED_REFUSAL = ("this shell's line settings changed (stty, or a program that reads keys one at a time), so "
                             "typed text may not mean what it shows and ctrl-u may not clear the line; nothing but "
-                            "ctrl-c is typed into it. Ask the user to reset them by typing `stty sane` themselves "
-                            "(terminal_handover), or stop the terminal")
+                            "ctrl-c is typed into it. Ask the user to reset them by typing `stty sane -istrip` "
+                            "themselves (terminal_handover), or stop the terminal")
 SPECIAL_CHARACTER_REFUSAL = ("the text holds a character this shell's terminal treats as a control key (set with "
                              "stty), so it is refused")
 EOF_REFUSAL = ("ctrl-d in a shell hands the unfinished line to the shell without Enter, so it is sent only on an "

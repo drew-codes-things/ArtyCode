@@ -298,7 +298,7 @@ for the rest of the session.
     off, or the erase, kill, word-erase, end-of-file, end-of-line, literal-next, interrupt, reprint or discard
     character changed, say by `stty kill @` or `stty -icanon`; or the signal keys, extended keys, case folding,
     eighth-bit stripping or carriage-return handling switched, say by `stty -isig` or `stty iuclc`), or can't be
-    read, nothing but Ctrl-C is typed into that shell: the model is told to ask you to type `stty sane` yourself in
+    read, nothing but Ctrl-C is typed into that shell: the model is told to ask you to type `stty sane -istrip` yourself in
     a handover, or to stop the terminal.
     `stty` lines get the state-change warning, and text holding a character the terminal currently treats as a
     control key is refused.
