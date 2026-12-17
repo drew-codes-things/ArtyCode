@@ -64,9 +64,21 @@ shell's PATH.
 
 ## VS Code
 
-VS Code has no built-in support for the protocol; install an extension that is an ACP client and add ArtyCode as a
-custom agent there. Whatever the extension calls the fields, it needs the same command and argument: run
-`arty-cli` with the argument `acp`, over standard input and output.
+ArtyCode has its own VS Code extension, Arty for VS Code, so no third-party ACP extension is needed. It starts
+`arty-cli acp` itself, shows the chat in a side panel, opens each proposed file change as a diff in the editor, and
+asks the permission questions in VS Code (closing one counts as no). It installs from a `.vsix` file; there is no
+store listing.
+
+```bash
+python3 editors/vscode/package_vsix.py       # writes editors/vscode/Arty-for-VS-Code.vsix
+code --install-extension editors/vscode/Arty-for-VS-Code.vsix
+```
+
+Log in once in a terminal first (`arty-cli login`). The settings are `arty.cliPath` (default `arty-cli`) and
+`arty.extraArgs` (such as `--auto-edit`); see [editors/vscode/README.md](../editors/vscode/README.md).
+
+Another editor, or VS Code with a different ACP client extension, works the same way as the ones above: add ArtyCode
+as a custom agent whose command is `arty-cli` with the argument `acp`, over standard input and output.
 
 ## What the editor sees
 

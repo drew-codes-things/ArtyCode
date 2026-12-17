@@ -1,0 +1,51 @@
+{
+  "name": "arty-for-vscode",
+  "displayName": "Arty for VS Code",
+  "description": "Chat with ArtyCode in a side panel, review its edits as diffs and answer its permission questions, all inside VS Code.",
+  "version": "0.1.0",
+  "publisher": "drew-codes-things",
+  "license": "SEE LICENSE IN LICENSE.txt",
+  "engines": { "vscode": "^1.80.0" },
+  "categories": ["AI", "Chat"],
+  "main": "./extension.js",
+  "activationEvents": ["onView:arty.chat"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false, "description": "Arty for VS Code starts a program that reads and edits files in the folder." },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [{ "id": "arty", "title": "Arty", "icon": "media/arty.svg" }]
+    },
+    "views": {
+      "arty": [{ "type": "webview", "id": "arty.chat", "name": "ArtyCode" }]
+    },
+    "commands": [
+      { "command": "arty.newChat", "title": "Arty: New chat" },
+      { "command": "arty.stop", "title": "Arty: Stop" },
+      { "command": "arty.openSettings", "title": "Arty: Open settings" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "arty.newChat", "when": "view == arty.chat", "group": "navigation@1" },
+        { "command": "arty.stop", "when": "view == arty.chat", "group": "navigation@2" }
+      ]
+    },
+    "configuration": {
+      "title": "Arty",
+      "properties": {
+        "arty.cliPath": {
+          "type": "string",
+          "default": "arty-cli",
+          "markdownDescription": "The `arty-cli` program to start. A bare name is looked up on the PATH; give a full path if VS Code does not see yours."
+        },
+        "arty.extraArgs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "markdownDescription": "Extra arguments placed after `acp`, one per entry, for example `--auto-edit` or `--model`. They are passed as a list, never through a shell."
+        }
+      }
+    }
+  }
+}

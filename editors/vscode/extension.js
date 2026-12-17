@@ -1,0 +1,206 @@
+'use strict';
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const vscode = require('vscode');
+const { AcpClient } = require('./lib/client');
+const { confinePath } = require('./lib/paths');
+const { panelHtml, makeNonce } = require('./lib/panel_html');
+const { toPanelMessage, diffOf, outcomeFor, cleanText } = require('./lib/view');
+
+const VIEW_ID = 'arty.chat';
+const DIFF_SCHEME = 'arty-proposed';
+const EMPTY_TEXT = '';
+
+class ProposedTexts {
+  constructor() {
+    this.texts = new Map();
+    this.counter = 0;
+    this.changed = new vscode.EventEmitter();
+    this.onDidChange = this.changed.event;
+  }
+
+  provideTextDocumentContent(uri) {
+    return this.texts.get(uri.toString()) || EMPTY_TEXT;
+  }
+
+  add(name, side, text) {
+    this.counter += 1;
+    const uri = vscode.Uri.from({ scheme: DIFF_SCHEME, path: `/${this.counter}/${name}`, query: side });
+    this.texts.set(uri.toString(), text);
+    return uri;
+  }
+}
+
+class ChatController {
+  constructor(context, proposed) {
+    this.context = context;
+    this.proposed = proposed;
+    this.view = null;
+    this.client = null;
+    this.starting = null;
+    this.busy = false;
+  }
+
+  attach(view) {
+    this.view = view;
+    const mediaRoot = vscode.Uri.joinPath(this.context.extensionUri, 'media');
+    view.webview.options = { enableScripts: true, localResourceRoots: [mediaRoot] };
+    view.webview.html = panelHtml({
+      cspSource: view.webview.cspSource,
+      scriptUri: view.webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'panel.js')).toString(),
+      styleUri: view.webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'panel.css')).toString(),
+      nonce: makeNonce(),
+    });
+    view.webview.onDidReceiveMessage((message) => this.handleWebviewMessage(message));
+    view.onDidDispose(() => {
+      this.view = null;
+    });
+  }
+
+  post(message) {
+    if (this.view) this.view.webview.postMessage(message);
+  }
+
+  notice(text) {
+    this.post({ type: 'notice', text });
+  }
+
+  workingFolder() {
+    const folders = vscode.workspace.workspaceFolders;
+    return folders && folders.length > 0 ? folders[0].uri.fsPath : null;
+  }
+
+  handleWebviewMessage(message) {
+    if (!message || typeof message !== 'object') return;
+    if (message.type === 'prompt' && typeof message.text === 'string') this.sendPrompt(message.text);
+    else if (message.type === 'stop') this.stop();
+  }
+
+  async ensureClient() {
+    if (this.client) return this.client;
+    if (this.starting) return this.starting;
+    const folder = this.workingFolder();
+    if (!folder) throw new Error('Open a folder first: Arty works inside the first folder of the workspace.');
+    const settings = vscode.workspace.getConfiguration('arty');
+    const extra = settings.get('extraArgs', []).filter((arg) => typeof arg === 'string');
+    const client = new AcpClient({
+      command: settings.get('cliPath', 'arty-cli') || 'arty-cli',
+      args: ['acp', ...extra],
+      cwd: folder,
+      spawn,
+      onUpdate: (update) => this.showUpdate(update),
+      onPermission: (params) => this.askPermission(params, folder),
+      onError: (text) => this.notice(text),
+      onExit: (code, signal) => {
+        this.notice(`ArtyCode ended (${signal || code}). Start a new chat to continue.`);
+        if (this.client === client) this.client = null;
+        this.setBusy(false);
+      },
+    });
+    this.starting = client.start().then(
+      () => {
+        this.client = client;
+        this.starting = null;
+        return client;
+      },
+      (error) => {
+        this.starting = null;
+        client.dispose();
+        throw error;
+      }
+    );
+    return this.starting;
+  }
+
+  showUpdate(update) {
+    const message = toPanelMessage(update);
+    if (message) this.post(message);
+  }
+
+  setBusy(value) {
+    this.busy = value;
+    this.post({ type: 'busy', value });
+  }
+
+  async sendPrompt(text) {
+    if (this.busy) return;
+    this.setBusy(true);
+    try {
+      const client = await this.ensureClient();
+      const stop = await client.prompt(text);
+      if (stop === 'cancelled') this.notice('Stopped.');
+    } catch (error) {
+      this.notice(error.message);
+    } finally {
+      this.post({ type: 'endTurn' });
+      this.setBusy(false);
+    }
+  }
+
+  stop() {
+    if (this.client) this.client.cancel();
+  }
+
+  newChat() {
+    this.disposeClient();
+    this.post({ type: 'reset' });
+    this.setBusy(false);
+  }
+
+  disposeClient() {
+    if (this.client) this.client.dispose();
+    this.client = null;
+  }
+
+  async showDiff(diff, folder) {
+    let target;
+    try {
+      target = confinePath(folder, diff.path);
+    } catch (error) {
+      this.notice(`Not showing a diff: ${error.message}`);
+      return;
+    }
+    const name = path.relative(folder, target) || path.basename(target);
+    const before = this.proposed.add(name, 'before', typeof diff.oldText === 'string' ? diff.oldText : EMPTY_TEXT);
+    const after = this.proposed.add(name, 'after', diff.newText);
+    await vscode.commands.executeCommand('vscode.diff', before, after, `Arty proposes: ${name}`, { preview: true, preserveFocus: true });
+  }
+
+  async askPermission(params, folder) {
+    const toolCall = (params && params.toolCall) || {};
+    const options = Array.isArray(params && params.options) ? params.options : [];
+    const diff = diffOf(toolCall);
+    if (diff) await this.showDiff(diff, folder);
+    const names = options.map((option) => cleanText(option.name)).filter((name) => name);
+    const title = cleanText(toolCall.title) || 'ArtyCode asks permission';
+    const detail = diff ? `Review the diff in the editor first. Closing this question answers no.` : 'Closing this question answers no.';
+    const chosen = await vscode.window.showWarningMessage(title, { modal: true, detail }, ...names);
+    return outcomeFor(
+      options.map((option) => ({ ...option, name: cleanText(option.name) })),
+      chosen
+    );
+  }
+}
+
+function activate(context) {
+  const proposed = new ProposedTexts();
+  const controller = new ChatController(context, proposed);
+  context.subscriptions.push(
+    vscode.workspace.registerTextDocumentContentProvider(DIFF_SCHEME, proposed),
+    vscode.window.registerWebviewViewProvider(
+      VIEW_ID,
+      { resolveWebviewView: (view) => controller.attach(view) },
+      { webviewOptions: { retainContextWhenHidden: true } }
+    ),
+    vscode.commands.registerCommand('arty.newChat', () => controller.newChat()),
+    vscode.commands.registerCommand('arty.stop', () => controller.stop()),
+    vscode.commands.registerCommand('arty.openSettings', () =>
+      vscode.commands.executeCommand('workbench.action.openSettings', '@ext:drew-codes-things.arty-for-vscode')
+    ),
+    { dispose: () => controller.disposeClient() }
+  );
+}
+
+function deactivate() {}
+
+module.exports = { activate, deactivate };
