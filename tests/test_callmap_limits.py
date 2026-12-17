@@ -540,6 +540,14 @@ ORDER_CASES = [
     ("**/\n", ["d/x.txt", "x.txt"]),
     ("[!]\n[]x\nz.txt\n", ["[!]", "[]x", "z.txt", "a", "!"]),
     ("*.min.*\n*foo*bar\n", ["a.min.js", "x/a.min.css", "foobar", "foo1bar", "ab.js"]),
+    ("src/a[!b]*.py\n", ["src/a/x.py", "src/ac.py", "src/ab.py", "src/a.py"]),
+    ("docs/v[!0]*\n", ["docs/v/readme.md", "docs/v1.md", "docs/v0.md"]),
+    ("/out[+-0]x\n", ["out/x", "out,x", "out+x", "out0x"]),
+    ("/[a-c][!a]*?\n", ["b/b/bb", "c/.c", "ab", "bb", "bc"]),
+    ("[z-a]x.txt\n", ["zx.txt", "ax.txt", "-x.txt"]),
+    ("*.[z-a]\n", ["f.z", "f.a"]),
+    ("[a-cz-a]x.txt\n", ["bx.txt", "zx.txt", "dx.txt"]),
+    ("[!z-a]x.txt\n", ["bx.txt", "zx.txt"]),
     ("[!]a]x.txt\n[^]b]y.txt\n", ["bx.txt", "ax.txt", "]x.txt", "cy.txt", "by.txt", "]y.txt"]),
 ]
 
@@ -579,14 +587,6 @@ def test_two_star_rules_against_long_repetitive_names_stay_fast(tmp_path):
     assert not answer.startswith("Error")
 
 
-def test_a_rule_with_an_impossible_range_is_dropped_without_a_note(tmp_path):
-    write(tmp_path, ".gitignore", "[z-a]x.txt\n")
-    write(tmp_path, "app.py", "def start():\n    pass\n")
-    answer = ask(workspace_for(tmp_path), "search_code", query="start")
-    assert "too costly to check fully" not in answer
-    assert "app.py" in answer
-
-
 def test_many_two_star_rules_do_not_use_up_the_budget_for_other_rules(tmp_path):
     import shutil
     rules = [f"*foo*bar{number}" for number in range(40)] + ["*.min.*"]
@@ -618,3 +618,7 @@ def test_adding_an_unrelated_file_does_not_throw_the_index_away(tmp_path):
     write(tmp_path, "notes.txt", "hello\n")
     ask(workspace, "impact", target="start")
     assert workspace.repo_map.index_of[1] is kept
+
+
+def test_glob_tokens_ends_on_an_unterminated_class():
+    assert codesearch.glob_tokens("a[")[0] == "a"

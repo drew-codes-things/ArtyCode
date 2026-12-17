@@ -138,7 +138,7 @@ def compiled_segment(pattern: str) -> re.Pattern | None:
     if has_unterminated_class(pattern):
         return NEVER_MATCHES
     try:
-        return re.compile(fnmatch.translate(pattern))
+        return re.compile(glob_segment_regex(pattern) + r"\Z")
     except re.error:
         return NEVER_MATCHES
 
@@ -243,6 +243,32 @@ def has_unterminated_class(segment: str) -> bool:
     return False
 
 
+def escape_in_class(character: str) -> str:
+    return "\\" + character if character in "\\[]^-" else character
+
+
+def class_items(body: str) -> str:
+    out, position = [], 0
+    while position < len(body):
+        is_range = position + 2 < len(body) and body[position + 1] == "-"
+        if is_range and body[position] <= body[position + 2]:
+            out.append(escape_in_class(body[position]) + "-" + escape_in_class(body[position + 2]))
+            position += 3
+        elif is_range:
+            out.append(escape_in_class(body[position]))
+            position += 3
+        else:
+            out.append(escape_in_class(body[position]))
+            position += 1
+    return "".join(out)
+
+
+def class_token(body: str) -> str:
+    negation = body.startswith(("!", "^"))
+    items = class_items(body[1:] if negation else body)
+    return "(?!/)[" + ("^" if negation else "") + items + "]"
+
+
 def glob_tokens(segment: str) -> list[str]:
     tokens, position = [], 0
     while position < len(segment):
@@ -254,12 +280,11 @@ def glob_tokens(segment: str) -> list[str]:
             tokens.append("[^/]")
         elif character == "[":
             close = class_close(segment, position)
-            body = segment[position + 1:close]
-            negation = body.startswith(("!", "^"))
-            body = body[1:] if negation else body
-            escaped = body.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
-            tokens.append("[" + ("^" if negation else "") + escaped + "]")
-            position = close
+            if close == -1:
+                tokens.append(re.escape(character))
+            else:
+                tokens.append(class_token(segment[position + 1:close]))
+                position = close
         else:
             tokens.append(re.escape(character))
         position += 1
