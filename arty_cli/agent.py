@@ -7,8 +7,8 @@ from pathlib import Path
 
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
-from arty_cli import (auto_watch, checks, claims, context, finish, hooks, learned, offering, permissions, plans, prune, pullrequests,
-                      receipts, remote, repair, review, rules, sandbox, tools, wake, worktrees)
+from arty_cli import (auto_watch, checks, claims, codemode, context, finish, hooks, learned, offering, permissions, plans,
+                      prune, pullrequests, receipts, remote, repair, review, rules, sandbox, tools, wake, worktrees)
 from arty_cli import settings as settings_module
 
 STUCK_REPEATS = 3
@@ -99,7 +99,8 @@ STEP_LABELS = {"read_file": "Read", "write_file": "Write", "edit_file": "Edit", 
                "command_output": "Read the output of job", "stop_command": "Stop job",
                "todo_write": "Update the checklist", "web_fetch": "Fetch", "search_transcripts": "Search the transcripts for", "web_search": "Search the web for",
                "explore": "Explore", HELPER_TOOL: "Hand to the helper", "skill": "Load the skill",
-               permissions.PLAN_TOOL: "Present the plan", plans.PROGRESS_TOOL: "Tick plan step"}
+               permissions.PLAN_TOOL: "Present the plan", plans.PROGRESS_TOOL: "Tick plan step",
+               codemode.TOOL: codemode.STEP_LABEL}
 STEP_JOINS = {"explore": ": "}
 ACTIVE_LEADS = (("Read the output of job", "Reading the output of job"), ("Search the web for", "Searching the web for"), ("Search the transcripts for", "Searching the transcripts for"),
                 ("Update the checklist", "Updating the checklist"), ("Present the plan", "Presenting the plan"),
@@ -136,6 +137,7 @@ EXPLORE_DEFINITION = tools.function(
 EXPLORER_PROMPT = ("You are a helper inside ArtyCode. Answer the one question you are given by looking through the "
                    "project with your tools. Only look; never try to change anything. Reply briefly with what you "
                    "found, naming files and line numbers.")
+NOT_FROM_SCRIPTS = frozenset({codemode.TOOL, EXPLORE_NAME, HELPER_TOOL, permissions.PLAN_TOOL, finish.UNDO_TOOL})
 PLAN_DEFINITION = tools.function(
     permissions.PLAN_TOOL,
     "Plan mode is on. When you have looked enough, present your plan here: the steps, the files you will change "
@@ -238,6 +240,8 @@ def outcome_line(name: str, result: str) -> tuple[str, bool]:
         return read_outcome(result), False
     if name == "todo_write":
         return checklist_outcome(result), False
+    if name == codemode.TOOL:
+        return codemode.summary_line(result), False
     if name in COUNTED_RESULTS and not result.startswith(NOTHING_FOUND_LEADS):
         return counted(listed_count(result), *COUNTED_RESULTS[name]), False
     return one_line(result), False
@@ -284,9 +288,10 @@ def anchor_note(request: str, todos: list[dict]) -> str:
     return f"{ANCHOR_LEAD}\n{shown}\n{ANCHOR_CHECKLIST_LEAD}\n{listed}"
 
 
-def offered_definitions(extras, situational=None) -> list[dict]:
+def offered_definitions(extras, situational=None, code_mode: bool = False) -> list[dict]:
     custom = [helper_definition(extras.helpers)] if extras.helpers else []
-    listed = tools.DEFINITIONS + [EXPLORE_DEFINITION] + custom + extras.definitions()
+    scripted = [codemode.DEFINITION] if code_mode else []
+    listed = tools.DEFINITIONS + [EXPLORE_DEFINITION] + custom + extras.definitions() + scripted
     return offering.kept(listed + ([pullrequests.DEFINITION] if situational is not None else []), situational)
 
 
@@ -455,9 +460,24 @@ def gate_refusal(name: str, arguments: dict, gate, extras, decision: str = "", r
     if decision == hooks.ALLOW and gate.mode != permissions.PLAN:
         return gate.check_auto_change(name, arguments) if hook_allow_stays_checked(name, gate) else None
     if decision == hooks.ASK and not gate.runs_like_auto():
-        return gate.confirm(f"A hook asks you to confirm {activity_line(name, arguments)}"
-                            f"{f' ({reason})' if reason else ''}?")
+        return confirm_hook_ask(name, arguments, gate, reason)
     return extras.check(name, arguments, gate) if extras.handles(name) else gate.check(name, arguments)
+
+
+def confirm_hook_ask(name: str, arguments: dict, gate, reason: str) -> str | None:
+    return gate.confirm(f"A hook asks you to confirm {activity_line(name, arguments)}"
+                        f"{f' ({reason})' if reason else ''}?")
+
+
+def script_refusal(arguments: dict, gate, decision: str, reason: str) -> str | None:
+    denied = gate.rule_refusal(codemode.TOOL, arguments)
+    if denied:
+        return denied
+    if gate.rule_asks(codemode.TOOL, arguments):
+        return gate.confirm_rule_ask(codemode.TOOL, arguments)
+    if decision == hooks.ASK and not gate.runs_like_auto():
+        return confirm_hook_ask(codemode.TOOL, arguments, gate, reason)
+    return None
 
 
 def reason_not_to_run(name: str, arguments: dict, workspace, gate, extras, decision: str, reason: str) -> str | None:
@@ -590,7 +610,7 @@ def run_where_allowed(name: str, arguments: dict, workspace, gate) -> str:
 
 
 def performed(name: str, arguments: dict, workspace, gate, extras, done: list, decision: str = "",
-              reason: str = "") -> str:
+              reason: str = "", on_refused=None) -> str:
     try:
         refusal = reason_not_to_run(name, arguments, workspace, gate, extras, decision, reason)
     except (tools.ToolError, OSError, ValueError) as error:
@@ -598,6 +618,8 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
         return f"Error: {error}"
     if refusal:
         claims.record(workspace, name, arguments, refusal, ran=False)
+        if on_refused is not None:
+            on_refused()
         return refusal
     if extras.handles(name):
         result = receipts.around(workspace, extras.may_change_things(name), name, arguments,
@@ -655,7 +677,7 @@ def working(screen, line: str, on_main_thread: bool):
     return shown(active_line(line)) if shown is not None and on_main_thread else contextlib.nullcontext()
 
 
-def result_of(call: dict, helpers: Helpers, can_explore: bool, done: list, extras) -> str:
+def result_of(call: dict, helpers: Helpers, can_explore: bool, done: list, extras, on_refused=None) -> str:
     name, arguments, problem = call_parts(call, helpers.offered)
     if arguments is None:
         return problem
@@ -665,11 +687,14 @@ def result_of(call: dict, helpers: Helpers, can_explore: bool, done: list, extra
     if before.blocked:
         blocked = f"{HOOK_BLOCKED} {before.feedback}".strip()
         tell(helpers.screen, "show_outcome", one_line(blocked), True)
+        if on_refused is not None:
+            on_refused()
         return blocked
     if not is_known_tool(name, helpers.offered, extras):
         return f"{repair.UNKNOWN_TOOL_LEAD} {name}. {repair.unknown_tool_help(helpers.offered)}"
-    with working(helpers.screen, step_line(name, arguments), threading.current_thread() is helpers.asking_thread):
-        result = tool_result(name, arguments, helpers, can_explore, done, extras, before)
+    on_main_thread = threading.current_thread() is helpers.asking_thread
+    with working(helpers.screen, step_line(name, arguments), on_main_thread and name != codemode.TOOL):
+        result = tool_result(name, arguments, helpers, can_explore, done, extras, before, on_refused)
     tell(helpers.screen, "show_outcome", *outcome_line(name, result))
     if name == "todo_write" and not result.startswith(ERROR_LEAD):
         tell(helpers.screen, "show_todos", helpers.workspace.todos)
@@ -686,7 +711,11 @@ def result_of(call: dict, helpers: Helpers, can_explore: bool, done: list, extra
     return f"{result}\n\n{HOOK_FEEDBACK} {after.feedback}".rstrip() if after.blocked else result
 
 
-def tool_result(name: str, arguments: dict, helpers: Helpers, can_explore: bool, done: list, extras, before) -> str:
+def tool_result(name: str, arguments: dict, helpers: Helpers, can_explore: bool, done: list, extras, before,
+                on_refused=None) -> str:
+    if name == codemode.TOOL:
+        refusal = script_refusal(arguments, helpers.gate, before.decision, before.feedback)
+        return refusal or script_result(arguments, helpers, done, extras)
     if name == "explore":
         if not can_explore:
             return "Error: a helper can't start another helper; look for it yourself"
@@ -698,7 +727,51 @@ def tool_result(name: str, arguments: dict, helpers: Helpers, can_explore: bool,
     if name == plans.PROGRESS_TOOL and can_explore:
         return plans.record_progress(helpers.workspace, arguments)
     return performed(name, arguments, helpers.workspace, helpers.gate, extras, done, before.decision,
-                     before.feedback)
+                     before.feedback, on_refused)
+
+
+def script_parameters(offered: list[dict]) -> dict[str, list[str]]:
+    found = {}
+    for definition in offered:
+        function = definition.get("function") or {}
+        name = function.get("name") or ""
+        if name and name not in NOT_FROM_SCRIPTS:
+            found[name] = list((function.get("parameters") or {}).get("properties") or {})
+    return found
+
+
+def scripted_call_line(name: str, arguments: dict, result: str | None) -> str:
+    line = step_line(name, arguments)
+    return line if result is None else f"{line}: {outcome_line(name, result)[0]}"
+
+
+def is_refusal(result: str, refused: bool) -> bool:
+    return (refused and not result.startswith(ERROR_LEAD)) or result.startswith(permissions.REFUSED_LEAD)
+
+
+def scripted_call(helpers: Helpers, done: list, extras):
+    def call_tool(name: str, arguments: dict) -> tuple[str, bool]:
+        refused = []
+        repaired = repair.repaired_keys(arguments, repair.properties_of(repair.definition_named(name, helpers.offered)))
+        call = {"id": "", "type": "function", "function": {"name": name, "arguments": repaired}}
+        result = result_of(call, helpers, False, done, extras, lambda: refused.append(name))
+        return result, is_refusal(result, bool(refused))
+
+    return call_tool
+
+
+def script_result(arguments: dict, helpers: Helpers, done: list, extras) -> str:
+    if codemode.TOOL not in repair.tool_names(helpers.offered):
+        return f"{repair.UNKNOWN_TOOL_LEAD} {codemode.TOOL}. {repair.unknown_tool_help(helpers.offered)}"
+    try:
+        script = codemode.script_of(arguments)
+    except codemode.ScriptError as error:
+        return f"Error: {error.problem}"
+    for line in codemode.shown_lines(script):
+        tell(helpers.screen, "show_activity", line)
+    outcome = codemode.run(script, script_parameters(helpers.offered), scripted_call(helpers, done, extras),
+                           scripted_call_line, NOT_FROM_SCRIPTS)
+    return codemode.result_text(outcome, helpers.workspace.result_chars)
 
 
 def is_explore(call: dict) -> bool:

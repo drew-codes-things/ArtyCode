@@ -129,6 +129,11 @@ class Settings:
         entries = [*profiles_matching(self.project_model_overrides, model), *profiles_matching(self.model_overrides, model)]
         return merged_profile(model, entries) if entries else None
 
+    def code_mode_for(self, model: str) -> bool | None:
+        stated = [entry.code_mode for entry in profiles_matching(self.model_overrides, model)
+                  if entry.code_mode is not None]
+        return stated[0] if stated else None
+
     def context_comes_from_project(self, model: str) -> bool:
         return any(entry.context_tokens for entry in profiles_matching(self.project_model_overrides, model))
 
@@ -249,6 +254,14 @@ def temperature_or_none(value, path: Path) -> float | None:
     return float(value)
 
 
+def switch_or_none(value, name: str, path: Path) -> bool | None:
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise SettingsError(f"{name} in model_overrides in {path} should be true or false, not {value!r}.")
+    return value
+
+
 def count_or_none(value, name: str, path: Path) -> int | None:
     if value in (None, ""):
         return None
@@ -275,7 +288,8 @@ def stored_overrides_in(value, path: Path) -> tuple[ModelOverride, ...]:
         found.append(ModelOverride(entry["model"], count_or_none(entry.get("context_tokens"), "context_tokens", path),
                                    count_or_none(entry.get("output_tokens"), "output_tokens", path), thinking,
                                    tool_format, temperature_or_none(entry.get("temperature"), path),
-                                   count_or_none(entry.get("thinking_tokens"), "thinking_tokens", path)))
+                                   count_or_none(entry.get("thinking_tokens"), "thinking_tokens", path),
+                                   switch_or_none(entry.get("code_mode"), "code_mode", path)))
     return tuple(found)
 
 

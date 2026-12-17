@@ -1,0 +1,124 @@
+[
+  {
+    "name": "count todos",
+    "request": "How many lines contain TODO across all the .py files in this project? Answer with the number.",
+    "files": {
+      "a.py": "# TODO tidy\nx = 1  # TODO name\ny = 2\n# TODO test\n",
+      "b.py": "print('nothing to do')\n",
+      "pkg/c.py": "# TODO one\n# TODO two\nz = 3\n# TODO three\n# TODO four\n"
+    },
+    "answer_has": ["7"]
+  },
+  {
+    "name": "find a definition",
+    "request": "Which file defines the function parse_header, and on which line? Answer as path:line.",
+    "files": {
+      "src/net/http.py": "import re\n\nHEADER = re.compile(r'^(\\w+): (.*)$')\n\n\ndef read_line(stream):\n    return stream.readline()\n\n\ndef split_parts(text):\n    return text.split(':', 1)\n\ndef parse_header(line):\n    found = HEADER.match(line)\n    return found.groups() if found else None\n",
+      "src/net/client.py": "from src.net.http import parse_header\n\n\ndef first(lines):\n    return parse_header(lines[0])\n",
+      "src/app.py": "from src.net import client\n"
+    },
+    "answer_has": ["src/net/http.py", "13"]
+  },
+  {
+    "name": "total lines",
+    "request": "How many lines are there in total across the three files in notes/? Answer with one number.",
+    "files": {
+      "notes/a.txt": "one\ntwo\nthree\nfour\n",
+      "notes/b.txt": "1\n2\n3\n4\n5\n6\n",
+      "notes/c.txt": "a\nb\nc\nd\ne\nf\ng\nh\ni\n"
+    },
+    "answer_has": ["19"]
+  },
+  {
+    "name": "versions match",
+    "request": "Does the version in pyproject.toml match __version__ in pkg/__init__.py? Give both versions.",
+    "files": {
+      "pyproject.toml": "[project]\nname = \"pkg\"\nversion = \"1.4.2\"\n",
+      "pkg/__init__.py": "__version__ = \"1.4.1\"\n"
+    },
+    "answer_has": ["1.4.2", "1.4.1"]
+  },
+  {
+    "name": "rename a constant",
+    "request": "Rename the constant MAX_RETRIES to RETRY_LIMIT everywhere in the project, its definition and every use, then say which files you changed.",
+    "files": {
+      "config.py": "MAX_RETRIES = 3\nTIMEOUT = 10\n",
+      "client.py": "from config import MAX_RETRIES\n\n\ndef tries():\n    return range(MAX_RETRIES)\n",
+      "worker.py": "import config\n\nLIMIT = config.MAX_RETRIES * 2\n"
+    },
+    "file_has": {"config.py": "RETRY_LIMIT = 3", "client.py": "range(RETRY_LIMIT)", "worker.py": "config.RETRY_LIMIT"},
+    "file_lacks": {"config.py": "MAX_RETRIES", "client.py": "MAX_RETRIES", "worker.py": "MAX_RETRIES"}
+  },
+  {
+    "name": "who imports storage",
+    "request": "Which Python files import the module storage? List their paths.",
+    "files": {
+      "app.py": "import storage\n\nstorage.save('x')\n",
+      "jobs/run.py": "from storage import save\n\nsave('y')\n",
+      "tools/report.py": "import json\n\nprint(json.dumps({'storage': 'none'}))\n",
+      "tests/test_store.py": "import storage as kept\n\n\ndef test_save():\n    kept.save('z')\n",
+      "storage.py": "def save(value):\n    return value\n"
+    },
+    "answer_has": ["app.py", "jobs/run.py", "tests/test_store.py"],
+    "answer_lacks": ["tools/report.py"]
+  },
+  {
+    "name": "config values",
+    "request": "What port does config/server.json listen on, and what server_url does config/client.json use?",
+    "files": {
+      "config/server.json": "{\"host\": \"0.0.0.0\", \"port\": 8743, \"workers\": 4}\n",
+      "config/client.json": "{\"server_url\": \"http://10.1.2.3:8743\", \"retries\": 2}\n",
+      "config/README.md": "Settings for the server and the client.\n"
+    },
+    "answer_has": ["8743", "10.1.2.3"]
+  },
+  {
+    "name": "most tests",
+    "request": "Which file in tests/ has the most test functions, and how many does it have?",
+    "files": {
+      "tests/test_a.py": "def test_one():\n    pass\n\n\ndef test_two():\n    pass\n\n\ndef test_three():\n    pass\n",
+      "tests/test_b.py": "def test_1():\n    pass\n\n\ndef test_2():\n    pass\n\n\ndef test_3():\n    pass\n\n\ndef test_4():\n    pass\n\n\ndef test_5():\n    pass\n",
+      "tests/test_c.py": "def test_x():\n    pass\n\n\ndef test_y():\n    pass\n"
+    },
+    "answer_has": ["test_b.py", "5"]
+  },
+  {
+    "name": "longest function name",
+    "request": "Across the files in lib/, which function has the longest name? Give just the name.",
+    "files": {
+      "lib/one.py": "def load():\n    pass\n\n\ndef save_everything_now():\n    pass\n",
+      "lib/two.py": "def compute_the_rolling_average_window(values):\n    return values\n\n\ndef f():\n    pass\n",
+      "lib/three.py": "def tidy_up_the_cache():\n    pass\n"
+    },
+    "answer_has": ["compute_the_rolling_average_window"]
+  },
+  {
+    "name": "count links",
+    "request": "How many links starting with https:// are there in total in the Markdown files in docs/?",
+    "files": {
+      "docs/a.md": "# A\n\nSee https://one.example, https://two.example and https://three.example.\nAlso https://four.example\nand https://five.example.\n",
+      "docs/b.md": "# B\n\n- https://six.example\n- https://seven.example\n- https://eight.example\n- https://nine.example\n- https://ten.example\n- https://eleven.example\n- http://not-counted.example\n"
+    },
+    "answer_has": ["11"]
+  },
+  {
+    "name": "turn off debug",
+    "request": "Every settings file under settings/ says debug = True. Change each of them to debug = False.",
+    "files": {
+      "settings/dev.py": "debug = True\nname = 'dev'\n",
+      "settings/test.py": "name = 'test'\ndebug = True\n",
+      "settings/prod.py": "debug = True\n"
+    },
+    "file_has": {"settings/dev.py": "debug = False", "settings/test.py": "debug = False", "settings/prod.py": "debug = False"},
+    "file_lacks": {"settings/dev.py": "debug = True", "settings/test.py": "debug = True", "settings/prod.py": "debug = True"}
+  },
+  {
+    "name": "shared function names",
+    "request": "Which function names are defined in both utils/text.py and utils/files.py?",
+    "files": {
+      "utils/text.py": "def clean(text):\n    return text\n\n\ndef split_words(text):\n    return text.split()\n\n\ndef normalise(text):\n    return text.lower()\n\n\ndef join_lines(lines):\n    return '\\n'.join(lines)\n",
+      "utils/files.py": "def open_safe(path):\n    return open(path)\n\n\ndef normalise(path):\n    return path.strip()\n\n\ndef join_lines(parts):\n    return ''.join(parts)\n\n\ndef size(path):\n    return 0\n"
+    },
+    "answer_has": ["normalise", "join_lines"]
+  }
+]
