@@ -532,6 +532,7 @@ def test_a_docked_program_runs_in_the_sandbox_and_still_reads_a_password(tmp_pat
     assert MADE_UP_PASSWORD not in handed
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="macOS discards input nobody reads, so a write never fills up")
 def test_typing_into_a_program_that_stopped_reading_fails_instead_of_hanging(workspace, monkeypatch):
     monkeypatch.setattr(docked, "WRITE_WAIT_SECONDS", 0.5)
     tools.run("terminal_start", {"command": "sleep 300"}, workspace)
@@ -540,6 +541,18 @@ def test_typing_into_a_program_that_stopped_reading_fails_instead_of_hanging(wor
         if result.startswith("Error:"):
             break
     assert "isn't taking its input" in result
+    assert "[terminal 1 stopped]" in tools.run("terminal_stop", {"terminal": "1"}, workspace)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="only macOS discards input nobody reads")
+def test_typing_into_a_program_that_stopped_reading_never_hangs_on_macos(workspace, monkeypatch):
+    monkeypatch.setattr(docked, "WRITE_WAIT_SECONDS", 0.5)
+    tools.run("terminal_start", {"command": "sleep 300"}, workspace)
+    started = time.monotonic()
+    results = [tools.run("terminal_send", {"terminal": "1", "text": "y" * 2000, "wait_seconds": 0}, workspace)
+               for _round in range(40)]
+    assert time.monotonic() - started < PATIENCE_SECONDS
+    assert not any(result.startswith("Error:") for result in results)
     assert "[terminal 1 stopped]" in tools.run("terminal_stop", {"terminal": "1"}, workspace)
 
 

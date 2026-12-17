@@ -167,8 +167,10 @@ def test_frames_sent_to_the_browser_are_masked_and_read_back_whole(size):
     payload = os.urandom(size)
     ours, theirs = socket.socketpair()
     with ours, theirs:
-        ours.sendall(headless.frame(payload))
+        sender = threading.Thread(target=ours.sendall, args=(headless.frame(payload),))
+        sender.start()
         final, opcode, received = headless.WebSocket(theirs).frame_parts()
+        sender.join()
     assert (final, opcode, received) == (True, headless.TEXT, payload)
     assert headless.frame(payload)[1] & headless.MASK_BIT
 
