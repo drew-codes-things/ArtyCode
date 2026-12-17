@@ -1,3 +1,4 @@
+import shutil
 from pathlib import Path
 
 import pytest
@@ -522,7 +523,8 @@ WRAPPED = [
     "timeout 60 bash -e -c '{inner}'", "env -i bash -e -c '{inner}'", "npx sh -e -c '{inner}'",
     "uv run bash -e -c '{inner}'", "SH=1 sh -e -c '{inner}'", "sh -c '{inner}'",
 ]
-RUNNABLE = [form for form in WRAPPED if not form.startswith(("zsh", "npx", "uv"))]
+NOT_INSTALLED_HERE = ("zsh", "npx", "uv") + (() if shutil.which("timeout") else ("timeout",))
+RUNNABLE = [form for form in WRAPPED if not form.startswith(NOT_INSTALLED_HERE)]
 
 
 @pytest.mark.parametrize("form", WRAPPED)

@@ -2,6 +2,7 @@ import io
 import json
 import os
 import shlex
+import subprocess
 import sys
 import threading
 import time
@@ -48,11 +49,16 @@ def shows(terminal, text: str) -> bool:
 
 
 def gone(pid: int) -> bool:
+    listed = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return not listed or listed[0] in ("Z", "X")
+
+
+def has_input_case_folding() -> bool:
     try:
-        state = Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
-        return True
-    return state[state.rindex(")") + 2] in ("Z", "X")
+        import termios
+    except ImportError:
+        return False
+    return hasattr(termios, "IUCLC")
 
 
 class Keys:
@@ -1096,8 +1102,9 @@ def test_ordinary_characters_are_not_counted_as_unseen(character):
 @pytest.mark.parametrize("shell", SHELLS)
 def test_a_line_longer_than_the_terminal_keeps_is_refused(workspace, shell):
     gate, asked = plain_shell(workspace, command=shell)
-    first = sent(gate, workspace, "touch PWNED_LONG" + " " * 3000, enter=False)
-    second = sent(gate, workspace, " " * 1100 + "--help")
+    most = docked.most_shell_line_bytes(sys.platform)
+    first = sent(gate, workspace, "touch PWNED_LONG" + " " * (most * 3 // 4), enter=False)
+    second = sent(gate, workspace, " " * (most // 3) + "--help")
     assert settled_marks(workspace) == []
     refusal = docked.line_too_long_refusal(sys.platform)
     assert first != refusal and second == refusal
@@ -1211,6 +1218,7 @@ def test_signal_keys_turned_off_stop_all_typing(workspace, shell):
     assert answers[0] == answers[2] == docked.SETTINGS_CHANGED_REFUSAL
 
 
+@pytest.mark.skipif(not has_input_case_folding(), reason="this platform has no input case folding")
 @pytest.mark.parametrize("shell", SHELLS)
 def test_input_case_folding_stops_all_typing(workspace, shell):
     gate, _asked = plain_shell(workspace, command=shell)

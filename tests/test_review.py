@@ -166,6 +166,11 @@ def test_a_file_the_job_changes_after_the_review_is_not_applied(tmp_path):
     assert (project / "a.txt").read_text() == "a\n"
 
 
+def folds_case(folder: Path) -> bool:
+    (folder / "caseprobe").touch()
+    return (folder / "CASEPROBE").exists()
+
+
 def test_git_and_arty_parts_and_hook_files_are_listed_and_never_applied(tmp_path):
     project = repository(tmp_path / "project")
     git_words(project, "config", "core.hooksPath", "tools/hooks")
@@ -178,10 +183,13 @@ def test_git_and_arty_parts_and_hook_files_are_listed_and_never_applied(tmp_path
     (job.copy / "lib" / "ok.py").write_text("ok\n")
     found = review.reviewed(job)
     held = "\n".join(found.held)
+    case_folded = folds_case(tmp_path)
+    if case_folded:
+        held = held.casefold()
     for name in (".gitattributes", "lib/.gitattributes", ".gitmodules", ".gitconfig", ".lfsconfig", ".husky",
                  ".githooks", ".pre-commit-config.yaml", "lefthook.yml", "tools/hooks", ".arty", "lib/.git",
                  "sub/.git", "SUB/.GIT"):
-        assert name in held, (name, held)
+        assert (name.casefold() if case_folded else name) in held, (name, held)
     review.applied(job, found)
     assert (project / "lib" / "ok.py").read_text() == "ok\n"
     planted = [path for path in project.rglob("*")

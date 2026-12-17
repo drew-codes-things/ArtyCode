@@ -4,7 +4,7 @@ import time
 import pytest
 
 from arty_cli import cli, codesearch, repomap, tools
-from tests.scripted import ScriptedBrain, project, session_for
+from tests.scripted import OPEN_DESCRIPTORS, ScriptedBrain, project, session_for
 
 __all__ = ["project"]
 
@@ -371,7 +371,7 @@ def test_a_failed_save_of_any_kind_leaves_no_temporary_file_and_no_open_descript
     write(tmp_path, "a.py", "def f():\n    pass\n")
     for breaking, name in ((json, "dumps"), (os, "fdopen")):
         cache = tmp_path.parent / f"cache-{name}"
-        before = len(os.listdir("/proc/self/fd"))
+        before = len(os.listdir(OPEN_DESCRIPTORS))
 
         def refuse(*arguments, **options):
             raise ValueError("cannot")
@@ -381,7 +381,7 @@ def test_a_failed_save_of_any_kind_leaves_no_temporary_file_and_no_open_descript
         mapper.entries()
         monkeypatch.undo()
         assert mapper.problem and list(cache.glob("*.tmp")) == []
-        assert len(os.listdir("/proc/self/fd")) <= before
+        assert len(os.listdir(OPEN_DESCRIPTORS)) <= before
 
 
 PYTHON_TEMPLATE = "\n".join(

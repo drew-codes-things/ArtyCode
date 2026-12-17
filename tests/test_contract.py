@@ -874,6 +874,7 @@ def test_a_file_whose_name_ends_in_a_carriage_return_is_seen(tmp_path):
 @NEEDS_GIT
 @pytest.mark.skipif(ON_WINDOWS, reason="raw byte names")
 def test_a_file_whose_name_is_not_valid_text_is_seen(tmp_path):
+    scripted.require_raw_byte_names(tmp_path)
     (tmp_path.joinpath(os.fsdecode(b"\xff.txt"))).write_text("one\n")
     workspace = git_project(tmp_path, pytest=rewriting("b'\\xff.txt'"), build=PASSING)
     answer, _messages, _brain = check_pair_run(workspace)

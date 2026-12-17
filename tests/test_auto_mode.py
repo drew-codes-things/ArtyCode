@@ -489,6 +489,12 @@ def test_heredoc_data_into_a_program_with_its_own_script_does_not_ask(workspace)
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="these commands are POSIX shell commands")
 needs_auto_box = pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("bwrap"),
                                     reason="the auto sandbox needs bubblewrap on Linux")
+
+
+def other_platform_problem() -> str:
+    return sandbox.AUTO_PLATFORM_PROBLEM.format(platform=sys.platform)
+
+
 needs_git = pytest.mark.skipif(not shutil.which("git"), reason="needs git")
 
 REVIEW_REPROS = [
@@ -1849,6 +1855,9 @@ def test_own_settings_reached_through_a_link_turn_the_auto_sandbox_off(tmp_path,
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home_folder / ".config"))
     monkeypatch.setattr(admin, "temporary_folders", lambda: [])
     problem = sandbox.auto_problem(project, home_folder, {"XDG_CONFIG_HOME": str(home_folder / ".config")})
+    if not sys.platform.startswith("linux"):
+        assert problem == other_platform_problem()
+        return
     assert "reached through a link" in problem and str(link) in problem
 
 @needs_auto_box
@@ -2380,7 +2389,8 @@ def test_a_project_holding_home_turns_the_auto_sandbox_off_with_the_reason(tmp_p
     home_folder.mkdir()
     monkeypatch.setattr(sandbox, "trusted_bwrap", lambda root, environ=None: "/usr/bin/bwrap")
     monkeypatch.setattr(sandbox, "linked_own_place", lambda root, home, environ: None)
-    assert sandbox.auto_problem(tmp_path / project, home_folder, {}) == sandbox.HOME_PROJECT
+    expected = sandbox.HOME_PROJECT if sys.platform.startswith("linux") else other_platform_problem()
+    assert sandbox.auto_problem(tmp_path / project, home_folder, {}) == expected
 
 
 def committed_repository(root: Path) -> None:

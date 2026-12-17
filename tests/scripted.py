@@ -1,5 +1,7 @@
 import io
 import json
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -8,7 +10,23 @@ from arty_cli import chat_session, cli, context, conversation, login_flow, memor
 
 DREWS_WINDOW = 24_576
 SUMMARY_MARK = "SUMMARY"
+OPEN_DESCRIPTORS = "/dev/fd" if sys.platform == "darwin" else "/proc/self/fd"
 ARTY_CLI_SOURCES = tuple(Path(module.__file__) for module in (cli, chat_session, conversation, screen, login_flow, welcome))
+
+
+def refuses_raw_byte_names(folder) -> bool:
+    raw_probe = os.path.join(os.fsencode(folder), b"probe\xff")
+    try:
+        os.close(os.open(raw_probe, os.O_CREAT | os.O_WRONLY))
+    except OSError:
+        return True
+    os.unlink(raw_probe)
+    return False
+
+
+def require_raw_byte_names(folder) -> None:
+    if refuses_raw_byte_names(folder):
+        pytest.skip("this file system refuses names that are not valid text")
 
 
 def call_of(number: int, name: str, arguments) -> dict:

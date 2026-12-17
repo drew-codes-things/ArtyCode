@@ -88,7 +88,13 @@ def test_a_partial_clone_never_fetches_missing_objects_even_on_an_older_git(plac
     assert shown.returncode != 0 and "checklist" not in shown.stdout
 
 
+def git_knows_no_lazy_fetch() -> bool:
+    asked = subprocess.run(["git", NEWER_GIT_OPTION, "version"], capture_output=True, text=True)
+    return asked.returncode == 0
+
+
 @posix_only
+@pytest.mark.skipif(not git_knows_no_lazy_fetch(), reason="this git is older than the option that stops lazy fetching")
 def test_a_partial_clone_still_answers_from_objects_it_has(place):
     project = partial_clone(place)
     assert commands.git_output(project, "rev-parse", "origin/main")

@@ -16,7 +16,7 @@ from arty_cli import (acp_mcp, acp_server, acp_sessions, acp_wire, agent, auto_w
                        settings, view)
 from tests.acp_client import FakeClient, StreamingBrain, hang_forever
 from tests import fake_http_mcp
-from tests.scripted import project
+from tests.scripted import OPEN_DESCRIPTORS, project, require_raw_byte_names
 
 __all__ = ["project"]
 WRITE = ("write_file", {"path": "made.txt", "content": "hello\n"})
@@ -563,13 +563,13 @@ def test_only_a_few_sessions_stay_open_and_the_oldest_is_torn_down(made, project
     client = made([])
     client.initialize()
     first = client.new_session(project)
-    descriptors = len(os.listdir("/proc/self/fd"))
+    descriptors = len(os.listdir(OPEN_DESCRIPTORS))
     for _ in range(acp_server.MAX_OPEN_SESSIONS + 12):
         client.new_session(project)
     assert len(client.server.open) == acp_server.MAX_OPEN_SESSIONS
     assert first not in client.server.open
     assert len(torn_down) == 13
-    assert len(os.listdir("/proc/self/fd")) - descriptors < 10
+    assert len(os.listdir(OPEN_DESCRIPTORS)) - descriptors < 10
 
 
 def test_a_cancel_or_prompt_for_an_unknown_session_leaves_nothing_behind(made):
@@ -622,6 +622,7 @@ def test_secrets_in_tool_results_do_not_reach_the_editor(made, project):
 
 
 def test_a_file_name_that_is_not_utf8_does_not_break_the_turn(made, project):
+    require_raw_byte_names(project)
     os.close(os.open(os.path.join(os.fsencode(project), b"bad\xff.txt"), os.O_CREAT | os.O_WRONLY))
     client = made([[("list_files", {"pattern": "*"})], "Listed.", "Second."])
     client.initialize()
@@ -873,6 +874,7 @@ def test_a_prompt_cut_short_by_an_interrupt_before_it_starts_is_answered_as_canc
 
 
 def test_a_lone_surrogate_is_replaced_before_it_is_written(made, project):
+    require_raw_byte_names(project)
     os.close(os.open(os.path.join(os.fsencode(project), b"bad\xff.txt"), os.O_CREAT | os.O_WRONLY))
     client = made([[("list_files", {"pattern": "*"})], "Listed."])
     written = []

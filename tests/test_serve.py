@@ -812,6 +812,16 @@ def held_from(served, source: str):
     return sock
 
 
+def can_bind(address: str) -> bool:
+    with serve.socket.socket() as probe:
+        try:
+            probe.bind((address, 0))
+        except OSError:
+            return False
+    return True
+
+
+@pytest.mark.skipif(not can_bind("127.0.0.2"), reason="this machine does not answer on other loopback addresses")
 def test_other_loopback_addresses_count_as_the_same_client(tmp_path, monkeypatch):
     served, server = slow_server(tmp_path, monkeypatch, connections=4, per_client=1)
     try:
