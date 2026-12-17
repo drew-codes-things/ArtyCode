@@ -69,11 +69,14 @@ They are also checked, not only told:
   forgotten by `/clear` and `/resume`, and `/rewind` takes them back to what was known before that request.
 - Putting a request's edits back: every file the model changes with its file tools keeps its content from before, so
   one request's edits can be undone exactly. When a request ends with a check that passed before it now failing, and
-  its report does not say PARTIAL, BLOCKED or UNVERIFIED, ArtyCode runs that check once more, exactly as it was run (the
-  same command, folder and time limit, through the same mode, sandbox and hooks as any command), but only when every
-  part of the command is itself a check (a `sh -c` or similar wrapper, or a command substitution, is never re-run); a compound command that does anything else, or a re-run that is stopped by
-  the time limit or can't start, counts as not confirmed and the edits are kept. Only if it still fails does it put
-  back that request's edits to files, and only the ones still exactly as Arty left them: a file you (or a command)
+  its report does not say PARTIAL, BLOCKED or UNVERIFIED, ArtyCode runs that check once more, exactly as it was run
+  (the same command, folder and time limit, through the same mode, sandbox and hooks as any command), but only when
+  every part of the command is itself a check. A shell wrapper (`sh -c`, `bash -e -c`, `cmd /c`,
+  `powershell -Command` and the like, also behind `env`, `timeout` or another launcher), a command substitution or
+  a process substitution is never re-run, and neither is a compound command that does anything else. A re-run that
+  is stopped by the time limit or can't start counts as not confirmed and the edits are kept. Only if it still
+  fails does it put back that request's edits to files, and only the ones still exactly as Arty left them: a file
+  you (or a command)
   changed since is left alone and named. Auto mode does it on its own and says so in one line, but puts back all or
   nothing: if any file would be left alone it puts nothing back and says why (`/undo turn` then does the rest by
   hand). The default, auto-edit and allow-all modes ask once (answer no and everything stays); plan mode changes

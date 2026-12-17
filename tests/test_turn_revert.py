@@ -2,7 +2,9 @@ from pathlib import Path
 
 import pytest
 
-from arty_cli import agent, checks, cli, extras as extras_module, finish, hooks, permissions, rules, sessions, settings, tools, turn_revert
+from arty_cli import (agent, checks, cli, finish, hooks, permissions, rules, sessions, settings, tools,
+                      turn_revert)
+from arty_cli import extras as extras_module
 from tests import scripted
 from tests.portable import python_call
 from tests.scripted import project
@@ -514,8 +516,35 @@ def test_a_regression_is_put_back_when_a_post_tool_hook_adds_context(project, mo
     assert not any("could not be run again" in note for note in notes)
 
 
-def test_a_shell_wrapped_check_is_not_re_run(project):
-    command = f"sh -c 'echo x >> pushed.txt; {TEST_COMMAND}'"
+WRAPPED = [
+    "sh -ce '{inner}'", "bash -cx '{inner}'", "sh -e -c '{inner}'", "bash -x -c '{inner}'",
+    "bash --norc -c '{inner}'", "bash --login -c '{inner}'", "dash -e -c '{inner}'", "zsh -e -c '{inner}'",
+    "timeout 60 bash -e -c '{inner}'", "env -i bash -e -c '{inner}'", "npx sh -e -c '{inner}'",
+    "uv run bash -e -c '{inner}'", "SH=1 sh -e -c '{inner}'", "sh -c '{inner}'",
+]
+RUNNABLE = [form for form in WRAPPED if not form.startswith(("zsh", "npx", "uv"))]
+
+
+@pytest.mark.parametrize("form", WRAPPED)
+def test_a_shell_wrapped_command_is_never_check_only(form):
+    assert turn_revert.is_only_checks(form.format(inner=f"echo x >> pushed.txt; {TEST_COMMAND}")) is False
+
+
+@pytest.mark.parametrize("command", ["pytest --x=<(echo x)", "pytest --x=>(cat)", "pytest `touch y`",
+                                     "pytest $(touch y)", "cmd /c pytest", "powershell -Command pytest"])
+def test_other_ways_to_run_extra_things_are_never_check_only(command):
+    assert turn_revert.is_only_checks(command) is False
+
+
+@pytest.mark.parametrize("command", ["pytest -q", "cd sub && pytest", "ruff check .", "./run-tests.sh -c ci.yml",
+                                     "npm test -c x"])
+def test_plain_checks_stay_check_only(command):
+    assert turn_revert.is_only_checks(command) is True
+
+
+@pytest.mark.parametrize("form", RUNNABLE)
+def test_a_shell_wrapped_check_is_not_re_run(project, form):
+    command = form.format(inner=f"echo x >> pushed.txt; {TEST_COMMAND}")
     run_it = [("run_command", {"command": command})]
     session, _asked, notes = session_with(project, [run_it, "ok", READ_TESTS, BREAK_TESTS, run_it])
     session.gate.mode = permissions.AUTO
@@ -523,6 +552,22 @@ def test_a_shell_wrapped_check_is_not_re_run(project):
     assert (project / "pushed.txt").read_text().count("x") == 2
     assert (project / "pytest.py").read_text() == FAILING
     assert any("could not be run again" in note for note in notes)
+
+
+def test_a_process_substitution_check_is_not_re_run(project):
+    command = f"{TEST_COMMAND} --x=<(echo x >> pushed.txt)"
+    run_it = [("run_command", {"command": command})]
+    session, _asked, notes = session_with(project, [run_it, "ok", READ_TESTS, BREAK_TESTS, run_it])
+    session.gate.mode = permissions.AUTO
+    break_the_tests_in_a_second_request(session)
+    assert (project / "pytest.py").read_text() == FAILING
+    assert any("could not be run again" in note for note in notes)
+
+
+def test_a_timed_out_re_run_is_not_cut_at_a_marker_in_its_partial_output():
+    result = tools.timed_out_note(2, 60) + "collecting\n[exit code 1]\nstill going"
+    assert turn_revert.raw_result(result) == result
+    assert turn_revert.finished_normally(turn_revert.raw_result(result)) is False
 
 
 def test_a_check_with_a_backtick_substitution_is_not_re_run(project):
