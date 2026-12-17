@@ -88,6 +88,22 @@ Programs that want a session to keep going, send it more requests and answer its
 | `/last` (or Ctrl-O in the interface) | Everything the last step with output gave back, where only a few lines were shown |
 | `/mode`, `/plan`, `/status`, `/todos`, `/memory`, `/resume`, `/clear`, `/exit` | The rest. `/status` includes a Sandbox line, and `/memory` lists the `ARTY.md` and `AGENTS.md` files in use and where each applies |
 
+## Steering a running job
+
+Typing while a request runs corrects it without stopping it: a plain-text message is injected at the next safe point
+(after the running step finished, before the next request to the model) as a mid-job correction, and several of them
+arrive together in the order typed. Messages with `@files` or pictures and `/commands` wait and run as the next
+request; Esc stops the request and holds the queue until you send or edit it ([the terminal
+interface](terminal-interface.md#the-terminal-interface) has the details).
+
+- With `-p`, nothing can be typed, so there is nothing to steer; send the correction as a new `-p` run with
+  `--continue`.
+- Over the [Agent Client Protocol](editors.md) a second `session/prompt` for a session that is running waits and runs as
+  the next turn, one at a time, as the protocol says; `session/cancel` stops the running turn and answers it as
+  cancelled. Nothing is injected into a running ACP turn.
+- Over the [local API](serve.md) a prompt posted while a request runs is queued and runs after it;
+  `/interrupt` stops the running one.
+
 ## Learned facts about each repo
 
 After a few sessions in a repo, ArtyCode states a handful of short facts about it at the start of the conversation, such

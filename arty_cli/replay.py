@@ -55,7 +55,7 @@ STUB_EXIT_CODE = re.compile(r", exit code (-?\d+)\)" + re.escape(STUB_SUFFIX) + 
 STUB_TIMED_OUT = f" ({tools.STOPPED_LEAD}"
 PROGRAM_LEADS = (checks.FINISH_LEAD, claims.NOTE_LEAD, finish.WORSE_LEAD, agent.STOP_HOOK_LEAD,
                  agent.SUBAGENT_STOP_LEAD, agent.NOTHING_CHANGED_YET, agent.STUCK_NOTE, agent.STUCK_FAILING_NOTE,
-                 agent.ANCHOR_LEAD, conversation.STEER_LEAD, wake.WAKE_LEAD, conversation.SCOPED_LEAD, conversation.START_CONTEXT_LEAD,
+                 agent.ANCHOR_LEAD, conversation.STEER_LEAD, conversation.EARLIER_STEER_LEAD, wake.WAKE_LEAD, conversation.SCOPED_LEAD, conversation.START_CONTEXT_LEAD,
                  receipts.MODEL_LEAD, receipts.MODEL_ERRORED_LEAD, receipts.MODEL_STOPPED_LEAD,
                  finish.FOLLOW_UP.split("{", 1)[0], *conversation.SUMMARY_LEADS)
 NO_TURNS = "Nothing to replay yet: no conversation in this project has run a step."

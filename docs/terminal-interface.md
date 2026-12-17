@@ -129,10 +129,22 @@ Worked for 12s · 6 steps · ↓ 2.1k tokens
 - **Shortcuts.** `?` in an empty box opens a panel of keys under it; Enter there shows `/help`, Esc or `?` closes it,
   and typing anything else closes it and keeps what you typed.
 - **Typing while Arty works.** The box is always live. Enter while a request runs queues your message (shown as
-  `queued: ...` above the box). A plain message reaches Arty at its next step, so it can change course mid-request;
-  a `/command`, `!command` or `# note` waits until the turn ends. **Esc** stops the running request, keeping every step
-  that finished (and what it showed) in the conversation and dropping only the unfinished one. **Ctrl-C** clears
-  what you typed; on an empty line it asks once more and the second Ctrl-C leaves. **Ctrl-D** on an empty line leaves.
+  `queued: ...` above the box). A plain-text message is a steer: at the next safe point, after the step that is
+  running (all its parallel tool calls) has finished and before the next request to the model, it goes in as a
+  message marked as a mid-job correction, and Arty acts on it in the same request. A steer typed while the model is
+  writing what would be its last answer is acted on too, before the request ends. Several steers typed before that
+  point arrive together as one message, in the order you typed them (a background job that finishes then goes in the same message; at the last answer only your steers count, jobs keep their own rules). A message with an `@file` or `@folder` that exists in the project (so also a picture; `@dataclass` or an address is just text),
+  a `/command`, `!command`, `# note` or `?` is not a steer: it waits and runs as the next request, one after another,
+  and stays in the `queued:` list until it does. A steer is only taken into the request that was running when you
+  typed it; if that ended first, it runs as the next request. While Arty asks you a question (a permission, a
+  choice), the box is not a steer: Enter answers the question and nothing typed then is queued. Steers are saved in
+  the conversation like any other message, so `/resume` brings them back (an older ArtyCode showing a conversation saved with this one lists a steer as a request of its own). **Esc** stops the running request, keeping
+  every step that finished (and what it showed) in the conversation and dropping only the unfinished one; the tool
+  that was running is stopped with everything it started. What was queued stays queued and is held: nothing runs
+  until you send a message (it goes behind what was held) or press Enter on an empty box (which sends them all). With
+  an empty box, Esc takes the newest held message back into the box to edit it (clear the box to drop it). **Ctrl-C**
+  clears what you typed; on an empty line it asks once more and the second Ctrl-C leaves, dropping the queue.
+  **Ctrl-D** on an empty line leaves.
 - **Menus.** `/` opens a list of commands under the box that narrows as you type, each with what it does; after
   `/model`, `/mode` or `/rules` it switches to that command's choices (every model with what it does and the current
   one marked, the modes, the rules levels) and narrows as you type on; `@` completes file paths inside the project.

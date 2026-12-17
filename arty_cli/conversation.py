@@ -27,7 +27,8 @@ CARRIED_FILE_SHARE = 2
 CARRIED_STATE_SHARE = 1 / CARRIED_OUTPUT_SHARE + 1 / CARRIED_FILE_SHARE
 PRUNED_NOTE = "The conversation is long, so older results were dropped to make room."
 COMMAND_STEP = "run_command "
-STEER_LEAD = "(I sent this while you were working; take it into account from here:)"
+STEER_LEAD = "(Mid-job correction from me, sent while you were working. Act on it now, in this same job, then carry on:)"
+EARLIER_STEER_LEAD = "(I sent this while you were working; take it into account from here:)"
 NOT_STEERING_MARKS = ("/", SHELL_MARK, NOTE_MARK, HELP_MARK)
 REQUEST_LEAD = "The request you are working on:"
 CHECKLIST_LEAD = "Your checklist:"
@@ -56,7 +57,7 @@ UNUSABLE_SAVED_PATH = "Ignored a saved rules file that can't be used: {path!r}."
 FOLLOWING_NOTE = "Following {path} for files under {folder}/"
 TODO_MARKS = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}
 SUMMARY_LEADS = (COMPACTED_LEAD, SUMMARY_LEAD, SUMMARY_HEADING, NO_SUMMARY_LEAD)
-PROGRAM_LEADS = SUMMARY_LEADS + (SCOPED_LEAD, START_CONTEXT_LEAD, STEER_LEAD, wake.WAKE_LEAD)
+PROGRAM_LEADS = SUMMARY_LEADS + (SCOPED_LEAD, START_CONTEXT_LEAD, STEER_LEAD, EARLIER_STEER_LEAD, wake.WAKE_LEAD)
 
 
 def saved_calls_in(messages: list) -> int:
@@ -432,6 +433,7 @@ class Conversation:
             with self.running(remote.IN_TURN), self.terminal.interruptible():
                 agent.run_turn(self.messages, self.client, self.workspace, self.gate, self.terminal, done=self.done,
                                squeeze=self.squeeze, extras=self.extras, steer=self.steering_messages,
+                               late_steer=self.typed_steering,
                                on_round=self.after_round,
                                offered=self.sent_definitions())
         except KeyboardInterrupt:
@@ -636,22 +638,44 @@ class Conversation:
 
     def steering_messages(self) -> list[dict]:
         note = self.show_wake_note()
-        woken = [{"role": "user", "content": wake.message_of(note)}] if note else []
-        return woken + self.typed_steering()
+        typed = self.typed_steering()
+        if not note:
+            return typed
+        woken = wake.message_of(note)
+        return [{"role": "user", "content": "\n\n".join([*(message["content"] for message in typed), woken])}]
 
     def typed_steering(self) -> list[dict]:
         taking = getattr(self.terminal.console, "take_queued", None)
         if taking is None:
             return []
-        steered = []
-        for text in taking(is_steering_text):
+        texts = taking(self.is_steering_text)
+        try:
+            corrections = self.allowed_corrections(texts)
+        except KeyboardInterrupt:
+            self.give_back_queued(texts)
+            raise
+        if not corrections:
+            return []
+        return [{"role": "user", "content": "\n\n".join([STEER_LEAD, *corrections])}]
+
+    def allowed_corrections(self, texts: list[str]) -> list[str]:
+        corrections = []
+        for text in texts:
             allowed = self.prompt_hook(text)
             if allowed is None:
                 continue
             self.tell_remote({"type": "user", "text": text})
             self.request = f"{self.request}\n{text}"
-            steered.append({"role": "user", "content": mentions.expand(f"{STEER_LEAD}\n{allowed}", self.workspace)})
-        return steered
+            corrections.append(allowed)
+        return corrections
+
+    def give_back_queued(self, texts: list[str]) -> None:
+        giving_back = getattr(self.terminal.console, "restore_queued", None)
+        if giving_back is not None:
+            giving_back(texts)
+
+    def is_steering_text(self, text: str) -> bool:
+        return is_steering_text(text, self.workspace.root)
 
     def finished_upto(self) -> int:
         index = kept = self.turn_start + 1
@@ -985,5 +1009,18 @@ class Conversation:
             self.remote.tell_mode(self.gate.mode)
 
 
-def is_steering_text(text: str) -> bool:
-    return bool(text.strip()) and not text.startswith(NOT_STEERING_MARKS)
+def is_steering_text(text: str, root: Path | None = None) -> bool:
+    return bool(text.strip()) and not text.startswith(NOT_STEERING_MARKS) and not names_a_path(text, root)
+
+
+def names_a_path(text: str, root: Path | None) -> bool:
+    if root is None:
+        return False
+    for match in mentions.MENTION.finditer(text):
+        try:
+            named = (root / match.group(1).rstrip(".,;:!?)")).resolve()
+            if named.is_relative_to(root.resolve()) and named.exists():
+                return True
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return False
