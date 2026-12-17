@@ -377,7 +377,9 @@ def test_a_wake_and_a_steer_at_one_safe_point_go_as_a_single_user_message(projec
     monkeypatch.setattr(wake, "take_note", lambda workspace: notes.pop() if notes else "")
     sent = session.steering_messages()
     assert len(sent) == 1 and sent[0]["role"] == "user"
-    assert WAKE_NOTE in sent[0]["content"] and STEER_TEXT in sent[0]["content"]
+    content = sent[0]["content"]
+    assert content.startswith(conversation.STEER_LEAD) and content.index(STEER_TEXT) < content.index(WAKE_NOTE)
+    assert wake.user_text(content).endswith(STEER_TEXT)
 
 
 def test_an_answer_a_steer_replaces_does_not_run_the_stop_hook(tmp_path):
@@ -417,3 +419,11 @@ def test_restoring_steers_puts_them_back_in_front_and_keeps_them_held():
     waiting.restore(["one", "two"])
     assert waiting.texts() == ["one", "two", "/later"] and waiting.held
     assert waiting.take_steers() == []
+
+
+def test_a_looping_symlink_in_an_at_word_does_not_escape_the_input_thread(folder, monkeypatch):
+    def looping(self, *arguments, **keywords):
+        raise RuntimeError("Symlink loop from 'a.txt'")
+
+    monkeypatch.setattr(type(folder), "resolve", looping)
+    assert conversation.is_steering_text("use @a.txt", folder)

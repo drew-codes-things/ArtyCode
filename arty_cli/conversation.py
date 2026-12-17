@@ -642,7 +642,7 @@ class Conversation:
         if not note:
             return typed
         woken = wake.message_of(note)
-        return [{"role": "user", "content": "\n\n".join([woken, *(message["content"] for message in typed)])}]
+        return [{"role": "user", "content": "\n\n".join([*(message["content"] for message in typed), woken])}]
 
     def typed_steering(self) -> list[dict]:
         taking = getattr(self.terminal.console, "take_queued", None)
@@ -1021,6 +1021,6 @@ def names_a_path(text: str, root: Path | None) -> bool:
             named = (root / match.group(1).rstrip(".,;:!?)")).resolve()
             if named.is_relative_to(root.resolve()) and named.exists():
                 return True
-        except (OSError, ValueError):
+        except (OSError, RuntimeError, ValueError):
             continue
     return False
