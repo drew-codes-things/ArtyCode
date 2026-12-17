@@ -217,6 +217,26 @@ them by id, and `/pr tasks` asks you first.
 Known limits: github.com only, `origin` only, pull requests from a branch of the same repository (not a fork), and the
 first 100 comments and reviews.
 
+## Git that ArtyCode runs itself
+
+Every git command ArtyCode runs on its own (change checks, `/diff` and `/apply`, worktrees, own-repository commits and
+pull requests, `arty update`) goes through one helper, so a downloaded project can't make it start a program. Only
+the permission checks and auto mode's watch read git settings with plain `git config`, which starts nothing. Hooks
+never run (`core.hooksPath` points at an empty place), and any program the project's git settings (or a file they
+include) name is switched off for that run: `core.fsmonitor`, `core.pager` and `pager.*`,
+`core.editor`, `sequence.editor`, `core.sshCommand`, `core.askPass`, `core.alternateRefsCommand`, `diff.external`,
+diff `textconv` and `command`, filter `clean`, `smudge` and `process`, merge drivers, diff and merge tools,
+credential helpers, signing programs (and signing itself), `interactive.diffFilter`, `submodule.*.update`, trailer,
+archive, mail, browser, man and git gui commands. Diffs run with `--no-ext-diff` and `--no-textconv`, status and diffs
+never look inside submodules, nothing recurses into submodules, automatic gc and maintenance are off, `ext::` remotes
+are refused and git never asks in the terminal. A few settings git gives no way to switch off
+(`remote.*.uploadpack`, `remote.*.receivepack`, `remote.*.vcs`, `core.gitProxy`, `gc.recentObjectsHook`) make
+ArtyCode refuse the command instead and say which setting stopped it. Your own global and system git config is kept
+(name, email, signing set up by you, `core.sshCommand`, credential helpers, proxies), except a global or system file
+that lives inside the project, which counts as planted. Git's own check that a repository belongs to you
+(`safe.directory`) stays on. Commands the model runs through the shell are not changed by this; the permission rules
+ask about those.
+
 ## Project notes, trusted folders and saved conversations
 
 `ARTY.md` in the project and in the config folder (notes for every project) are added to what the model is told, and so
