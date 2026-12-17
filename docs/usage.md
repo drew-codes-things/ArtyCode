@@ -287,9 +287,10 @@ refuses a folder outside the project and a `path` that is itself ignored or secr
 Code Mode lets a model write a few lines that call several tools and hand back only the answer, instead of calling the
 tools one by one and reading every result. It is off by default and is offered only to the models you turn it on for.
 Turn it on with `"code_mode": true` in a model's entry in `model_overrides` in your own settings file (see
-[Configuration](configuration.md)); a pattern such as `"outside/work/qwen*"` covers several models, and
-`"code_mode": false` in a more exact entry keeps it off for one of them. A project's `.arty/settings.json` can't turn it
-on. Test a model with the scoring script below before you turn it on for it.
+[Configuration](configuration.md)); a pattern such as `"outside/work/qwen*"` covers several models. An entry with the
+model's exact name wins over any pattern, and between two patterns the one higher in the file wins, so to keep it off
+for one of them put `"code_mode": false` in an entry with that model's exact name, or in a pattern above the one that
+turns it on. A project's `.arty/settings.json` can't turn it on. Test a model with the scoring script below before you turn it on for it.
 
 With it on, the model also gets a tool called `run_tools`, whose one argument is a short script:
 
@@ -327,7 +328,11 @@ return found
   `PreToolUse` hook that blocks it). Each call shows as its own step with its outcome, under a `Run a tool script` step
   that shows the script. A call that is refused or blocked stops the script at once: nothing after it runs, and the
   answer starts with the refusal, followed by the line and the call it stopped at. Esc stops a script and the tool it
-  is running, as it stops anything else.
+  is running, as it stops anything else. One known gap: a refusal that is worded as an error (one that starts with
+  `Error`, such as a change the checks found a problem with before asking) comes back to the script as that text
+  instead of stopping it, like a tool's own error. That call still didn't run, and every later call is still checked.
+- **`run_tools` itself is checked first.** A permission rule that names `run_tools` (deny, or ask) and a `PreToolUse`
+  hook that blocks it or asks about it apply to the whole script before any of it runs.
 - **What comes back** is only what the script returns (or, with no `return`, the value of its last line when that is
   an expression), what it printed (up to 4,000 characters), and one short line for each call it made, such as
   `Read a.py: 120 lines`. Full tool results stay out of the conversation unless the script returns them. A script that
@@ -337,7 +342,10 @@ return found
   command or for your answer, doesn't count) and 1,000,000 steps of work, where building a list or text counts its
   size; text is at most 500,000 characters, a list or dict 50,000 items and a whole number 256 bits; and a value that is
   printed, compared, sorted, returned or sent to a tool is at most 100,000 parts, 2,000,000 characters and 50 levels
-  deep. Growth is checked before it happens, so `"a" * 10 ** 9` stops at once without using the memory. Going past any
+  deep. Growth that could be large is checked before it happens (`*`, `+`, `**`, `join`, `replace`, f-strings,
+  `print`, `range`, `list`, `enumerate`, `zip`, `append`, `insert` and `extend`), so `"a" * 10 ** 9` stops at once
+  without using the memory; anything else is checked once it is made. A whole number used as a dict key must be under
+  2,305,843,009,213,693,951 (2 ** 61 - 1), since bigger ones could be picked to make a dict very slow. Going past any
   limit stops the script with an error that names it.
 - Helpers (`explore` and your own) never get `run_tools`.
 
@@ -348,7 +356,10 @@ function is defined, rename a constant in three files, and so on) to a model, on
 `run_tools` offered as well, in a fresh copy of a small project for each. Every task is scored as done or not (from
 words its answer must and must not hold, and from the files it should have changed), with the calls the model sent,
 the tool steps that ran (calls inside scripts included), the model rounds, the prompt tokens the server reported,
-and the reply tokens (as reported, or worked out from the reply's text when the server doesn't say). Edits inside the copy are allowed without asking, and every other question is answered no. From the
+and the reply tokens (as reported, or worked out from the reply's text when the server doesn't say). Edits inside the
+copy are allowed without asking, and every other question is answered no. Commands the checks count as read-only also
+run without asking, in that temporary copy, and nothing is sandboxed, so the model can reach services listening on this
+computer's loopback address (`localhost`) through them. Run it on a machine where that doesn't matter. From the
 repository folder:
 
 ```bash
