@@ -1091,8 +1091,7 @@ def local_setting_names_a_program(line: str) -> bool:
     if scope not in GIT_LOCAL_SCOPES or git_setting_is_safe(setting):
         return False
     return bool(name.lower().startswith(GIT_ALIAS_SETTING) or GIT_PROGRAM_SETTINGS.match(setting)
-                or GIT_MORE_PROGRAM_SETTINGS.match(setting) or safe_git.neutral_value(name) is not None
-                or safe_git.UNSWITCHABLE.fullmatch(name))
+                or GIT_MORE_PROGRAM_SETTINGS.match(setting) or admin.git_setting_runs_a_program(name))
 
 
 def git_place_names_programs(location: list[str], place: Path | None, folder: Path) -> bool:

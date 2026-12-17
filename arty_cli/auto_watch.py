@@ -151,7 +151,7 @@ def git_settings(content: bytes | None) -> tuple | None:
     if listed.returncode != 0:
         return None
     records = (record.decode("utf-8", errors="replace").partition("\n") for record in listed.stdout.split(b"\0"))
-    return tuple((key, value) for key, _, value in records if key and admin.GIT_RUNNING_SETTINGS.match(key))
+    return tuple((key, value) for key, _, value in records if key and admin.git_setting_runs_a_program(key))
 
 
 def entry_of(path: Path, keeps_content: bool, budget: Budget, is_git_config: bool = False) -> Entry | None:

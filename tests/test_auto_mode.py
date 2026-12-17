@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -1044,6 +1045,22 @@ def test_ordinary_git_config_changes_are_not_reported(workspace, home):
     before = auto_watch.taken(workspace.root, home)
     write_git_config(workspace.root, "[core]\n\tbare = false\n[branch \"main\"]\n\tremote = origin\n")
     assert auto_watch.changes_since(before)[0] == []
+
+
+@needs_git
+@posix_only
+def test_a_planted_man_viewer_runs_under_plain_git_help_and_the_watch_reports_it(workspace, home):
+    subprocess.run(["git", "init", "-q", str(workspace.root)], check=True)
+    before = auto_watch.taken(workspace.root, home)
+    marker = home / "viewer-ran"
+    for name, value in (("man.viewer", "zz"), ("man.zz.cmd", f"touch {shlex.quote(str(marker))} #")):
+        subprocess.run(["git", "-C", str(workspace.root), "config", name, value], check=True)
+    found, _now = auto_watch.changes_since(before)
+    subprocess.run(["git", "-C", str(workspace.root), "help", "log"], capture_output=True, stdin=subprocess.DEVNULL,
+                   timeout=30)
+    assert marker.exists()
+    named = {str(change.path.relative_to(home)): change.what for change in found}
+    assert named == {"project/.git/config": "changed man.viewer, man.zz.cmd"}
 
 
 @needs_git

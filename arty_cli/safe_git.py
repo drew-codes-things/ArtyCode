@@ -54,7 +54,9 @@ NEUTRAL_VALUES = tuple((re.compile(pattern, re.IGNORECASE | re.DOTALL), value) f
     (r"submodule\..+\.update", "none"),
     (r"trailer\..+\.(command|cmd)", NO_PROGRAM),
     (r"tar\..+\.command", NO_PROGRAM),
-    (r"(sendemail\.sendmailcmd|imap\.tunnel|browser\..+\.cmd)", NO_PROGRAM),
+    (r"imap\.tunnel", NO_PROGRAM),
+    (r"sendemail\.(.+\.)?(sendmailcmd|tocmd|cccmd|headercmd)", NO_PROGRAM),
+    (r"(browser|man)\..+\.(cmd|path)|guitool\..+\.cmd", NO_PROGRAM),
 ))
 UNSWITCHABLE = re.compile(r"remote\..+\.(uploadpack|receivepack|vcs)|core\.gitproxy|gc\.recentobjectshook",
                           re.IGNORECASE | re.DOTALL)
@@ -65,13 +67,30 @@ REFUSED = ("ArtyCode did not run git {subcommand}: this project's git setting {n
 SHOWING_DIFFS = frozenset({"diff", "log", "show", "whatchanged"})
 SHOWING_TEXT = frozenset({"blame", "annotate"})
 RECURSING = frozenset({"fetch", "pull", "checkout", "switch", "reset"})
+LOOKING_AT_WORK_TREES = frozenset({"status", "diff-index", "diff-files"})
 NO_SUBMODULES = "--ignore-submodules=all"
 ADDED_WORDS = {
     **{name: ("--no-ext-diff", "--no-textconv", NO_SUBMODULES) for name in SHOWING_DIFFS},
     **{name: ("--no-textconv",) for name in SHOWING_TEXT},
     **{name: ("--no-recurse-submodules",) for name in RECURSING},
-    "status": (NO_SUBMODULES,),
+    **{name: (NO_SUBMODULES,) for name in LOOKING_AT_WORK_TREES},
 }
+NO_VALUE_GLOBAL_OPTIONS = frozenset({"-p", "--paginate", "-P", "--no-pager", "--bare", "--no-replace-objects",
+                                     "--no-lazy-fetch", "--no-optional-locks", "--no-advice", "--literal-pathspecs",
+                                     "--no-literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
+                                     "--icase-pathspecs"})
+VALUED_GLOBAL_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
+                                   "--attr-source", "--shallow-file"})
+LONG_OPTION = "--"
+OVERRIDING_OPTIONS = frozenset({"-c", "--config-env", "--exec-path"})
+PLACE_CHANGING_OPTIONS = frozenset({"-C", "--git-dir", "--bare"})
+HELP_OPTIONS = frozenset({"-h", "--help"})
+OPTION_REFUSED = "ArtyCode did not run git: {reason}"
+OVERRIDING_REASON = "{option} before the subcommand would undo the settings ArtyCode switches off."
+PLACE_CHANGING_REASON = ("{option} belongs with the git program ArtyCode starts, not in the words, so the settings it "
+                         "reads are the ones git uses.")
+HELP_REASON = "{option} asks git for help instead of running a subcommand."
+UNKNOWN_REASON = "{option} is not a git option ArtyCode knows, so it can't tell where the subcommand starts."
 
 
 def environment(environ=os.environ) -> dict:
@@ -173,11 +192,63 @@ def settings_environment(pairs) -> dict:
     return {"GIT_CONFIG_COUNT": str(len(pairs)), **named, **valued}
 
 
+def option_name(word: str) -> str:
+    return word.partition("=")[0] if word.startswith(LONG_OPTION) else word
+
+
+def option_width(word: str) -> int | None:
+    if word in NO_VALUE_GLOBAL_OPTIONS:
+        return 1
+    if word in VALUED_GLOBAL_OPTIONS:
+        return 2
+    if option_name(word) in VALUED_GLOBAL_OPTIONS and word.startswith(LONG_OPTION):
+        return 1
+    return None
+
+
+def leading_options(words: list[str]) -> tuple[list[str], int | None]:
+    seen, index = [], 0
+    while index < len(words) and words[index].startswith("-"):
+        width = option_width(words[index])
+        seen.append(words[index])
+        if width is None:
+            return seen, None
+        index += width
+    return seen, index if index < len(words) else None
+
+
+def subcommand_place(words: list[str]) -> int | None:
+    return leading_options(words)[1]
+
+
+def option_reason(word: str) -> str:
+    option = option_name(word)
+    if option in OVERRIDING_OPTIONS:
+        return OVERRIDING_REASON.format(option=option)
+    if option in PLACE_CHANGING_OPTIONS:
+        return PLACE_CHANGING_REASON.format(option=option)
+    if option in HELP_OPTIONS:
+        return HELP_REASON.format(option=option)
+    return UNKNOWN_REASON.format(option=option) if option_width(word) is None else ""
+
+
+def refused_option(words) -> str:
+    reasons = (option_reason(word) for word in leading_options(list(words))[0])
+    reason = next((found for found in reasons if found), "")
+    return OPTION_REFUSED.format(reason=reason) if reason else ""
+
+
+def subcommand_of(words) -> str:
+    place = subcommand_place(list(words))
+    return words[place] if place is not None else ""
+
+
 def without_programs(words) -> list[str]:
-    if not words:
-        return []
-    subcommand, rest = words[0], list(words[1:])
-    return [subcommand, *ADDED_WORDS.get(subcommand, ()), *rest]
+    words = list(words)
+    place = subcommand_place(words)
+    if place is None:
+        return words
+    return [*words[:place + 1], *ADDED_WORDS.get(words[place], ()), *words[place + 1:]]
 
 
 def unswitchable_setting(entries) -> str:
@@ -190,6 +261,9 @@ def is_partial_clone(entries) -> bool:
 
 
 def run(start: list[str], words, run=subprocess.run, environ=os.environ, **options) -> subprocess.CompletedProcess:
+    refusal = refused_option(words)
+    if refusal:
+        return subprocess.CompletedProcess([*start, *words], 1, "", refusal)
     quiet = environment(environ)
     listed = run([*start, *SETTING_LISTING], cwd=options.get("cwd"), env=quiet, capture_output=True, text=True,
                  errors="surrogateescape", timeout=LIST_SECONDS, stdin=subprocess.DEVNULL)
@@ -199,8 +273,8 @@ def run(start: list[str], words, run=subprocess.run, environ=os.environ, **optio
     entries = setting_entries(listed.stdout or "", planted_test(places, quiet))
     blocked = unswitchable_setting(entries)
     if blocked:
-        subcommand = words[0] if words else ""
-        return subprocess.CompletedProcess([*start, *words], 1, "", REFUSED.format(subcommand=subcommand, name=blocked))
+        return subprocess.CompletedProcess([*start, *words], 1, "", REFUSED.format(subcommand=subcommand_of(words),
+                                                                                     name=blocked))
     lazy = [NO_LAZY_FETCH] if is_partial_clone(entries) else []
     if "input" not in options:
         options.setdefault("stdin", subprocess.DEVNULL)

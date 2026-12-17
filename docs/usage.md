@@ -217,6 +217,33 @@ them by id, and `/pr tasks` asks you first.
 Known limits: github.com only, `origin` only, pull requests from a branch of the same repository (not a fork), and the
 first 100 comments and reviews.
 
+## Git that ArtyCode runs itself
+
+Every git command ArtyCode runs on its own (change checks, `/diff` and `/apply`, worktrees, own-repository commits and
+pull requests, `arty update`) goes through one helper, so a downloaded project can't make it start a program. Only the
+permission checks (`git config --list`) and auto mode's watch (which hands the saved bytes of each git config file to
+`git config --file -`) read git settings outside it; listing settings starts no program. When a `git config` command
+would write a setting, when another folder's repository settings are checked before git runs there, and in auto mode's
+watch, a setting counts as naming a program when the helper would switch it off or refuse over it, and so do the ones
+that pick a program by name (`man.viewer`, `help.browser`, `web.browser`, `instaweb.httpd`, `sendemail.smtpServer`),
+aliases, includes, filters and `core.hooksPath`. Hooks never run (`core.hooksPath` points at an empty place), and any
+program the project's git settings (or a file they include) name is switched off for that run: `core.fsmonitor`,
+`core.pager` and `pager.*`, `core.editor`, `sequence.editor`, `core.sshCommand`, `core.askPass`,
+`core.alternateRefsCommand`, `diff.external`, diff `textconv` and `command`, filter `clean`, `smudge` and `process`,
+merge drivers, diff and merge tools, credential helpers, signing programs (and signing itself),
+`interactive.diffFilter`, `submodule.*.update`, trailer, archive, mail, browser, man and git gui commands. Diffs run
+with `--no-ext-diff` and `--no-textconv`, status and diffs never look inside submodules, nothing recurses into
+submodules, automatic gc and maintenance are off, `ext::` remotes are refused and git never asks in the terminal. A few
+settings git gives no way to switch off (`remote.*.uploadpack`, `remote.*.receivepack`, `remote.*.vcs`, `core.gitProxy`,
+`gc.recentObjectsHook`) make ArtyCode refuse the command instead and say which setting stopped it. The helper also
+refuses, before running anything, a `-c`, `--config-env`, `--exec-path`, `-C`, `--git-dir`, `--bare`, `-h` or `--help`
+placed before the subcommand (the first three would undo what it switches off, the next three would make git read
+settings it did not check) and any leading option it does not know, rather than guess where the subcommand starts. Your
+own global and system git config is kept (name, email, signing set up by you, `core.sshCommand`, credential helpers,
+proxies), except a global or system file that lives inside the project, which counts as planted. Git's own check that a
+repository belongs to you (`safe.directory`) stays on. Commands the model runs through the shell are not changed by
+this; the permission rules ask about those.
+
 ## Project notes, trusted folders and saved conversations
 
 `ARTY.md` in the project and in the config folder (notes for every project) are added to what the model is told, and so
