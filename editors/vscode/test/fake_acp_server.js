@@ -49,8 +49,22 @@ async function runPrompt(id, text) {
   send({ id, result: { stopReason: 'end_turn' } });
 }
 
+const MODE = process.argv[2] || '';
+
 lines.on('line', (line) => {
   const message = JSON.parse(line);
+  if (MODE === 'die' && message.method === 'initialize') {
+    process.stderr.write('first line\nfatal: \u001b[31mno login\n');
+    process.exit(3);
+  }
+  if (MODE === 'null-prompt' && message.method === 'session/prompt') {
+    send({ id: message.id, result: null });
+    return;
+  }
+  if (MODE === 'slow-init' && message.method === 'initialize') {
+    setTimeout(() => send({ id: message.id, result: { protocolVersion: 1 } }), 400);
+    return;
+  }
   if (message.method === undefined) {
     const resolve = waiting.get(message.id);
     waiting.delete(message.id);

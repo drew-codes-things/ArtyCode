@@ -1,9 +1,11 @@
 'use strict';
 const { LineReader, Connection } = require('./rpc');
-const { CANCELLED } = require('./view');
+const { CANCELLED, cleanText } = require('./view');
 
 const PROTOCOL_VERSION = 1;
 const KILL_GRACE_MS = 1500;
+const STDERR_TAIL_LINES = 8;
+const STOPPED_MESSAGE = 'ArtyCode was stopped';
 
 class AcpClient {
   constructor({ command, args, cwd, spawn, onUpdate, onPermission, onError, onExit }) {
@@ -19,6 +21,7 @@ class AcpClient {
     this.connection = null;
     this.sessionId = null;
     this.disposed = false;
+    this.stderrLines = [];
   }
 
   async start() {
@@ -33,12 +36,33 @@ class AcpClient {
       () => this.onError('ArtyCode sent a message that was too large and it was skipped.')
     );
     child.stdout.on('data', (chunk) => reader.push(chunk));
-    child.stderr.on('data', () => {});
+    child.stderr.on('data', (chunk) => this.keepStderr(chunk));
     child.on('exit', (code, signal) => this.handleExit(code, signal));
     await this.spawned(child);
+    this.throwIfStopped();
     await this.connection.request('initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} });
+    this.throwIfStopped();
     const created = await this.connection.request('session/new', { cwd: this.cwd, mcpServers: [] });
+    this.throwIfStopped();
+    if (!created || typeof created.sessionId !== 'string') throw new Error('ArtyCode did not open a session (no usable result)');
     this.sessionId = created.sessionId;
+  }
+
+  throwIfStopped() {
+    if (this.disposed) throw new Error(STOPPED_MESSAGE);
+  }
+
+  keepStderr(chunk) {
+    this.stderrPartial = (this.stderrPartial || '') + chunk.toString('utf8');
+    const lines = this.stderrPartial.split('\n');
+    this.stderrPartial = lines.pop();
+    this.stderrLines.push(...lines.map((line) => cleanText(line)).filter((line) => line.trim() !== ''));
+    this.stderrLines = this.stderrLines.slice(-STDERR_TAIL_LINES);
+  }
+
+  stderrTail() {
+    const lines = this.stderrPartial && this.stderrPartial.trim() ? [...this.stderrLines, cleanText(this.stderrPartial)] : this.stderrLines;
+    return lines.slice(-STDERR_TAIL_LINES).join('\n');
   }
 
   launch() {
@@ -91,9 +115,9 @@ class AcpClient {
   }
 
   handleExit(code, signal) {
-    const failure = new Error(this.disposed ? 'ArtyCode was stopped' : `ArtyCode ended (${signal || code})`);
+    const failure = new Error(this.disposed ? STOPPED_MESSAGE : `ArtyCode ended (${signal || code})`);
     if (this.connection) this.connection.close(failure);
-    if (!this.disposed) this.onExit(code, signal);
+    if (!this.disposed) this.onExit(code, signal, this.stderrTail());
   }
 
   async prompt(text) {
@@ -102,6 +126,7 @@ class AcpClient {
       sessionId: this.sessionId,
       prompt: [{ type: 'text', text }],
     });
+    if (!result || typeof result.stopReason !== 'string') throw new Error('ArtyCode answered without a usable result');
     return result.stopReason;
   }
 
@@ -113,7 +138,7 @@ class AcpClient {
     if (this.disposed) return;
     this.disposed = true;
     const child = this.child;
-    if (this.connection) this.connection.close(new Error('ArtyCode was stopped'));
+    if (this.connection) this.connection.close(new Error(STOPPED_MESSAGE));
     if (!child || child.exitCode !== null) return;
     child.kill('SIGTERM');
     const timer = setTimeout(() => child.kill('SIGKILL'), KILL_GRACE_MS);

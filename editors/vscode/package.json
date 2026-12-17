@@ -37,12 +37,14 @@
         "arty.cliPath": {
           "type": "string",
           "default": "arty-cli",
-          "markdownDescription": "The `arty-cli` program to start. A bare name is looked up on the PATH; give a full path if VS Code does not see yours."
+          "scope": "machine",
+          "markdownDescription": "The `arty-cli` program to start. A bare name is looked up on the PATH (on Windows the default finds `arty-cli.exe` in the ArtyCode install); give a full path if VS Code does not see yours. Only your user settings count: a folder's own settings are ignored."
         },
         "arty.extraArgs": {
           "type": "array",
           "items": { "type": "string" },
           "default": [],
+          "scope": "machine",
           "markdownDescription": "Extra arguments placed after `acp`, one per entry, for example `--auto-edit` or `--model`. They are passed as a list, never through a shell."
         }
       }

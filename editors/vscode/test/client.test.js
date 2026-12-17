@@ -125,3 +125,48 @@ test('the child is started without a shell and with an argument list', async () 
   assert.deepStrictEqual(calls[0].args, [FAKE, 'a b; rm -rf /']);
   client.dispose();
 });
+
+function makeWith(mode, extra = {}) {
+  const events = { errors: [], exits: [] };
+  const client = new AcpClient({
+    command: process.execPath,
+    args: [FAKE, mode],
+    cwd: process.cwd(),
+    spawn,
+    onUpdate: () => {},
+    onPermission: async () => ({ outcome: 'cancelled' }),
+    onError: (message) => events.errors.push(message),
+    onExit: (code, signal, tail) => events.exits.push({ code, signal, tail }),
+    ...extra,
+  });
+  return { client, events };
+}
+
+test('when the program dies the last stderr lines come with the exit, cleaned', async () => {
+  const { client, events } = makeWith('die');
+  await assert.rejects(client.start());
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.strictEqual(events.exits.length, 1);
+  assert.strictEqual(events.exits[0].code, 3);
+  assert.strictEqual(events.exits[0].tail, 'first line\nfatal: [31mno login');
+});
+
+test('a null result gives a clear message', async () => {
+  const { client } = makeWith('null-prompt');
+  await client.start();
+  await assert.rejects(client.prompt('x'), /without a usable result/);
+  client.dispose();
+});
+
+test('disposing during start stops the start and leaves no process', async () => {
+  const { client, events } = makeWith('slow-init');
+  const starting = client.start();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const pid = client.child.pid;
+  client.dispose();
+  await assert.rejects(starting, /stopped/);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.throws(() => process.kill(pid, 0));
+  assert.strictEqual(client.sessionId, null);
+  assert.strictEqual(events.exits.length, 0);
+});

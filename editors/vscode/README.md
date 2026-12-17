@@ -27,10 +27,10 @@ ArtyCode works in the first folder of the workspace.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `arty.cliPath` | `arty-cli` | The program to start. A bare name is looked up on the PATH; give a full path if VS Code does not see yours. |
+| `arty.cliPath` | `arty-cli` | The program to start. A bare name is looked up on the PATH; give a full path if VS Code does not see yours. On Windows the default is resolved to `arty-cli.exe` in the ArtyCode install (`%ARTY_CLI_HOME%` or `%LOCALAPPDATA%\arty-cli`, then `venv\Scripts`), then on the PATH; the `.cmd` shim is never used because the program is started without a shell. A `.cmd` or `.bat` setting is refused. |
 | `arty.extraArgs` | `[]` | Arguments placed after `acp`, one per entry, such as `--auto-edit` or `--model`. They are passed as a list, never through a shell. |
 
-Changes apply to the next chat.
+Both settings are machine-scoped: only your user settings are read, and a `.vscode/settings.json` inside a project is ignored, so a project cannot choose which program starts or switch permission asks off. Changes apply to the next chat.
 
 ## Permissions and edits
 

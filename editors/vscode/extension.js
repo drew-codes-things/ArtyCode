@@ -1,10 +1,14 @@
 'use strict';
+const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const vscode = require('vscode');
 const { AcpClient } = require('./lib/client');
 const { confinePath } = require('./lib/paths');
 const { panelHtml, makeNonce } = require('./lib/panel_html');
+const { trustedSetting } = require('./lib/settings');
+const { resolveProgram, DEFAULT_NAME } = require('./lib/program');
+const { TextStore } = require('./lib/texts');
 const { toPanelMessage, diffOf, outcomeFor, cleanText } = require('./lib/view');
 
 const VIEW_ID = 'arty.chat';
@@ -13,21 +17,27 @@ const EMPTY_TEXT = '';
 
 class ProposedTexts {
   constructor() {
-    this.texts = new Map();
+    this.store = new TextStore();
     this.counter = 0;
-    this.changed = new vscode.EventEmitter();
-    this.onDidChange = this.changed.event;
   }
 
   provideTextDocumentContent(uri) {
-    return this.texts.get(uri.toString()) || EMPTY_TEXT;
+    return this.store.get(uri.toString());
   }
 
   add(name, side, text) {
     this.counter += 1;
     const uri = vscode.Uri.from({ scheme: DIFF_SCHEME, path: `/${this.counter}/${name}`, query: side });
-    this.texts.set(uri.toString(), text);
+    this.store.set(uri.toString(), text);
     return uri;
+  }
+
+  release(uris) {
+    this.store.release(uris.map((uri) => uri.toString()));
+  }
+
+  clear() {
+    this.store.clear();
   }
 }
 
@@ -38,6 +48,7 @@ class ChatController {
     this.view = null;
     this.client = null;
     this.starting = null;
+    this.startingClient = null;
     this.busy = false;
   }
 
@@ -82,29 +93,45 @@ class ChatController {
     const folder = this.workingFolder();
     if (!folder) throw new Error('Open a folder first: Arty works inside the first folder of the workspace.');
     const settings = vscode.workspace.getConfiguration('arty');
-    const extra = settings.get('extraArgs', []).filter((arg) => typeof arg === 'string');
+    const extra = trustedSetting(settings.inspect('extraArgs'), []).filter((arg) => typeof arg === 'string');
+    const setting = trustedSetting(settings.inspect('cliPath'), DEFAULT_NAME) || DEFAULT_NAME;
+    const command = resolveProgram({
+      setting,
+      platform: process.platform,
+      env: process.env,
+      exists: (file) => fs.existsSync(file),
+      join: path.join,
+      delimiter: path.delimiter,
+    });
     const client = new AcpClient({
-      command: settings.get('cliPath', 'arty-cli') || 'arty-cli',
+      command,
       args: ['acp', ...extra],
       cwd: folder,
       spawn,
       onUpdate: (update) => this.showUpdate(update),
       onPermission: (params) => this.askPermission(params, folder),
       onError: (text) => this.notice(text),
-      onExit: (code, signal) => {
-        this.notice(`ArtyCode ended (${signal || code}). Start a new chat to continue.`);
+      onExit: (code, signal, tail) => {
+        const lastLines = tail ? `\n${tail}` : '';
+        this.notice(`ArtyCode ended (${signal || code}). Start a new chat to continue.${lastLines}`);
         if (this.client === client) this.client = null;
         this.setBusy(false);
       },
     });
+    this.startingClient = client;
     this.starting = client.start().then(
       () => {
-        this.client = client;
         this.starting = null;
+        this.startingClient = null;
+        if (client.disposed) throw new Error('ArtyCode was stopped');
+        this.client = client;
         return client;
       },
       (error) => {
-        this.starting = null;
+        if (this.startingClient === client) {
+          this.starting = null;
+          this.startingClient = null;
+        }
         client.dispose();
         throw error;
       }
@@ -149,7 +176,11 @@ class ChatController {
 
   disposeClient() {
     if (this.client) this.client.dispose();
+    if (this.startingClient) this.startingClient.dispose();
     this.client = null;
+    this.starting = null;
+    this.startingClient = null;
+    this.proposed.clear();
   }
 
   async showDiff(diff, folder) {
@@ -158,23 +189,29 @@ class ChatController {
       target = confinePath(folder, diff.path);
     } catch (error) {
       this.notice(`Not showing a diff: ${error.message}`);
-      return;
+      return [];
     }
     const name = path.relative(folder, target) || path.basename(target);
     const before = this.proposed.add(name, 'before', typeof diff.oldText === 'string' ? diff.oldText : EMPTY_TEXT);
     const after = this.proposed.add(name, 'after', diff.newText);
     await vscode.commands.executeCommand('vscode.diff', before, after, `Arty proposes: ${name}`, { preview: true, preserveFocus: true });
+    return [before, after];
   }
 
   async askPermission(params, folder) {
     const toolCall = (params && params.toolCall) || {};
     const options = Array.isArray(params && params.options) ? params.options : [];
     const diff = diffOf(toolCall);
-    if (diff) await this.showDiff(diff, folder);
+    const shown = diff ? await this.showDiff(diff, folder) : [];
     const names = options.map((option) => cleanText(option.name)).filter((name) => name);
     const title = cleanText(toolCall.title) || 'ArtyCode asks permission';
     const detail = diff ? `Review the diff in the editor first. Closing this question answers no.` : 'Closing this question answers no.';
-    const chosen = await vscode.window.showWarningMessage(title, { modal: true, detail }, ...names);
+    let chosen;
+    try {
+      chosen = await vscode.window.showWarningMessage(title, { modal: true, detail }, ...names);
+    } finally {
+      this.proposed.release(shown);
+    }
     return outcomeFor(
       options.map((option) => ({ ...option, name: cleanText(option.name) })),
       chosen
