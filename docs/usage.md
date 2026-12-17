@@ -284,8 +284,8 @@ for the rest of the session.
     as named keys. Text for a shell also can't hold characters that don't show (zero-width, direction, format and
     private-use characters, unassigned code points, default-ignorable characters, blank-looking letters such as the
     Hangul fillers or the blank Braille cell, or spaces other than a plain space), since the question has to show
-    what runs. A shell line (with the text typed before it) can't reach 4079 bytes, since the terminal keeps at
-    most 4095 and a longer line would run cut short. Any key other than
+    what runs. A shell line (with the text typed before it) must stay 16 bytes under what the terminal keeps (4095
+    bytes on Linux, 1024 on macOS, 255 elsewhere), since a longer line would run cut short. Any key other than
     Enter, Space, Ctrl-U and Ctrl-C (an arrow, Tab, Home, Backspace, Ctrl-Z, Ctrl-L and the rest), and every
     handover, makes the line unknown: Enter is then refused until the model sends `ctrl-u`, which a shell gets as
     Ctrl-E then Ctrl-U so the whole line goes. In the sandbox Ctrl-C doesn't clear the line (see below), so there
@@ -296,8 +296,10 @@ for the rest of the session.
     `> ` prompt).
   - ArtyCode notes the terminal's line settings before the shell starts. When they differ later (canonical mode
     off, or the erase, kill, word-erase, end-of-file, end-of-line, literal-next, interrupt, reprint or discard
-    character changed, say by `stty kill @` or `stty -icanon`), or can't be read, nothing but Ctrl-C is typed into
-    that shell: the model is told to ask you to type `stty sane` yourself in a handover, or to stop the terminal.
+    character changed, say by `stty kill @` or `stty -icanon`; or the signal keys, extended keys, case folding,
+    eighth-bit stripping or carriage-return handling switched, say by `stty -isig` or `stty iuclc`), or can't be
+    read, nothing but Ctrl-C is typed into that shell: the model is told to ask you to type `stty sane` yourself in
+    a handover, or to stop the terminal.
     `stty` lines get the state-change warning, and text holding a character the terminal currently treats as a
     control key is refused.
   - A `bash` that ArtyCode starts gets `--noediting` (no readline, so keys go to the terminal's own line buffer),

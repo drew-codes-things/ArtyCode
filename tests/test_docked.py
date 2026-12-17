@@ -1099,7 +1099,8 @@ def test_a_line_longer_than_the_terminal_keeps_is_refused(workspace, shell):
     first = sent(gate, workspace, "touch PWNED_LONG" + " " * 3000, enter=False)
     second = sent(gate, workspace, " " * 1100 + "--help")
     assert settled_marks(workspace) == []
-    assert first != docked.LINE_TOO_LONG_REFUSAL and second == docked.LINE_TOO_LONG_REFUSAL
+    refusal = docked.line_too_long_refusal(sys.platform)
+    assert first != refusal and second == refusal
 
 
 @pytest.mark.parametrize("shell", SHELLS)
@@ -1180,3 +1181,49 @@ def test_a_handover_ending_inside_an_unfinished_command_is_warned_about(workspac
     sent(gate, workspace, key="ctrl-u")
     assert sent(gate, workspace, "'; true") == permissions.REFUSED
     assert docked.LEFT_WARNING in asked.questions[-1]
+
+
+
+@pytest.mark.parametrize(("platform", "kept"), [("linux", 4095), ("darwin", 1024), ("freebsd14", 255)])
+def test_the_line_limit_follows_the_platform(monkeypatch, platform, kept):
+    monkeypatch.setattr(docked.sys, "platform", platform)
+    most = kept - docked.LINE_BYTES_MARGIN
+    fits, overflows = Docked(SHELL, pending="a" * (most - 1)), Docked(SHELL, pending="a" * most)
+    assert docked.typing_refusal(fits, "", "", True) == ""
+    assert docked.typing_refusal(overflows, "", "", True) == docked.line_too_long_refusal(platform)
+    assert str(kept) in docked.line_too_long_refusal(platform)
+
+
+def test_a_line_macos_would_cut_short_is_refused(monkeypatch):
+    monkeypatch.setattr(docked.sys, "platform", "darwin")
+    refusal = docked.typing_refusal(Docked(SHELL), "touch PWNED_MAC" + " " * 1100 + "--help", "", True)
+    assert refusal != ""
+    assert refusal == docked.line_too_long_refusal("darwin")
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_signal_keys_turned_off_stop_all_typing(workspace, shell):
+    gate, _asked = plain_shell(workspace, command=shell)
+    sent(gate, workspace, "stty -isig")
+    answers = [sent(gate, workspace, "touch PWNED_ISIG ", enter=False), sent(gate, workspace, key="ctrl-c"),
+               sent(gate, workspace, "; true")]
+    assert settled_marks(workspace) == []
+    assert answers[0] == answers[2] == docked.SETTINGS_CHANGED_REFUSAL
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_input_case_folding_stops_all_typing(workspace, shell):
+    gate, _asked = plain_shell(workspace, command=shell)
+    sent(gate, workspace, "stty iuclc")
+    answer = sent(gate, workspace, "TOUCH PWNED_IUCLC")
+    time.sleep(0.5)
+    assert not (workspace.root / "pwned_iuclc").exists()
+    assert answer == docked.SETTINGS_CHANGED_REFUSAL
+
+
+@pytest.mark.parametrize("change", ["-icrnl", "inlcr", "igncr", "istrip", "-iexten"])
+def test_other_input_mode_changes_count_as_changed(workspace, change):
+    gate, _asked = plain_shell(workspace)
+    sent(gate, workspace, f"stty {change}")
+    time.sleep(0.3)
+    assert workspace.terminals.get("1").line_state()[0] is True

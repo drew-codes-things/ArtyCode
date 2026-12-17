@@ -13,6 +13,7 @@ import time
 import unicodedata
 from collections import deque
 from collections.abc import Callable
+from typing import NamedTuple
 
 SUPPORTED = os.name == "posix"
 TOOL_NAMES = ("terminal_start", "terminal_send", "terminal_read", "terminal_handover", "terminal_stop")
@@ -62,11 +63,13 @@ DEFAULT_IGNORABLE_RANGES = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C)
                             (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
                             (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
                             (0xE0000, 0xE0FFF))
-CANONICAL_LINE_BYTES = 4095
+CANONICAL_LINE_BYTES_BY_PLATFORM = {"linux": 4095, "darwin": 1024}
+OTHER_CANONICAL_LINE_BYTES = 255
 LINE_BYTES_MARGIN = 16
-MOST_SHELL_LINE_BYTES = CANONICAL_LINE_BYTES - LINE_BYTES_MARGIN
 LINE_SETTING_SLOTS = ("VERASE", "VKILL", "VWERASE", "VEOF", "VEOL", "VEOL2", "VLNEXT", "VINTR", "VREPRINT",
                       "VDISCARD")
+WATCHED_INPUT_MODES = ("IUCLC", "ISTRIP", "ICRNL", "INLCR", "IGNCR")
+WATCHED_LOCAL_MODES = ("ISIG", "IEXTEN")
 DISABLED_SLOT = b"\x00"
 QUOTE_NEXT_KEY = "\x16"
 CONTINUATION_PROMPT = "> "
@@ -115,9 +118,8 @@ STATE_WARNING = ("Warning: this line changes how the shell reads or runs later l
 CONTINUATION_WARNING = "Warning: the line ends in a backslash, so the next line joins it."
 HISTORY_WARNING = "Warning: this reruns earlier shell history, so the text shown isn't what runs."
 ELEVATION_WARNING = "Warning: you typed a password in this terminal; this line may run as root."
-LINE_TOO_LONG_REFUSAL = (f"a shell line can't be longer than {MOST_SHELL_LINE_BYTES} bytes: the terminal keeps at "
-                         f"most {CANONICAL_LINE_BYTES}, so a longer line would run cut short; write long commands to "
-                         "a file instead")
+LINE_TOO_LONG_REFUSAL = ("a shell line can't reach {most} bytes: the terminal keeps at most {kept}, so a longer "
+                         "line would run cut short; write long commands to a file instead")
 SETTINGS_CHANGED_REFUSAL = ("this shell's line settings changed (stty, or a program that reads keys one at a time), so "
                             "typed text may not mean what it shows and ctrl-u may not clear the line; nothing but "
                             "ctrl-c is typed into it. Ask the user to reset them by typing `stty sane` themselves "
@@ -258,18 +260,46 @@ def has_unseen_characters(text: str) -> bool:
     return any(is_unseen(char) for char in text)
 
 
-def too_long_for_the_terminal(line: str) -> bool:
-    return any(len(piece.encode("utf-8")) >= MOST_SHELL_LINE_BYTES for piece in line.split("\n"))
+def canonical_line_bytes(platform: str) -> int:
+    return CANONICAL_LINE_BYTES_BY_PLATFORM.get(platform, OTHER_CANONICAL_LINE_BYTES)
 
 
-def line_settings_of(descriptor: int) -> tuple[bool, tuple] | None:
+def most_shell_line_bytes(platform: str) -> int:
+    return canonical_line_bytes(platform) - LINE_BYTES_MARGIN
+
+
+def line_too_long_refusal(platform: str) -> str:
+    return LINE_TOO_LONG_REFUSAL.format(most=most_shell_line_bytes(platform), kept=canonical_line_bytes(platform))
+
+
+def too_long_for_the_terminal(line: str, platform: str) -> bool:
+    most = most_shell_line_bytes(platform)
+    return any(len(piece.encode("utf-8")) >= most for piece in line.split("\n"))
+
+
+class LineSettings(NamedTuple):
+    canonical: bool
+    slots: tuple
+    modes: tuple[int, int]
+
+
+def mode_mask(termios_module, names: tuple[str, ...]) -> int:
+    mask = 0
+    for name in names:
+        mask |= getattr(termios_module, name, 0)
+    return mask
+
+
+def line_settings_of(descriptor: int) -> LineSettings | None:
     import termios
     try:
         attributes = termios.tcgetattr(descriptor)
     except (termios.error, OSError):
         return None
     slots = [getattr(termios, name) for name in LINE_SETTING_SLOTS if hasattr(termios, name)]
-    return bool(attributes[3] & termios.ICANON), tuple(attributes[6][slot] for slot in slots)
+    modes = (attributes[0] & mode_mask(termios, WATCHED_INPUT_MODES),
+             attributes[3] & mode_mask(termios, WATCHED_LOCAL_MODES))
+    return LineSettings(bool(attributes[3] & termios.ICANON), tuple(attributes[6][slot] for slot in slots), modes)
 
 
 def without_line_editing(command: str) -> str:
@@ -290,8 +320,8 @@ def typing_refusal(terminal, text: str, key: str, enter: bool) -> str:
             return SETTINGS_CHANGED_REFUSAL
     if any(char in specials for char in text):
         return SPECIAL_CHARACTER_REFUSAL
-    if too_long_for_the_terminal(terminal.pending_line + text):
-        return LINE_TOO_LONG_REFUSAL
+    if too_long_for_the_terminal(terminal.pending_line + text, sys.platform):
+        return line_too_long_refusal(sys.platform)
     if key == END_OF_INPUT_KEY and not line_known_empty(terminal):
         return EOF_REFUSAL
     if terminal.line_unknown and submits(text, key, enter):
@@ -482,7 +512,7 @@ def size_of(descriptor: int) -> tuple[int, int] | None:
 
 class DockedTerminal:
     def __init__(self, number: str, command: str, process, master: int, end_process: Callable, clock=time.monotonic,
-                 confined: bool = False, start_settings: tuple[bool, tuple] | None = None):
+                 confined: bool = False, start_settings: LineSettings | None = None):
         self.number = number
         self.command = command
         self.is_shell = is_shell(command)
@@ -569,7 +599,7 @@ class DockedTerminal:
             except (termios.error, OSError):
                 return None
 
-    def line_settings(self) -> tuple[bool, tuple] | None:
+    def line_settings(self) -> LineSettings | None:
         with self.lock:
             if self.closing.is_set():
                 return None
@@ -579,10 +609,10 @@ class DockedTerminal:
         current = self.line_settings()
         if current is None or self.start_settings is None:
             return True, frozenset()
-        canonical, slots = current
-        specials = frozenset(slot.decode("latin-1") for slot in slots
+        specials = frozenset(slot.decode("latin-1") for slot in current.slots
                              if isinstance(slot, bytes) and slot != DISABLED_SLOT)
-        return not canonical or slots != self.start_settings[1], specials
+        drifted = (current.slots, current.modes) != (self.start_settings.slots, self.start_settings.modes)
+        return not current.canonical or drifted, specials
 
     def reads_hidden_input(self) -> bool:
         import termios
