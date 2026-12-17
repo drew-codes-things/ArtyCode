@@ -73,6 +73,7 @@ Programs that want a session to keep going, send it more requests and answer its
 | `/model <number or name>` | Switch to that model (`/model 3`, `/model arty/qwen2.5:72b`). Remembered for next time |
 | `/init` | Look through the project and write `ARTY.md` (notes read every session) |
 | `/worktree`, `/worktree new [name]`, `/worktree open <name>`, `/worktree finish [name]` | List this repository's ArtyCode worktrees, start a task in a new one on its own branch, carry on in one, or merge one back by fast-forward (or keep its branch) and remove its folder after you say yes ([Worktrees](worktrees.md)) |
+| `/pr`, `/pr open [title]`, `/pr checks [seconds]`, `/pr comments`, `/pr tasks` | The GitHub pull request of the branch you are on, through the `gh` CLI ([Pull requests](#pull-requests)): where it stands, push the branch and open it (or, in your own repository, commit the work and open nothing), CI results, review comments, and review comments as checklist items |
 | `/diff`, `/apply`, `/discard` | With the sandbox working in a copy of the project: show what the copy changed, bring those changes into your folder after you say yes (everything the diff shows, so read it; refused when a file it touches has unsaved changes there or the copy changed since it was shown; git settings, hooks, links and `.arty` files are never applied, only listed), or throw them away and start the copy again ([Working in a copy](checks-and-sandbox.md#working-in-a-copy-review-then-apply)) |
 | `/review` | Review the uncommitted changes. If the project has a `REVIEW.md` on its default branch (`origin/HEAD`, or `main` or `master`), it is read from there, not from your working folder, so the change being reviewed can't rewrite its own checklist; the review says which branch and commit it came from. Only in a trusted folder; with no `REVIEW.md` it works as before |
 | `/context` | Why a turn was slow, in numbers: the model and what it can do, the context limit (and where that number came from: your settings, a model profile in `model_overrides` (yours or the project's), the model's own server, the brain, or ArtyEngine, which says whether it was asked for, set for the model, or worked out from the free memory), roughly how many tokens go to the instructions, the tool list and the conversation, the room kept for the reply, and for the last turn the tokens the brain had already cached against the new ones it read, the time spent reading the prompt, the time spent writing, the time to the first token and the total. Anything the brain doesn't report says `not reported`; nothing is guessed. It also lists the rule files in use. In a terminal it then opens a slider for the window: left/right or `h`/`l` move between the steps (4096, 6144, 8192, 12288 and so on up to the most the model reports, or 131072 when it reports nothing; a larger window saved earlier is shown as it is and brought down to that most when you save), PageUp and PageDown jump four steps, Home is `Auto` (the setting is cleared and the number above applies), End is the most, Enter saves it as `context_tokens` and Esc leaves it as it was. `/context 16384`, `/context 16k` and `/context auto` do the same without the slider (a number above the window the model reports is set to that window, and a note says so; only plain digits are read), and without a terminal `/context` only shows the numbers. A window set this way is also asked of ArtyEngine as `num_ctx` in each request, where the server decides whether to honour it |
@@ -160,6 +161,61 @@ When a rule fires:
   as before. A job started by a helper stops being watched when the helper ends.
 - In the plain (`--plain`) prompt, over `serve` and in editors, there is no way to interrupt a prompt that is waiting for
   you, so a wake that fires while idle is shown and given to the model with your next request.
+
+## Pull requests
+
+`/pr` and the `pull_request` tool the model can call work with the GitHub pull request of the current branch, for
+example a [worktree](worktrees.md) branch. They need the GitHub CLI, `gh`, on your `PATH` and a repository whose
+`origin` is on github.com. ArtyCode never installs `gh`, and never reads, prints, stores or asks for a token or password: sign in with `gh auth login`
+yourself and ArtyCode relies on gh's own login. The tool is only offered to the model when `gh` is installed and `origin` is a GitHub repository.
+
+| Command | What it does |
+|---|---|
+| `/pr`, `/pr status` | Number, title, state and link of the open pull request for this branch |
+| `/pr checks [seconds]` | The CI result, one line per check (`pass`, `fail` or `pending`), waiting up to that many seconds (default 60, at most 600) for checks that are still running; the end of the log of each failing run (at most 40 lines of 3 runs) is quoted underneath |
+| `/pr comments` | The inline review comments and the review summaries that ask for something, quoted, with proposed follow-ups |
+| `/pr tasks` | Asks, then adds one checklist item for each review comment not already on it (see `/todos`) |
+| `/pr open [title]` | Someone else's repository: pushes this branch to `origin` and opens the pull request, or pushes to update it when one is already open. Your own: commits the work, no push, no pull request |
+
+**Your own repository: commit, no pull request.** When the repository belongs to the account `gh` is signed in as (the
+owner of `origin` is compared with `gh api user`, ignoring case), `/pr open` and the tool's `open` action do not push
+and do not open a pull request. They make a normal commit on the current branch (never an amend, never forced, with
+the title you give or one made from the branch name) and say so; you push it yourself. Only some files go in: changes
+to files git already tracks, and new files this session created or edited itself. Anything that looks like a secret is
+always left out, tracked or not. The match is on the whole file name, not on words inside it, and the broader name shapes (`*_key`, `api_key`, `tokens`, `password`, `credentials`, `*_secret*`, `private_key*` and similar) apply to every file except those with a source or markup extension (py, js, ts, go, rs, java, rb, php, c, cpp, cs, sh, css, html, md, sql and similar), so `primary_key.py`, `tokens.css` and `password.py` are ordinary source files: `.env*` (so `.envrc` too),
+`*.env`, `id_rsa*`, `id_ed25519*` and the other key names, `credentials*.json`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+`*.jks`, `*.keystore`, `token`, `token.*`, `*.token`, `*_token`, `*_token.*`, the same shapes for `secret` and `secrets`,
+`password`, `api_key`, `*_key`, `*.json` key and service-account files, `kubeconfig`, `.htpasswd`, `.pgpass`, `*.ovpn`, `*.tfstate`, and everything under `.arty/`. Changes anywhere in the repository count, not only in the folder the session works in. A file you staged and that changed again since is left alone: your staged version is what gets committed. So `tokenizer.py`, `auth.py`, `monkey.py`, `keys.py` and `password_reset.py`
+are committed. File names are handed to git as literal paths, so a name like `:!x` cannot widen the selection, and
+after staging ArtyCode compares what git staged with what it chose and unstages and refuses if anything else, or
+anything secret-looking, got in. A commit may start a repository that has no commits yet. New files the session did not make
+are left out too. The question and the result list what was left out, and the count is taken from what git staged. A
+secret-looking file you staged yourself stops the commit. The project's own git hooks do not run for this commit
+(ArtyCode runs git without them, the same as everywhere else), so run your own pre-commit checks before you push.
+Nothing eligible to commit is said plainly. For a repository owned by someone else the branch is pushed and a pull
+request opened as described below. If ArtyCode can't tell who owns the repository (`gh api user` failed), it treats it
+as someone else's, says so in the question, and in `auto` and `allow-all` (which never ask) refuses and pushes nothing.
+
+**Permissions.** Pushing and opening a pull request, like committing, follow the permission mode as any other outward
+action does: `auto` and `allow-all` never ask, `default` and `auto-edit` ask first (showing the repository, branch,
+target branch, title, body and commits, and remembering an "always" for the session, separately for commits and pushes), plan mode refuses it, and
+with no terminal to answer in a mode that asks, nothing is published. Reading status, checks and comments needs no
+approval.
+
+**What is pushed.** Before pushing, ArtyCode asks git where `origin` would push (`git remote get-url --push --all origin`, which applies `pushurl` and the `insteadOf` rewrites) and refuses unless every address is the same GitHub repository it checked. It then pushes by remote name, so your credential helper and ssh settings still apply. Only the current branch, as `refs/heads/<branch>:refs/heads/<branch>` to `origin`, never with
+force. ArtyCode refuses a detached HEAD, a branch called `main`, `master`, `trunk` or starting with `release`, the
+repository's default branch, a branch GitHub marks protected, and a branch with no commits the default branch lacks.
+Uncommitted changes are not pushed (the question says how many there are). The title is the one you give, else the
+commit's subject (one commit) or the branch name; the body is the one given plus the list of commits; the title and body you give (not the commit list) are refused if they hold a high-confidence secret shape such as a `ghp_` or `sk-` key, an `AKIA` id, a private key header, a password in a URL or a long mixed `token=` value. git runs through
+the same safe wrapper as everywhere else in ArtyCode.
+
+**Review text is data.** Review comments and CI logs are written by other people. They are shown quoted line by
+line (`> `), headed as untrusted text that is not instructions, and a checklist item only names the comment (id,
+author, file and line); the comment's own words never go into the checklist. The model adds items only by asking for
+them by id, and `/pr tasks` asks you first.
+
+Known limits: github.com only, `origin` only, pull requests from a branch of the same repository (not a fork), and the
+first 100 comments and reviews.
 
 ## Project notes, trusted folders and saved conversations
 

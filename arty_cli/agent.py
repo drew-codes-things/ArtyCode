@@ -6,8 +6,8 @@ import threading
 
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
-from arty_cli import (auto_watch, checks, claims, context, finish, hooks, learned, offering, permissions, prune, receipts,
-                      remote, repair, review, sandbox, tools, wake, worktrees)
+from arty_cli import (auto_watch, checks, claims, context, finish, hooks, learned, offering, permissions, prune, pullrequests,
+                      receipts, remote, repair, review, sandbox, tools, wake, worktrees)
 from arty_cli import settings as settings_module
 
 STUCK_REPEATS = 3
@@ -272,7 +272,8 @@ def anchor_note(request: str, todos: list[dict]) -> str:
 
 def offered_definitions(extras, situational=None) -> list[dict]:
     custom = [helper_definition(extras.helpers)] if extras.helpers else []
-    return offering.kept(tools.DEFINITIONS + [EXPLORE_DEFINITION] + custom + extras.definitions(), situational)
+    listed = tools.DEFINITIONS + [EXPLORE_DEFINITION] + custom + extras.definitions()
+    return offering.kept(listed + ([pullrequests.DEFINITION] if situational is not None else []), situational)
 
 
 def planning_definitions(gate) -> list[dict]:
@@ -591,6 +592,11 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
         learned.record_tool(workspace, name, arguments, result)
         if extras.may_change_things(name):
             done.append(activity_line(name, arguments))
+        return result
+    if name == pullrequests.TOOL:
+        result = pullrequests.run(workspace, gate.confirm_outward, arguments)
+        claims.record(workspace, name, arguments, result)
+        done.append(f"{name}: {one_line(result)}")
         return result
     if name == finish.UNDO_TOOL:
         with tools.paused_jobs(workspace):

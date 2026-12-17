@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import admin, elevation, eyes, finish, rules, safe_git, sandbox, settings, tools
+from arty_cli import admin, elevation, eyes, finish, pullrequests, rules, safe_git, sandbox, settings, tools
 
 YES, NO, ALWAYS, SAVE = "y", "n", "a", "s"
 AUTO_ANSWER = "u"
@@ -2274,6 +2274,20 @@ class Gate:
     def confirm_once(self, question: str) -> str | None:
         return None if self.ask(question, "") in AGREEING else self.refused()
 
+    def confirm_outward(self, question: str, preview: str = "", kind: str = pullrequests.PUSH,
+                        owner_known: bool = True) -> str | None:
+        if self.mode in QUIET_MODES:
+            return None if owner_known else pullrequests.UNKNOWN_OWNER_REFUSAL
+        remembered = f"{pullrequests.TOOL}:{kind}"
+        if owner_known and remembered in self.always:
+            return None
+        return self.confirm(question, preview, remember=remembered if owner_known else "")
+
+    def check_pull_request(self, arguments: dict) -> str | None:
+        if self.mode == PLAN and pullrequests.publishes(arguments):
+            return PLAN_REFUSAL
+        return None
+
     def confirm(self, question: str, preview: str = "", remember: str = "", rule: str = "") -> str | None:
         return self.confirm_scoped(question, preview, [remember] if remember else [], [rule])
 
@@ -2344,6 +2358,8 @@ class Gate:
             return rules.append_only_refusal(self.workspace, name, arguments)
         if self.rule_asks(name, arguments) and not (self.mode == PLAN and self.changes_things(name, arguments)):
             return self.confirm_rule_ask(name, arguments)
+        if name == pullrequests.TOOL:
+            return self.check_pull_request(arguments)
         if self.mode == ALLOW_ALL and name == "run_command":
             return self.confirm_unreadable(str(arguments.get("command") or ""))
         if self.mode == AUTO:
