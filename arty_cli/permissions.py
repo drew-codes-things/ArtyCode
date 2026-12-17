@@ -201,8 +201,8 @@ TYPING_QUESTION = ("Type into docked terminal {number} ({program}): {text}? This
 SHELL_TYPING_QUESTION = "Type into docked shell {number} ({program}){then}: {text}"
 THEN_ENTER, WITHOUT_ENTER = ", then press Enter", " (no Enter)"
 SHELL_TYPING_REFUSAL = ("Not done: this terminal is a shell; run commands with run_command, or switch to default mode "
-                        "to drive this shell line by line. Keys that only read or interrupt (ctrl-c, ctrl-d, q "
-                        "without Enter) still work.")
+                        "to drive this shell line by line. Only ctrl-c, and ctrl-d on an empty line, still go "
+                        "through.")
 UNCONFINED_TERMINAL_QUESTION = ("Type into docked terminal {number} ({program}), which runs outside the sandbox: "
                                 "{text}? Auto mode runs only confined programs without asking")
 TERMINAL_HELPER_REFUSAL = ("Not done: a helper working for an auto session doesn't type into a docked program that "
@@ -1299,7 +1299,8 @@ def shell_line_warnings(terminal, line: str) -> list[str]:
     found = [(docked.changes_shell_state(line), docked.STATE_WARNING),
              (docked.continues_line(line), docked.CONTINUATION_WARNING),
              (docked.reruns_history(line), docked.HISTORY_WARNING),
-             (terminal.handed_over and elevates, docked.ELEVATION_WARNING)]
+             (terminal.handed_over and elevates, docked.ELEVATION_WARNING),
+             (terminal.left_by_user, docked.LEFT_WARNING)]
     return [warning for applies, warning in found if applies]
 
 
@@ -2478,7 +2479,7 @@ class Gate:
         return self.check_program_line(found, found.pending_line + typed)
 
     def check_shell_typing(self, terminal, typed: str, key: str, enter: bool) -> str | None:
-        if docked.only_reads_or_interrupts(typed, key, enter):
+        if docked.only_reads_or_interrupts(terminal, typed, key):
             return None
         line = terminal.pending_line + typed
         denied = self.rule_refusal("run_command", {"command": line}) if line.strip() else None

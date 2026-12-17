@@ -284,6 +284,7 @@ class Docked:
         self.confined = confined
         self.handed_over = handed_over
         self.line_unknown = line_unknown
+        self.left_by_user = False
 
 
 class Asked:
@@ -593,9 +594,12 @@ def test_quiet_modes_never_type_a_line_into_a_shell(tmp_path, mode, line):
 def test_quiet_modes_still_send_keys_that_only_read_or_interrupt(tmp_path, mode):
     gate, asked = gate_with(tmp_path, mode=mode, terminal=Docked(SHELL, confined=True))
     assert typed(gate, key="ctrl-c") is None and typed(gate, key="ctrl-d") is None
-    assert typed(gate, "q", enter=False) is None
-    for refused in ({"text": "q"}, {"key": "enter"}, {"text": "", "enter": True}, {"key": "up"}, {"key": "tab"}):
+    for refused in ({"text": "q", "enter": False}, {"text": "q"}, {"key": "enter"}, {"text": "", "enter": True},
+                    {"key": "up"}, {"key": "tab"}, {"key": "ctrl-z"}, {"key": "ctrl-l"}):
         assert gate.check("terminal_send", {"terminal": "1", **refused}) == permissions.SHELL_TYPING_REFUSAL
+    for unsure in (Docked(SHELL, confined=True, pending="touch x"), Docked(SHELL, confined=True, line_unknown=True)):
+        gate.workspace.terminals.found["1"] = unsure
+        assert typed(gate, key="ctrl-d") == docked.EOF_REFUSAL
     assert asked.questions == []
 
 
@@ -945,3 +949,135 @@ def test_a_shell_question_offers_only_yes_or_no(monkeypatch):
     monkeypatch.setattr(screen.Terminal, "asked", lambda self, prompt: next(replies))
     assert asker.ask("Type into docked shell 1 (bash): ls", "", permissions.ASK_EACH_TIME) == permissions.YES
     assert "don't ask again" not in err.getvalue() and "Yes" in err.getvalue()
+
+
+
+SHELLS = [SHELL, "dash -i"]
+
+
+def marked(workspace) -> list[str]:
+    return sorted(path.name for path in workspace.root.iterdir() if path.name.startswith("PWNED"))
+
+
+def settled_marks(workspace) -> list[str]:
+    time.sleep(0.5)
+    return marked(workspace)
+
+
+def plain_shell(workspace, mode=permissions.DEFAULT, command=SHELL):
+    if workspace.terminals.keyboard is None:
+        workspace.terminals.keyboard = PretendKeyboard(hands_back_at_once)
+    asked = Asked(permissions.YES)
+    tools.run("terminal_start", {"command": command, "until": "$"}, workspace)
+    return permissions.Gate(workspace, asked, mode=mode), asked
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_ctrl_z_emptying_the_line_cannot_make_the_question_show_another_line(workspace, shell):
+    gate, _asked = plain_shell(workspace, command=shell)
+    sent(gate, workspace, "echo ", enter=False)
+    sent(gate, workspace, key="ctrl-z")
+    answer = sent(gate, workspace, "touch PWNED_Z")
+    assert settled_marks(workspace) == []
+    assert "ctrl-u" in answer
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_ctrl_l_kept_in_the_line_cannot_hide_a_command_behind_a_comment(workspace, shell):
+    gate, _asked = plain_shell(workspace, command=shell)
+    sent(gate, workspace, "echo hi ", enter=False)
+    sent(gate, workspace, key="ctrl-l")
+    answer = sent(gate, workspace, "#; touch PWNED_L")
+    assert settled_marks(workspace) == []
+    assert "ctrl-u" in answer
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_ctrl_d_cannot_hand_a_partial_line_to_the_shell(workspace, shell):
+    gate, _asked = plain_shell(workspace, command=shell)
+    sent(gate, workspace, "touch PWNED_D ", enter=False)
+    answer = sent(gate, workspace, key="ctrl-d")
+    sent(gate, workspace, key="ctrl-u")
+    sent(gate, workspace, "; true")
+    assert settled_marks(workspace) == []
+    assert answer == docked.EOF_REFUSAL
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_ctrl_d_twice_cannot_run_a_line_without_enter(workspace, shell):
+    gate, _asked = plain_shell(workspace, command=shell)
+    sent(gate, workspace, "touch PWNED_EOF", enter=False)
+    answers = [sent(gate, workspace, key="ctrl-d"), sent(gate, workspace, key="ctrl-d")]
+    direct = tools.run("terminal_send", {"terminal": "1", "text": "", "key": "ctrl-d"}, workspace)
+    assert settled_marks(workspace) == []
+    assert answers == [docked.EOF_REFUSAL] * 2 and direct == f"Error: {docked.EOF_REFUSAL}"
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_auto_mode_cannot_finish_a_line_the_user_left_or_type_q(workspace, shell):
+    def leaves_a_line(terminal, keys):
+        assert until(lambda: shows(terminal, "$"))
+        keys.type(b"touch PWNED_LEFT")
+        assert until(lambda: shows(terminal, "PWNED_LEFT"))
+        keys.type(ESCAPE)
+
+    workspace.terminals.keyboard = PretendKeyboard(leaves_a_line)
+    gate, asked = plain_shell(workspace, mode=permissions.AUTO, command=shell)
+    tools.run("terminal_handover", {"terminal": "1", "reason": "look"}, workspace)
+    answers = [sent(gate, workspace, key="ctrl-d"), sent(gate, workspace, key="ctrl-d")]
+    quitting = sent(gate, workspace, "q", enter=False)
+    assert settled_marks(workspace) == [] and asked.questions == []
+    assert quitting == permissions.SHELL_TYPING_REFUSAL
+    assert answers == [docked.EOF_REFUSAL] * 2
+
+
+UNSEEN_CODES = [0x2066, 0x200B, 0x00A0, 0x3000, 0xFEFF, 0x202E, 0x2003, 0x205F]
+
+
+@pytest.mark.parametrize("code", UNSEEN_CODES)
+def test_shell_text_with_characters_that_dont_show_is_refused(workspace, code):
+    text = f"echo hi {chr(code)}#; touch PWNED_X"
+    gate, asked = plain_shell(workspace)
+    answer = sent(gate, workspace, text)
+    sent(gate, workspace, key="ctrl-u")
+    direct = tools.run("terminal_send", {"terminal": "1", "text": text}, workspace)
+    assert settled_marks(workspace) == []
+    assert answer == docked.UNSEEN_REFUSAL and direct == f"Error: {docked.UNSEEN_REFUSAL}"
+    assert asked.questions == []
+
+
+def test_the_handover_screen_drops_strings_however_they_end():
+    shown = docked.ShownStream()
+    assert shown.safe(b"\x1b]52;c;aGVsbG8=\x1b[0m") == b"\x1b[0m"
+    long_opener = docked.ShownStream()
+    joined = long_opener.safe(b"a\x1b]52;c;" + b"A" * 5000) + long_opener.safe(b"\x07b")
+    assert b"\x1b]" not in joined and joined.startswith(b"a")
+
+
+def test_a_two_megabyte_flood_is_still_linear():
+    shown = docked.ShownStream()
+    began = time.monotonic()
+    for chunk in (b"\xc2", b"\x1b", b"\x1b]", b"\xc2\x9b"):
+        shown.safe(chunk * (2_000_000 // len(chunk)))
+    assert time.monotonic() - began < 1.0
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_text_the_user_handed_to_the_shell_blocks_ctrl_d_and_is_warned_about(workspace, shell):
+    def hands_text_to_the_shell(terminal, keys):
+        assert until(lambda: shows(terminal, "$"))
+        keys.type(b"touch PWNED_HANDED")
+        assert until(lambda: shows(terminal, "PWNED_HANDED"))
+        keys.type(b"\x04")
+        time.sleep(0.3)
+        keys.type(ESCAPE)
+
+    workspace.terminals.keyboard = PretendKeyboard(hands_text_to_the_shell)
+    gate, asked = plain_shell(workspace, command=shell)
+    asked.answer = permissions.NO
+    tools.run("terminal_handover", {"terminal": "1", "reason": "look"}, workspace)
+    sent(gate, workspace, key="ctrl-u")
+    answers = [sent(gate, workspace, key="ctrl-d"), sent(gate, workspace, "; true")]
+    assert settled_marks(workspace) == []
+    assert answers == [docked.EOF_REFUSAL, permissions.REFUSED]
+    assert docked.LEFT_WARNING in asked.questions[-1]

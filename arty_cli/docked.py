@@ -46,13 +46,14 @@ NAMED_KEYS = {"enter": "\r", "tab": "\t", "escape": "\x1b", "backspace": "\x7f",
               "home": "\x1b[H", "end": "\x1b[F", "pageup": "\x1b[5~", "pagedown": "\x1b[6~",
               "ctrl-c": "\x03", "ctrl-d": "\x04", "ctrl-z": "\x1a", "ctrl-l": "\x0c", "ctrl-u": "\x15"}
 LINE_CLEARING_KEYS = ("ctrl-c", "ctrl-u", "enter")
-UNTRACKED_KEYS = frozenset({"tab", "escape", "up", "down", "right", "left", "home", "end", "pageup", "pagedown"})
+TRACKED_KEYS = ("enter", "space", "ctrl-u", "ctrl-c")
 SHELL_LINE_CLEAR = "\x05\x15"
 SHELL_SETUP = "export HISTFILE=/dev/null INPUTRC=/dev/null; "
 BASH_AT_START = re.compile(r"^((?:\w+=\S*\s+)*(?:\S*/)?bash)(?=\s|$)")
 NO_LINE_EDITING = " --noediting"
-READ_OR_INTERRUPT_KEYS = ("ctrl-c", "ctrl-d")
-QUIT_TEXT = "q"
+INTERRUPT_KEY, END_OF_INPUT_KEY = "ctrl-c", "ctrl-d"
+LINE_ENDING_INPUT = ("\r", "\n")
+UNICODE_SPACES = "".join(map(chr, (0x00A0, 0x202F, 0x205F, 0x3000, 0xFEFF))) + f"{chr(0x2000)}-{chr(0x200B)}"
 SHELL_PROGRAMS = frozenset({"sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "ash", "busybox",
                             "pwsh", "powershell", "nu", "xonsh", "elvish", "rbash", "yash"})
 SHELL_OPENERS = frozenset({"ssh", "mosh", "telnet", "su", "sudo", "doas", "pkexec", "run0", "machinectl", "nsenter",
@@ -98,9 +99,16 @@ STATE_WARNING = ("Warning: this line changes how the shell reads or runs later l
 CONTINUATION_WARNING = "Warning: the line ends in a backslash, so the next line joins it."
 HISTORY_WARNING = "Warning: this reruns earlier shell history, so the text shown isn't what runs."
 ELEVATION_WARNING = "Warning: you typed a password in this terminal; this line may run as root."
+EOF_REFUSAL = ("ctrl-d in a shell hands the unfinished line to the shell without Enter, so it is sent only on an "
+               "empty line ArtyCode knows: send key ctrl-u first, and not while text the user left is pending")
+UNSEEN_REFUSAL = ("text for a shell can't hold characters that don't show (zero-width, direction or format "
+                  "characters, or spaces other than a plain space), since the question must show what runs")
+LEFT_WARNING = ("Warning: you left unfinished text in this shell during the handover; the shell may still hold it "
+                "in front of this line.")
 LINE_UNKNOWN_REFUSAL = ("the line in docked terminal {number} may hold text ArtyCode can't check (after a key that "
-                        "edits it out of sight, such as an arrow, tab, home or backspace, or after the user typed "
-                        "in it), so Enter is refused until it is cleared: send key ctrl-u, then type the whole line")
+                        "edits it out of sight, such as an arrow, tab, backspace, ctrl-z or ctrl-l, or after the "
+                        "user typed in it), so Enter is refused until it is cleared: send key ctrl-u, then type the "
+                        "whole line")
 TOO_LONG = f"text is longer than {MAX_SEND_CHARS} characters; type it in parts or write it to a file"
 UNKNOWN_KEY = "key must be one of {keys}"
 HANDED_BACK_NOTE = ("[the user typed in the terminal here and handed it back; what was shown while they held the "
@@ -122,7 +130,7 @@ STRING_ESCAPE = re.compile(r"\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)")
 OTHER_ESCAPE = re.compile(r"\x1b[ -/]*[0-~]")
 UNFINISHED_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*|[\]P_^X][^\x07]*\x1b?|[ -/]*)?\Z")
 TYPED_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|O.|.)?")
-SHOWN_STRING = re.compile(rb"\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)")
+SHOWN_STRING = re.compile(rb"\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)?")
 SHOWN_EIGHT_BIT = re.compile(rb"\xc2[\x80-\x9f]")
 LEAD_RUN = re.compile(rb"[\x1b\xc2]{2,}")
 EIGHT_BIT_LEAD = b"\xc2"
@@ -199,10 +207,19 @@ def submits(text: str, key: str, enter: bool) -> bool:
     return key == "enter" or "\n" in text or (enter and not key)
 
 
-def only_reads_or_interrupts(text: str, key: str, enter: bool) -> bool:
-    if text not in ("", QUIT_TEXT):
+def line_known_empty(terminal) -> bool:
+    return terminal.pending_line == "" and not terminal.line_unknown and not terminal.left_by_user
+
+
+def only_reads_or_interrupts(terminal, text: str, key: str) -> bool:
+    if text:
         return False
-    return key in READ_OR_INTERRUPT_KEYS if key else not enter
+    return key == INTERRUPT_KEY or (key == END_OF_INPUT_KEY and line_known_empty(terminal))
+
+
+def has_unseen_characters(text: str) -> bool:
+    from arty_cli import view
+    return re.search(f"[{view.HIDDEN_CHARACTERS}{UNICODE_SPACES}]", text) is not None
 
 
 def without_line_editing(command: str) -> str:
@@ -212,7 +229,13 @@ def without_line_editing(command: str) -> str:
 def typing_refusal(terminal, text: str, key: str, enter: bool) -> str:
     if CONTROL_IN_TEXT.search(text):
         return CONTROL_REFUSAL
-    if terminal.is_shell and terminal.line_unknown and submits(text, key, enter):
+    if not terminal.is_shell:
+        return ""
+    if has_unseen_characters(text):
+        return UNSEEN_REFUSAL
+    if key == END_OF_INPUT_KEY and not line_known_empty(terminal):
+        return EOF_REFUSAL
+    if terminal.line_unknown and submits(text, key, enter):
         return LINE_UNKNOWN_REFUSAL.format(number=terminal.number)
     return ""
 
@@ -341,11 +364,12 @@ class ShownStream:
     def safe(self, data: bytes) -> bytes:
         data, self.pending = self.pending + data, b""
         data = LEAD_RUN.sub(lambda found: found.group()[-1:], data)
+        start = data.rfind(ESCAPE_KEY)
+        if start >= 0 and SHOWN_UNFINISHED.match(data, start):
+            data, tail = data[:start], data[start:]
+            self.pending = tail if len(tail) <= MAX_PENDING_ESCAPE else b""
+            return SHOWN_EIGHT_BIT.sub(b"", SHOWN_STRING.sub(b"", data))
         kept = SHOWN_EIGHT_BIT.sub(b"", SHOWN_STRING.sub(b"", data))
-        start = kept.rfind(ESCAPE_KEY)
-        if start >= 0 and SHOWN_UNFINISHED.match(kept, start) and len(kept) - start <= MAX_PENDING_ESCAPE:
-            self.pending = kept[start:]
-            return kept[:start]
         if kept.endswith(EIGHT_BIT_LEAD):
             self.pending = EIGHT_BIT_LEAD
             return kept[:-1]
@@ -406,6 +430,8 @@ class DockedTerminal:
         self.confined = confined
         self.line_unknown = False
         self.handed_over = False
+        self.user_left_text = False
+        self.left_by_user = False
         self.process = process
         self.master = master
         self.end_process = end_process
@@ -543,20 +569,27 @@ class DockedTerminal:
 
     def note_line(self, text: str, key: str) -> None:
         typed = (self.pending_line + text).rsplit("\n", 1)[-1]
-        if key in UNTRACKED_KEYS or (key == "ctrl-c" and self.confined):
+        if key == "enter" or "\n" in text:
+            self.left_by_user = False
+        if key and (key not in TRACKED_KEYS or (key == INTERRUPT_KEY and self.confined)):
             self.line_unknown = True
         elif key in LINE_CLEARING_KEYS:
             typed, self.line_unknown = "", False
-        elif key == "backspace":
-            typed, self.line_unknown = typed[:-1], True
         elif key == "space":
             typed += " "
         self.pending_line = typed
 
     def type_for_user(self, data: bytes) -> None:
         hidden = self.echo_is_off()
-        self.typed.append(HIDDEN_TYPING_BREAK if hidden else data.decode("utf-8", errors="replace"))
+        text = data.decode("utf-8", errors="replace")
+        self.typed.append(HIDDEN_TYPING_BREAK if hidden else text)
+        self.note_user_line(text)
         self.write(data, USER)
+
+    def note_user_line(self, text: str) -> None:
+        last_end = max(text.rfind(ending) for ending in LINE_ENDING_INPUT)
+        rest = text[last_end + 1:]
+        self.user_left_text = bool(rest) if last_end >= 0 else self.user_left_text or bool(text)
 
     def take_keyboard(self, size: tuple[int, int] | None = None) -> None:
         with self.lock:
@@ -593,6 +626,7 @@ class DockedTerminal:
             self.pending_line = ""
             self.line_unknown = True
             self.handed_over = True
+            self.left_by_user, self.user_left_text = self.user_left_text, False
             self.model_view.feed(f"\r\n{HANDED_BACK_NOTE}\r\n")
             self.user_view = copy.deepcopy(self.model_view)
             self.holder = MODEL
@@ -820,10 +854,10 @@ DEFINITIONS = [
                               "unfinished), or one named key instead of Enter. Lines typed into a shell are asked "
                               "about every time, and refused in auto mode and allow-all (use run_command there); "
                               "lines for other programs are asked about. Text holds no control characters; in a "
-                              "shell, after an arrow, tab, home or backspace key or a handover, send key ctrl-u and "
-                              "type the whole line before Enter. Never type a password, token or code: when the "
-                              "program asks for one, use terminal_handover. Returns the new output once the program "
-                              "goes quiet.",
+                              "shell, after any key but enter, space, ctrl-u or ctrl-c, or a handover, send key "
+                              "ctrl-u and type the whole line before Enter, and ctrl-d only goes on an empty line. "
+                              "Never type a password, token or code: when the program asks for one, use "
+                              "terminal_handover. Returns the new output once the program goes quiet.",
              {**TERMINAL, "text": TEXT, "enter": {"type": "boolean", "description": "press Enter after (default true)"},
               "key": {"type": "string", "enum": list(NAMED_KEYS), "description": "a key to press after the text"},
               **WAITING}, ["terminal"]),

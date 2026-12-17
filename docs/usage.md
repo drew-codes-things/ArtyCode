@@ -268,8 +268,8 @@ for the rest of the session.
   spawns `bash`.
   - In auto mode, allow-all, for a helper and wherever nobody is at a keyboard (`-p`, the JSON outputs, editors
     (ACP), `serve`), the model types no line into a shell at all: it is told "this terminal is a shell; run commands
-    with run_command, or switch to default mode to drive this shell line by line". Keys that only read or interrupt
-    (Ctrl-C, Ctrl-D, `q` without Enter) still go through; Enter doesn't.
+    with run_command, or switch to default mode to drive this shell line by line". Only Ctrl-C, and Ctrl-D on an
+    empty line ArtyCode knows, still go through; Enter and every other key don't.
   - In default and auto-edit mode, every line typed into a shell is asked about, every time, with only yes or no
     (there is no "always" for a shell). The question shows the exact text, says whether Enter follows, and says
     "Line editing in this shell can change what runs; this program runs what you type". Deny rules for
@@ -281,10 +281,14 @@ for the rest of the session.
     `su`, `pkexec` or the like, also when quotes or backslashes split the name ("you typed a password in this
     terminal; this line may run as root").
   - Text can't hold control characters or escape sequences (only `\n`, which presses Enter); keys go one at a time
-    as named keys. After a key that edits the line out of sight (an arrow, Tab, Home, End, Page Up or Down, Esc,
-    Backspace) and after every handover, Enter is refused until the model sends `ctrl-u`, which a shell gets as
-    Ctrl-E then Ctrl-U so the whole line goes. In the sandbox Ctrl-C doesn't clear the line (see below), so it
-    counts as such a key there.
+    as named keys. Text for a shell also can't hold characters that don't show (zero-width, direction and format
+    characters, or spaces other than a plain space), since the question has to show what runs. Any key other than
+    Enter, Space, Ctrl-U and Ctrl-C (an arrow, Tab, Home, Backspace, Ctrl-Z, Ctrl-L and the rest), and every
+    handover, makes the line unknown: Enter is then refused until the model sends `ctrl-u`, which a shell gets as
+    Ctrl-E then Ctrl-U so the whole line goes. In the sandbox Ctrl-C doesn't clear the line (see below), so there
+    it makes the line unknown too. Ctrl-D hands an unfinished line to the shell without Enter, so it is sent only
+    on an empty line ArtyCode knows; if you left unfinished text in the shell during a handover, Ctrl-D stays
+    refused and the next question warns that the shell may still hold that text.
   - A `bash` that ArtyCode starts gets `--noediting` (no readline, so keys go to the terminal's own line buffer),
     and every docked shell starts with `HISTFILE=/dev/null` and `INPUTRC=/dev/null`. `zsh`, `fish` and others keep
     their own line editor. Your own shell settings still apply where the shell reads them (an rc file that turns on
