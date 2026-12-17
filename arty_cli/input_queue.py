@@ -73,6 +73,11 @@ class InputQueue:
             self.changed.notify_all()
             return was_held
 
+    def restore(self, texts: list[str]) -> None:
+        with self.changed:
+            self.entries[:0] = [Entry(text, False) for text in texts]
+            self.held = bool(self.entries)
+
     def pop_last(self) -> str | None:
         with self.changed:
             if not self.entries:

@@ -433,6 +433,7 @@ class Conversation:
             with self.running(remote.IN_TURN), self.terminal.interruptible():
                 agent.run_turn(self.messages, self.client, self.workspace, self.gate, self.terminal, done=self.done,
                                squeeze=self.squeeze, extras=self.extras, steer=self.steering_messages,
+                               late_steer=self.typed_steering,
                                on_round=self.after_round,
                                offered=self.sent_definitions())
         except KeyboardInterrupt:
@@ -637,24 +638,44 @@ class Conversation:
 
     def steering_messages(self) -> list[dict]:
         note = self.show_wake_note()
-        woken = [{"role": "user", "content": wake.message_of(note)}] if note else []
-        return woken + self.typed_steering()
+        typed = self.typed_steering()
+        if not note:
+            return typed
+        woken = wake.message_of(note)
+        return [{"role": "user", "content": "\n\n".join([woken, *(message["content"] for message in typed)])}]
 
     def typed_steering(self) -> list[dict]:
         taking = getattr(self.terminal.console, "take_queued", None)
         if taking is None:
             return []
+        texts = taking(self.is_steering_text)
+        try:
+            corrections = self.allowed_corrections(texts)
+        except KeyboardInterrupt:
+            self.give_back_queued(texts)
+            raise
+        if not corrections:
+            return []
+        return [{"role": "user", "content": "\n\n".join([STEER_LEAD, *corrections])}]
+
+    def allowed_corrections(self, texts: list[str]) -> list[str]:
         corrections = []
-        for text in taking(is_steering_text):
+        for text in texts:
             allowed = self.prompt_hook(text)
             if allowed is None:
                 continue
             self.tell_remote({"type": "user", "text": text})
             self.request = f"{self.request}\n{text}"
             corrections.append(allowed)
-        if not corrections:
-            return []
-        return [{"role": "user", "content": "\n\n".join([STEER_LEAD, *corrections])}]
+        return corrections
+
+    def give_back_queued(self, texts: list[str]) -> None:
+        giving_back = getattr(self.terminal.console, "restore_queued", None)
+        if giving_back is not None:
+            giving_back(texts)
+
+    def is_steering_text(self, text: str) -> bool:
+        return is_steering_text(text, self.workspace.root)
 
     def finished_upto(self) -> int:
         index = kept = self.turn_start + 1
@@ -988,5 +1009,18 @@ class Conversation:
             self.remote.tell_mode(self.gate.mode)
 
 
-def is_steering_text(text: str) -> bool:
-    return bool(text.strip()) and not text.startswith(NOT_STEERING_MARKS) and not mentions.MENTION.search(text)
+def is_steering_text(text: str, root: Path | None = None) -> bool:
+    return bool(text.strip()) and not text.startswith(NOT_STEERING_MARKS) and not names_a_path(text, root)
+
+
+def names_a_path(text: str, root: Path | None) -> bool:
+    if root is None:
+        return False
+    for match in mentions.MENTION.finditer(text):
+        try:
+            named = (root / match.group(1).rstrip(".,;:!?)")).resolve()
+            if named.is_relative_to(root.resolve()) and named.exists():
+                return True
+        except (OSError, ValueError):
+            continue
+    return False

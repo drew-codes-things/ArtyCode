@@ -1,14 +1,17 @@
 import json
 import queue
 import threading
+import time
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 
 import pytest
 
-from arty_cli import brain, cli, conversation, input_queue, replay, settings
+from arty_cli import agent, brain, cli, conversation, input_queue, permissions, replay, settings, sessions, tools, wake
 from tests.fake_openai import GOOD_KEY, OutsideServer, handler_for
 from tests.scripted import project, session_for
+from tests.test_agent import ScriptedBrain as AgentBrain
+from tests.test_agent import Screen, hook_script, with_hooks
 from tests.test_tui import ESCAPE, PATIENCE_SECONDS, plain, started, typed_text, until
 
 assert project and started and cli
@@ -16,8 +19,15 @@ assert project and started and cli
 STEER_TEXT = "use b.txt instead"
 
 
-def fresh_queue():
-    return input_queue.InputQueue(conversation.is_steering_text)
+def fresh_queue(root=None):
+    return input_queue.InputQueue(lambda text: conversation.is_steering_text(text, root))
+
+
+@pytest.fixture
+def folder(tmp_path):
+    (tmp_path / "a.txt").write_text("alpha\n")
+    (tmp_path / "src").mkdir()
+    return tmp_path
 
 
 def test_plain_text_typed_while_a_turn_runs_is_a_steer_for_that_turn():
@@ -32,17 +42,19 @@ def test_text_typed_while_idle_is_never_a_steer():
     assert waiting.take_steers() == [] and waiting.get_nowait() == STEER_TEXT
 
 
-@pytest.mark.parametrize("text", ["/status", "!ls", "# remember this", "?", "look at @a.txt please", "@a.txt", "   "])
-def test_commands_files_and_mentions_wait_for_the_next_turn(text):
-    waiting = fresh_queue()
+@pytest.mark.parametrize("text", ["/status", "!ls", "# remember this", "?", "look at @a.txt please", "@a.txt", "see @src",
+                                  "   "])
+def test_commands_files_and_mentions_wait_for_the_next_turn(text, folder):
+    waiting = fresh_queue(folder)
     waiting.put(text, busy=True)
     assert waiting.take_steers() == [] and waiting.texts() == [text]
 
 
-def test_an_email_address_is_not_a_file_mention():
-    waiting = fresh_queue()
-    waiting.put("mail drew@example.com when done", busy=True)
-    assert waiting.take_steers() == ["mail drew@example.com when done"]
+@pytest.mark.parametrize("text", ["mail drew@example.com when done", "use @dataclass for it", "ask @nobody.txt", "@../a.txt"])
+def test_an_at_word_that_is_not_a_file_or_folder_here_is_still_a_steer(text, folder):
+    waiting = fresh_queue(folder / "src")
+    waiting.put(text, busy=True)
+    assert waiting.take_steers() == [text]
 
 
 def test_several_steers_come_out_together_in_the_order_they_were_typed():
@@ -51,6 +63,25 @@ def test_several_steers_come_out_together_in_the_order_they_were_typed():
         waiting.put(text, busy=True)
     assert waiting.take_steers() == ["first", "second", "third"]
     assert waiting.texts() == ["/status"]
+
+
+def test_a_message_that_arrives_after_the_turn_ended_is_not_left_marked_as_a_steer(started):
+    interface, _typed = started
+    entered = threading.Event()
+    real_put = interface.messages.put
+
+    def slow_put(text, busy=False):
+        entered.set()
+        time.sleep(0.3)
+        real_put(text, busy)
+
+    interface.messages.put = slow_put
+    with interface.working():
+        sender = threading.Thread(target=lambda: interface.submit("late"))
+        sender.start()
+        assert entered.wait(PATIENCE_SECONDS)
+    sender.join(PATIENCE_SECONDS)
+    assert interface.messages.take_steers() == [] and interface.messages.texts() == ["late"]
 
 
 def test_a_steer_not_taken_before_its_turn_ends_becomes_an_ordinary_next_turn():
@@ -303,11 +334,86 @@ def test_a_steer_is_saved_in_the_conversation_and_survives_a_resume(project):
         session = session_for(project, talk_to(url))
         session.terminal.console = console
         assert session.ask("read a.txt")
-    saved = session.saved.path.read_text(encoding="utf-8")
-    assert STEER_TEXT in saved
-    assert any(STEER_TEXT in str(message.get("content")) for message in session.messages)
+    resumed = sessions.Store(project.parent / "sessions").load(project, session.saved.id)
+    assert any(STEER_TEXT in str(message.get("content")) and conversation.STEER_LEAD in str(message.get("content"))
+               for message in resumed.messages)
+    carried_on = session_for(project, talk_to("http://127.0.0.1:9"), saved=resumed)
+    assert any(STEER_TEXT in str(message.get("content")) for message in carried_on.messages)
 
 
 @pytest.mark.parametrize("lead", [conversation.STEER_LEAD, conversation.EARLIER_STEER_LEAD])
 def test_replay_does_not_take_a_saved_steer_for_a_request(lead):
     assert replay.is_program_note(f"{lead}\n{STEER_TEXT}", ())
+
+
+WAKE_NOTE = "A background job finished: exit 0."
+
+
+def test_a_background_wake_during_the_last_answer_does_not_continue_the_turn(project, monkeypatch):
+    firing = threading.Event()
+    taken = []
+
+    def take_note(workspace):
+        if not firing.is_set() or taken:
+            return ""
+        taken.append(WAKE_NOTE)
+        return WAKE_NOTE
+
+    monkeypatch.setattr(wake, "take_note", take_note)
+    replies = [[content_event("All done."), STOP_EVENT], [content_event("Unexpected second request."), STOP_EVENT]]
+    with model_server(replies, lambda number: firing.set()) as (url, state):
+        session = session_for(project, talk_to(url), mode=permissions.DEFAULT)
+        assert session.ask("say hi")
+        requests = len(state.requests.posts())
+    assert requests == 1 and session.held_wakes == []
+
+
+def test_a_wake_and_a_steer_at_one_safe_point_go_as_a_single_user_message(project, monkeypatch):
+    console = TypingConsole()
+    session = session_for(project, talk_to("http://127.0.0.1:9"))
+    session.terminal.console = console
+    console.waiting.put(STEER_TEXT, busy=True)
+    notes = [WAKE_NOTE]
+    monkeypatch.setattr(wake, "take_note", lambda workspace: notes.pop() if notes else "")
+    sent = session.steering_messages()
+    assert len(sent) == 1 and sent[0]["role"] == "user"
+    assert WAKE_NOTE in sent[0]["content"] and STEER_TEXT in sent[0]["content"]
+
+
+def test_an_answer_a_steer_replaces_does_not_run_the_stop_hook(tmp_path):
+    workspace = tools.Workspace(tmp_path)
+    log = tmp_path / "stops.txt"
+    counter = hook_script(tmp_path, "count", f"open({str(log)!r}, 'a').write('stop\\n')\n")
+    typed = [[{"role": "user", "content": STEER_TEXT}], []]
+    scripted = AgentBrain(("Done.", []), ("Redone.", []))
+    answer = agent.run_turn([{"role": "user", "content": "go"}], scripted, workspace,
+                            permissions.Gate(workspace, permissions.refuse), Screen(),
+                            extras=with_hooks(workspace, ("Stop", "", counter)), late_steer=lambda: typed.pop(0))
+    assert answer == "Redone." and len(scripted.sent) == 2
+    assert log.read_text().split() == ["stop"]
+
+
+def test_steers_taken_when_an_interrupt_lands_in_the_prompt_hook_go_back_to_the_queue(project):
+    console = TypingConsole()
+    console.restored = []
+    console.restore_queued = console.restored.extend
+    session = session_for(project, talk_to("http://127.0.0.1:9"))
+    session.terminal.console = console
+    console.waiting.put("first", busy=True)
+    console.waiting.put("second", busy=True)
+
+    def interrupted(text):
+        raise KeyboardInterrupt
+
+    session.prompt_hook = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        session.typed_steering()
+    assert console.restored == ["first", "second"]
+
+
+def test_restoring_steers_puts_them_back_in_front_and_keeps_them_held():
+    waiting = fresh_queue()
+    waiting.put("/later", busy=True)
+    waiting.restore(["one", "two"])
+    assert waiting.texts() == ["one", "two", "/later"] and waiting.held
+    assert waiting.take_steers() == []

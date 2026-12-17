@@ -1038,7 +1038,7 @@ def is_refused_repair(call: dict, offered: list[dict]) -> bool:
 
 
 def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None, can_explore=True, done=None,
-             squeeze=None, extras=None, stop_hooks=True, stopped=None, steer=None, on_round=None) -> str:
+             squeeze=None, extras=None, stop_hooks=True, stopped=None, steer=None, late_steer=None, on_round=None) -> str:
     extras = extras or extra_tools.NONE
     offered = offered_definitions(extras) + planning_definitions(gate) if offered is None else offered
     if stop_hooks:
@@ -1115,6 +1115,10 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
                 nudges.append(reason)
                 messages.append({"role": "user", "content": answer})
                 continue
+            late_steers = late_steer() if late_steer else []
+            if late_steers:
+                messages.extend(late_steers)
+                continue
             if stop_hooks and finish.sent_back(workspace, gate.mode == permissions.PLAN, messages, screen):
                 continue
             if stop_hooks and checks.sent_back(workspace, messages, content, screen):
@@ -1125,10 +1129,6 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
                 continue
             if stop_hooks and asked_to_carry_on(messages, extras, screen, continued):
                 continued += 1
-                continue
-            late_steers = steer() if steer else []
-            if late_steers:
-                messages.extend(late_steers)
                 continue
             statement = checks.contract_statement(workspace, gate.mode == permissions.PLAN, content) if stop_hooks else ""
             if statement:

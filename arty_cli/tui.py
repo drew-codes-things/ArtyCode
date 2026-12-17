@@ -658,7 +658,7 @@ class Interface:
         self.history_file = history_file
         self.interrupt = interrupt
         self.clock = clock
-        self.messages = input_queue.InputQueue(conversation.is_steering_text)
+        self.messages = input_queue.InputQueue(self.is_steering)
         self.lock = threading.Lock()
         self.busy = False
         self.leaving = False
@@ -1035,12 +1035,16 @@ class Interface:
         self.partial = text
         self.redraw()
 
+    def is_steering(self, text: str) -> bool:
+        return conversation.is_steering_text(text, getattr(self.host, "root", None))
+
     @property
     def queued(self) -> list[str]:
         return self.messages.texts()
 
     def submit(self, text: str) -> None:
-        self.messages.put(text, busy=self.busy)
+        with self.lock:
+            self.messages.put(text, busy=self.busy)
 
     def escape(self) -> None:
         if self.sliding is not None:
@@ -1289,7 +1293,11 @@ class Interface:
         finally:
             with self.lock:
                 self.busy = False
-            self.messages.end_turn()
+                self.messages.end_turn()
+
+    def restore_queued(self, texts: list[str]) -> None:
+        self.messages.restore(texts)
+        self.redraw()
 
     def take_queued(self, wanted) -> list[str]:
         taken = self.messages.take_steers(wanted)
