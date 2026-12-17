@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from arty_cli import agent, cli, permissions, rules, sessions, settings, tools, turn_revert
+from arty_cli import agent, checks, cli, permissions, rules, sessions, settings, tools, turn_revert
 from tests import scripted
 from tests.portable import python_call
 from tests.scripted import project
@@ -377,3 +377,113 @@ def test_a_chat_keeps_the_setting_on(ready, monkeypatch):
     monkeypatch.setattr(cli, "chat", lambda *args, **kwargs: None)
     cli.main([])
     assert made[0].auto_revert is True
+
+
+def in_folder_steps(command, folder, content, **options):
+    run_it = [("run_command", {"command": command, **options})]
+    target = f"{folder}/pytest.py"
+    return [run_it, "ok", [("read_file", {"path": target})],
+            [("write_file", {"path": target, "content": content, "overwrite": True})], run_it]
+
+
+def folder_session(project, steps, folder="sub"):
+    session, asked, notes = session_with(project, steps)
+    (project / folder).mkdir(parents=True)
+    (project / folder / "pytest.py").write_text(PASSING)
+    session.gate.mode = permissions.AUTO
+    return session, asked, notes
+
+
+def test_a_check_run_after_cd_is_re_run_exactly_as_it_was_and_a_flaky_one_is_kept(project):
+    steps = in_folder_steps(f"cd sub && {TEST_COMMAND}", "sub", FLAKY)
+    session, _asked, notes = folder_session(project, steps)
+    flaky = [("write_file", {"path": "sub/once.flag", "content": "x"})]
+    session.client.steps.insert(4, flaky)
+    break_the_tests_in_a_second_request(session)
+    assert (project / "sub" / "pytest.py").read_text() == FLAKY
+    assert any("passes when run again" in note for note in notes)
+    assert len(tools_declared(session)) == 1
+
+
+def tools_declared(session):
+    return checks.current_turn(session.workspace).declared
+
+
+def test_a_check_run_after_cd_that_really_regressed_is_put_back_without_a_phantom_check(project):
+    session, _asked, _notes = folder_session(project, in_folder_steps(f"cd sub && {TEST_COMMAND}", "sub", FAILING))
+    break_the_tests_in_a_second_request(session)
+    assert (project / "sub" / "pytest.py").read_text() == PASSING
+    assert len(tools_declared(session)) == 1
+
+
+def test_an_explicit_cwd_with_a_cd_is_re_run_from_where_it_ran(project):
+    steps = in_folder_steps(f"cd b && {TEST_COMMAND}", "a/b", FAILING, cwd="a")
+    session, _asked, _notes = folder_session(project, steps, folder="a/b")
+    break_the_tests_in_a_second_request(session)
+    assert (project / "a" / "b" / "pytest.py").read_text() == PASSING
+    assert len(tools_declared(session)) == 1
+
+
+SLOW_AFTER_FIRST = ("import pathlib, time\nflag = pathlib.Path('slow.flag')\nif flag.exists():\n    time.sleep(30)\n"
+                    "flag.write_text('x')\nprint('=== 2 failed ===')\nraise SystemExit(1)\n")
+
+
+def test_a_re_run_that_hits_the_time_limit_keeps_the_edits_and_uses_the_original_limit(project):
+    steps = [[("run_command", {"command": TEST_COMMAND, "timeout_seconds": 2})], "ok", READ_TESTS,
+             [("write_file", {"path": "pytest.py", "content": SLOW_AFTER_FIRST, "overwrite": True})],
+             [("run_command", {"command": TEST_COMMAND, "timeout_seconds": 2})]]
+    session, _asked, notes = session_with(project, steps)
+    session.gate.mode = permissions.AUTO
+    break_the_tests_in_a_second_request(session)
+    assert (project / "pytest.py").read_text() == SLOW_AFTER_FIRST
+    assert any("could not be run again" in note for note in notes)
+
+
+def test_a_compound_check_is_not_re_run_and_the_edits_are_kept(project):
+    command = f"{TEST_COMMAND} && echo x >> pushed.txt"
+    run_it = [("run_command", {"command": command})]
+    session, _asked, notes = session_with(project, [run_it, "ok", READ_TESTS, BREAK_TESTS, run_it])
+    session.gate.mode = permissions.AUTO
+    break_the_tests_in_a_second_request(session)
+    assert (project / "pushed.txt").read_text().count("x") == 1
+    assert (project / "pytest.py").read_text() == FAILING
+    assert any("could not be run again" in note for note in notes)
+
+
+def test_a_put_back_check_is_unknown_so_a_later_regression_of_it_is_caught(project):
+    steps = regress_steps() + ["Done."] * 3 + [READ_TESTS, BREAK_TESTS, RUN_TESTS]
+    session, _asked, notes = session_with(project, steps)
+    session.gate.mode = permissions.AUTO
+    break_the_tests_in_a_second_request(session)
+    assert (project / "pytest.py").read_text() == PASSING
+    session.client.steps[:] = [READ_TESTS, BREAK_TESTS, RUN_TESTS]
+    session.ask("break it again")
+    assert (project / "pytest.py").read_text() == PASSING
+    assert len([note for note in notes if note.startswith("Put back")]) == 2
+
+
+def put_back_group(session, changes):
+    session.put_backs = [changes]
+    session.undo("turn back")
+
+
+def test_undo_turn_back_refuses_a_file_outside_the_project(project, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside") / "x.py"
+    outside.write_text("now")
+    session, _asked, notes = session_with(project, [])
+    put_back_group(session, [tools.Checkpoint(outside, "before", "now")])
+    assert outside.read_text() == "now" and any("outside the project" in note for note in notes)
+
+
+def test_undo_turn_back_refuses_a_file_in_the_git_or_arty_folders(project):
+    (project / ".git").mkdir()
+    (project / ".git" / "config").write_text("now")
+    session, _asked, notes = session_with(project, [])
+    put_back_group(session, [tools.Checkpoint(project / ".git" / "config", "before", "now")])
+    assert (project / ".git" / "config").read_text() == "now"
+    assert any("setup folders" in note for note in notes)
+
+
+def test_a_saved_group_with_no_valid_entries_is_dropped():
+    assert sessions.put_backs_from([[{"path": 3}], [{"path": "/a", "before": None, "after": "x"}]]) == [
+        [tools.Checkpoint(Path("/a"), None, "x")]]

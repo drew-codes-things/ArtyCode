@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from arty_cli import checks, contract, rules, tools
+from arty_cli import checks, contract, finish, permissions, rules, tools
 
 NOTHING_TO_PUT_BACK = "Nothing to put back: this request changed no files with Arty's file tools."
 MAX_NAMED = 6
@@ -20,7 +20,8 @@ HONEST_LINE = "This request's edits were kept: its report says it is not done ({
 ALL_OR_NOTHING_LINE = ("Put nothing back: {files} changed outside ArtyCode since Arty wrote them, and auto mode "
                        "puts back all or nothing. /undo turn puts back the rest by hand.")
 NOTHING_TO_RESTORE = "Nothing put back to restore."
-RESTORED_NOTE = "Restoring what was put back:"
+OUTSIDE_LINE = "Not restored, outside the project: {files}."
+SETUP_LINE = "Not restored, in the project's setup folders (.git, .arty): {files}."
 KNOWN, TOO_MANY, LOST = "known", "too_many", "lost"
 TOO_MANY_LINE = "More changes were made than ArtyCode keeps copies of, so the earliest ones can't be put back."
 NOTHING_REVERTIBLE = "Nothing could be put back automatically."
@@ -180,3 +181,45 @@ def report_lines(workspace, outcome: Outcome, plan: Plan, why: str = "") -> list
     if plan.too_many:
         lines.append(TOO_MANY_LINE)
     return lines
+
+
+def rerun_of(workspace, entry: dict) -> dict | None:
+    turn = checks.current_turn(workspace)
+    run = turn.declared.get(contract.entry_key(entry)) if turn is not None else None
+    if run is None or not is_only_checks(run.command):
+        return None
+    return {"command": run.command, **({"cwd": run.ran_cwd} if run.ran_cwd else {}),
+            **({"timeout_seconds": int(run.timeout)} if run.timeout else {})}
+
+
+def is_only_checks(command: str) -> bool:
+    pieces = finish.command_pieces(contract.LEADING_CD.sub("", command or "", count=1))
+    return bool(pieces) and all(contract.piece_identity(words)[0] for words in pieces)
+
+
+def finished_normally(result: str) -> bool:
+    ended = finish.EXIT_CODE_AT_THE_END.search(result)
+    return ended is not None and ended.group(1) not in checks.NOT_RUN_EXIT_CODES
+
+
+def mark_unknown(workspace, snapshot: Snapshot, entries: list[dict]) -> None:
+    turn = checks.current_turn(workspace)
+    if turn is None:
+        return
+    for entry in entries:
+        key = contract.entry_key(entry)
+        if key in snapshot.known:
+            turn.declared[key] = snapshot.known[key]
+
+
+def restorable(workspace, group: list) -> tuple[list, list, list]:
+    inside, outside, setup = [], [], []
+    for change in group:
+        resolved = Path(change.path).resolve()
+        if not resolved.is_relative_to(workspace.root):
+            outside.append(change)
+        elif permissions.is_protected_place(resolved, workspace.root):
+            setup.append(change)
+        else:
+            inside.append(change)
+    return inside, outside, setup

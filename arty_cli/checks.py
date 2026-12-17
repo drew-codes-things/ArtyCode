@@ -131,6 +131,7 @@ class Watched:
     baseline: tuple | None = None
     background: bool = False
     job: str = ""
+    timeout: float = 0
 
 
 def shortened(text: str) -> str:
@@ -460,7 +461,7 @@ def watch(workspace, name: str, arguments: dict) -> Watched | None:
         command = str(arguments.get("command") or "")
         tree, baseline = (None, None) if background else snapshot_for(workspace, command)
         return Watched(name, command, None, None, project_folder(workspace, arguments.get("cwd")), tree, baseline,
-                       background)
+                       background, timeout=float(arguments.get("timeout_seconds") or 0))
     if name == "command_output":
         job = workspace.jobs.get(str(arguments.get("job")))
         return Watched(name, job.command if job is not None else "", None, None, getattr(job, "cwd", ""),
@@ -488,7 +489,7 @@ def could_not_run(result: str) -> bool:
 
 def note_for_contract(turn: Turn, watched: Watched, result: str) -> None:
     if not watched.job:
-        contract.noted(turn.declared, watched.command, watched.cwd, result, turn.next_step())
+        contract.noted(turn.declared, watched.command, watched.cwd, result, turn.next_step(), watched.timeout)
         return
     if watched.job in turn.read_jobs:
         return

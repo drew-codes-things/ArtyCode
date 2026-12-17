@@ -55,7 +55,8 @@ def put_backs_from(stored) -> list[list]:
     if not isinstance(stored, list):
         return []
     groups = [[checkpoint_from(kept) for kept in group] for group in stored if isinstance(group, list)]
-    return [[kept for kept in group if kept is not None] for group in groups if group]
+    cleaned = [[kept for kept in group if kept is not None] for group in groups]
+    return [group for group in cleaned if group]
 
 
 def todos_from(stored) -> list[dict]:

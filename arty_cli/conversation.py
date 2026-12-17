@@ -468,24 +468,32 @@ class Conversation:
                                                             "") not in permissions.AGREEING:
             self.terminal.note("Kept this request's edits.")
             return
-        self.settle_put_back(plan, why)
+        if self.settle_put_back(plan, why):
+            turn_revert.mark_unknown(self.workspace, snapshot, failing)
 
     def still_failing(self, found: list[dict]) -> list[dict]:
         failing = []
+        helpers = agent.Helpers(self.client, self.workspace, self.gate, self.terminal, self.extras)
+        helpers.offered = self.sent_definitions()
         for entry in found:
-            arguments = {"command": entry["command"], **({"cwd": entry["cwd"]} if entry.get("cwd") else {})}
-            self.terminal.note(turn_revert.RERUN_LINE.format(command=contract.shortened(entry["command"])))
-            result = agent.performed("run_command", arguments, self.workspace, self.gate, self.extras, [])
-            if not checks.ran_to_the_end(result):
-                self.terminal.note(turn_revert.CANT_CONFIRM_LINE.format(command=contract.shortened(entry["command"])),
-                                   "error")
+            shown = contract.shortened(entry["command"])
+            arguments = turn_revert.rerun_of(self.workspace, entry)
+            if arguments is None:
+                self.terminal.note(turn_revert.CANT_CONFIRM_LINE.format(command=shown), "error")
+                continue
+            self.terminal.note(turn_revert.RERUN_LINE.format(command=shown))
+            call = {"id": "rerun", "type": "function", "function": {"name": "run_command",
+                                                                    "arguments": json.dumps(arguments)}}
+            result = agent.result_of(call, helpers, True, [], self.extras)
+            if not turn_revert.finished_normally(result):
+                self.terminal.note(turn_revert.CANT_CONFIRM_LINE.format(command=shown), "error")
             elif contract.outcome_of(entry["command"], entry["kind"], result)[0]:
                 failing.append(entry)
             else:
-                self.terminal.note(turn_revert.PASSES_AGAIN_LINE.format(command=contract.shortened(entry["command"])))
+                self.terminal.note(turn_revert.PASSES_AGAIN_LINE.format(command=shown))
         return failing
 
-    def settle_put_back(self, plan, why: str = "") -> None:
+    def settle_put_back(self, plan, why: str = "") -> bool:
         outcome = turn_revert.apply(self.workspace, plan)
         self.tell_put_back(turn_revert.report_lines(self.workspace, outcome, plan, why),
                            "green" if outcome.reverted else "error")
@@ -496,12 +504,17 @@ class Conversation:
             self.messages.append({"role": "user", "content": turn_revert.TELL_MODEL.format(files=files, reason=reason)})
             self.messages.append({"role": "assistant", "content": turn_revert.MODEL_ACK})
             self.remember()
+        return bool(outcome.reverted)
 
     def restore_put_back(self) -> None:
         if not self.put_backs:
             self.terminal.note(turn_revert.NOTHING_TO_RESTORE, "error")
             return
-        group = self.put_backs.pop()
+        group, outside, setup = turn_revert.restorable(self.workspace, self.put_backs.pop())
+        for lead, skipped in ((turn_revert.OUTSIDE_LINE, outside), (turn_revert.SETUP_LINE, setup)):
+            if skipped:
+                self.terminal.note(lead.format(files=turn_revert.named([self.workspace.shown(c.path) for c in skipped])),
+                                   "error")
         waiting = self.workspace.undone
         left = []
         for change in reversed(group):
