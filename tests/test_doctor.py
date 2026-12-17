@@ -23,6 +23,7 @@ class FakeClient:
     brain_search = "results from the brain"
     listing_fails = False
     window = 24_576
+    down_servers = ()
 
     def __init__(self, config, config_file=None):
         self.settings = config
@@ -36,6 +37,14 @@ class FakeClient:
         if FakeClient.listing_fails:
             raise brain.BrainError("Arty's brain couldn't list its models: 500")
         return list(MODELS)
+
+    def with_protocol(self, server):
+        return server
+
+    def server_models(self, server):
+        if server.name in FakeClient.down_servers:
+            raise brain.BrainError(f"{server.name} at {server.url} didn't answer")
+        return [(f"outside/{server.name}/{name}", "tag") for name in ("alpha", "beta")]
 
     def model_entries(self, path):
         return [{"id": name, "coding": name.endswith("coder:7b")} if FakeClient.marks_coding else {"id": name}
@@ -77,6 +86,7 @@ def world(tmp_path, monkeypatch):
     FakeClient.reachable, FakeClient.marks_coding, FakeClient.listing_fails = HOME, True, False
     FakeClient.desktop_page, FakeClient.brain_search = "results from the desktop", "results from the brain"
     FakeClient.window = 24_576
+    FakeClient.down_servers = ()
     config = tmp_path / "config" / "arty-cli" / "config.json"
     settings.save(settings.Settings(base_url=HOME, remote_url=AWAY, api_key=KEY, access_client_secret=ACCESS_SECRET,
                                     access_client_id="access-id"), config)
@@ -221,3 +231,26 @@ def test_a_notice_from_the_client_is_shown_as_an_optional_line(world, monkeypatc
     code, shown = report(world)
     assert code == 0
     assert f"{doctor.CROSS} Found that this is the Messages API server, but couldn't save that {doctor.OPTIONAL}" in shown
+
+
+def outside_only(world, *names):
+    path = settings.config_path(world.environ)
+    servers = tuple(settings.RemoteServer(name, f"http://127.0.0.1:9/{name}/v1", "key-for-" + name, "openai") for name in names)
+    settings.save(settings.Settings(remote_servers=servers, model=f"outside/{names[0]}/alpha"), path)
+    return world
+
+
+def test_an_outside_server_alone_passes_without_any_arty_brain(world):
+    code, shown = report(outside_only(world, "mine"))
+    assert code == 0, shown
+    assert "brain" not in line_about(shown, "mine") and "No brain" not in shown
+    assert "mine" in shown and "2 models" in shown and "key-for-mine" not in shown
+    assert shown.splitlines()[-1] == doctor.ALL_GOOD
+
+
+def test_each_outside_server_gets_a_line_and_a_down_one_fails_the_run(world):
+    FakeClient.down_servers = ("second",)
+    code, shown = report(outside_only(world, "first", "second"))
+    assert code == 1
+    assert line_about(shown, "first").startswith(doctor.TICK)
+    assert line_about(shown, "second").startswith(doctor.CROSS) and "didn't answer" in line_about(shown, "second")

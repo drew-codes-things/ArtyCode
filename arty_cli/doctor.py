@@ -143,7 +143,26 @@ def skipped(why: str) -> list[Check]:
             extra(False, f"Web search: not checked, {why}")]
 
 
+def server_check(client, server: settings.RemoteServer) -> Check:
+    try:
+        listed = client.server_models(client.with_protocol(server))
+    except brain.BrainError as error:
+        return missing(f"Server {server.name}: {error}")
+    count = f"{len(listed)} model{'' if len(listed) == 1 else 's'}"
+    return good(f"Server {server.name} answered at {server.url}: {count}")
+
+
+def outside_checks(world: World, config: settings.Settings) -> list[Check]:
+    client = world.make_client(config, settings.config_path(world.environ))
+    checks = [server_check(client, server) for server in config.servers()]
+    if not all(check.passed for check in checks):
+        return checks
+    return checks + [models_check(client, config), context_check(client)]
+
+
 def brain_checks(world: World, config: settings.Settings) -> list[Check]:
+    if not config.has_arty() and config.has_outside():
+        return outside_checks(world, config)
     if not config.is_ready():
         return [missing(f"Arty's brain: no address and key yet: {LOG_IN}"), *skipped("ArtyCode isn't logged in")]
     client = world.make_client(config, settings.config_path(world.environ))
