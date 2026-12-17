@@ -72,3 +72,14 @@ def update_checks_stay_offline(monkeypatch):
     from arty_cli import update
     monkeypatch.setenv("ARTY_CLI_UPDATE_NOTICE", "off")
     monkeypatch.setattr(update, "read_release", no_network_in_tests)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def interrupts_reach_python_when_started_in_the_background():
+    import signal
+    if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
+        yield
+        return
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
