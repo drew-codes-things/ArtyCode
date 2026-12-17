@@ -385,15 +385,16 @@ def test_a_failed_save_of_any_kind_leaves_no_temporary_file_and_no_open_descript
 
 
 PYTHON_TEMPLATE = "\n".join(
-    [f"{name}" for name in ["__pycache__/", "*.py[cod]", "*$py.class", "*.so", ".Python", "build/", "develop-eggs/", "dist/",
-                            "downloads/", "eggs/", ".eggs/", "lib64/", "parts/", "sdist/", "var/", "wheels/", "*.egg-info/",
-                            ".installed.cfg", "*.egg", "*.manifest", "*.spec", "pip-log.txt", "htmlcov/", ".tox/", ".coverage",
-                            ".cache", "nosetests.xml", "coverage.xml", "*.cover", "*.log", "*.mo", "*.pot", "local_settings.py",
-                            "db.sqlite3", "instance/", ".webassets-cache", "docs/_build/", "target/", ".ipynb_checkpoints",
-                            ".env", ".venv", "env/", "venv/", "ENV/", ".spyderproject", ".mypy_cache/", ".pytest_cache/"]]
-    + [f"stock_{number}_*.tmp" for number in range(35)]) + "\n"
-NODE_TEMPLATE = "\n".join(["node_modules/", "out/", ".next/", "*.tsbuildinfo", "npm-debug.log*", "coverage/"]
-                          + [f"node_{number}_*.cache" for number in range(64)]) + "\n"
+    ["__pycache__/", "*.py[cod]", "*$py.class", "*.so", ".Python", "build/", "develop-eggs/", "dist/", "downloads/", "eggs/",
+     ".eggs/", "lib64/", "parts/", "sdist/", "var/", "wheels/", "*.egg-info/", ".installed.cfg", "*.egg", "*.manifest",
+     "*.spec", "pip-log.txt", "htmlcov/", ".tox/", ".coverage", ".cache", "nosetests.xml", "coverage.xml", "*.cover",
+     "*.log", "*.mo", "*.pot", "local_settings.py", "db.sqlite3", "instance/", ".webassets-cache", "docs/_build/",
+     "target/", ".ipynb_checkpoints", ".env", ".venv", "env/", "venv/", "ENV/", ".spyderproject", ".mypy_cache/",
+     ".pytest_cache/", "tmp/", "generated/"] + [f"stock_{number}_*.tmp" for number in range(30)]) + "\n"
+NODE_TEMPLATE = "\n".join(["node_modules/", "out/", ".next/", "*.tsbuildinfo", "npm-debug.log*", "coverage/", "dist/",
+                            "*.pid", "*.seed", "lib-cov", ".nyc_output", ".grunt", "bower_components", ".lock-wscript",
+                            "jspm_packages/", ".npm", ".eslintcache", "*.tgz", ".yarn-integrity", ".env.local"]
+                           + [f"node_{number}_*.cache" for number in range(45)]) + "\n"
 
 
 def test_an_ordinary_monorepo_never_leaks_ignored_folders_or_shows_the_budget_note(tmp_path):
@@ -496,3 +497,65 @@ def test_a_huge_gitignore_is_read_only_up_to_its_caps_and_says_so(tmp_path):
 def test_the_rule_store_lock_belongs_to_the_workspace(tmp_path):
     assert not hasattr(codesearch, "STORE_LOCK")
     assert tools.Workspace(tmp_path).ignore_lock is not tools.Workspace(tmp_path).ignore_lock
+
+
+def test_a_realistic_template_set_over_fifteen_thousand_files_never_leaks_or_gives_up(tmp_path):
+    write(tmp_path, ".gitignore", PYTHON_TEMPLATE + NODE_TEMPLATE)
+    write(tmp_path, "apps/web/.gitignore", NODE_TEMPLATE)
+    for number in range(15000):
+        write(tmp_path, f"packages/p{number % 30}/m{number // 30}/f{number}.txt", "plain\n")
+    leaks = ["packages/p9/out/x.txt", "apps/web/.next/x.txt", "apps/web/coverage/x.txt", "packages/p9/target/x.txt",
+             "run.log", "zz/tmp/x.txt", "zz/generated/x.txt", "apps/web/out/deep/x.txt"]
+    for leak in leaks:
+        write(tmp_path, leak, "LEAKMARK\n")
+    write(tmp_path, "zz/kept.txt", "LEAKMARK kept\n")
+    started = time.monotonic()
+    answer = ask(workspace_for(tmp_path), "search_code", query="LEAKMARK")
+    assert time.monotonic() - started < 5
+    assert "zz/kept.txt" in answer and "too costly" not in answer
+    assert not [leak for leak in leaks if leak in answer]
+
+
+def git_ignores(root, relative):
+    import os
+    import subprocess
+    environment = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+    result = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", "--no-index", "--", relative],
+                            env=environment, capture_output=True)
+    return result.returncode == 0
+
+
+ORDER_CASES = [
+    ("*.log\n!keep.log\n", ["a.log", "keep.log", "sub/keep.log", "b.txt"]),
+    ("*.log\n!keep.log\nkeep.log\n", ["a.log", "keep.log", "sub/keep.log"]),
+    ("out/\n!out/keep.txt\n", ["out/keep.txt", "out/other.txt", "keep.txt"]),
+    ("/top.txt\nsub/*.md\n!sub/ok.md\n", ["top.txt", "x/top.txt", "sub/a.md", "sub/ok.md", "x/sub/a.md"]),
+    ("*.log\n**/keep/*.log\n!**/keep/a.log\n", ["keep/a.log", "keep/b.log", "x/keep/a.log", "x/keep/b.log", "c.log"]),
+    ("**/gen/\n!gen/ok.py\n*.py\n!ok.py\n", ["gen/ok.py", "x/gen/ok.py", "ok.py", "z.py", "q/ok.py"]),
+    ("file?.txt\n[ab].dat\n[!ab]x.dat\n", ["file1.txt", "file12.txt", "a.dat", "c.dat", "cx.dat", "ax.dat"]),
+]
+
+
+@pytest.mark.parametrize("rules,paths", ORDER_CASES)
+def test_ignore_order_and_negation_agree_with_git(tmp_path, rules, paths):
+    import shutil
+    import subprocess
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    write(tmp_path, ".gitignore", rules)
+    for relative in paths:
+        write(tmp_path, relative, "x\n")
+    ignores = codesearch.Ignores(tmp_path)
+    for relative in paths:
+        assert ignores.is_ignored(relative) == git_ignores(tmp_path, relative), relative
+
+
+def test_a_new_nested_gitignore_hides_files_in_the_same_session(tmp_path):
+    write(tmp_path, "src/gen/made.py", "def made():\n    pass\n")
+    workspace = workspace_for(tmp_path)
+    assert "src/gen/made.py:1" in ask(workspace, "search_code", query="made")
+    time.sleep(0.05)
+    write(tmp_path, "src/gen/.gitignore", "made.py\n")
+    answer = ask(workspace, "search_code", query="made")
+    assert "Definitions named exactly that" not in answer

@@ -33,7 +33,9 @@ ANY_FOLDERS = "**"
 MAX_RULE_SEGMENTS = 64
 MAX_RULES_PER_FILE = 2000
 MAX_GITIGNORE_BYTES = 256 * 1024
-PLAIN_RULE_BUDGET = 1_000_000
+REGEX_ALTERNATIVE_BUDGET = 40_000_000
+MAX_STARS_IN_FAST_SEGMENT = 2
+GLOB_CHARACTERS = "*?["
 MAX_ANCESTORS = 50
 MAX_RULE_DOUBLE_STARS = 8
 IGNORE_WORK_BUDGET = 200_000
@@ -120,21 +122,12 @@ class IgnoreRule:
     anchored: bool
     negated: bool
     folders_only: bool
-    double_star: bool
+    costly: bool
 
     def matches(self, inside: str, spend) -> bool:
         if not self.anchored:
             return spend(1) and segment_matches(inside.rpartition("/")[2], self.compiled[0])
         return path_matches(self.compiled, inside.split("/"), spend)
-
-
-def plain_hit(rule: "IgnoreRule", parts: list[str]) -> bool:
-    expressions = rule.compiled
-    if not rule.anchored:
-        return expressions[0].match(parts[-1]) is not None
-    if len(expressions) != len(parts):
-        return False
-    return all(expression.match(part) is not None for expression, part in zip(expressions, parts))
 
 
 NEVER_MATCHES = re.compile(r"(?!)")
@@ -185,7 +178,7 @@ def ignore_rule(line: str) -> IgnoreRule | None:
     if not segments or len(segments) > MAX_RULE_SEGMENTS or segments.count(ANY_FOLDERS) > MAX_RULE_DOUBLE_STARS:
         return None
     return IgnoreRule(segments, tuple(map(compiled_segment, segments)), "/" in text, negated, folders_only,
-                      ANY_FOLDERS in segments)
+                      ANY_FOLDERS in segments or any(part.count("*") > MAX_STARS_IN_FAST_SEGMENT for part in segments))
 
 
 def collapsed_segments(parts) -> tuple:
@@ -216,14 +209,127 @@ def negated_classes(segment: str) -> str:
     return "".join(out)
 
 
-def file_stamp(place: Path) -> tuple | None:
+ABSENT = "absent"
+
+
+def file_stamp(place: Path) -> tuple:
     try:
         if place.is_symlink() or not place.is_file():
-            return None
+            return (ABSENT, place.parent.stat().st_mtime_ns)
         info = place.stat()
     except OSError:
-        return None
+        return (ABSENT, 0)
     return (info.st_mtime_ns, info.st_size, info.st_ino, info.st_ctime_ns)
+
+
+def glob_segment_regex(segment: str) -> str:
+    out, position = [], 0
+    while position < len(segment):
+        character = segment[position]
+        if character == "*":
+            out.append("[^/]*")
+        elif character == "?":
+            out.append("[^/]")
+        elif character == "[" and segment.find("]", position + 2) != -1:
+            close = segment.find("]", position + 2)
+            body = segment[position + 1:close]
+            negation = body.startswith(("!", "^"))
+            body = body[1:] if negation else body
+            out.append("[" + ("^" if negation else "") + body.replace("\\", "\\\\").replace("[", "\\[") + "]")
+            position = close
+        else:
+            out.append(re.escape(character))
+        position += 1
+    return "".join(out)
+
+
+def has_glob(text: str) -> bool:
+    return any(character in text for character in GLOB_CHARACTERS)
+
+
+class PlainMatcher:
+    def __init__(self, indexed: list):
+        self.names, self.suffixes, self.paths, self.negated = {}, {}, {}, {}
+        basename_bodies, path_bodies = [], []
+        for index, rule in indexed:
+            self.negated[index] = rule.negated
+            if rule.anchored:
+                self.add_path_rule(index, rule, path_bodies)
+            else:
+                self.add_name_rule(index, rule.segments[0], basename_bodies)
+        self.basename = self.alternation(basename_bodies)
+        self.path = self.alternation(path_bodies)
+
+    def add_name_rule(self, index: int, segment: str, bodies: list) -> None:
+        if not has_glob(segment):
+            self.names[segment] = index
+        elif segment.startswith("*") and not has_glob(segment[1:]):
+            self.suffixes[segment[1:]] = index
+        else:
+            bodies.append((index, glob_segment_regex(segment)))
+
+    def add_path_rule(self, index: int, rule: IgnoreRule, bodies: list) -> None:
+        if not any(has_glob(part) for part in rule.segments):
+            self.paths["/".join(rule.segments)] = index
+        else:
+            bodies.append((index, "/".join(glob_segment_regex(part) for part in rule.segments)))
+
+    @staticmethod
+    def alternation(bodies: list):
+        if not bodies:
+            return None
+        text = "|".join(f"(?P<r{index}>{body})" for index, body in reversed(bodies))
+        try:
+            return re.compile(text), len(bodies)
+        except re.error:
+            kept = []
+            for index, body in bodies:
+                try:
+                    re.compile(body)
+                except re.error:
+                    continue
+                kept.append((index, body))
+            return PlainMatcher.alternation(kept) if len(kept) < len(bodies) else None
+
+    def lookup(self, inside: str, name: str, ignores: "Ignores") -> int | None:
+        best = max(self.names.get(name, -1), self.paths.get(inside, -1))
+        if self.suffixes:
+            for start in range(len(name)):
+                best = max(best, self.suffixes.get(name[start:], -1))
+        for compiled, text in ((self.basename, name), (self.path, inside)):
+            if compiled is not None and ignores.spend_alternatives(compiled[1]):
+                found = compiled[0].fullmatch(text)
+                if found:
+                    best = max(best, int(found.lastgroup[1:]))
+        return best if best >= 0 else None
+
+
+class RuleSet:
+    def __init__(self, rules: list):
+        everywhere, folders, self.costly = [], [], []
+        self.negated = {}
+        for index, rule in enumerate(rules):
+            self.negated[index] = rule.negated
+            if rule.costly:
+                self.costly.append((index, rule))
+            else:
+                (folders if rule.folders_only else everywhere).append((index, rule))
+        self.costly.reverse()
+        self.everywhere, self.folders = PlainMatcher(everywhere), PlainMatcher(folders)
+
+    def last_negation(self, inside: str, is_folder: bool, ignores: "Ignores") -> bool | None:
+        name = inside.rpartition("/")[2]
+        best = self.everywhere.lookup(inside, name, ignores)
+        if is_folder:
+            other = self.folders.lookup(inside, name, ignores)
+            best = other if other is not None and (best is None or other > best) else best
+        floor = -1 if best is None else best
+        for index, rule in self.costly:
+            if index < floor or ignores.exhausted:
+                break
+            if (is_folder or not rule.folders_only) and rule.matches(inside, ignores.spend):
+                return rule.negated
+        return None if best is None else self.negated[best]
 
 
 class Ignores:
@@ -234,7 +340,7 @@ class Ignores:
         self.store = store if store is not None else {}
         self.lock = lock if lock is not None else threading.Lock()
         self.work_left = IGNORE_WORK_BUDGET
-        self.plain_left = PLAIN_RULE_BUDGET
+        self.plain_left = REGEX_ALTERNATIVE_BUDGET
         self.exhausted = False
         self.plain_exhausted = False
         self.dropped_rules = False
@@ -250,15 +356,22 @@ class Ignores:
         self.work_left -= steps
         return True
 
+    def spend_alternatives(self, count: int) -> bool:
+        if self.plain_left < count:
+            self.plain_exhausted = True
+            return False
+        self.plain_left -= count
+        return True
+
     def gitignore_place(self, folder: str) -> Path:
         return self.root / folder / ".gitignore" if folder else self.root / ".gitignore"
 
     def signature(self) -> tuple:
         with self.lock:
-            places = [place for place, kept in self.store.items() if kept[0] is not None]
+            places = list(self.store)
         return tuple(sorted((place, file_stamp(Path(place))) for place in places))
 
-    def rules_in(self, folder: str) -> list[IgnoreRule]:
+    def rules_in(self, folder: str) -> RuleSet:
         if folder not in self.rules:
             place = self.gitignore_place(folder)
             stamp = file_stamp(place)
@@ -272,9 +385,9 @@ class Ignores:
             self.dropped_rules = self.dropped_rules or kept[2]
         return self.rules[folder]
 
-    def parsed_rules(self, place: Path, stamp) -> tuple[list[IgnoreRule], bool]:
-        if stamp is None:
-            return [], False
+    def parsed_rules(self, place: Path, stamp) -> tuple[RuleSet, bool]:
+        if stamp[0] == ABSENT:
+            return RuleSet([]), False
         try:
             if stamp[1] > MAX_GITIGNORE_BYTES:
                 with place.open("rb") as handle:
@@ -283,9 +396,9 @@ class Ignores:
             else:
                 lines, cut = tools.read_text(place).splitlines(), False
         except OSError:
-            return [], False
+            return RuleSet([]), False
         cut = cut or len(lines) > MAX_RULES_PER_FILE
-        return [rule for rule in map(ignore_rule, lines[:MAX_RULES_PER_FILE]) if rule], cut
+        return RuleSet([rule for rule in map(ignore_rule, lines[:MAX_RULES_PER_FILE]) if rule]), cut
 
     def matches(self, relative: str, is_folder: bool) -> bool:
         key = (relative, is_folder)
@@ -295,22 +408,9 @@ class Ignores:
         for depth in range(len(parts)):
             folder = "/".join(parts[:depth])
             inside = "/".join(parts[depth:])
-            rest = parts[depth:]
-            for rule in self.rules_in(folder):
-                if rule.double_star:
-                    if self.exhausted or (rule.folders_only and not is_folder):
-                        continue
-                    hit = rule.matches(inside, self.spend)
-                else:
-                    if self.plain_left <= 0:
-                        self.plain_exhausted = True
-                        continue
-                    self.plain_left -= 1
-                    if rule.folders_only and not is_folder:
-                        continue
-                    hit = plain_hit(rule, rest)
-                if hit:
-                    verdict = not rule.negated
+            negated = self.rules_in(folder).last_negation(inside, is_folder, self)
+            if negated is not None:
+                verdict = not negated
         self.verdicts[key] = verdict
         return verdict
 
