@@ -177,6 +177,19 @@ def test_a_first_run_without_an_address_says_it_once(monkeypatch, tmp_path, caps
     assert "isn't logged in" not in shown
 
 
+def test_a_first_run_without_an_address_offers_other_servers_before_the_arty_lines(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "config"))
+    for name in CONNECTION_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(screen, "is_interactive", lambda: True)
+    assert cli.main([]) == cli.NOT_SET_UP
+    shown = capsys.readouterr().err
+    positions = [shown.index(text) for text in ("arty-cli login outside", "arty-cli login local", "ARTY_URL")]
+    assert positions == sorted(positions)
+    assert "nothing was saved" in shown.lower()
+
+
 def test_a_failed_browser_login_saves_nothing(monkeypatch, tmp_path, capsys):
     def refused(url, headers, name=""):
         raise authorise.AuthoriseError("This Arty is too old to authorise devices.")
