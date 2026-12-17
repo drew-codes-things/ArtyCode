@@ -328,7 +328,7 @@ class Conversation:
                         cleared_changes=self.cleared_changes, put_backs=self.put_backs)
 
     def offered(self) -> list[dict]:
-        return agent.offered_definitions(self.extras, self.situational)
+        return agent.offered_definitions(self.extras, self.situational, agent.asks_brain(self.client, "uses_code_mode"))
 
     def sent_definitions(self) -> list[dict]:
         return self.offered() + agent.planning_definitions(self.gate)

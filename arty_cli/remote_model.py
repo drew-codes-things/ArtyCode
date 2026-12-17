@@ -107,6 +107,7 @@ class ModelOverride:
     tool_format: str = ""
     temperature: float | None = None
     thinking_tokens: int | None = None
+    code_mode: bool | None = None
 
 
 PROFILE_FIELDS = ("context_tokens", "output_tokens", "thinking", "tool_format", "temperature", "thinking_tokens")
