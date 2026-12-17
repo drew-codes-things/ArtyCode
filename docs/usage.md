@@ -281,19 +281,31 @@ for the rest of the session.
     `su`, `pkexec` or the like, also when quotes or backslashes split the name ("you typed a password in this
     terminal; this line may run as root").
   - Text can't hold control characters or escape sequences (only `\n`, which presses Enter); keys go one at a time
-    as named keys. Text for a shell also can't hold characters that don't show (zero-width, direction and format
-    characters, or spaces other than a plain space), since the question has to show what runs. Any key other than
+    as named keys. Text for a shell also can't hold characters that don't show (zero-width, direction, format and
+    private-use characters, unassigned code points, default-ignorable characters, blank-looking letters such as the
+    Hangul fillers or the blank Braille cell, or spaces other than a plain space), since the question has to show
+    what runs. A shell line (with the text typed before it) can't reach 4079 bytes, since the terminal keeps at
+    most 4095 and a longer line would run cut short. Any key other than
     Enter, Space, Ctrl-U and Ctrl-C (an arrow, Tab, Home, Backspace, Ctrl-Z, Ctrl-L and the rest), and every
     handover, makes the line unknown: Enter is then refused until the model sends `ctrl-u`, which a shell gets as
     Ctrl-E then Ctrl-U so the whole line goes. In the sandbox Ctrl-C doesn't clear the line (see below), so there
     it makes the line unknown too. Ctrl-D hands an unfinished line to the shell without Enter, so it is sent only
     on an empty line ArtyCode knows; if you left unfinished text in the shell during a handover, Ctrl-D stays
-    refused and the next question warns that the shell may still hold that text.
+    refused and the next question warns that the shell may still hold that text. The same holds when you pressed
+    Ctrl-V (which lets a typed line end into the line) or left the shell waiting for the rest of a command (its
+    `> ` prompt).
+  - ArtyCode notes the terminal's line settings before the shell starts. When they differ later (canonical mode
+    off, or the erase, kill, word-erase, end-of-file, end-of-line, literal-next, interrupt, reprint or discard
+    character changed, say by `stty kill @` or `stty -icanon`), or can't be read, nothing but Ctrl-C is typed into
+    that shell: the model is told to ask you to type `stty sane` yourself in a handover, or to stop the terminal.
+    `stty` lines get the state-change warning, and text holding a character the terminal currently treats as a
+    control key is refused.
   - A `bash` that ArtyCode starts gets `--noediting` (no readline, so keys go to the terminal's own line buffer),
-    and every docked shell starts with `HISTFILE=/dev/null` and `INPUTRC=/dev/null`. `zsh`, `fish` and others keep
-    their own line editor. Your own shell settings still apply where the shell reads them (an rc file that turns on
-    vi mode or binds keys, a shell reached through `ssh` or `sudo -i`), which is one more reason every line is
-    asked.
+    and every docked shell starts with `HISTFILE=/dev/null` and `INPUTRC=/dev/null`. A shell with its own line
+    editor (`zsh`, `fish`), and a shell reached through `ssh`, `docker exec -it` or `sudo -i`, turns the terminal's
+    canonical mode off, so by the rule above the model can't type lines into it; it can still start it for you and
+    hand you the keyboard. Your own shell settings still apply where the shell reads them (an rc file that turns
+    on vi mode or binds keys), which is one more reason every line is asked.
 
   A line typed into any other program (a REPL, `psql`) asks "Type into docked terminal N ... This program runs what
   you type; always lets every later line typed into it run" in the asking modes: answering always gives the model a

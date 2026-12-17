@@ -286,6 +286,9 @@ class Docked:
         self.line_unknown = line_unknown
         self.left_by_user = False
 
+    def line_state(self):
+        return False, frozenset()
+
 
 class Asked:
     def __init__(self, answer=permissions.NO):
@@ -1031,12 +1034,13 @@ def test_auto_mode_cannot_finish_a_line_the_user_left_or_type_q(workspace, shell
     assert answers == [docked.EOF_REFUSAL] * 2
 
 
-UNSEEN_CODES = [0x2066, 0x200B, 0x00A0, 0x3000, 0xFEFF, 0x202E, 0x2003, 0x205F]
+UNSEEN_CODES = [0x2066, 0x200B, 0x00A0, 0x3000, 0xFEFF, 0x202E, 0x2003, 0x205F, 0x034F, 0x2800, 0x3164, 0x115F,
+                0x1160, 0xFFA0, 0x17B4, 0x17B5, 0xE0041, 0xFE0F, 0xE000, 0x0378, 0xFFF0, 0x180B, 0x1D173, 0x1BCA0]
 
 
 @pytest.mark.parametrize("code", UNSEEN_CODES)
 def test_shell_text_with_characters_that_dont_show_is_refused(workspace, code):
-    text = f"echo hi {chr(code)}#; touch PWNED_X"
+    text = f"echo hi{chr(code)}#; touch PWNED_X"
     gate, asked = plain_shell(workspace)
     answer = sent(gate, workspace, text)
     sent(gate, workspace, key="ctrl-u")
@@ -1080,4 +1084,99 @@ def test_text_the_user_handed_to_the_shell_blocks_ctrl_d_and_is_warned_about(wor
     answers = [sent(gate, workspace, key="ctrl-d"), sent(gate, workspace, "; true")]
     assert settled_marks(workspace) == []
     assert answers == [docked.EOF_REFUSAL, permissions.REFUSED]
+    assert docked.LEFT_WARNING in asked.questions[-1]
+
+
+
+@pytest.mark.parametrize("character", [" ", "a", "#", "e" + chr(0x0301), chr(0x00E9), chr(0x4E2D)])
+def test_ordinary_characters_are_not_counted_as_unseen(character):
+    assert not docked.has_unseen_characters(character)
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_a_line_longer_than_the_terminal_keeps_is_refused(workspace, shell):
+    gate, asked = plain_shell(workspace, command=shell)
+    first = sent(gate, workspace, "touch PWNED_LONG" + " " * 3000, enter=False)
+    second = sent(gate, workspace, " " * 1100 + "--help")
+    assert settled_marks(workspace) == []
+    assert first != docked.LINE_TOO_LONG_REFUSAL and second == docked.LINE_TOO_LONG_REFUSAL
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_a_changed_kill_character_stops_all_typing(workspace, shell):
+    gate, asked = plain_shell(workspace, command=shell)
+    sent(gate, workspace, "stty kill @")
+    answer = sent(gate, workspace, "echo safe @touch PWNED_K")
+    assert settled_marks(workspace) == []
+    assert docked.STATE_WARNING in asked.questions[0]
+    assert answer == docked.SETTINGS_CHANGED_REFUSAL
+    assert sent(gate, workspace, key="ctrl-c") != docked.SETTINGS_CHANGED_REFUSAL
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_raw_line_settings_stop_all_typing(workspace, shell):
+    gate, _asked = plain_shell(workspace, command=shell)
+    sent(gate, workspace, "stty -icanon")
+    answers = [sent(gate, workspace, "touch PWNED_I ", enter=False), sent(gate, workspace, key="ctrl-u"),
+               sent(gate, workspace, "; true")]
+    assert settled_marks(workspace) == []
+    assert answers == [docked.SETTINGS_CHANGED_REFUSAL] * 3
+
+
+def test_unreadable_line_settings_count_as_changed(workspace):
+    tools.run("terminal_start", {"command": SHELL, "until": "$"}, workspace)
+    terminal = workspace.terminals.get("1")
+    assert terminal.line_state()[0] is False
+    terminal.line_settings = lambda: None
+    assert terminal.line_state()[0] is True
+    assert docked.typing_refusal(terminal, "ls", "", True) == docked.SETTINGS_CHANGED_REFUSAL
+
+
+def test_text_holding_a_current_special_character_is_refused(tmp_path):
+    class Special(Docked):
+        def line_state(self):
+            return False, frozenset("@")
+
+    gate, asked = gate_with(tmp_path, terminal=Special(SHELL), answer=permissions.YES)
+    assert gate.check("terminal_send", {"terminal": "1", "text": "echo a@b"}) == docked.SPECIAL_CHARACTER_REFUSAL
+    assert asked.questions == []
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_a_quoted_line_end_typed_by_the_user_still_counts_as_left_text(workspace, shell):
+    def quotes_a_line_end(terminal, keys):
+        assert until(lambda: shows(terminal, "$"))
+        keys.type(b"touch PWNED_V")
+        assert until(lambda: shows(terminal, "PWNED_V"))
+        keys.type(b"\x04")
+        time.sleep(0.3)
+        keys.type(b"\x16")
+        time.sleep(0.2)
+        keys.type(b"\r")
+        time.sleep(0.3)
+        keys.type(ESCAPE)
+
+    workspace.terminals.keyboard = PretendKeyboard(quotes_a_line_end)
+    gate, _asked = plain_shell(workspace, command=shell)
+    tools.run("terminal_handover", {"terminal": "1", "reason": "look"}, workspace)
+    sent(gate, workspace, key="ctrl-u")
+    answer = sent(gate, workspace, key="ctrl-d")
+    assert settled_marks(workspace) == []
+    assert answer == docked.EOF_REFUSAL
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_a_handover_ending_inside_an_unfinished_command_is_warned_about(workspace, shell):
+    def opens_a_quote(terminal, keys):
+        assert until(lambda: shows(terminal, "$"))
+        keys.type(b"echo 'open\r")
+        assert until(lambda: shows(terminal, "> "))
+        keys.type(ESCAPE)
+
+    workspace.terminals.keyboard = PretendKeyboard(opens_a_quote)
+    gate, asked = plain_shell(workspace, command=shell)
+    asked.answer = permissions.NO
+    tools.run("terminal_handover", {"terminal": "1", "reason": "look"}, workspace)
+    sent(gate, workspace, key="ctrl-u")
+    assert sent(gate, workspace, "'; true") == permissions.REFUSED
     assert docked.LEFT_WARNING in asked.questions[-1]

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from collections import deque
 from collections.abc import Callable
 
@@ -53,7 +54,22 @@ BASH_AT_START = re.compile(r"^((?:\w+=\S*\s+)*(?:\S*/)?bash)(?=\s|$)")
 NO_LINE_EDITING = " --noediting"
 INTERRUPT_KEY, END_OF_INPUT_KEY = "ctrl-c", "ctrl-d"
 LINE_ENDING_INPUT = ("\r", "\n")
-UNICODE_SPACES = "".join(map(chr, (0x00A0, 0x202F, 0x205F, 0x3000, 0xFEFF))) + f"{chr(0x2000)}-{chr(0x200B)}"
+PLAIN_SPACE = " "
+UNSEEN_CATEGORIES = frozenset({"Zs", "Zl", "Zp", "Cf", "Co", "Cn", "Cs"})
+BLANK_LOOKING = frozenset(map(chr, (0x034F, 0x2800, 0x3164, 0x115F, 0x1160, 0xFFA0, 0x17B4, 0x17B5)))
+DEFAULT_IGNORABLE_RANGES = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160),
+                            (0x17B4, 0x17B5), (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E),
+                            (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+                            (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
+                            (0xE0000, 0xE0FFF))
+CANONICAL_LINE_BYTES = 4095
+LINE_BYTES_MARGIN = 16
+MOST_SHELL_LINE_BYTES = CANONICAL_LINE_BYTES - LINE_BYTES_MARGIN
+LINE_SETTING_SLOTS = ("VERASE", "VKILL", "VWERASE", "VEOF", "VEOL", "VEOL2", "VLNEXT", "VINTR", "VREPRINT",
+                      "VDISCARD")
+DISABLED_SLOT = b"\x00"
+QUOTE_NEXT_KEY = "\x16"
+CONTINUATION_PROMPT = "> "
 SHELL_PROGRAMS = frozenset({"sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "ash", "busybox",
                             "pwsh", "powershell", "nu", "xonsh", "elvish", "rbash", "yash"})
 SHELL_OPENERS = frozenset({"ssh", "mosh", "telnet", "su", "sudo", "doas", "pkexec", "run0", "machinectl", "nsenter",
@@ -67,7 +83,7 @@ HISTORY_COMMAND = re.compile(r"(?:^|[;&|(`\n]|\$\()\s*(?:\w+=\S*\s+)*(?:builtin\
 QUICK_SUBSTITUTION = re.compile(r"(?:^|\n)\s*\^")
 STATE_COMMAND = re.compile(r"(?:^|[;&|(`{\n]|\$\(|\bthen|\bdo|\belse)\s*(?:\w+=\S*\s+)*(?:builtin\s+|command\s+)?"
                            r"(?:alias|unalias|bind|bindkey|zle|trap|shopt|enable|source|\.|eval|setopt|unsetopt|"
-                           r"set\s+[-+]\w*o|hash\s+-\w*p|complete\s.*-[CF]|function\s+(?:precmd|preexec)|"
+                           r"stty|set\s+[-+]\w*o|hash\s+-\w*p|complete\s.*-[CF]|function\s+(?:precmd|preexec)|"
                            r"precmd|preexec)(?=\s|$|[;&|()])")
 STATE_VARIABLE = re.compile(r"\b(?:PROMPT_COMMAND|PS0|PS1|PS2|PS4|BASH_ENV|ENV|INPUTRC|precmd_functions|"
                             r"preexec_functions)\b")
@@ -99,6 +115,15 @@ STATE_WARNING = ("Warning: this line changes how the shell reads or runs later l
 CONTINUATION_WARNING = "Warning: the line ends in a backslash, so the next line joins it."
 HISTORY_WARNING = "Warning: this reruns earlier shell history, so the text shown isn't what runs."
 ELEVATION_WARNING = "Warning: you typed a password in this terminal; this line may run as root."
+LINE_TOO_LONG_REFUSAL = (f"a shell line can't be longer than {MOST_SHELL_LINE_BYTES} bytes: the terminal keeps at "
+                         f"most {CANONICAL_LINE_BYTES}, so a longer line would run cut short; write long commands to "
+                         "a file instead")
+SETTINGS_CHANGED_REFUSAL = ("this shell's line settings changed (stty, or a program that reads keys one at a time), so "
+                            "typed text may not mean what it shows and ctrl-u may not clear the line; nothing but "
+                            "ctrl-c is typed into it. Ask the user to reset them by typing `stty sane` themselves "
+                            "(terminal_handover), or stop the terminal")
+SPECIAL_CHARACTER_REFUSAL = ("the text holds a character this shell's terminal treats as a control key (set with "
+                             "stty), so it is refused")
 EOF_REFUSAL = ("ctrl-d in a shell hands the unfinished line to the shell without Enter, so it is sent only on an "
                "empty line ArtyCode knows: send key ctrl-u first, and not while text the user left is pending")
 UNSEEN_REFUSAL = ("text for a shell can't hold characters that don't show (zero-width, direction or format "
@@ -217,9 +242,34 @@ def only_reads_or_interrupts(terminal, text: str, key: str) -> bool:
     return key == INTERRUPT_KEY or (key == END_OF_INPUT_KEY and line_known_empty(terminal))
 
 
+def is_default_ignorable(char: str) -> bool:
+    code = ord(char)
+    return any(first <= code <= last for first, last in DEFAULT_IGNORABLE_RANGES)
+
+
+def is_unseen(char: str) -> bool:
+    if char == PLAIN_SPACE:
+        return False
+    return (unicodedata.category(char) in UNSEEN_CATEGORIES or char in BLANK_LOOKING
+            or is_default_ignorable(char))
+
+
 def has_unseen_characters(text: str) -> bool:
-    from arty_cli import view
-    return re.search(f"[{view.HIDDEN_CHARACTERS}{UNICODE_SPACES}]", text) is not None
+    return any(is_unseen(char) for char in text)
+
+
+def too_long_for_the_terminal(line: str) -> bool:
+    return any(len(piece.encode("utf-8")) >= MOST_SHELL_LINE_BYTES for piece in line.split("\n"))
+
+
+def line_settings_of(descriptor: int) -> tuple[bool, tuple] | None:
+    import termios
+    try:
+        attributes = termios.tcgetattr(descriptor)
+    except (termios.error, OSError):
+        return None
+    slots = [getattr(termios, name) for name in LINE_SETTING_SLOTS if hasattr(termios, name)]
+    return bool(attributes[3] & termios.ICANON), tuple(attributes[6][slot] for slot in slots)
 
 
 def without_line_editing(command: str) -> str:
@@ -233,6 +283,15 @@ def typing_refusal(terminal, text: str, key: str, enter: bool) -> str:
         return ""
     if has_unseen_characters(text):
         return UNSEEN_REFUSAL
+    changed, specials = terminal.line_state()
+    if changed:
+        terminal.line_unknown = True
+        if text or key != INTERRUPT_KEY:
+            return SETTINGS_CHANGED_REFUSAL
+    if any(char in specials for char in text):
+        return SPECIAL_CHARACTER_REFUSAL
+    if too_long_for_the_terminal(terminal.pending_line + text):
+        return LINE_TOO_LONG_REFUSAL
     if key == END_OF_INPUT_KEY and not line_known_empty(terminal):
         return EOF_REFUSAL
     if terminal.line_unknown and submits(text, key, enter):
@@ -423,7 +482,7 @@ def size_of(descriptor: int) -> tuple[int, int] | None:
 
 class DockedTerminal:
     def __init__(self, number: str, command: str, process, master: int, end_process: Callable, clock=time.monotonic,
-                 confined: bool = False):
+                 confined: bool = False, start_settings: tuple[bool, tuple] | None = None):
         self.number = number
         self.command = command
         self.is_shell = is_shell(command)
@@ -431,7 +490,9 @@ class DockedTerminal:
         self.line_unknown = False
         self.handed_over = False
         self.user_left_text = False
+        self.user_quoted_input = False
         self.left_by_user = False
+        self.start_settings = start_settings
         self.process = process
         self.master = master
         self.end_process = end_process
@@ -507,6 +568,21 @@ class DockedTerminal:
                 return termios.tcgetattr(self.master)[3]
             except (termios.error, OSError):
                 return None
+
+    def line_settings(self) -> tuple[bool, tuple] | None:
+        with self.lock:
+            if self.closing.is_set():
+                return None
+            return line_settings_of(self.master)
+
+    def line_state(self) -> tuple[bool, frozenset]:
+        current = self.line_settings()
+        if current is None or self.start_settings is None:
+            return True, frozenset()
+        canonical, slots = current
+        specials = frozenset(slot.decode("latin-1") for slot in slots
+                             if isinstance(slot, bytes) and slot != DISABLED_SLOT)
+        return not canonical or slots != self.start_settings[1], specials
 
     def reads_hidden_input(self) -> bool:
         import termios
@@ -587,6 +663,8 @@ class DockedTerminal:
         self.write(data, USER)
 
     def note_user_line(self, text: str) -> None:
+        if QUOTE_NEXT_KEY in text:
+            self.user_quoted_input = True
         last_end = max(text.rfind(ending) for ending in LINE_ENDING_INPUT)
         rest = text[last_end + 1:]
         self.user_left_text = bool(rest) if last_end >= 0 else self.user_left_text or bool(text)
@@ -626,7 +704,10 @@ class DockedTerminal:
             self.pending_line = ""
             self.line_unknown = True
             self.handed_over = True
-            self.left_by_user, self.user_left_text = self.user_left_text, False
+            unfinished = self.user_view.last_rows(1)[-1:] or [""]
+            self.left_by_user = (self.user_left_text or self.user_quoted_input
+                                 or unfinished[0].startswith(CONTINUATION_PROMPT))
+            self.user_left_text = self.user_quoted_input = False
             self.model_view.feed(f"\r\n{HANDED_BACK_NOTE}\r\n")
             self.user_view = copy.deepcopy(self.model_view)
             self.holder = MODEL
@@ -747,13 +828,15 @@ def started_terminal(number: str, command: str, spawn: Callable[[int], object], 
     try:
         set_size(master, ROWS, COLUMNS)
         os.set_blocking(master, False)
+        start_settings = line_settings_of(master)
         process, confined = spawn(follower)
     except BaseException:
         os.close(master)
         raise
     finally:
         os.close(follower)
-    return DockedTerminal(number, command, process, master, end_process, confined=confined)
+    return DockedTerminal(number, command, process, master, end_process, confined=confined,
+                          start_settings=start_settings)
 
 
 @contextlib.contextmanager
