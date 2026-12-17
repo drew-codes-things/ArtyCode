@@ -50,7 +50,12 @@ SECRET_SHAPES = tuple(re.compile(pattern) for pattern in (
     r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
     r"://[^/\s:@]+:[^/\s@]+@", r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{20,}"))
 RECEIPT_SHAPES = (receipts.PRIVATE_KEY_BLOCK, receipts.PUTTY_KEY, receipts.SLACK_WEBHOOK)
-ASSIGNMENT = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z_][\w.-]*)\s*[:=]\s*[\"']?([A-Za-z0-9+/_.=-]{12,})")
+ASSIGNMENT = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z_][\w.-]*)[\"']?\s*[:=]\s*([\"']?)([A-Za-z0-9+/_.=-]{12,})")
+DOTTED_CHAIN = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
+TYPE_NAME = re.compile(r"(?:[A-Z][a-z]+)+")
+PLACEHOLDER_MARKS = ("your_", "example", "changeme", "xxx", "...")
+CALL_OR_INDEX_START = "([."
+MIN_QUOTED_RANDOM_CHARS = 20
 CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 NAME_SEPARATORS = re.compile(r"[^A-Za-z0-9]+")
 SECRET_WORDS = frozenset({"secret", "secrets", "token", "tokens", "password", "passwords", "passwd", "passphrase",
@@ -69,10 +74,11 @@ SECRET_FILE_PATTERNS = (".env*", "*.env", "id_rsa*", "id_dsa*", "id_ecdsa*", "id
                         "*-key.json", "auth.json", "cookie.txt", ".htpasswd", "kubeconfig", "*.ovpn",
                         "service-account.json", "*.tfstate", ".pgpass", ".dockercfg",
                         *(pattern for pattern in admin.SECRET_HOME_PATTERNS if "/" not in pattern))
-DATA_ONLY_STEMS = ("*_key", "api_key", "apikey*", "private_key*", "tokens", "password", "credentials", "*_secret*",
-                   "*-secret*", "*-secrets*", "client_secret*")
-DATA_EXTENSIONS = frozenset({"", ".json", ".yaml", ".yml", ".txt", ".ini", ".toml", ".conf", ".cfg", ".env",
-                             ".properties", ".xml", ".csv"})
+BROAD_STEMS = ("*_key", "api_key", "apikey*", "private_key*", "signing_key*", "encryption_key*", "tokens", "password",
+               "credentials", "*_secret*", "*-secret*", "*-secrets*", "client_secret*")
+SOURCE_EXTENSIONS = frozenset(f".{name}" for name in (
+    "py js mjs cjs ts tsx jsx go rs java kt rb php c h cc cpp hpp cs swift m scala sh bash ps1 css scss html md rst "
+    "sql lua dart ex exs vue svelte").split())
 SECRET_FILE_NAMES = frozenset(PurePosixPath(name).name for name in admin.SECRET_HOME_FILES)
 SHOWN_ESCAPES = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 LEFT_OUT_SECRET, LEFT_OUT_FOREIGN = "secret-looking", "not made in this session"
@@ -118,8 +124,8 @@ PUSH_ELSEWHERE = ("git would push {branch} somewhere other than the checked repo
                   "pushurl or a url rewrite in the git settings, so nothing was pushed or opened. Fix the remote "
                   "settings yourself.")
 NO_PUSH_URL = "git reports no push address for {remote}, so nothing was pushed or opened."
-HIDDEN_SECRET = ("The {what} you gave looks like it holds a secret, so nothing was sent or committed. Take the "
-                 "secret out and try again.")
+HIDDEN_SECRET = ("The {what} you gave looks like it holds a secret ({found}), so nothing was sent or committed. "
+                 "Take the secret out and try again.")
 UNKNOWN_OWNER_REFUSAL = ("ArtyCode couldn't tell whose repository this is (gh api user failed) and this mode never "
                          "asks, so nothing was pushed or opened. Check gh auth status, or use a mode that asks.")
 STAGED_SECRET = ("{files} {is_are} already staged and look like secrets, so nothing was committed. Unstage "
@@ -307,12 +313,20 @@ def verify_push_target(root: Path, repo: Repo, branch: str) -> None:
         raise PullRequestError(PUSH_ELSEWHERE.format(branch=branch, slug=repo.slug, said=shown))
 
 
-def looks_like_secret(text: str) -> bool:
+def find_secret(text: str) -> str:
     if any(shape.search(text) for shape in (*SECRET_SHAPES, *RECEIPT_SHAPES)):
-        return True
+        return "a token, key or password shape"
     if any(is_known_token(found.group()) for found in receipts.KNOWN_TOKEN.finditer(text)):
-        return True
-    return any(is_secret_assignment(found.group(1), found.group(2)) for found in ASSIGNMENT.finditer(text))
+        return "a token or key shape"
+    for found in ASSIGNMENT.finditer(text):
+        following = text[found.end(3):found.end(3) + 1]
+        if is_secret_assignment(found.group(1), found.group(3), bool(found.group(2)), following):
+            return f"the value after {found.group(1)}"
+    return ""
+
+
+def looks_like_secret(text: str) -> bool:
+    return bool(find_secret(text))
 
 
 def has_letters_and_digits(value: str) -> bool:
@@ -343,16 +357,31 @@ def is_non_secret_name(segments: list[str]) -> bool:
             or bool(receipts.KEY_NAMES_THAT_ARE_NOT_SECRETS.fullmatch(tail)))
 
 
-def is_secret_assignment(name: str, value: str) -> bool:
+def looks_random(value: str, quoted: bool) -> bool:
+    if has_letters_and_digits(value):
+        return True
+    has_both_cases = any(character.islower() for character in value) and any(character.isupper() for character in value)
+    return quoted and len(value) >= MIN_QUOTED_RANDOM_CHARS and has_both_cases
+
+
+def is_code_or_prose(value: str, following: str, quoted: bool) -> bool:
+    lowered = value.lower()
+    return (bool(DOTTED_CHAIN.fullmatch(value)) or (bool(following) and following in CALL_OR_INDEX_START)
+            or any(mark in lowered for mark in PLACEHOLDER_MARKS) or lowered in PLAIN_VALUES
+            or (not quoted and bool(TYPE_NAME.fullmatch(value))) or value.isalpha() and value.islower())
+
+
+def is_secret_assignment(name: str, value: str, quoted: bool = False, following: str = "") -> bool:
     segments = name_segments(name)
     if not segments or not names_a_secret(segments) or is_non_secret_name(segments):
         return False
-    return value.lower() not in PLAIN_VALUES
+    return not is_code_or_prose(value, following, quoted) and looks_random(value, quoted)
 
 
 def refuse_secret(text: str, what: str) -> None:
-    if looks_like_secret(text):
-        raise PullRequestError(HIDDEN_SECRET.format(what=what))
+    found = find_secret(text)
+    if found:
+        raise PullRequestError(HIDDEN_SECRET.format(what=what, found=found))
 
 
 def current_branch(root: Path) -> str:
@@ -533,9 +562,10 @@ def commit_message(arguments: dict, branch: str) -> str:
     return tools.clipped(f"{title}\n\n{body}" if body else title, MAX_BODY_CHARS)
 
 
-def is_secret_data_file(name: str) -> bool:
-    stem, extension = os.path.splitext(name)
-    return extension in DATA_EXTENSIONS and any(fnmatch.fnmatchcase(stem, pattern) for pattern in DATA_ONLY_STEMS)
+def is_broad_secret_name(name: str) -> bool:
+    base = name.split(".", 1)[0]
+    extension = os.path.splitext(name)[1]
+    return extension not in SOURCE_EXTENSIONS and any(fnmatch.fnmatchcase(base, pattern) for pattern in BROAD_STEMS)
 
 
 def is_secret_looking(path: str) -> bool:
@@ -543,7 +573,7 @@ def is_secret_looking(path: str) -> bool:
     name = parts[-1].lower() if parts else ""
     return (PRIVATE_FOLDER in parts[:-1] or name in SECRET_FILE_NAMES
             or any(fnmatch.fnmatchcase(name, pattern.lower()) for pattern in SECRET_FILE_PATTERNS)
-            or is_secret_data_file(name))
+            or is_broad_secret_name(name))
 
 
 def git_paths(root: Path, *words: str) -> list[str]:

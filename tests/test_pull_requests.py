@@ -1145,7 +1145,8 @@ CAMEL_AND_LONG = ['accessToken: "a8f9d7c6b5e4a3f2d1c0b9a8"', "authToken=a8f9d7c6
                   "clientSecret=a8f9d7c6b5e4a3f2d1c0b9a8", "sk-0123456789abcdef0123456789abcdef",
                   "password=correct_horse_battery_9", "keyfile_password=correct_horse_battery_9",
                   "SSH_KEY_ID_SECRET=a8f9d7c6b5e4a3f2d1c0b9a8", "monkey_identity_token=a8f9d7c6b5e4a3f2d1c0b9a8",
-                  "api_key: abcdefghijklmnop"]
+                  '"password": "Xk9fPq2LmN8vRt4Z"', "API_KEY=AbCdEfGhIjKlMnOpQrStUv12",
+                  'client_secret = "s3cr3tV4lu3XyZ1234"', 'secret: "XkPqLmNvRtZaBcDeFgHiJkLm"']
 NAMES_THAT_ARE_NOT_SECRETS = ["token_budget=compute_budget_v2(limit)", "max_tokens=4096abcdefghijklmnop",
                               "password_hash=argon2id_v19_params", "access_key_id: string_v2_field_name",
                               "public_key=Abcdef1234567890Abcdef", "tokenizer=Qwen2.5-Coder-7B-Instruct",
@@ -1170,3 +1171,44 @@ def test_a_body_with_a_camel_case_token_and_an_sk_key_is_refused_in_auto_with_no
     result = call_tool(workspace, gate, action="open", body=body)
     assert result.startswith("Error") and "secret" in result
     assert asker.questions == [] and BRANCH not in remote_branches(remote) and posted(gh) == []
+
+
+ORDINARY_TEXT_AND_CODE = [
+    "Password: Authentication now requires MFA", "Access token: Automatically refreshed now",
+    "Secrets: Configuration moved to the vault", "- password: Authentication flow cleaned up",
+    "password = getpass.getpass()", 'token = request.headers.get("Authorization")',
+    "api_key = settings.OPENAI_API_KEY", "password = os.environ.get('DB_PASSWORD')", "secret = config.secret_key",
+    "access_token = oauth.fetch_token(url)", "const apiKey = process.env.API_KEY;",
+    "apiKey: process.env.OPENAI_API_KEY", "token: localStorage.getItem('token')",
+    "accessToken: response.data.accessToken", "self.password = password_hasher.hash",
+    "secret = secrets.token_hex(32)", "password_strength=calculatePasswordScore", "API_KEY=your_api_key_here",
+    "credentials: GoogleCredentials", "token: CancellationToken", "api_key: abcdefghijklmnop",
+    "password = os.environ['DB_PASSWORD']", "token = <your-token-here>", 'password: "changeme-please-1234"']
+
+
+@pytest.mark.parametrize("text", ORDINARY_TEXT_AND_CODE)
+def test_ordinary_pull_request_text_and_code_that_mentions_secret_words_passes(text):
+    assert not pullrequests.looks_like_secret(text)
+
+
+def test_the_refusal_names_what_looked_like_a_secret_without_echoing_it(repo, gh, remote):
+    workspace = workspace_in(repo)
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    result = call_tool(workspace, gate, action="open", body='accessToken: "a8f9d7c6b5e4a3f2d1c0b9a8"')
+    assert "the value after accessToken" in result and "a8f9d7c6b5e4a3f2d1c0b9a8" not in result
+    assert BRANCH not in remote_branches(remote)
+
+
+SOURCE_NAMES = ["client_secret.py", "app_secret.rb", "private_key.ts", "signing_key.go", "encryption_key.rs"]
+BACKUP_AND_BINARY_NAMES = ["private_key.der", "private_key.asc", "private_key.gpg", "api_key.bak", "tokens.old",
+                           "tokens.jsonl", "credentials.yaml.bak", "signing_key.pem2", "encryption_key.dat"]
+
+
+def test_source_files_with_secret_words_commit_and_other_extensions_stay_out(repo, gh):
+    own_repository(gh)
+    workspace = workspace_in(repo)
+    for name in SOURCE_NAMES + BACKUP_AND_BINARY_NAMES:
+        made_by_the_session(workspace, name)
+    gate, _ = gate_for(workspace, permissions.AUTO)
+    call_tool(workspace, gate, action="open")
+    assert committed_names(repo) == sorted(SOURCE_NAMES)
