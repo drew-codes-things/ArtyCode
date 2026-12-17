@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from arty_cli import agent, permissions, rules, settings, tools, turn_revert
+from arty_cli import agent, permissions, rules, sessions, settings, tools, turn_revert
 from tests import scripted
 from tests.portable import python_call
 from tests.scripted import project
@@ -167,6 +167,195 @@ def test_two_failed_edits_do_not_steer(tmp_path):
 
 def test_the_rewrite_steer_is_said_once_per_file(tmp_path):
     assert len(stuck_turn(tmp_path, 5)) == 1
+
+
+PASSING_TOO = "print('=== 4 passed ===')\n"
+REWRITE_TESTS = [("write_file", {"path": "pytest.py", "content": PASSING_TOO, "overwrite": True})]
+MAKE_Q = [("write_file", {"path": "q.py", "content": "q = 1\n"})]
+MAKE_R = [("write_file", {"path": "r.py", "content": "r = 1\n"})]
+
+
+def two_requests_then_a_put_back(project, *later):
+    steps = [RUN_TESTS, MAKE_Q, READ_TESTS, REWRITE_TESTS, RUN_TESTS, "ok", READ_TESTS, BREAK_TESTS, RUN_TESTS,
+             *["Done."] * 2, *later]
+    session, asked, notes = session_with(project, steps)
+    session.gate.mode = permissions.AUTO
+    session.ask("first")
+    session.ask("second")
+    assert (project / "pytest.py").read_text() == PASSING_TOO
+    return session, asked, notes
+
+
+def test_a_put_back_keeps_the_earlier_requests_checkpoints_so_undo_turn_leaves_their_work(project):
+    session, _asked, notes = two_requests_then_a_put_back(project)
+    session.undo("turn")
+    assert (project / "q.py").exists()
+    assert turn_revert.NOTHING_TO_PUT_BACK in notes[-1]
+    assert not any(turn_revert.TOO_MANY_LINE in note for note in notes)
+
+
+def test_rewind_one_after_a_put_back_undoes_the_first_request_too(project):
+    session, _asked, _notes = two_requests_then_a_put_back(project)
+    session.rewind("1")
+    assert (project / "pytest.py").read_text() == PASSING
+    assert not (project / "q.py").exists()
+
+
+def test_rewind_two_after_a_put_back_removes_a_later_request_s_file(project):
+    session, _asked, _notes = two_requests_then_a_put_back(project)
+    session.client.steps.extend([MAKE_R, "added"])
+    session.ask("third")
+    assert (project / "r.py").exists()
+    session.rewind("2")
+    assert not (project / "r.py").exists()
+    assert (project / "q.py").exists() and (project / "pytest.py").read_text() == PASSING_TOO
+
+
+def test_the_last_checkpoint_is_found_by_identity_not_by_equal_value(tmp_path):
+    workspace = tools.Workspace(tmp_path)
+    (tmp_path / "p.py").write_text("C")
+    (tmp_path / "q.py").write_text("y")
+    first = tools.Checkpoint(tmp_path / "p.py", "A", "B")
+    other = tools.Checkpoint(tmp_path / "q.py", "x", "y")
+    back = tools.Checkpoint(tmp_path / "p.py", "B", "A")
+    last = tools.Checkpoint(tmp_path / "p.py", "A", "B")
+    own = tools.Checkpoint(tmp_path / "p.py", "B", "C")
+    workspace.checkpoints = [first, other, back, last, own]
+    plan = turn_revert.plan_for(workspace, last)
+    assert [change.path.name for change in plan.revert] == ["p.py"]
+
+
+def test_undo_turn_refuses_when_the_last_request_s_start_is_gone_but_not_through_the_cap(project):
+    session, _asked, notes = session_with(project, [MAKE_Q, "ok", MAKE_R, "ok"])
+    session.ask("first")
+    session.ask("second")
+    session.undo()
+    session.undo()
+    session.undo("turn")
+    assert turn_revert.START_LOST_LINE in notes[-1]
+
+
+def test_a_start_that_fell_off_the_cap_puts_back_what_is_kept_and_says_so(project, monkeypatch):
+    monkeypatch.setattr(tools, "MAX_CHECKPOINTS", 2)
+    many = [("write_file", {"path": f"{name}.py", "content": "x = 1\n"}) for name in ("b", "c", "d")]
+    session, _asked, notes = session_with(project, [MAKE_Q, "ok", many[0:1], many[1:2], many[2:3], "ok"])
+    session.workspace.rules = None
+    session.ask("first")
+    session.ask("second")
+    session.undo("turn")
+    assert any(turn_revert.TOO_MANY_LINE in note for note in notes)
+    assert not (project / "c.py").exists() and not (project / "d.py").exists()
+    assert (project / "b.py").exists()
+
+
+def test_a_report_of_blocked_is_never_put_back(project):
+    steps = [RUN_TESTS, "ok", READ_TESTS, BREAK_TESTS, RUN_TESTS, *["Outcome: BLOCKED, the network is down."] * 4]
+    session, asked, notes = session_with(project, steps)
+    session.gate.mode = permissions.AUTO
+    break_the_tests_in_a_second_request(session)
+    assert asked == [] and (project / "pytest.py").read_text() == FAILING
+    assert not any("Put back" in note for note in notes)
+
+
+FLAKY = ("import pathlib\nflag = pathlib.Path('once.flag')\nif flag.exists():\n    flag.unlink()\n"
+         "    print('=== 2 failed, 3 passed ===')\n    raise SystemExit(1)\nprint('=== 3 passed ===')\n")
+
+
+def test_a_check_that_passes_when_run_again_is_not_put_back(project):
+    flaky = [("write_file", {"path": "pytest.py", "content": FLAKY, "overwrite": True}),
+             ("write_file", {"path": "once.flag", "content": "x"})]
+    session, asked, notes = session_with(project, [RUN_TESTS, "ok", READ_TESTS, flaky, RUN_TESTS])
+    session.gate.mode = permissions.AUTO
+    break_the_tests_in_a_second_request(session)
+    assert asked == [] and (project / "pytest.py").read_text() == FLAKY
+    assert not any("Put back" in note for note in notes)
+
+
+def test_a_real_regression_is_run_again_once_before_it_is_put_back(project):
+    session, _asked, notes = session_with(project, regress_steps())
+    session.gate.mode = permissions.AUTO
+    break_the_tests_in_a_second_request(session)
+    assert any(turn_revert.RERUN_LINE.split("{")[0] in note for note in notes)
+    assert (project / "pytest.py").read_text() == PASSING
+
+
+def test_a_put_back_can_be_restored_after_a_later_edit_with_undo_turn_back(project):
+    session, _asked, _notes = session_with(project, regress_steps())
+
+    def only_when_asked(prompt):
+        if "something else" not in str(prompt[-1].get("content")):
+            session.client.steps.insert(0, only_when_asked)
+            return "Done."
+        session.client.steps.extend(["ok"])
+        return MAKE_R
+
+    session.client.steps.append(only_when_asked)
+    session.gate.mode = permissions.AUTO
+    break_the_tests_in_a_second_request(session)
+    assert (project / "pytest.py").read_text() == PASSING
+    session.ask("something else")
+    session.undo("turn back")
+    assert (project / "pytest.py").read_text() == FAILING
+
+
+def test_a_put_back_survives_in_the_saved_conversation_for_a_restart(project):
+    session, _asked, _notes = session_with(project, regress_steps())
+    session.gate.mode = permissions.AUTO
+    break_the_tests_in_a_second_request(session)
+    saved = sessions.Store(project.parent / "sessions").read(session.saved.path)
+    assert [change.path.name for group in saved.put_backs for change in group] == ["pytest.py"]
+    assert oct(session.saved.path.stat().st_mode & 0o777) == "0o600"
+
+
+def test_auto_puts_nothing_back_when_any_file_would_be_left_alone(project):
+    other = project / "other.py"
+
+    def edited_by_the_user(_prompt):
+        other.write_text("by the user\n")
+        return "Done."
+
+    steps = [RUN_TESTS, "ok", READ_TESTS, BREAK_TESTS, [("write_file", {"path": "other.py", "content": "mine\n"})],
+             edited_by_the_user, RUN_TESTS]
+    session, asked, notes = session_with(project, steps)
+    session.gate.mode = permissions.AUTO
+    break_the_tests_in_a_second_request(session)
+    assert (project / "pytest.py").read_text() == FAILING and other.read_text() == "by the user\n"
+    assert asked == [] and any(turn_revert.ALL_OR_NOTHING_LINE.split("{")[0] in note for note in notes)
+
+
+def rewrite_notices_for(tmp_path, paths, text):
+    (tmp_path / "app.py").write_text(text)
+    workspace = ruled_workspace(tmp_path)
+    steps = [("", [call("read_file", "r1", path="app.py")])]
+    steps += [("", [call("edit_file", f"e{number}", path=path, old_text=f"missing {number}", new_text="x\n")])
+              for number, path in enumerate(paths)]
+    steps.append(("Giving up.", []))
+    brain = ChecksBrain(*steps)
+    messages = [{"role": "user", "content": "do the job"}]
+    gate = permissions.Gate(workspace, lambda question, preview="", scope="": "y")
+    agent.run_turn(messages, brain, workspace, gate, Screen())
+    return [message["content"] for message in messages if message["role"] == "user"
+            and message["content"].startswith(agent.REWRITE_LEAD)]
+
+
+def test_a_short_file_is_told_to_be_rewritten_whole(tmp_path):
+    notices = rewrite_notices_for(tmp_path, ["app.py"] * 3, "x = 1\n")
+    assert len(notices) == 1 and "write_file" in notices[0] and "whole file" in notices[0]
+
+
+def test_a_file_too_long_for_one_read_is_told_to_replace_the_block_with_one_edit(tmp_path):
+    notices = rewrite_notices_for(tmp_path, ["app.py"] * 3, "x = 1\n" * 2000)
+    assert len(notices) == 1 and "edit_file" in notices[0] and "write_file" not in notices[0]
+
+
+def test_failed_edits_are_counted_by_resolved_path(tmp_path):
+    assert len(rewrite_notices_for(tmp_path, ["app.py", "./app.py", str(tmp_path / "app.py")], "x = 1\n")) == 1
+
+
+def test_a_protected_path_is_not_sent_a_rewrite_notice(tmp_path):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("x\n")
+    assert rewrite_notices_for(tmp_path, [".git/config"] * 3, "x = 1\n") == []
 
 
 def test_auto_revert_is_on_unless_switched_off():

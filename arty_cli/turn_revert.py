@@ -9,8 +9,19 @@ PUT_BACK_LINE = "Put back this request's edits to {files}{reason}. /redo brings 
 REASON = " because {listed}"
 LEFT_ALONE_LINE = "Left alone, changed outside ArtyCode since Arty wrote them: {files}."
 COULD_NOT_LINE = "Could not put back: {files}."
-BY_COMMANDS_LINE = ("Changed by commands, with no earlier copy held, so not put back: {files}. "
+BY_COMMANDS_LINE = ("Changed by commands or outside ArtyCode, with no earlier copy held, so not put back: {files}. "
                     "Check them with git or by hand.")
+START_LOST_LINE = ("Can't tell which changes belong to the last request (changes were undone or rewound since), "
+                   "so nothing was put back.")
+RERUN_LINE = "Running `{command}` once more before putting anything back."
+PASSES_AGAIN_LINE = "`{command}` passes when run again, so this request's edits were kept."
+CANT_CONFIRM_LINE = "`{command}` could not be run again, so this request's edits were kept."
+HONEST_LINE = "This request's edits were kept: its report says it is not done ({status})."
+ALL_OR_NOTHING_LINE = ("Put nothing back: {files} changed outside ArtyCode since Arty wrote them, and auto mode "
+                       "puts back all or nothing. /undo turn puts back the rest by hand.")
+NOTHING_TO_RESTORE = "Nothing put back to restore."
+RESTORED_NOTE = "Restoring what was put back:"
+KNOWN, TOO_MANY, LOST = "known", "too_many", "lost"
 TOO_MANY_LINE = "More changes were made than ArtyCode keeps copies of, so the earliest ones can't be put back."
 NOTHING_REVERTIBLE = "Nothing could be put back automatically."
 QUESTION = ("{listed}. Put back this request's edits to {files}? (They stay recoverable with /redo; files you "
@@ -32,7 +43,9 @@ class Plan:
     revert: list = field(default_factory=list)
     left_alone: list = field(default_factory=list)
     by_commands: list = field(default_factory=list)
+    own: list = field(default_factory=list)
     too_many: bool = False
+    lost: bool = False
 
 
 @dataclass
@@ -64,12 +77,20 @@ def describe_regressions(entries: list[dict]) -> str:
                      f" ({entry.get('summary', '')})" for entry in entries[:contract.MAX_LISTED])
 
 
-def turn_changes(workspace, last_checkpoint) -> tuple[list, bool]:
+def position_of(kept: list, wanted) -> int | None:
+    return next((index for index, each in enumerate(kept) if each is wanted), None)
+
+
+def turn_changes(workspace, last_checkpoint) -> tuple[list, str]:
     kept = workspace.checkpoints
-    started = last_checkpoint is not None and last_checkpoint not in kept
-    own = kept[kept.index(last_checkpoint) + 1:] if last_checkpoint in kept else list(kept)
-    too_many = started or (last_checkpoint is None and len(kept) >= tools.MAX_CHECKPOINTS)
-    return own, too_many
+    if last_checkpoint is None:
+        return list(kept), TOO_MANY if len(kept) >= tools.MAX_CHECKPOINTS else KNOWN
+    index = position_of(kept, last_checkpoint)
+    if index is not None:
+        return kept[index + 1:], KNOWN
+    if tools.change_key(last_checkpoint) in workspace.evicted:
+        return list(kept), TOO_MANY
+    return [], LOST
 
 
 def net_changes(workspace, own: list) -> list:
@@ -113,8 +134,9 @@ def paths_by_commands(workspace, snapshot: Snapshot, own: list) -> list[str]:
 
 
 def plan_for(workspace, last_checkpoint, snapshot: Snapshot | None = None) -> Plan:
-    own, too_many = turn_changes(workspace, last_checkpoint)
-    plan = Plan(too_many=too_many, by_commands=paths_by_commands(workspace, snapshot, own))
+    own, state = turn_changes(workspace, last_checkpoint)
+    plan = Plan(own=own, too_many=state == TOO_MANY, lost=state == LOST,
+                by_commands=paths_by_commands(workspace, snapshot, own))
     for change in net_changes(workspace, own):
         (plan.revert if is_unchanged_since(change) else plan.left_alone).append(change)
     return plan
@@ -134,7 +156,8 @@ def apply(workspace, plan: Plan) -> Outcome:
             continue
         outcome.reverted.append(change)
     paths = {change.path for change in outcome.reverted}
-    workspace.keep_checkpoints([kept for kept in workspace.checkpoints if kept.path not in paths])
+    taken = {id(kept) for kept in plan.own if kept.path in paths}
+    workspace.keep_checkpoints([kept for kept in workspace.checkpoints if id(kept) not in taken])
     workspace.undone = (workspace.undone + outcome.reverted)[-tools.MAX_CHECKPOINTS:]
     return outcome
 
@@ -142,6 +165,8 @@ def apply(workspace, plan: Plan) -> Outcome:
 def report_lines(workspace, outcome: Outcome, plan: Plan, why: str = "") -> list[str]:
     files = [workspace.shown(change.path) for change in outcome.reverted]
     lines = []
+    if plan.lost:
+        return [START_LOST_LINE]
     if files:
         lines.append(PUT_BACK_LINE.format(files=named(files), reason=REASON.format(listed=why) if why else ""))
     else:

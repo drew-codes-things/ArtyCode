@@ -11,6 +11,8 @@ FIRST_REQUEST_CHARS = 70
 STAMP_FORMAT = "%Y%m%d-%H%M%S-%f"
 ONE_TICK = timedelta(microseconds=1)
 MAX_SAVED_CHECKPOINTS = 20
+MAX_KEPT_GROUPS = 10
+MAX_KEPT_CHARS = 1_000_000
 
 
 def first_request_of(messages: list[dict]) -> str:
@@ -33,6 +35,27 @@ def checkpoint_from(stored) -> tools.Checkpoint | None:
         return None
     before = stored.get("before")
     return tools.Checkpoint(Path(stored["path"]), before if isinstance(before, str) else None, stored["after"])
+
+
+def group_size(group: list) -> int:
+    return sum(len(change.after) + len(change.before or "") for change in group)
+
+
+def kept_groups(groups: list, always_newest: bool = True) -> list:
+    kept, total = [], 0
+    for group in reversed(groups[-MAX_KEPT_GROUPS:]):
+        total += group_size(group)
+        if total > MAX_KEPT_CHARS and not (always_newest and not kept):
+            break
+        kept.append(group)
+    return list(reversed(kept))
+
+
+def put_backs_from(stored) -> list[list]:
+    if not isinstance(stored, list):
+        return []
+    groups = [[checkpoint_from(kept) for kept in group] for group in stored if isinstance(group, list)]
+    return [[kept for kept in group if kept is not None] for group in groups if group]
 
 
 def todos_from(stored) -> list[dict]:
@@ -63,21 +86,24 @@ class Saved:
     scoped_loads: list = field(default_factory=list)
     boundaries: int | None = None
     cleared_changes: list = field(default_factory=list)
+    put_backs: list = field(default_factory=list)
 
     @property
     def first_request(self) -> str:
         return first_request_of(self.messages)
 
     def save(self, messages: list[dict], model: str, todos=None, checkpoints=None, scoped_loads=None,
-             boundaries: int | None = None, cleared_changes=None) -> None:
+             boundaries: int | None = None, cleared_changes=None, put_backs=None) -> None:
         self.messages, self.model, self.boundaries = messages, model, boundaries
         self.cleared_changes = list(cleared_changes or [])[-MAX_SAVED_CHECKPOINTS:]
         self.scoped_loads = list(scoped_loads or [])
+        self.put_backs = kept_groups([list(group) for group in put_backs or []], always_newest=False)
         self.todos, self.checkpoints = list(todos or []), list(checkpoints or [])[-MAX_SAVED_CHECKPOINTS:]
         self.path.parent.mkdir(parents=True, exist_ok=True)
         stored = {"model": model, "messages": messages, "todos": self.todos, "scoped_loads": self.scoped_loads,
                   "checkpoints": [stored_checkpoint(kept) for kept in self.checkpoints],
-                  "cleared_changes": [stored_checkpoint(kept) for kept in self.cleared_changes]}
+                  "cleared_changes": [stored_checkpoint(kept) for kept in self.cleared_changes],
+                  "put_backs": [[stored_checkpoint(kept) for kept in group] for group in self.put_backs]}
         if boundaries is not None:
             stored["boundaries"] = boundaries
         settings.write_private_json(self.path, stored)
@@ -117,7 +143,8 @@ class Store:
         cleared_found = [checkpoint_from(kept) for kept in cleared] if isinstance(cleared, list) else []
         return Saved(path.stem, path, messages, str(stored.get("model") or ""), todos_from(stored.get("todos")),
                      [kept for kept in found if kept is not None], scoped_loads_from(stored.get("scoped_loads")),
-                     boundaries_from(stored.get("boundaries")), [kept for kept in cleared_found if kept is not None])
+                     boundaries_from(stored.get("boundaries")), [kept for kept in cleared_found if kept is not None],
+                     put_backs_from(stored.get("put_backs")))
 
     def listed(self, project: Path) -> list[Saved]:
         folder = self.folder(project)

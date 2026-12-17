@@ -3,11 +3,12 @@ import json
 import queue
 import re
 import threading
+from pathlib import Path
 
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
 from arty_cli import (auto_watch, checks, claims, context, finish, hooks, offering, permissions, prune, receipts,
-                      remote, repair, review, sandbox, tools, worktrees)
+                      remote, repair, review, rules, sandbox, tools, worktrees)
 from arty_cli import settings as settings_module
 
 STUCK_REPEATS = 3
@@ -62,6 +63,10 @@ REWRITE_LEAD = "Carry on. Program notice from ArtyCode, not from the user:"
 REWRITE_NOTICE = (REWRITE_LEAD + " {count} edits to {path} have failed in this request. Stop making partial edits "
                   "to it. Read the file with read_file, then rewrite the whole file with write_file and overwrite: "
                   "true, with your change included.")
+REWRITE_REGION_NOTICE = (REWRITE_LEAD + " {count} edits to {path} have failed in this request, and the file is too "
+                         "long to rewrite whole. Read the exact region again with read_file (offset and limit), copy "
+                         "old_text from that fresh read without the line numbers, and replace the whole function or "
+                         "block with one edit_file.")
 REWRITE_ACTIVITY = "Edits to {path} keep failing; asked the model to rewrite the whole file"
 OUTSIDE_TOOLS = ("run_command", *tools.CHANGING_TOOLS)
 UNDO_DEFINITION = tools.function(
@@ -815,13 +820,18 @@ def advised_results(calls: list[dict], results: list[str], misses: dict, workspa
     return advised
 
 
-def failed_edit_targets(calls: list[dict], results: list[str]) -> list[str]:
+def failed_edit_targets(calls: list[dict], results: list[str], workspace, gate) -> list[str]:
     found = []
     for call, result in zip(calls, results):
         name, arguments, _problem = call_parts(call)
-        path = str(arguments.get("path") or "") if arguments else ""
-        if name in EDITING_TOOLS and path and result.startswith(ERROR_LEAD):
-            found.append(path)
+        if name not in EDITING_TOOLS or not arguments or not result.startswith(ERROR_LEAD):
+            continue
+        try:
+            target = workspace.resolve(str(arguments.get("path") or ""))
+        except (tools.ToolError, OSError, ValueError):
+            continue
+        if not rules.is_record_path(workspace, target) and not gate.protects({"path": str(target)}):
+            found.append(str(target))
     return found
 
 
@@ -833,6 +843,16 @@ def files_to_rewrite(failed: dict, told: set, targets: list[str]) -> list[str]:
             due.append(path)
     told.update(due)
     return due
+
+
+def fits_one_read(workspace, path: str) -> bool:
+    text = current_text(workspace, path)
+    return text is not None and len(text.splitlines()) <= tools.DEFAULT_READ_LINES and len(text) <= workspace.result_chars
+
+
+def rewrite_notice(workspace, path: str, count: int) -> str:
+    template = REWRITE_NOTICE if fits_one_read(workspace, path) else REWRITE_REGION_NOTICE
+    return template.format(count=count, path=workspace.shown(Path(path)))
 
 
 def waits_on_running_jobs(calls: list[dict], results: list[str]) -> bool:
@@ -1132,9 +1152,10 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
             squeeze(messages)
         if on_round:
             on_round()
-        for path in files_to_rewrite(failed_edits, told_to_rewrite, failed_edit_targets(calls, raw_results)):
-            messages.append({"role": "user", "content": REWRITE_NOTICE.format(count=failed_edits[path], path=path)})
-            tell(screen, "show_activity", REWRITE_ACTIVITY.format(path=path))
+        for path in files_to_rewrite(failed_edits, told_to_rewrite,
+                                     failed_edit_targets(calls, raw_results, workspace, gate)):
+            messages.append({"role": "user", "content": rewrite_notice(workspace, path, failed_edits[path])})
+            tell(screen, "show_activity", REWRITE_ACTIVITY.format(path=workspace.shown(Path(path))))
         steered = steer() if steer else []
         if steered:
             messages.extend(steered)

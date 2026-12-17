@@ -68,20 +68,30 @@ They are also checked, not only told:
   files, is missed there. The known checks are
   forgotten by `/clear` and `/resume`, and `/rewind` takes them back to what was known before that request.
 - Putting a request's edits back: every file the model changes with its file tools keeps its content from before, so
-  one request's edits can be undone exactly. When a request ends not green (after the two send-backs above) and a
-  check that passed before the request now fails, ArtyCode puts back that request's edits to files, but only the
-  ones still exactly as Arty left them: a file you (or a command) changed since is left alone and named. Auto mode
-  does it on its own and says so in one line; the default, auto-edit and allow-all modes ask once (answer no and
-  everything stays); plan mode changes nothing. A check that was already failing, or had not run before the request,
-  is never a reason. What cannot be put back is named: files a command changed (listed from the same git or
-  size-and-time snapshot the contract uses, taken when the request starts), deletions or other changes made by a
-  command, files that are not text, and anything beyond the last 100 kept changes. `/redo` brings put-back files
-  back, one at a time. Set `auto_revert` to `off` (or `ARTY_CLI_AUTO_REVERT=off`) to turn this off; `/undo turn` still
-  works by hand.
-- Stuck edits: when edits to one file have failed three times in a request (or the same failing edit twice), ArtyCode
-  adds one program notice, marked as coming from ArtyCode and not from you, telling the model to read the file and
-  rewrite the whole of it with `write_file` and `overwrite: true` instead of trying more partial edits. It is said
-  once per file per request.
+  one request's edits can be undone exactly. When a request ends with a check that passed before it now failing, and
+  its report does not say PARTIAL, BLOCKED or UNVERIFIED, ArtyCode runs that check once more (the same command in
+  the same folder, through the same mode, sandbox and time limit as any command). Only if it still fails does it put
+  back that request's edits to files, and only the ones still exactly as Arty left them: a file you (or a command)
+  changed since is left alone and named. Auto mode does it on its own and says so in one line, but puts back all or
+  nothing: if any file would be left alone it puts nothing back and says why (`/undo turn` then does the rest by
+  hand). The default, auto-edit and allow-all modes ask once (answer no and everything stays); plan mode changes
+  nothing. A check that was already failing, or had not run before the request, is never a reason, and neither is a
+  check that passes on the re-run. A request that asked for a failing test first is not told apart from other
+  requests; the report check and the re-run are what guard it. What cannot be put back is named: files a command
+  changed or you changed (listed from the same git or size-and-time snapshot the contract uses, taken when the
+  request starts), deletions or other changes made by a command, files that are not text, and anything beyond the
+  last 100 kept changes. `/redo` brings put-back files back one at a time; `/undo turn back` brings back everything
+  from the latest put-back at once (skipping and naming any file changed since), even after later edits, `/rewind`
+  or `/resume`, and the put-back copies are saved with the conversation (private to you, the newest ten put-backs
+  within about a million characters) so it also works after a restart. Set `auto_revert` to `off` (or
+  `ARTY_CLI_AUTO_REVERT=off`) to turn this off; `/undo turn` still works by hand. One-shot runs (`-p`, with any
+  `--output-format`) never put anything back.
+- Stuck edits: when edits to one file (counted by its resolved path, so `app.py` and `./app.py` are one file) have
+  failed three times in a request, ArtyCode adds one program notice, marked as coming from ArtyCode and not from you.
+  If the file fits in one read (at most 250 lines and within the result size), the notice tells the model to read it
+  and rewrite the whole of it with `write_file` and `overwrite: true`; for a longer file it tells the model to read
+  the exact region again and replace the whole function or block with one `edit_file` copied from that fresh read.
+  It is said once per file per request, and never for the `.arty` and `.git` folders.
 
 If the model writes `.arty/scratchpad.md` or `.arty/history.md` anyway, that is allowed without asking, and
 `.arty/history.md` only at its end: a change that alters an earlier entry is refused. Everything else under `.arty` is
