@@ -256,6 +256,7 @@ The details live in [`docs/`](docs):
 - A request sent from afar while you are typing at the prompt here clears the line you were typing.
 - Signing in to an online MCP service needs it to let apps register themselves (OAuth dynamic client registration).
   GitHub's and Asana's hosted MCP servers don't, so they need a token in `headers` instead.
+- The [docked terminal](docs/usage.md#the-docked-terminal) for programs that need a keyboard has been run on Linux only (macOS has the same kind of pseudo-terminal but hasn't been tried); on Windows it isn't offered yet, as the Windows pseudo-console isn't wired up.
 - Not yet: editor (IDE) integration.
 
 ## Tests

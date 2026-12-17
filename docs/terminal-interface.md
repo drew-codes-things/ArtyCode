@@ -116,6 +116,9 @@ Worked for 12s · 6 steps · ↓ 2.1k tokens
   after `└`. The bullet turns green when the step went well and red when it failed. Command, search and listing
   output shows its first three lines and how many more there are (the last three for a failed command, where the error
   is); **Ctrl-O** or `/last` prints the whole result of the last step with output.
+- **Docked terminal.** While a [docked terminal](usage.md#the-docked-terminal) runs, a panel above the status line
+  shows its last lines. **Ctrl-T** takes its keyboard: the interface steps aside, what you type goes to the program and
+  is never shown to the model, and **Esc** gives the keyboard back.
 - **Edits** are shown as a diff with line numbers, removed lines red and added lines green, and the result line counts
   them (`└ Edited greet.py +1 -1`). In auto-edit mode, where nothing is asked first, the diff is drawn after the edit.
 - **Status.** One line above the box shows a spinner, what is happening (`Thinking…` or the step), for how long, the

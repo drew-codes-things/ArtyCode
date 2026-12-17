@@ -178,6 +178,54 @@ When a rule fires:
 - In the plain (`--plain`) prompt, over `serve` and in editors, there is no way to interrupt a prompt that is waiting for
   you, so a wake that fires while idle is shown and given to the model with your next request.
 
+## The docked terminal
+
+Some programs need a keyboard: a Python or Node REPL, `psql`, a login, an installer that asks questions. `run_command`
+gives commands no keyboard (their input is empty), so the model uses a docked terminal for these instead. It is offered
+once a request mentions a REPL, a login, a password, a shell, ssh, a terminal, a wizard or the like, and stays offered
+for the rest of the session.
+
+- **Starting.** `terminal_start` runs the program under a pseudo-terminal (24 rows by 100 columns), in the project
+  folder or `cwd`, exactly where `run_command` would run it: in the sandbox when the sandbox is on, in the auto
+  sandbox in auto mode. It asks first with the same question as a background `run_command`, and every permission rule
+  for `run_command` applies to its command line. Plan mode refuses it.
+- **Watching.** In the full interface a panel above the status line shows the last eight lines of the running
+  terminal, so you see what the model types and what the program answers.
+- **Driving.** `terminal_send` types text and presses Enter (or one named key: `ctrl-c`, `ctrl-d`, `escape`, `tab`,
+  the arrows and a few more), then returns the new output once the program has been quiet for half a second, or when
+  the `until` text shows, or after `wait_seconds` (2 unless asked for more). `terminal_read` reads new output the
+  same way. Output comes back as plain text: colours, titles and cursor moves are removed and carriage returns and
+  backspaces are applied, so a full-screen program reads poorly; the last 5000 lines are kept and each read is cut to
+  the usual result size.
+- **What typing asks.** A line typed into a shell (`bash`, `sh`, `zsh`, `fish`, PowerShell and similar) is a
+  command, so it is checked exactly like `run_command`: look-only commands run without asking, deny rules refuse it,
+  allow rules and "always" answers apply. The whole line that will run is checked, including text typed before
+  without Enter. A line typed into any other program (a REPL, `psql`, `ssh`) asks "Type into docked terminal N" in
+  the asking modes; answering always stops the questions for that terminal until you quit. Deny rules for
+  `run_command` refuse such a line too. Keys on their own (Ctrl-C, arrows) are not asked about. Auto and allow-all
+  never ask about these lines; plan mode refuses all typing.
+- **Passwords and codes.** When the program turns echo off with its line still being edited (a password prompt such
+  as Python's `getpass`), the model is told the program waits for hidden input and its text is
+  refused. It hands you the keyboard with `terminal_handover` and a reason instead.
+- **Handing over.** The interface steps aside and the program has the whole terminal: a line names the terminal and
+  says why, the last lines are shown, and what you type goes straight to the program. **Esc** gives the keyboard
+  back; so does the program ending. While you hold the keyboard nothing you type and nothing the program shows is
+  kept for the model, written to the conversation, the receipts or any log, and the model can't type into that
+  terminal. Afterwards it gets "the user typed in the terminal and handed it back" and only the output that comes
+  after (ArtyCode waits until the program has been quiet for a moment, so the echo of your last keys stays hidden).
+  If the program later prints something you typed (four characters or more, a whole line or one word of it), it is
+  shown to the model as `[hidden]`. In the full interface **Ctrl-T** takes the keyboard yourself whenever a docked
+  terminal is running.
+- **Ending.** At most three docked terminals run at once. They last between requests, so a REPL keeps its state, and
+  end with `terminal_stop`, with **Esc** while a request runs (stopping the request stops every docked program too),
+  or when ArtyCode ends. Stopping kills the program and everything it started.
+- **Where it works.** Linux; macOS has the same kind of pseudo-terminal but hasn't been tried. On Windows the docked terminal isn't offered yet: Windows has a pseudo-console
+  (ConPTY), but it isn't wired up and couldn't be tested, so `run_command` is the way there. `-p`, the JSON outputs,
+  editors (ACP) and `serve` can start and drive a docked terminal behind the same questions, but refuse a handover,
+  since nobody is at a keyboard. In the sandbox the program has the terminal for its input and output but not as its
+  controlling terminal, so a program that insists on opening `/dev/tty` (an ssh or sudo password prompt) fails there;
+  `getpass` and most REPLs work.
+
 ## Pull requests
 
 `/pr` and the `pull_request` tool the model can call work with the GitHub pull request of the current branch, for
