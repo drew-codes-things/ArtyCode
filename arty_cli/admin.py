@@ -13,7 +13,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from arty_cli import settings
+from arty_cli import safe_git, settings
 
 ESCALATING_PROGRAMS = {"sudo", "su", "doas", "pkexec", "run0", "sudoedit", "gksudo", "gksu", "kdesu", "kdesudo",
                        "gsudo", "runas", "runuser", "sg", "newgrp", "calife"}
@@ -341,15 +341,10 @@ GIT_CONFIG_SET = "set"
 GIT_CONFIG_ADDING = {"--add", "--replace-all"}
 GIT_CONFIG_LOOKING = {"get", "list", "unset", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list",
                       "--unset", "--unset-all", "--get-color", "--get-colorbool"}
-GIT_RUNNING_SETTINGS = re.compile(r"^(core\.(hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|"
-                                  r"alternaterefscommand)|alias\..+|filter\..+|"
-                                  r"diff\.external|diff\..+\.(textconv|command)|credential(\..+)?\.helper|"
-                                  r"include\.path|includeif\..+\.path|pager\..+|sequence\.editor|gpg(\..+)?\.program|"
-                                  r"merge\..+\.driver|(diff|merge)tool\..+\.cmd|interactive\.difffilter|"
-                                  r"submodule\..+\.update|gpg\.ssh\.defaultkeycommand|trailer\..+\.(command|cmd)|"
-                                  r"tar\..+\.command|protocol\.(ext\.)?allow|remote\..+\.(uploadpack|receivepack)|"
-                                  r"mergetool\..+\.path|sendemail\.sendmailcmd|imap\.tunnel|browser\..+\.cmd)$",
-                                  re.IGNORECASE)
+GIT_PROGRAM_PICKING_SETTINGS = re.compile(r"core\.hookspath|alias\..+|filter\..+|include\.path|includeif\..+\.path|"
+                                          r"gpg(\..+)?\.program|protocol\.(.+\.)?allow|man\.viewer|help\.browser|"
+                                          r"web\.browser|instaweb\.httpd|sendemail\.smtpserver",
+                                          re.IGNORECASE | re.DOTALL)
 LN_PROGRAM = "ln"
 LINK_PROGRAMS = {LN_PROGRAM, "mklink"}
 MODE_ONLY_PROGRAMS = {"chmod", "chgrp", "chattr", "setfacl", "touch", "icacls", "cacls", "attrib", "set-acl"}
@@ -898,6 +893,11 @@ def git_subcommand_at(arguments: list[str]) -> int:
     return -1
 
 
+def git_setting_runs_a_program(name: str) -> bool:
+    return bool(safe_git.neutral_value(name) is not None or safe_git.UNSWITCHABLE.fullmatch(name)
+                or GIT_PROGRAM_PICKING_SETTINGS.fullmatch(name))
+
+
 def git_config_sets_a_program(arguments: list[str]) -> bool:
     if GIT_CONFIG_EDITING & set(arguments):
         return True
@@ -908,7 +908,7 @@ def git_config_sets_a_program(arguments: list[str]) -> bool:
     named = words[1:] if verb else words
     looking = bool(GIT_CONFIG_LOOKING & set(arguments)) or verb in GIT_CONFIG_LOOKING
     sets = verb == GIT_CONFIG_SET or len(named) > 1 or bool(GIT_CONFIG_ADDING & set(arguments))
-    return not looking and sets and bool(named) and bool(GIT_RUNNING_SETTINGS.match(named[0]))
+    return not looking and sets and bool(named) and git_setting_runs_a_program(named[0])
 
 
 def git_reason(program: str, arguments: list[str]) -> str:
