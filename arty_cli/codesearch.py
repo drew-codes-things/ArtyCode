@@ -34,7 +34,7 @@ MAX_RULE_SEGMENTS = 64
 MAX_RULES_PER_FILE = 2000
 MAX_GITIGNORE_BYTES = 256 * 1024
 REGEX_ALTERNATIVE_BUDGET = 40_000_000
-MAX_STARS_IN_FAST_SEGMENT = 2
+MAX_STARS_IN_FAST_SEGMENT = 1
 GLOB_CHARACTERS = "*?["
 MAX_ANCESTORS = 50
 MAX_RULE_DOUBLE_STARS = 8
@@ -177,7 +177,8 @@ def ignore_rule(line: str) -> IgnoreRule | None:
     segments = collapsed_segments(part for part in text.split("/") if part)
     if not segments or len(segments) > MAX_RULE_SEGMENTS or segments.count(ANY_FOLDERS) > MAX_RULE_DOUBLE_STARS:
         return None
-    return IgnoreRule(segments, tuple(map(compiled_segment, segments)), "/" in text, negated, folders_only,
+    return IgnoreRule(segments, tuple(map(compiled_segment, segments)), "/" in text or ANY_FOLDERS in segments,
+                      negated, folders_only,
                       ANY_FOLDERS in segments or any(part.count("*") > MAX_STARS_IN_FAST_SEGMENT for part in segments))
 
 
@@ -215,11 +216,18 @@ ABSENT = "absent"
 def file_stamp(place: Path) -> tuple:
     try:
         if place.is_symlink() or not place.is_file():
-            return (ABSENT, place.parent.stat().st_mtime_ns)
+            return (ABSENT,)
         info = place.stat()
     except OSError:
-        return (ABSENT, 0)
+        return (ABSENT,)
     return (info.st_mtime_ns, info.st_size, info.st_ino, info.st_ctime_ns)
+
+
+def class_close(segment: str, position: int) -> int:
+    inside = position + 1
+    if inside < len(segment) and segment[inside] in "!^":
+        inside += 1
+    return segment.find("]", inside + 1)
 
 
 def glob_segment_regex(segment: str) -> str:
@@ -230,12 +238,13 @@ def glob_segment_regex(segment: str) -> str:
             out.append("[^/]*")
         elif character == "?":
             out.append("[^/]")
-        elif character == "[" and segment.find("]", position + 2) != -1:
-            close = segment.find("]", position + 2)
+        elif character == "[" and class_close(segment, position) != -1:
+            close = class_close(segment, position)
             body = segment[position + 1:close]
             negation = body.startswith(("!", "^"))
             body = body[1:] if negation else body
-            out.append("[" + ("^" if negation else "") + body.replace("\\", "\\\\").replace("[", "\\[") + "]")
+            escaped = body.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+            out.append("[" + ("^" if negation else "") + escaped + "]")
             position = close
         else:
             out.append(re.escape(character))
@@ -250,6 +259,7 @@ def has_glob(text: str) -> bool:
 class PlainMatcher:
     def __init__(self, indexed: list):
         self.names, self.suffixes, self.paths, self.negated = {}, {}, {}, {}
+        self.degraded = False
         basename_bodies, path_bodies = [], []
         for index, rule in indexed:
             self.negated[index] = rule.negated
@@ -274,27 +284,29 @@ class PlainMatcher:
         else:
             bodies.append((index, "/".join(glob_segment_regex(part) for part in rule.segments)))
 
-    @staticmethod
-    def alternation(bodies: list):
+    def alternation(self, bodies: list):
         if not bodies:
             return None
         text = "|".join(f"(?P<r{index}>{body})" for index, body in reversed(bodies))
         try:
             return re.compile(text), len(bodies)
         except re.error:
-            kept = []
-            for index, body in bodies:
-                try:
-                    re.compile(body)
-                except re.error:
-                    continue
-                kept.append((index, body))
-            return PlainMatcher.alternation(kept) if len(kept) < len(bodies) else None
+            self.degraded = True
+            kept = [(index, body) for index, body in bodies if self.compiles(body)]
+            return self.alternation(kept) if len(kept) < len(bodies) else None
+
+    @staticmethod
+    def compiles(body: str) -> bool:
+        try:
+            re.compile(body)
+        except re.error:
+            return False
+        return True
 
     def lookup(self, inside: str, name: str, ignores: "Ignores") -> int | None:
         best = max(self.names.get(name, -1), self.paths.get(inside, -1))
         if self.suffixes:
-            for start in range(len(name)):
+            for start in range(len(name) + 1):
                 best = max(best, self.suffixes.get(name[start:], -1))
         for compiled, text in ((self.basename, name), (self.path, inside)):
             if compiled is not None and ignores.spend_alternatives(compiled[1]):
@@ -316,6 +328,7 @@ class RuleSet:
                 (folders if rule.folders_only else everywhere).append((index, rule))
         self.costly.reverse()
         self.everywhere, self.folders = PlainMatcher(everywhere), PlainMatcher(folders)
+        self.degraded = self.everywhere.degraded or self.folders.degraded
 
     def last_negation(self, inside: str, is_folder: bool, ignores: "Ignores") -> bool | None:
         name = inside.rpartition("/")[2]
@@ -397,8 +410,8 @@ class Ignores:
                 lines, cut = tools.read_text(place).splitlines(), False
         except OSError:
             return RuleSet([]), False
-        cut = cut or len(lines) > MAX_RULES_PER_FILE
-        return RuleSet([rule for rule in map(ignore_rule, lines[:MAX_RULES_PER_FILE]) if rule]), cut
+        rules = RuleSet([rule for rule in map(ignore_rule, lines[:MAX_RULES_PER_FILE]) if rule])
+        return rules, cut or len(lines) > MAX_RULES_PER_FILE or rules.degraded
 
     def matches(self, relative: str, is_folder: bool) -> bool:
         key = (relative, is_folder)

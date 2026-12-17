@@ -521,7 +521,7 @@ def git_ignores(root, relative):
     import subprocess
     environment = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
     result = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", "--no-index", "--", relative],
-                            env=environment, capture_output=True)
+                            env=environment, capture_output=True, timeout=30)
     return result.returncode == 0
 
 
@@ -533,6 +533,12 @@ ORDER_CASES = [
     ("*.log\n**/keep/*.log\n!**/keep/a.log\n", ["keep/a.log", "keep/b.log", "x/keep/a.log", "x/keep/b.log", "c.log"]),
     ("**/gen/\n!gen/ok.py\n*.py\n!ok.py\n", ["gen/ok.py", "x/gen/ok.py", "ok.py", "z.py", "q/ok.py"]),
     ("file?.txt\n[ab].dat\n[!ab]x.dat\n", ["file1.txt", "file12.txt", "a.dat", "c.dat", "cx.dat", "ax.dat"]),
+    ("*\n!*/\n!*.py\n", ["gen/built.js", "notes.txt", "a.py", "gen/b.py", "gen/deep/c.py"]),
+    ("*/\n", ["d/x.txt", "x.txt", "d/e/y.txt"]),
+    ("*\n!keep.txt\n", ["keep.txt", "other.txt", "d/keep.txt"]),
+    ("**\n", ["a.txt", "d/e.txt"]),
+    ("**/\n", ["d/x.txt", "x.txt"]),
+    ("[!]a]x.txt\n[^]b]y.txt\n", ["bx.txt", "ax.txt", "]x.txt", "cy.txt", "by.txt", "]y.txt"]),
 ]
 
 
@@ -542,7 +548,7 @@ def test_ignore_order_and_negation_agree_with_git(tmp_path, rules, paths):
     import subprocess
     if shutil.which("git") is None:
         pytest.skip("git is not installed")
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, timeout=30)
     write(tmp_path, ".gitignore", rules)
     for relative in paths:
         write(tmp_path, relative, "x\n")
@@ -559,3 +565,30 @@ def test_a_new_nested_gitignore_hides_files_in_the_same_session(tmp_path):
     write(tmp_path, "src/gen/.gitignore", "made.py\n")
     answer = ask(workspace, "search_code", query="made")
     assert "Definitions named exactly that" not in answer
+
+
+def test_two_star_rules_against_long_repetitive_names_stay_fast(tmp_path):
+    write(tmp_path, ".gitignore", "\n".join(f"*a*X{number}" for number in range(2000)) + "\n")
+    for number in range(3000):
+        write(tmp_path, f"d{number % 20}/{'a' * 200}{number}.txt", "g7 here\n")
+    started = time.monotonic()
+    answer = ask(workspace_for(tmp_path), "search_code", query="g7")
+    assert time.monotonic() - started < 5
+    assert not answer.startswith("Error")
+
+
+def test_a_rule_that_cannot_be_compiled_says_the_rules_were_skipped(tmp_path):
+    write(tmp_path, ".gitignore", "[z-a]x.txt\n")
+    write(tmp_path, "app.py", "def start():\n    pass\n")
+    assert "too costly to check fully" in ask(workspace_for(tmp_path), "search_code", query="start")
+
+
+def test_adding_an_unrelated_file_does_not_throw_the_index_away(tmp_path):
+    write(tmp_path, "app.py", "def start():\n    pass\n")
+    workspace = workspace_for(tmp_path)
+    ask(workspace, "impact", target="start")
+    kept = workspace.repo_map.index_of[1]
+    time.sleep(0.05)
+    write(tmp_path, "notes.txt", "hello\n")
+    ask(workspace, "impact", target="start")
+    assert workspace.repo_map.index_of[1] is kept
