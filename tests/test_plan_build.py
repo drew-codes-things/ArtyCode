@@ -288,9 +288,11 @@ class LoopbackBrain(PhaseBrain):
     scripts = []
     made = []
     facts_by_model = {}
+    windows_by_model = {}
 
     def __init__(self, config):
-        super().__init__(list(LoopbackBrain.scripts), facts=LoopbackBrain.facts_by_model)
+        super().__init__(list(LoopbackBrain.scripts), facts=LoopbackBrain.facts_by_model,
+                         windows=LoopbackBrain.windows_by_model)
         LoopbackBrain.made.append(self)
         self.config = config
 
@@ -298,6 +300,7 @@ class LoopbackBrain(PhaseBrain):
 @pytest.fixture
 def printing(monkeypatch, tmp_path):
     LoopbackBrain.made, LoopbackBrain.scripts, LoopbackBrain.facts_by_model = [], [], {}
+    LoopbackBrain.windows_by_model = {}
     monkeypatch.setattr(cli.brain, "Brain", LoopbackBrain)
     monkeypatch.setattr(cli.settings, "load", lambda *a, **k: settings.Settings(base_url="http://b/v1", api_key="k"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
@@ -371,3 +374,85 @@ def test_without_the_flag_print_mode_plans_nothing(printing):
     LoopbackBrain.scripts = ["Plain answer."]
     assert cli.main(["-p", REQUEST]) == 0
     assert plans.Store(plans.store_folder(printing)).latest() is None
+
+
+def test_approving_the_plan_puts_the_usual_model_back_for_the_rest_of_the_turn_and_the_saved_session(project):
+    brain = PhaseBrain([[("present_plan", {"plan": PLAN_TEXT})], [("read_file", {"path": "a.py"})], "Done."])
+    session = planning_session(project, brain, decision=permissions.YES,
+                               phase_models=plans.PhaseModels("arty/big", ""))
+    session.ask(REQUEST)
+    assert brain.models_used[0] == "arty/big" and set(brain.models_used[1:]) == {"arty/base"}
+    assert len(brain.models_used) >= 3
+    assert session.saved.model == "arty/base"
+
+
+def test_a_session_left_in_plan_mode_is_saved_with_the_usual_model(project):
+    brain = PhaseBrain(["Looked."])
+    session = planning_session(project, brain, phase_models=plans.PhaseModels("arty/big", ""))
+    session.ask("look")
+    assert brain.model == "arty/big" and session.saved.model == "arty/base"
+
+
+def test_a_broken_plan_file_does_not_stop_the_plan_list_or_a_resume(project):
+    store = store_of(project)
+    good = store.save("good job", (), "1. step", "")
+    broken = store.save("broken job", (), "1. step", "")
+    broken.path.write_text("nothing useful", encoding="utf-8")
+    session = planning_session(project, PhaseBrain([]), mode=permissions.ALLOW_ALL)
+    session.command("/plan list")
+    assert good.id in notes_of(session) and broken.id not in notes_of(session)
+    saved = sessions.Store(settings.config_dir() / chat_session.SESSIONS_FOLDER).start(project)
+    saved.plan = broken.id
+    again = planning_session(project, PhaseBrain([]), mode=permissions.DEFAULT, saved=saved)
+    assert again.workspace.plan is None and "can't be read" in notes_of(again)
+
+
+def test_a_plan_file_deleted_in_the_middle_of_a_build_does_not_end_the_session(project):
+    def delete_the_plan(_prompt):
+        store_of(project).latest().path.unlink()
+        return "Done."
+
+    steps = planning_steps([[("plan_progress", {"step": 1})], delete_the_plan])
+    session = planning_session(project, PhaseBrain(steps))
+    assert session.ask(REQUEST)
+    assert "can't be read" in session.messages[-1]["content"]
+
+
+@pytest.mark.parametrize("second", ["n", "f"])
+def test_anything_but_a_mode_cancels_the_build_and_keeps_the_plan(monkeypatch, second):
+    terminal = cli.Terminal(out=io.StringIO(), err=io.StringIO())
+    monkeypatch.setattr(screen, "is_interactive", lambda: True)
+    answers = iter(["f", second])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    assert terminal.review_plan("1. Do the thing") == (permissions.BUILD_CANCELLED, "")
+
+
+def test_a_cancelled_build_saves_the_plan_and_starts_nothing(project):
+    brain = PhaseBrain(planning_steps())
+    session = planning_session(project, brain, decision=permissions.BUILD_CANCELLED)
+    planning_id = session.saved.id
+    session.ask(REQUEST)
+    assert session.saved.id == planning_id and session.workspace.plan is None
+    assert store_of(project).latest().request == REQUEST
+    assert "Not building" in notes_of(session)
+
+
+def test_stopping_before_the_build_starts_keeps_the_plan_and_the_chat_alive(project, monkeypatch):
+    brain = PhaseBrain(planning_steps())
+    session = planning_session(project, brain)
+    monkeypatch.setattr(plans, "model_problem", lambda *arguments: (_ for _ in ()).throw(KeyboardInterrupt()))
+    assert session.ask(REQUEST)
+    assert store_of(project).latest().request == REQUEST
+    assert "plan is saved" in notes_of(session).lower()
+
+
+def test_a_refused_build_model_in_one_command_reports_the_reason_and_the_saved_plan(printing, capsys):
+    LoopbackBrain.windows_by_model = {"arty/tiny": 2_100}
+    LoopbackBrain.scripts = planning_steps()
+    code = cli.main(["-p", REQUEST, "--plan-then-build", "--build-model", "arty/tiny", "--rules", "off",
+                     "--output-format", "json"])
+    out = capsys.readouterr()
+    event = json.loads(out.out.strip().splitlines()[-1])
+    assert code == cli.FAILED
+    assert "arty/tiny" in out.err and "did not present" not in out.err
+    assert event["plan"]["id"] == store_of(printing).latest().id

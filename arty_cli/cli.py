@@ -849,7 +849,8 @@ def plan_then_build(session: Session, request: str, mode: str) -> bool:
     session.gate.review = lambda plan: (permissions.build_decision(mode), "")
     answered = handle_once(session, request)
     if session.workspace.plan is None:
-        session.terminal.note(plan_build.NOT_PRESENTED, "error")
+        if session.last_saved_plan is None:
+            session.terminal.note(plan_build.NOT_PRESENTED, "error")
         return False
     return answered
 
@@ -890,7 +891,8 @@ def result_event(session: Session, answered: bool, wanted: str = "") -> dict:
     event = {"type": "result", "is_error": not answered, "result": result, "session_id": session.saved.id,
              "model": session.client.model, "checks": checks.contract_entries(session.workspace),
              "checks_green": checks.contract_is_green(session.workspace)}
-    planned = plans.summary(session.workspace)
+    planned = plans.summary(session.workspace) or (
+        plans.summary_of(session.last_saved_plan) if session.last_saved_plan is not None else None)
     if planned is not None:
         event["plan"] = planned
     said, worked = review_end(session, wanted, answered)

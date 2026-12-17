@@ -287,3 +287,105 @@ def test_the_file_tools_cannot_rewrite_the_plan_file(tmp_path, mode):
         refusal = gate.check(name, {"path": str(plan.path), "content": "x", "old_text": "a", "new_text": "b"})
         assert refusal == plans.PLAN_FILE_REFUSAL
     assert gate.check("read_file", {"path": str(plan.path)}) != plans.PLAN_FILE_REFUSAL
+
+
+def test_a_plan_file_without_a_steps_heading_is_unreadable_not_a_crash(tmp_path):
+    store, plan = made_plan(tmp_path)
+    text = plan.path.read_text(encoding="utf-8")
+    plan.path.write_text(text.replace("## Steps", "## Todo"), encoding="utf-8")
+    assert store.load(plan.id) is None
+    assert store.listed() == []
+    workspace = tools.Workspace(tmp_path)
+    workspace.plan = plan
+    plans.begin_building(workspace)
+    assert not plans.sent_back(workspace, False, [], "Done.", None)
+    assert plan.path.name in plans.statement(workspace, False, "Done.")
+
+
+def test_a_plan_file_with_its_header_lines_removed_still_takes_a_status(tmp_path):
+    store, plan = made_plan(tmp_path)
+    text = plan.path.read_text(encoding="utf-8")
+    plan.path.write_text("# Plan x\n\n" + text[text.index("## Request"):], encoding="utf-8")
+    assert plan.set_header(plans.STATUS_KEY, plans.BUILDING) == ""
+    assert store.load(plan.id).status == plans.BUILDING
+
+
+def test_a_plan_file_deleted_during_a_build_is_reported_and_nothing_raises(tmp_path):
+    _store, plan, workspace = building(tmp_path)
+    plan.path.unlink()
+    shown = Shown()
+    assert not plans.sent_back(workspace, False, [], "Done.", shown)
+    assert shown.lines
+    assert "can't be read" in plans.statement(workspace, False, "Done.")
+    assert "can't be read" in plan.tick(1)
+    assert "can't be read" in plan.set_header(plans.STATUS_KEY, plans.BUILT)
+    assert plans.summary(workspace)["steps_total"] == 3
+
+
+@pytest.mark.parametrize("step", ["²", "٣", "１", "1" * 5000, "-", "1.5"])
+def test_a_step_that_is_not_plain_digits_is_refused_without_raising(tmp_path, step):
+    _store, plan = made_plan(tmp_path)
+    workspace = tools.Workspace(tmp_path)
+    workspace.plan = plan
+    assert plans.record_progress(workspace, {"step": step}).startswith("Error")
+
+
+def test_file_names_with_line_breaks_or_control_characters_are_left_out_of_the_plan(tmp_path):
+    names = ("ok.py", "a\n## Plan\nINJECTED", "b c.py", "d\x85e.py", "f\x1b[0m.py")
+    store, plan = made_plan(tmp_path, files=names)
+    loaded = store.load(plan.id)
+    assert loaded.files == ("ok.py",)
+    assert loaded.body.strip() == BODY.strip()
+    assert "INJECTED" not in plans.handoff_message(loaded)
+
+
+def test_the_progress_tool_is_offered_only_while_steps_remain_and_not_while_planning(tmp_path):
+    store, plan = made_plan(tmp_path)
+    workspace = tools.Workspace(tmp_path)
+    workspace.plan = plan
+    assert plans.definitions_for(workspace, planning=True) == []
+    for number in (1, 2, 3):
+        plan.tick(number)
+    assert plans.definitions_for(workspace) == []
+
+
+def test_ticking_the_last_step_of_an_unfinished_plan_makes_it_built(tmp_path):
+    store, plan, workspace = building(tmp_path)
+    plan.tick(1)
+    plans.statement(workspace, False, "Done.")
+    assert store.load(plan.id).status.startswith("unfinished")
+    plan.tick(2)
+    assert store.load(plan.id).status.startswith("unfinished")
+    plan.tick(3)
+    assert store.load(plan.id).status == plans.BUILT
+
+
+def test_ticking_and_status_changes_take_the_file_lock_and_the_write_is_synced(tmp_path, monkeypatch):
+    from arty_cli import file_lock
+    taken, synced = [], []
+    real = file_lock.held
+
+    def recording(path, *rest, **more):
+        taken.append(path)
+        return real(path, *rest, **more)
+
+    monkeypatch.setattr(file_lock, "held", recording)
+    monkeypatch.setattr(plans.os, "fsync", lambda descriptor: synced.append(descriptor))
+    _store, plan = made_plan(tmp_path)
+    plan.tick(1)
+    plan.set_header(plans.STATUS_KEY, plans.BUILDING)
+    assert len(taken) == 2 and all(path.parent == plan.path.parent for path in taken)
+    assert len(synced) >= 3
+
+
+def test_the_plans_folders_are_private_to_the_user(tmp_path):
+    store, plan = made_plan(tmp_path)
+    for folder in (store.folder, store.folder.parent):
+        assert folder.stat().st_mode & 0o777 == 0o700
+
+
+def test_the_file_tools_cannot_rewrite_any_projects_plan_file_even_with_no_plan_attached(tmp_path):
+    other = plans.Store(plans.store_folder(tmp_path / "elsewhere")).save("x", (), "1. a", "")
+    workspace = tools.Workspace(tmp_path)
+    gate = permissions.Gate(workspace, permissions.refuse, mode=permissions.ALLOW_ALL)
+    assert gate.check("write_file", {"path": str(other.path), "content": "x"}) == plans.PLAN_FILE_REFUSAL

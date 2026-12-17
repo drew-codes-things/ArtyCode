@@ -96,7 +96,7 @@ Planning and building can be two separate conversations, each with its own model
 
 1. **Plan.** In plan mode (`/plan`, Shift+Tab, or `--permission-mode plan`) the model looks around and presents a plan
    with `present_plan`. Besides the usual answers, **f** saves the plan and builds it in a fresh conversation; it then
-   asks which mode to build in (**y** asks before each change, **a** is auto-edit, **u** is auto). `/plan save` saves the
+   asks which mode to build in (**y** asks before each change, **a** is auto-edit, **u** is auto; **n**, or anything else, saves the plan and builds nothing, and `/plan build` builds it later). `/plan save` saves the
    last plan the model presented, whatever you answered to it.
 2. **The plan file.** It is a Markdown file in ArtyCode's state folder, not in your project: `plans/<project>/<id>.md`
    under `$XDG_STATE_HOME/arty-cli` (`~/.local/state/arty-cli`; `%LOCALAPPDATA%\arty-cli` on Windows), private to you.
@@ -112,7 +112,7 @@ Planning and building can be two separate conversations, each with its own model
    (default mode when you are still in plan mode). `/plan build` builds the newest saved plan, `/plan build <id>` a
    chosen one. The conversation remembers its plan file, so `/resume` brings the checklist back too.
 4. **The checklist is ArtyCode's.** The build phase has one extra tool, `plan_progress`, that ticks a step by number;
-   ArtyCode rewrites that one line in the file. While a plan is being built, the file tools refuse to change anything in the plans folder, so the model
+   ArtyCode rewrites that one line in the file, under a file lock. The tool is offered only while steps remain unticked and not in plan mode; ticking the last step of an unfinished plan sets its status to `built`. The file tools refuse to change anything in the plans folder (any project's), so the model
    can't rewrite the file (commands can still reach it where the sandbox does not apply, as with any file outside the
    project). When the build's answer comes back with steps still unticked, ArtyCode sends it back up to twice to finish
    them or to say, with `Outcome: PARTIAL`, why not. Anything still unticked at the end is stated at the top of the
@@ -143,8 +143,12 @@ plan mode builds in default mode). It works with `--output-format json` and `str
 `--build-model` apply. It exits with 1 when the models are refused (before anything is sent), when the model never
 presents a plan, or when either phase fails. `--plan-then-build` without `-p` is refused: use `/plan` in the chat.
 
+The numbers of the steps are counted from the file each time, so adding or removing a checklist line in the middle of a build renumbers the later steps; a resumed build carries on from the file as it is then. A plan file that has lost its `## Steps`, `## Request`, `## Files` or `## Plan` heading can't be read: `/plan list` skips it, a resume says so, and a build in progress says the checklist can't be kept.
+
+The hand-off is sent to the model as program text, so `UserPromptSubmit` hooks don't see it and `@words` in it are not expanded.
+
 Over the Agent Client Protocol and the local API, plans are approved as before; the save-and-build answer and the plan
-commands are not offered there, so a plan file is made from the chat or `-p` only.
+commands are not offered there, so a plan file is made from the chat or `-p` only. A local API session does use `plan_model` and `build_model` from your own settings: the plan model takes over when its session is in plan mode.
 
 ## Steering a running job
 

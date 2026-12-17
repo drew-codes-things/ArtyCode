@@ -16,6 +16,8 @@ NO_SAVED_PLANS = "No saved plans in this project."
 FOLDER_LINE = "Plans are kept in {folder}."
 MODELS_LINE = "{phase} phase model: {model}"
 CURRENT_MODEL = "the current model"
+NOT_BUILDING = "Not building now; the plan stays saved."
+STOPPED_BEFORE_BUILD = "Stopped before the build started. The plan is saved; /plan build {id} builds it."
 NOT_PRESENTED = "The model did not present a plan, so there is nothing to build."
 NEEDS_NAME = "Give a model name, or off to use the current model."
 LIST_TITLE_CHARS = 60
@@ -37,12 +39,20 @@ def store_of(session) -> plans.Store:
 def planning_files(session) -> tuple[str, ...]:
     root = session.workspace.root
     found = sorted(path for path in session.paths_in_steps() if path.is_file() and path.is_relative_to(root))
-    return tuple(session.workspace.shown(path) for path in found[:plans.MAX_LISTED_FILES])
+    shown = (session.workspace.shown(path) for path in found)
+    return tuple(name for name in shown if plans.is_plain_name(name))[:plans.MAX_LISTED_FILES]
 
 
 def save_plan(session, body: str) -> plans.Plan:
     request = session.request or session.goal
-    return store_of(session).save(request, planning_files(session), body, session.client.model)
+    plan = store_of(session).save(request, planning_files(session), body, session.client.model)
+    session.last_saved_plan = plan
+    return plan
+
+
+def recorded_model(session) -> str:
+    state = session.phase
+    return state.base_model if state.applied and session.client.model == state.applied else session.client.model
 
 
 def settle_plan_phase(session) -> None:
@@ -104,8 +114,10 @@ def build_from(session, plan: plans.Plan, mode: str) -> bool:
     session.terminal.note(BUILDING_WITH.format(model=model))
     session.start_fresh_for(plan)
     session.gate.mode = mode if mode != permissions.PLAN else permissions.DEFAULT
-    session.workspace.plan.set_header(plans.BUILD_MODEL_KEY, model)
-    plans.begin_building(session.workspace)
+    problems = (session.workspace.plan.set_header(plans.BUILD_MODEL_KEY, model),
+                plans.begin_building(session.workspace))
+    for problem in filter(None, problems):
+        session.terminal.note(problem, "error")
     session.tell_mode()
     session.ask(message, program=True, label=plans.handoff_label(plan))
     return True
@@ -118,7 +130,13 @@ def build_pending(session) -> None:
     body, mode = pending
     plan = save_plan(session, body)
     session.terminal.note(SAVED_NOTE.format(path=plan.path, id=plan.id), "green")
-    build_from(session, plan, mode)
+    if not mode:
+        session.terminal.note(NOT_BUILDING)
+        return
+    try:
+        build_from(session, plan, mode)
+    except KeyboardInterrupt:
+        session.terminal.note(STOPPED_BEFORE_BUILD.format(id=plan.id), "error")
 
 
 def keep_pending(session) -> None:

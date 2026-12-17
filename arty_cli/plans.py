@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
-from arty_cli import capabilities, context, contract, providers, settings, tools
+from arty_cli import capabilities, context, contract, file_lock, providers, settings, tools
 
 PLANS_FOLDER = "plans"
 PLAN, BUILD = "plan", "build"
@@ -35,11 +35,15 @@ PLAN_FILE_REFUSAL = ("The plan file is kept by ArtyCode and can't be changed wit
                      "plan_progress; the user edits the file themselves.")
 NO_PLAN_BEING_BUILT = "Error: there is no plan being built in this conversation."
 STEP_NEEDED = "Error: say which step to tick, as a whole number in step."
+STEP_DIGITS = re.compile(r"-?[0-9]{1,9}")
+LOCK_SUFFIX = ".lock"
 STEP_NOT_A_NUMBER = "Error: step should be a whole number, not {value!r}."
 NO_SUCH_STEP = "There is no step {number} in this plan (it has {total})."
 ALREADY_TICKED = "Step {number} is already ticked."
 TICKED = "Ticked step {number}: {text} ({done} of {total} done)."
-NO_STEPS_TO_TICK = "This plan has no checklist steps to tick."
+PLAN_FILE_UNREADABLE = "The plan file {path} can't be read, so its checklist can't be kept ({error})."
+PLAN_FILE_MISSING = "it is gone or has lost its headings"
+SHOWN_UNREADABLE = "The plan file can't be read; not checking the plan steps."
 SEND_BACK = ("The saved plan still has steps that are not ticked off:\n{listed}\nFinish them and tick each with "
              "plan_progress, or, if you are not doing them, say so in your report with Outcome: PARTIAL and why.")
 SHOWN_SEND_BACK = "{count} plan step{plural} not ticked off yet; asking for them."
@@ -79,11 +83,13 @@ class Plan:
     checking: bool = field(default=False, compare=False, repr=False)
     send_backs: int = field(default=0, compare=False, repr=False)
 
-    def refresh(self) -> None:
+    def refresh(self) -> bool:
         found = read_plan(self.path)
-        if found is not None:
-            self.request, self.files, self.body, self.steps = found.request, found.files, found.body, found.steps
-            self.status, self.plan_model, self.build_model = found.status, found.plan_model, found.build_model
+        if found is None:
+            return False
+        self.request, self.files, self.body, self.steps = found.request, found.files, found.body, found.steps
+        self.status, self.plan_model, self.build_model = found.status, found.plan_model, found.build_model
+        return True
 
     def ticked_count(self) -> int:
         return sum(step.done for step in self.steps)
@@ -91,8 +97,22 @@ class Plan:
     def unticked(self) -> list[tuple[int, Step]]:
         return [(number, step) for number, step in enumerate(self.steps, 1) if not step.done]
 
+    def unreadable(self, error) -> str:
+        return PLAN_FILE_UNREADABLE.format(path=self.path, error=error)
+
+    def lock(self):
+        return file_lock.held(self.path.with_name(f"{self.path.name}{LOCK_SUFFIX}"))
+
     def tick(self, number: int) -> str:
-        self.refresh()
+        try:
+            with self.lock():
+                return self.tick_locked(number)
+        except (OSError, ValueError) as error:
+            return self.unreadable(error)
+
+    def tick_locked(self, number: int) -> str:
+        if not self.refresh():
+            raise ValueError("it has no readable request, plan and steps")
         if not 1 <= number <= len(self.steps):
             return NO_SUCH_STEP.format(number=number, total=len(self.steps))
         if self.steps[number - 1].done:
@@ -102,10 +122,20 @@ class Plan:
         lines[at] = lines[at].replace("- [ ]", "- [x]", 1)
         write_private_text(self.path, "\n".join(lines) + "\n")
         self.refresh()
+        if not self.unticked() and self.status != BUILT:
+            self.set_header_locked(STATUS_KEY, BUILT)
         return TICKED.format(number=number, text=self.steps[number - 1].text, done=self.ticked_count(),
                              total=len(self.steps))
 
-    def set_header(self, key: str, value: str) -> None:
+    def set_header(self, key: str, value: str) -> str:
+        try:
+            with self.lock():
+                self.set_header_locked(key, value)
+        except (OSError, ValueError) as error:
+            return self.unreadable(error)
+        return ""
+
+    def set_header_locked(self, key: str, value: str) -> None:
         lines = self.path.read_text(encoding="utf-8").splitlines()
         first = lines.index(REQUEST_HEADING)
         header = lines[:first]
@@ -114,8 +144,11 @@ class Plan:
         if at is not None:
             header[at] = wanted
         else:
-            last = max(index for index, line in enumerate(header) if HEADER_LINE.match(line))
-            header.insert(last + 1, wanted)
+            last = max((index for index, line in enumerate(header) if HEADER_LINE.match(line)), default=None)
+            title = 1 if header and header[0].startswith("# ") else 0
+            header.insert(title if last is None else last + 1, wanted)
+            if last is None:
+                header.insert(title + 1, "")
         write_private_text(self.path, "\n".join(header + lines[first:]) + "\n")
         self.refresh()
 
@@ -138,6 +171,8 @@ def write_private_text(target: Path, text: str) -> None:
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
         settings.replaced(temporary, target)
     except BaseException:
         temporary.unlink(missing_ok=True)
@@ -162,12 +197,16 @@ def steps_in(body: str) -> list[str]:
     return []
 
 
+def is_plain_name(name: str) -> bool:
+    return bool(name.strip()) and name.isprintable()
+
+
 def rendered(plan_id: str, request: str, files, body: str, plan_model: str, saved: datetime) -> str:
     header = [f"# Plan {plan_id}", "", f"{STATUS_KEY}: {PLANNED}", f"{SAVED_KEY}: {saved.strftime(SAVED_FORMAT)}"]
     if plan_model:
         header.append(f"{PLAN_MODEL_KEY}: {plan_model}")
     checklist = [f"- [ ] {number}. {text}" for number, text in enumerate(steps_in(body), 1)]
-    listed = [f"- {name}" for name in files]
+    listed = [f"- {name}" for name in files if is_plain_name(name)]
     sections = [*header, "", REQUEST_HEADING, escaped(request.strip()), "", FILES_HEADING, *listed, "",
                 PLAN_HEADING, escaped(body.strip()), "", STEPS_HEADING, *checklist]
     return "\n".join(sections) + "\n"
@@ -185,7 +224,7 @@ def read_plan(path: Path) -> Plan | None:
         body = lines.index(PLAN_HEADING, files + 1)
     except (OSError, ValueError):
         return None
-    steps = max(index for index, line in enumerate(lines) if line.rstrip() == STEPS_HEADING)
+    steps = max((index for index, line in enumerate(lines) if line.rstrip() == STEPS_HEADING), default=-1)
     if steps <= body:
         return None
     header = {match.group(1): match.group(2) for match in (HEADER_LINE.match(line) for line in lines[:request]) if match}
@@ -197,8 +236,12 @@ def read_plan(path: Path) -> Plan | None:
                 header.get(BUILD_MODEL_KEY, ""))
 
 
+def plans_root(environ=os.environ) -> Path:
+    return settings.state_dir(environ) / PLANS_FOLDER
+
+
 def store_folder(root: Path, environ=os.environ) -> Path:
-    return settings.state_dir(environ) / PLANS_FOLDER / settings.project_folder_name(root)
+    return plans_root(environ) / settings.project_folder_name(root)
 
 
 class Store:
@@ -207,6 +250,8 @@ class Store:
 
     def save(self, request: str, files, body: str, plan_model: str = "") -> Plan:
         self.folder.mkdir(mode=PRIVATE_FOLDER_MODE, parents=True, exist_ok=True)
+        for folder in (self.folder.parent, self.folder):
+            folder.chmod(PRIVATE_FOLDER_MODE)
         moment = datetime.now()
         while (self.folder / f"{moment.strftime(STAMP_FORMAT)}.md").exists():
             moment = moment.replace(microsecond=(moment.microsecond + 1) % 1_000_000)
@@ -280,9 +325,10 @@ def plan_of(workspace) -> Plan | None:
     return getattr(workspace, "plan", None)
 
 
-def definitions_for(workspace) -> list[dict]:
+def definitions_for(workspace, planning: bool = False) -> list[dict]:
     plan = plan_of(workspace)
-    return [PROGRESS_DEFINITION] if plan is not None and plan.steps else []
+    offered = plan is not None and not planning and bool(plan.unticked())
+    return [PROGRESS_DEFINITION] if offered else []
 
 
 def record_progress(workspace, arguments: dict) -> str:
@@ -292,25 +338,24 @@ def record_progress(workspace, arguments: dict) -> str:
     given = arguments.get("step")
     if given is None or given == "":
         return STEP_NEEDED
-    if isinstance(given, bool) or not str(given).strip().lstrip("-").isdigit():
-        return STEP_NOT_A_NUMBER.format(value=given)
+    if isinstance(given, bool) or not STEP_DIGITS.fullmatch(str(given).strip()):
+        return STEP_NOT_A_NUMBER.format(value=str(given)[:20])
     return plan.tick(int(str(given).strip()))
 
 
 def is_plan_file(workspace, arguments: dict) -> bool:
-    plan = plan_of(workspace)
     given = arguments.get("path")
-    if plan is None or not given:
+    if not given:
         return False
     place = Path(str(given)).expanduser()
     place = place if place.is_absolute() else Path(workspace.root) / place
-    return place.resolve().is_relative_to(plan.path.parent.resolve())
+    return place.resolve().is_relative_to(plans_root().resolve())
 
 
-def begin_building(workspace) -> None:
+def begin_building(workspace) -> str:
     plan = plan_of(workspace)
     plan.checking, plan.send_backs = True, 0
-    plan.set_header(STATUS_KEY, BUILDING)
+    return plan.set_header(STATUS_KEY, BUILDING)
 
 
 def start_request(workspace) -> None:
@@ -338,7 +383,9 @@ def sent_back(workspace, planning: bool, messages: list[dict], answer: str, scre
     if not is_being_checked(workspace, planning):
         return False
     plan = plan_of(workspace)
-    plan.refresh()
+    if not plan.refresh():
+        show(screen, SHOWN_UNREADABLE)
+        return False
     unticked = plan.unticked()
     if not unticked or contract.reports_honestly(answer) or plan.send_backs >= MAX_SEND_BACKS:
         return False
@@ -352,17 +399,17 @@ def statement(workspace, planning: bool, answer: str) -> str:
     if not is_being_checked(workspace, planning):
         return ""
     plan = plan_of(workspace)
-    plan.refresh()
     plan.checking = False
+    if not plan.refresh():
+        return plan.unreadable(PLAN_FILE_MISSING)
     unticked = plan.unticked()
     if not unticked:
-        plan.set_header(STATUS_KEY, BUILT)
-        return ""
+        return plan.set_header(STATUS_KEY, BUILT)
     done, total = plan.ticked_count(), len(plan.steps)
-    plan.set_header(STATUS_KEY, UNFINISHED.format(done=done, total=total))
-    if contract.reports_honestly(answer):
-        return ""
-    return STATEMENT.format(done=done, total=total, listed=", ".join(str(number) for number, _step in unticked))
+    problem = plan.set_header(STATUS_KEY, UNFINISHED.format(done=done, total=total))
+    spoken = "" if contract.reports_honestly(answer) else STATEMENT.format(
+        done=done, total=total, listed=", ".join(str(number) for number, _step in unticked))
+    return "\n".join(part for part in (problem, spoken) if part)
 
 
 def summary(workspace) -> dict | None:
@@ -370,5 +417,9 @@ def summary(workspace) -> dict | None:
     if plan is None:
         return None
     plan.refresh()
+    return summary_of(plan)
+
+
+def summary_of(plan: Plan) -> dict:
     return {"id": plan.id, "path": str(plan.path), "steps_done": plan.ticked_count(), "steps_total": len(plan.steps),
             "status": plan.status}

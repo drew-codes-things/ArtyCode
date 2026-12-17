@@ -112,6 +112,7 @@ MODE_MEANINGS = {DEFAULT: "asks before it changes anything",
                  ALLOW_ALL: "asks only before a command it can't read"}
 PLAN_MODES = {ALWAYS: AUTO_EDIT, AUTO_ANSWER: AUTO}
 BUILD_FRESH = "build-fresh"
+BUILD_CANCELLED = "build-cancelled"
 BUILD_PREFIX = "build:"
 OWN_SETTINGS_FOLDER = ".arty"
 REFUSED_LEAD = "The user didn't allow that, so it wasn't done."
@@ -183,6 +184,8 @@ PLAN_APPROVED = (PLAN_APPROVED_LEAD + " Nothing has been changed yet: anything y
 PLAN_REJECTED = "The user rejected the plan and plan mode is still on: change nothing yet."
 PLAN_FEEDBACK = " Their feedback: {feedback}. Look again if you need to, then present a new plan."
 PLAN_NO_FEEDBACK = " They didn't say why; ask what they'd like changed."
+PLAN_SAVED_NOT_BUILT = ("The user saved this plan but chose not to build it now, so nothing more is done here. Reply "
+                        "with one short sentence saying the plan is saved, and stop.")
 PLAN_SAVED_TO_BUILD = ("The user chose to save this plan and build it in a fresh conversation, so nothing more is done "
                        "here. Reply with one short sentence saying the plan is saved, and stop.")
 NOT_PLANNING = "Error: plan mode isn't on, so there is nothing to approve; carry on with the work."
@@ -2146,6 +2149,7 @@ class Gate:
         self.auto_parented = False
         self.last_plan = ""
         self.build_plan = None
+        self.on_plan_approved = None
 
     def refused(self) -> str:
         said = self.instead().strip().rstrip(".") if self.instead else ""
@@ -2489,12 +2493,17 @@ class Gate:
             decision, feedback = self.ask(f"Approve this plan and leave plan mode?\n{plan}", ""), ""
         else:
             decision, feedback = self.review(plan)
+        if decision == BUILD_CANCELLED:
+            self.build_plan = (plan, "")
+            return PLAN_SAVED_NOT_BUILT
         if is_build_decision(decision):
             self.build_plan = (plan, build_mode_of(decision))
             return PLAN_SAVED_TO_BUILD
         if decision not in AGREEING and decision not in PLAN_MODES:
             return PLAN_REJECTED + (PLAN_FEEDBACK.format(feedback=feedback) if feedback else PLAN_NO_FEEDBACK)
         self.mode = PLAN_MODES.get(decision, DEFAULT)
+        if self.on_plan_approved is not None:
+            self.on_plan_approved()
         return PLAN_APPROVED.format(mode=self.mode)
 
     def check_search(self, query: str) -> str | None:

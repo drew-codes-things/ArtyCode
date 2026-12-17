@@ -53,7 +53,7 @@ CHANGED_NOTE_NOTICE = ("The rules file {path} changed since it was approved; it 
                        "approval next time ArtyCode starts here.")
 TOO_BIG_NOTICE = ("This folder is too big to search for rules files, so {path} was not loaded. Only notes found in "
                   "the first {limit:,} folders can be approved.")
-PLAN_FILE_GONE = "The plan file for this conversation ({id}) is gone, so its checklist can't be kept."
+PLAN_FILE_GONE = "The plan file for this conversation ({id}) is gone or can't be read, so its checklist can't be kept."
 UNUSABLE_SAVED_PATH = "Ignored a saved rules file that can't be used: {path!r}."
 FOLLOWING_NOTE = "Following {path} for files under {folder}/"
 TODO_MARKS = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}
@@ -143,9 +143,12 @@ class Conversation:
         self.client = client
         self.phase_models = phase_models or plans.PhaseModels()
         self.phase = plan_build.PhaseState()
+        self.last_saved_plan = None
         self.extras = extras or extras_module.NONE
         self.workspace = workspace
         self.gate = gate
+        if gate is not None:
+            gate.on_plan_approved = lambda: plan_build.leave_plan_phase(self)
         self.terminal = terminal
         self.saved = saved
         self.personal = settings.config_dir()
@@ -356,7 +359,7 @@ class Conversation:
         return f"{text}\n\n{HOOK_CONTEXT_LEAD}\n{outcome.context}" if outcome.context else text
 
     def remember(self) -> None:
-        self.saved.save(self.messages, self.client.model, todos=self.workspace.todos,
+        self.saved.save(self.messages, plan_build.recorded_model(self), todos=self.workspace.todos,
                         checkpoints=self.workspace.checkpoints,
                         scoped_loads=[load.stored() for load in self.scoped_loads], boundaries=self.boundaries,
                         cleared_changes=self.cleared_changes, put_backs=self.put_backs)
@@ -365,7 +368,8 @@ class Conversation:
         return agent.offered_definitions(self.extras, self.situational, agent.asks_brain(self.client, "uses_code_mode"))
 
     def sent_definitions(self) -> list[dict]:
-        return self.offered() + agent.planning_definitions(self.gate) + plans.definitions_for(self.workspace)
+        return self.offered() + agent.planning_definitions(self.gate) + plans.definitions_for(
+            self.workspace, self.gate.mode == permissions.PLAN)
 
     def notice_situational_tools(self, request: str) -> None:
         if set(offering.SITUATIONAL_TOOLS) <= self.situational:
