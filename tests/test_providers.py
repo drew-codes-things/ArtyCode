@@ -1,4 +1,5 @@
 import io
+import os
 
 import pytest
 
@@ -175,6 +176,34 @@ def test_a_first_run_without_an_address_says_it_once(monkeypatch, tmp_path, caps
     assert "ARTY_URL" in shown
     assert shown.count(login_flow.NO_ADDRESS) == 1 and shown.count(login_flow.OUTSIDE_HINT) == 1
     assert "isn't logged in" not in shown
+
+
+def test_a_first_run_without_an_address_offers_other_servers_before_the_arty_lines(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "config"))
+    for name in CONNECTION_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(screen, "is_interactive", lambda: True)
+    assert cli.main([]) == cli.NOT_SET_UP
+    shown = capsys.readouterr().err
+    positions = [shown.index(text) for text in ("arty-cli login outside", "arty-cli login local", "ARTY_URL")]
+    assert positions == sorted(positions)
+    assert "nothing was saved" in shown.lower()
+
+
+def test_login_with_a_saved_server_but_no_arty_address_does_not_say_no_server_is_set(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "config"))
+    for name in CONNECTION_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    saved = settings.Settings(remote_servers=(settings.RemoteServer("mine", "http://127.0.0.1:9/v1", "k", "openai"),))
+    settings.save(saved, settings.config_path(os.environ))
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail(f"asked {prompt!r}"))
+    assert cli.main(["login"]) == cli.FAILED
+    shown = capsys.readouterr().err
+    assert "No Arty address is known, so nothing was saved." in shown
+    assert "no model server yet" not in shown
+    assert shown.index("ARTY_URL") < shown.index("arty-cli login outside")
 
 
 def test_a_failed_browser_login_saves_nothing(monkeypatch, tmp_path, capsys):

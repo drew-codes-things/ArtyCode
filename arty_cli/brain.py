@@ -281,7 +281,7 @@ def is_known_model(name: str) -> bool:
 
 def outside_label(url: str, protocol: str = OPENAI_PROTOCOL, name: str = "") -> str:
     kinds = {MESSAGES_PROTOCOL: "Messages API server", UNCHECKED_PROTOCOL: "server"}
-    return f"the {kinds.get(protocol, 'OpenAI-compatible server')} at {url}" + (f" ({name})" if name else "")
+    return f"the {kinds.get(protocol, 'OpenAI-compatible server')} at {origins.without_userinfo(url)}" + (f" ({name})" if name else "")
 
 
 def server_label(server: settings_module.RemoteServer) -> str:
@@ -412,7 +412,8 @@ def outside_listing(url: str, key: str, seconds: float = LIST_SECONDS, name: str
                                "again.") from None
         raise NoListing(f"{outside_label(url, name=name)} couldn't list its models: "
                         f"{masked(error_message(error), key) or error.code}") from None
-    except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError, AttributeError) as error:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, ValueError,
+            AttributeError) as error:
         raise BrainError(f"Couldn't get the models of {outside_label(url, name=name)}: "
                          f"{masked(plain_reason(error), key)}") from None
     try:

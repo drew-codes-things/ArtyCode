@@ -1047,7 +1047,7 @@ def run(argv: list[str]) -> int:
             return show_key(path)
         checked_host(found)
         if not settings.load().is_ready():
-            sys.stderr.write("ArtyCode isn't logged in to Arty yet. Run `arty-cli login` first.\n")
+            sys.stderr.write("ArtyCode isn't logged in yet. Run `arty-cli login` first.\n")
             return NOT_SET_UP
         project = (found.project or Path.cwd()).resolve()
         if not project.is_dir():

@@ -9,14 +9,15 @@ from arty_cli import authorise, brain, local_servers, settings, webfetch
 from arty_cli.screen import Terminal
 
 FAILED = 1
-NO_ADDRESS = ("ArtyCode doesn't know where your Arty brain is yet, so nothing was saved. Set its address, then run "
-              "arty-cli login again:")
+NO_ADDRESS = "For your own Arty brain, ArtyCode needs its address. Set it, then run arty-cli login again:"
 HOME_ADDRESS = "http://<brain address>:8081/v1"
 ANYWHERE_ADDRESS = "https://<your address>/v1"
 ACCESS_NOTE = "with ARTY_ACCESS_CLIENT_ID and ARTY_ACCESS_CLIENT_SECRET too if Cloudflare Access guards it"
-OUTSIDE_HINT = ("To use another OpenAI-compatible server instead (an address and a key, such as an app key), run "
-                "arty-cli login outside. To use a model server already running on this computer, run "
-                "arty-cli login local.")
+OUTSIDE_OPTIONS = ("  Any OpenAI-compatible server (an address and a key):  arty-cli login outside",
+                   "  A model server already running on this computer:      arty-cli login local")
+OUTSIDE_HINT = "\n".join(("ArtyCode has no model server yet, so nothing was saved. Pick one:", *OUTSIDE_OPTIONS))
+NO_ARTY_ADDRESS = "No Arty address is known, so nothing was saved."
+ADD_ANOTHER_SERVER = "To add another server instead:"
 OUTSIDE_NAME_PROMPT = "A short name for this server (letters, digits, - and _): "
 OUTSIDE_ADDRESS_PROMPT = "Server address (such as https://models.example.com/v1): "
 OUTSIDE_KEY_PROMPT = "Key for that server: "
@@ -204,15 +205,24 @@ def chosen_login(terminal: Terminal):
             return LOGIN_CHOICES[int(answer) - 1][1]
 
 
+def explain_missing_address(terminal: Terminal, current: settings.Settings) -> int:
+    address_lines = address_help(os.name == "nt").splitlines()
+    if current.is_ready():
+        terminal.note(NO_ARTY_ADDRESS, "error")
+        lines = [*address_lines, ADD_ANOTHER_SERVER, *OUTSIDE_OPTIONS]
+    else:
+        first, *rest = OUTSIDE_HINT.splitlines()
+        terminal.note(first, "error")
+        lines = [*rest, *address_lines]
+    for line in lines:
+        terminal.note(line, "reset")
+    return FAILED
+
+
 def login(terminal: Terminal) -> int:
     current = settings.load()
     if not knows_where_arty_is(current):
-        first, *rest = address_help(os.name == "nt").splitlines()
-        terminal.note(first, "error")
-        for line in rest:
-            terminal.note(line, "reset")
-        terminal.note(OUTSIDE_HINT, "reset")
-        return FAILED
+        return explain_missing_address(terminal, current)
     handler = chosen_login(terminal)
     if handler is outside_server:
         return outside_server(terminal)

@@ -76,7 +76,9 @@ def test_the_model_can_be_chosen_on_the_command_line(ready):
 def test_without_settings_it_says_how_to_set_up(monkeypatch, capsys):
     monkeypatch.setattr(cli.settings, "load", lambda *a, **k: settings.Settings())
     assert cli.main(["-p", "hello"]) == cli.NOT_SET_UP
-    assert "arty-cli login" in capsys.readouterr().err
+    shown = capsys.readouterr().err
+    assert "arty-cli login" in shown
+    assert "arty-cli login outside" in shown and "OpenAI-compatible" in shown
 
 
 def test_the_chat_loop_handles_its_own_commands(ready, monkeypatch, capsys):
