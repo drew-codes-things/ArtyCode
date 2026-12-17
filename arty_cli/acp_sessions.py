@@ -15,7 +15,7 @@ MODE_DESCRIPTIONS = {permissions.PLAN: "Look and plan, change nothing",
                      permissions.AUTO_EDIT: "Make file edits without asking, ask before commands",
                      permissions.AUTO: "Never ask: commands run in the sandbox where there is one",
                      permissions.ALLOW_ALL: "Run everything, asking only before a command it can't read"}
-NOT_LOGGED_IN = "ArtyCode isn't logged in to Arty yet. Run `arty-cli login` in a terminal first."
+NOT_LOGGED_IN = "ArtyCode isn't logged in yet. Run `arty-cli login` in a terminal first."
 
 
 class SetupFailed(Exception):

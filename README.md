@@ -2,7 +2,7 @@
 
 # ArtyCode
 
-**A coding assistant in your terminal: it reads, edits and runs code in the folder you start it in, and asks before it changes anything. It runs on your own Arty.**
+**A coding assistant in your terminal: it reads, edits and runs code in the folder you start it in, and asks before it changes anything. It runs on your own Arty or on any OpenAI-compatible model server.**
 
 [![Tests](https://img.shields.io/github/actions/workflow/status/drew-codes-things/ArtyCode/tests.yml?branch=main&style=flat-square&label=tests)](https://github.com/drew-codes-things/ArtyCode/actions/workflows/tests.yml)
 ![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)
@@ -21,7 +21,8 @@
 
 ArtyCode (the `arty` command, also `arty-cli`) is a coding assistant for the terminal on Debian (and other Linux) and Windows. You ask in plain words
 ("why does the login test fail?", "add a --dry-run flag"), and it looks through the project, makes the change and
-runs the tests. The file tools and the shell always run on your computer. The thinking happens on your own
+runs the tests. The file tools and the shell always run on your computer. The thinking happens on any
+OpenAI-compatible model server you log in to (see [Logging in](#logging-in)), or on your own
 [Arty](https://github.com/drew-codes-things/Arty) brain (its own coding model unless you pick another: the first `arty/` model it marks for coding, or
 `arty/bonsai2.5-27b-ptq1:latest` (Bonsai 2.5 27B) when it marks none or can't be asked quickly; this is never saved as your choice), so your
 code only ever goes to your own server. You need an Arty API key, or you can approve this computer in Arty from your browser.
@@ -37,8 +38,10 @@ It reads, edits and runs code with a set of [tools](docs/tools.md), and asks bef
 
 - Python 3.11 or newer.
 - Debian (or another Linux) or Windows; what has been run on each is under [Limits](#limits).
-- An [Arty](https://github.com/drew-codes-things/Arty) brain you can reach, and either an Arty API key or the right
-  to approve this computer in Arty from your browser.
+- A model server it can reach: any OpenAI-compatible server (its address ending in `/v1`, and a key if it wants one),
+  a Messages API server, or a model server running on this computer. Or an
+  [Arty](https://github.com/drew-codes-things/Arty) brain with either an Arty API key or the right to approve this
+  computer in Arty from your browser. ArtyCode works without Arty, ArtyEngine and starfire.ai.
 
 ## Install
 
@@ -72,7 +75,8 @@ It finds Python (the `py` launcher first), makes its own environment in `%LOCALA
 `arty-cli` to your PATH. Open a new terminal after that. `.\install.ps1 -Uninstall` removes it and keeps your
 settings in `%APPDATA%\arty-cli`. The same `ARTY_CLI_SOURCE` works.
 
-Then type `arty`. The first run asks how to log in.
+Then type `arty`. The first run asks how to log in. Without Arty, run `arty login outside` for any OpenAI-compatible
+server or `arty login local` for one on this computer (see [Logging in](#logging-in)).
 
 With [pipx](https://pipx.pypa.io) instead: `pipx install .`
 
@@ -88,7 +92,8 @@ for that version and `update_notice` set to `off` (or `ARTY_CLI_UPDATE_NOTICE=of
 
 ## Logging in
 
-Login never asks for the brain's address: it comes from the saved settings or the environment, `ARTY_URL` for the
+Without Arty, skip to option 3 or 4 below: `arty login outside` or `arty login local` are all a server needs.
+Everything in this paragraph is only for an Arty brain. Login never asks for the brain's address: it comes from the saved settings or the environment, `ARTY_URL` for the
 address on your network (`http://<AI_ADDRESS>:8081/v1`) and `ARTY_REMOTE_URL` for the address from anywhere
 (`https://<your address>/v1`, with `ARTY_ACCESS_CLIENT_ID` and `ARTY_ACCESS_CLIENT_SECRET` if Cloudflare Access guards
 it). When neither is known, `arty login` (and the first run) shows the lines to copy for your shell (`export` on Linux,

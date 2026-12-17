@@ -581,7 +581,7 @@ def main_session(arguments, terminal: Terminal | None = None) -> int:
         config, tried_login = ready_settings(arguments, terminal)
         if not config.is_ready():
             if not tried_login:
-                terminal.note("ArtyCode isn't logged in to Arty yet. Run `arty-cli login` first (or `arty-cli login local` for a model server on this computer).", "error")
+                terminal.note("ArtyCode isn't logged in yet. Run `arty-cli login` first (`arty-cli login outside` for any OpenAI-compatible server, `arty-cli login local` for a model server on this computer).", "error")
             return NOT_SET_UP
         settings.positive_number(config, "context_tokens")
         if arguments.worktree is not None:
