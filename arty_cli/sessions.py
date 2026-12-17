@@ -6,6 +6,7 @@ from pathlib import Path
 
 from arty_cli import settings, tools
 
+SESSIONS_FOLDER = "sessions"
 PROJECT_KEY_CHARS = 16
 FIRST_REQUEST_CHARS = 70
 STAMP_FORMAT = "%Y%m%d-%H%M%S-%f"
@@ -72,6 +73,10 @@ def scoped_loads_from(stored) -> list[dict]:
             and isinstance(item.get("files"), list) and all(isinstance(path, str) for path in item["files"])]
 
 
+def plan_from(stored) -> str:
+    return stored if isinstance(stored, str) and stored and Path(stored).name == stored else ""
+
+
 def boundaries_from(stored) -> int | None:
     return stored if isinstance(stored, int) and not isinstance(stored, bool) and stored >= 0 else None
 
@@ -88,6 +93,7 @@ class Saved:
     boundaries: int | None = None
     cleared_changes: list = field(default_factory=list)
     put_backs: list = field(default_factory=list)
+    plan: str = ""
 
     @property
     def first_request(self) -> str:
@@ -107,6 +113,8 @@ class Saved:
                   "put_backs": [[stored_checkpoint(kept) for kept in group] for group in self.put_backs]}
         if boundaries is not None:
             stored["boundaries"] = boundaries
+        if self.plan:
+            stored["plan"] = self.plan
         settings.write_private_json(self.path, stored)
 
 
@@ -145,7 +153,7 @@ class Store:
         return Saved(path.stem, path, messages, str(stored.get("model") or ""), todos_from(stored.get("todos")),
                      [kept for kept in found if kept is not None], scoped_loads_from(stored.get("scoped_loads")),
                      boundaries_from(stored.get("boundaries")), [kept for kept in cleared_found if kept is not None],
-                     put_backs_from(stored.get("put_backs")))
+                     put_backs_from(stored.get("put_backs")), plan_from(stored.get("plan")))
 
     def listed(self, project: Path) -> list[Saved]:
         folder = self.folder(project)

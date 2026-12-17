@@ -18,7 +18,7 @@ from arty_cli import checks, claims, finish
 from arty_cli import rules
 
 from arty_cli import (__version__, agent, auto_watch, brain, commands, context, helpers, hooks, learned, lint, mcp, mcp_sign_in,
-                      memory, permissions, prompt_line, providers, remote, repomap, review, sandbox, screen, sessions,
+                      memory, permissions, plan_build, plans, prompt_line, providers, remote, repomap, review, sandbox, screen, sessions,
                       settings, sign_ins, skills, speed, tools, wake, websearch, worktrees, wrap)
 from arty_cli import serve, update, upkeep
 from arty_cli import look, notify, view
@@ -50,6 +50,7 @@ BRANCH_CHECK_SECONDS = 5.0
 TEXT_OUTPUT, JSON_OUTPUT, STREAM_JSON_OUTPUT = "text", "json", "stream-json"
 OUTPUT_FORMATS = (TEXT_OUTPUT, JSON_OUTPUT, STREAM_JSON_OUTPUT)
 REMOTE_ONLY_IN_CHAT = "--remote works in the chat, not with a single question."
+PLAN_THEN_BUILD_NEEDS_A_QUESTION = "--plan-then-build works with a single question (-p), not in the chat; use /plan there."
 NOTICE_GRACE_SECONDS = 1.0
 ACP_COMMAND = "acp"
 REVIEW_RESULT_UNUSED = ("--review-result does nothing here: this run isn't working in a sandbox copy of the project "
@@ -89,6 +90,13 @@ def parse_arguments(argv):
     parser.add_argument("--auto-edit", action="store_true", help="same as --permission-mode auto-edit")
     parser.add_argument("--remote", action="store_true",
                         help="share the chat with Arty on your phone or starfire.ai from the start (same as /remote)")
+    parser.add_argument("--plan-then-build", action="store_true",
+                        help="with -p: plan the request, save the plan, then build it in a fresh conversation, in the "
+                             "permission mode given")
+    parser.add_argument("--plan-model", metavar="MODEL", default="",
+                        help="model for the planning phase (default: plan_model in settings, else the usual model)")
+    parser.add_argument("--build-model", metavar="MODEL", default="",
+                        help="model for the build phase (default: build_model in settings, else the usual model)")
     parser.add_argument("--rules", choices=rules.LEVELS, default=None,
                         help="built-in working rules for this run: on (told and checked), tell-only or off")
     parser.add_argument("--sandbox", action="store_true",
@@ -729,8 +737,10 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
     approved = approved_nested_notes(workspace, settings.config_dir()) if nested_trusted else {}
     loaded = equipped(workspace, gate, client, config, terminal, trusted, arguments)
     try:
+        phase_models = plans.PhaseModels(getattr(arguments, "plan_model", "") or config.plan_model,
+                                         getattr(arguments, "build_model", "") or config.build_model)
         session = Session(client, workspace, gate, terminal, saved, project_trusted=trusted, extras=loaded,
-                          approved_notes=approved,
+                          approved_notes=approved, phase_models=phase_models,
                           search_was_cut=not memory.scan_nested_notes(workspace.root).complete)
         once = arguments.once or " ".join(arguments.words)
         workspace.auto_revert = workspace.auto_revert and not once
@@ -749,12 +759,18 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
         if once and arguments.remote:
             terminal.note(REMOTE_ONLY_IN_CHAT, "error")
             return FAILED
+        if getattr(arguments, "plan_then_build", False) and not once:
+            terminal.note(PLAN_THEN_BUILD_NEEDS_A_QUESTION, "error")
+            return FAILED
+        run_once = once_runner(arguments, mode)
         if once and arguments.output_format == JSON_OUTPUT:
-            return green_exit(session, answered_as_json(session, once, review_result(arguments, workspace)), arguments)
+            return green_exit(session, answered_as_json(session, once, review_result(arguments, workspace), run_once),
+                              arguments)
         if once and arguments.output_format == STREAM_JSON_OUTPUT:
-            return green_exit(session, answered_as_stream(session, once, review_result(arguments, workspace)), arguments)
+            return green_exit(session, answered_as_stream(session, once, review_result(arguments, workspace), run_once),
+                              arguments)
         if once:
-            answered = handle_once(session, once)
+            answered = run_once(session, once)
             return green_exit(session, printed_review_end(session, review_result(arguments, workspace), answered), arguments)
         try:
             chat(session, share=arguments.remote, plain=arguments.plain, notice=started_update_notice(config))
@@ -830,10 +846,31 @@ def project_rule_file(workspace, terminal: Terminal) -> TrustKeepingRuleFile:
     return TrustKeepingRuleFile(workspace, terminal)
 
 
-def answered_quietly(session: Session, request: str) -> bool:
+def once_runner(arguments, mode: str):
+    if not getattr(arguments, "plan_then_build", False):
+        return handle_once
+    return lambda session, request: plan_then_build(session, request, mode)
+
+
+def plan_then_build(session: Session, request: str, mode: str) -> bool:
+    problem = plan_build.phase_problem(session)
+    if problem:
+        session.terminal.note(problem, "error")
+        return False
+    session.gate.mode = permissions.PLAN
+    session.gate.review = lambda plan: (permissions.build_decision(mode), "")
+    answered = handle_once(session, request)
+    if session.workspace.plan is None:
+        if session.last_saved_plan is None:
+            session.terminal.note(plan_build.NOT_PRESENTED, "error")
+        return False
+    return answered
+
+
+def answered_quietly(session: Session, request: str, run_once=None) -> bool:
     shown, session.terminal.out = session.terminal.out, io.StringIO()
     try:
-        return handle_once(session, request)
+        return (run_once or handle_once)(session, request)
     finally:
         session.terminal.out = shown
 
@@ -866,27 +903,31 @@ def result_event(session: Session, answered: bool, wanted: str = "") -> dict:
     event = {"type": "result", "is_error": not answered, "result": result, "session_id": session.saved.id,
              "model": session.client.model, "checks": checks.contract_entries(session.workspace),
              "checks_green": checks.contract_is_green(session.workspace)}
+    planned = plans.summary(session.workspace) or (
+        plans.summary_of(session.last_saved_plan) if session.last_saved_plan is not None else None)
+    if planned is not None:
+        event["plan"] = planned
     said, worked = review_end(session, wanted, answered)
     if wanted:
         event.update({"review_result": wanted, "review": said, "is_error": not (answered and worked)})
     return event
 
 
-def answered_as_json(session: Session, request: str, wanted: str = "") -> int:
-    answered = answered_quietly(session, request)
+def answered_as_json(session: Session, request: str, wanted: str = "", run_once=None) -> int:
+    answered = answered_quietly(session, request, run_once)
     event = result_event(session, answered, wanted)
     JsonLines(session.terminal.out).write(event)
     return FAILED if event["is_error"] else 0
 
 
-def answered_as_stream(session: Session, request: str, wanted: str = "") -> int:
+def answered_as_stream(session: Session, request: str, wanted: str = "", run_once=None) -> int:
     events = JsonLines(session.terminal.out)
     offered = [definition["function"]["name"] for definition in session.offered()]
     events.write({"type": "system", "subtype": "init", "session_id": session.saved.id, "model": session.client.model,
                   "cwd": str(session.workspace.root), "permission_mode": session.gate.mode, "tools": offered})
     session.terminal.events = events
     try:
-        answered = answered_quietly(session, request)
+        answered = answered_quietly(session, request, run_once)
     finally:
         session.terminal.events = None
     event = result_event(session, answered, wanted)

@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import admin, docked, elevation, eyes, finish, pullrequests, rules, safe_git, sandbox, settings, tools
+from arty_cli import admin, docked, elevation, eyes, finish, plans, pullrequests, rules, safe_git, sandbox, settings, tools
 
 YES, NO, ALWAYS, SAVE = "y", "n", "a", "s"
 AUTO_ANSWER = "u"
@@ -113,6 +113,9 @@ MODE_MEANINGS = {DEFAULT: "asks before it changes anything",
                  PLAN: "looks and plans, changes nothing",
                  ALLOW_ALL: "asks only before a command it can't read"}
 PLAN_MODES = {ALWAYS: AUTO_EDIT, AUTO_ANSWER: AUTO}
+BUILD_FRESH = "build-fresh"
+BUILD_CANCELLED = "build-cancelled"
+BUILD_PREFIX = "build:"
 OWN_SETTINGS_FOLDER = ".arty"
 REFUSED_LEAD = "The user didn't allow that, so it wasn't done."
 AUTO_LEFT_ALONE_LEAD = ("Not changed: auto mode with the sandbox changes only files a sandboxed command could change (in "
@@ -183,6 +186,10 @@ PLAN_APPROVED = (PLAN_APPROVED_LEAD + " Nothing has been changed yet: anything y
 PLAN_REJECTED = "The user rejected the plan and plan mode is still on: change nothing yet."
 PLAN_FEEDBACK = " Their feedback: {feedback}. Look again if you need to, then present a new plan."
 PLAN_NO_FEEDBACK = " They didn't say why; ask what they'd like changed."
+PLAN_SAVED_NOT_BUILT = ("The user saved this plan but chose not to build it now, so nothing more is done here. Reply "
+                        "with one short sentence saying the plan is saved, and stop.")
+PLAN_SAVED_TO_BUILD = ("The user chose to save this plan and build it in a fresh conversation, so nothing more is done "
+                       "here. Reply with one short sentence saying the plan is saved, and stop.")
 NOT_PLANNING = "Error: plan mode isn't on, so there is nothing to approve; carry on with the work."
 EMPTY_PLAN = "Error: the plan is empty; write it out step by step."
 PREFIX_RULE_END = ":*"
@@ -358,6 +365,19 @@ SCRIPT_SOURCES = {"source", "."}
 SHELL_SCRIPT_READERS = {"sh", "bash", "zsh", "dash", "ksh", "busybox"}
 INLINE_CODE_OPTIONS = {"-c", "-e", "-m", "--eval", "--command", "-E", "-r"}
 SHEBANG = "#!"
+
+
+def build_decision(mode: str) -> str:
+    return f"{BUILD_PREFIX}{mode}"
+
+
+def is_build_decision(decision: str) -> bool:
+    return isinstance(decision, str) and decision.startswith(BUILD_PREFIX)
+
+
+def build_mode_of(decision: str) -> str:
+    mode = decision.removeprefix(BUILD_PREFIX)
+    return mode if mode in MODES and mode != PLAN else DEFAULT
 
 
 def refuse(question: str, preview: str = "", scope: str = "") -> str:
@@ -2133,6 +2153,9 @@ class Gate:
         self.instead = None
         self.notice = None
         self.auto_parented = False
+        self.last_plan = ""
+        self.build_plan = None
+        self.on_plan_approved = None
 
     def refused(self) -> str:
         said = self.instead().strip().rstrip(".") if self.instead else ""
@@ -2362,6 +2385,8 @@ class Gate:
         denied = self.rule_refusal(name, arguments)
         if denied:
             return denied
+        if name in tools.CHANGING_TOOLS and plans.is_plan_file(self.workspace, arguments):
+            return plans.PLAN_FILE_REFUSAL
         if self.mode != PLAN and rules.is_record_change(self.workspace, name, arguments):
             return rules.append_only_refusal(self.workspace, name, arguments)
         if self.rule_asks(name, arguments) and not (self.mode == PLAN and self.changes_things(name, arguments)):
@@ -2497,13 +2522,22 @@ class Gate:
             return NOT_PLANNING
         if not plan.strip():
             return EMPTY_PLAN
+        self.last_plan = plan
         if self.review is None:
             decision, feedback = self.ask(f"Approve this plan and leave plan mode?\n{plan}", ""), ""
         else:
             decision, feedback = self.review(plan)
+        if decision == BUILD_CANCELLED:
+            self.build_plan = (plan, "")
+            return PLAN_SAVED_NOT_BUILT
+        if is_build_decision(decision):
+            self.build_plan = (plan, build_mode_of(decision))
+            return PLAN_SAVED_TO_BUILD
         if decision not in AGREEING and decision not in PLAN_MODES:
             return PLAN_REJECTED + (PLAN_FEEDBACK.format(feedback=feedback) if feedback else PLAN_NO_FEEDBACK)
         self.mode = PLAN_MODES.get(decision, DEFAULT)
+        if self.on_plan_approved is not None:
+            self.on_plan_approved()
         return PLAN_APPROVED.format(mode=self.mode)
 
     def check_search(self, query: str) -> str | None:
