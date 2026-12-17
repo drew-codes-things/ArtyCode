@@ -97,7 +97,7 @@ owner of `origin` is compared with `gh api user`, ignoring case), `/pr open` and
 and do not open a pull request. They make a normal commit on the current branch (never an amend, never forced, with
 the title you give or one made from the branch name) and say so; you push it yourself. Only some files go in: changes
 to files git already tracks, and new files this session created or edited itself. Anything that looks like a secret is
-always left out, tracked or not. The match is on the whole file name, not on words inside it: `.env*` (so `.envrc` too),
+always left out, tracked or not. The match is on the whole file name, not on words inside it, and the broader name shapes (`*_key`, `api_key`, `tokens`, `password`, `credentials`, `*_secret*`, `private_key*` and similar) apply only to files with no extension or a data or config extension (json, yaml, yml, txt, ini, toml, conf, cfg, env, properties, xml, csv), so `primary_key.py`, `tokens.css` and `password.py` are ordinary source files: `.env*` (so `.envrc` too),
 `*.env`, `id_rsa*`, `id_ed25519*` and the other key names, `credentials*.json`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
 `*.jks`, `*.keystore`, `token`, `token.*`, `*.token`, `*_token`, `*_token.*`, the same shapes for `secret` and `secrets`,
 `password`, `api_key`, `*_key`, `*.json` key and service-account files, `kubeconfig`, `.htpasswd`, `.pgpass`, `*.ovpn`, `*.tfstate`, and everything under `.arty/`. Changes anywhere in the repository count, not only in the folder the session works in. A file you staged and that changed again since is left alone: your staged version is what gets committed. So `tokenizer.py`, `auth.py`, `monkey.py`, `keys.py` and `password_reset.py`

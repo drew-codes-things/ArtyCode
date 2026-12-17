@@ -968,7 +968,11 @@ def test_the_first_commit_in_a_repository_with_no_history_works(tmp_path, gh):
 
 
 HARMLESS_NAMES = ["tokenizer.py", "auth.py", "monkey.py", "hotkey.ts", "password_reset.py", "webhook.go",
-                  "cookie_banner.js", "keys.py", "pass.py", "secretary.txt", "api_keys.md"]
+                  "cookie_banner.js", "keys.py", "pass.py", "secretary.txt", "api_keys.md", "primary_key.py",
+                  "foreign_key.go", "sort_key.rs", "cache_key.ts", "tokens.py", "tokens.css", "password.py",
+                  "credentials.py",
+                  "detect_secrets.py", "test_secrets.py", "use-secret-store.ts", "apikeys.go",
+                  "private_key_test.go"]
 SECRET_NAMES = ["token", "token.txt", "build.token", "api_token.txt", ".envrc", ".env", ".env.production",
                 "secret.json", "secrets.yml", "app_secret", "id_rsa.pub", "x.pem"]
 
@@ -1024,7 +1028,8 @@ def test_ordinary_text_is_not_taken_for_a_secret(text):
 
 @pytest.mark.parametrize("text", [
     "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8", "github_pat_" + "11ABCDEFG0abcdefghij_klmnopqrstuvwxyz",
-    "gho_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4", "sk-" + "abcdEFGH1234abcdEFGH1234", "sk-proj-" + "abcdEFGH1234abcdEFGH",
+    "gho_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4", "sk-" + "abcdEFGH1234abcdEFGH1234abcdEFGH1234",
+    "sk-proj-" + "abcdEFGH1234abcdEFGH1234abcdEFGH",
     "AKIAIOSFODNN7EXAMPLE", "xoxb-" + "1234567890-abcdefghij", "-----BEGIN RSA PRIVATE KEY-----",
     "https://user:hunter2pass@example.com/x", "Authorization: Bearer " + "abcdEFGH1234abcdEFGH1234",
     "password=" + "Xk9fPq2LmN8vRt4Z", "api_key: " + "aB3dE6gH9jK2mN5pQ8"])
@@ -1100,7 +1105,7 @@ def test_a_file_the_user_staged_and_the_session_then_edited_keeps_the_users_stag
 
 
 MORE_SECRET_NAMES = ["db-secret.yaml", "app_secret.yml", "my-secrets.json", "client_secret_123.json",
-                     "service_key.json", "aws_key", "aws_key.txt", "gcp-key.json", "api_key.txt", "apikey.js",
+                     "service_key.json", "aws_key", "aws_key.txt", "gcp-key.json", "api_key.txt", "apikey.json",
                      "private_key.txt", "password.txt", "credentials.yml", "tokens.json", "auth.json", "cookie.txt",
                      ".htpasswd", "kubeconfig", "work.ovpn", "service-account.json", "terraform.tfstate", ".pgpass",
                      ".dockercfg"]
@@ -1133,3 +1138,35 @@ def test_more_known_token_shapes_are_caught(text):
     "max_tokens=4096abcdefghijklmnop"])
 def test_identifiers_and_non_secret_names_are_not_taken_for_secrets(text):
     assert not pullrequests.looks_like_secret(text)
+
+
+CAMEL_AND_LONG = ['accessToken: "a8f9d7c6b5e4a3f2d1c0b9a8"', "authToken=a8f9d7c6b5e4a3f2d1c0b9a8",
+                  "githubToken = a8f9d7c6b5e4a3f2d1c0b9a8", 'dbPassword: "hunter2hunter2hunter2"',
+                  "clientSecret=a8f9d7c6b5e4a3f2d1c0b9a8", "sk-0123456789abcdef0123456789abcdef",
+                  "password=correct_horse_battery_9", "keyfile_password=correct_horse_battery_9",
+                  "SSH_KEY_ID_SECRET=a8f9d7c6b5e4a3f2d1c0b9a8", "monkey_identity_token=a8f9d7c6b5e4a3f2d1c0b9a8",
+                  "api_key: abcdefghijklmnop"]
+NAMES_THAT_ARE_NOT_SECRETS = ["token_budget=compute_budget_v2(limit)", "max_tokens=4096abcdefghijklmnop",
+                              "password_hash=argon2id_v19_params", "access_key_id: string_v2_field_name",
+                              "public_key=Abcdef1234567890Abcdef", "tokenizer=Qwen2.5-Coder-7B-Instruct",
+                              "Use sk-learn-compatible-estimators-for-v2", "api_key: str", "token=None",
+                              "password: null", "secret_name=my_long_secret_name_here"]
+
+
+@pytest.mark.parametrize("text", CAMEL_AND_LONG)
+def test_camel_case_names_long_sk_keys_and_snake_case_secrets_are_caught(text):
+    assert pullrequests.looks_like_secret(text)
+
+
+@pytest.mark.parametrize("text", NAMES_THAT_ARE_NOT_SECRETS)
+def test_names_that_are_not_secrets_still_pass(text):
+    assert not pullrequests.looks_like_secret(text)
+
+
+def test_a_body_with_a_camel_case_token_and_an_sk_key_is_refused_in_auto_with_nothing_sent(repo, gh, remote):
+    workspace = workspace_in(repo)
+    gate, asker = gate_for(workspace, permissions.AUTO)
+    body = 'config: accessToken: "a8f9d7c6b5e4a3f2d1c0b9a8" and sk-0123456789abcdef0123456789abcdef'
+    result = call_tool(workspace, gate, action="open", body=body)
+    assert result.startswith("Error") and "secret" in result
+    assert asker.questions == [] and BRANCH not in remote_branches(remote) and posted(gh) == []

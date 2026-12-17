@@ -50,22 +50,29 @@ SECRET_SHAPES = tuple(re.compile(pattern) for pattern in (
     r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
     r"://[^/\s:@]+:[^/\s@]+@", r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{20,}"))
 RECEIPT_SHAPES = (receipts.PRIVATE_KEY_BLOCK, receipts.PUTTY_KEY, receipts.SLACK_WEBHOOK)
-KEYED_VALUE = re.compile(r"(?i)(?<![A-Za-z0-9])((?:[\w.-]*[_.-])?(?:secret|token|password|passwd|api[_-]?key|"
-                         r"private[_-]?key|access[_-]?key)s?(?:[_.-][\w.-]*)?)\s*[:=]\s*[\"']?([A-Za-z0-9+/_.=-]{16,})")
-SNAKE_IDENTIFIER = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)+")
-PREFIXED_KEY = re.compile(r"(?:sk|pk|rk)[-_](?!live_|test_)[A-Za-z0-9_-]{16,}")
-PLAIN_VALUES = frozenset({"none", "null", "undefined", "true", "false"})
+ASSIGNMENT = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z_][\w.-]*)\s*[:=]\s*[\"']?([A-Za-z0-9+/_.=-]{12,})")
+CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+NAME_SEPARATORS = re.compile(r"[^A-Za-z0-9]+")
+SECRET_WORDS = frozenset({"secret", "secrets", "token", "tokens", "password", "passwords", "passwd", "passphrase",
+                          "apikey", "credential", "credentials"})
+KEY_QUALIFIERS = frozenset({"api", "private", "access", "secret", "auth", "encryption", "signing"})
+NON_SECRET_TAILS = frozenset({"hash", "hashed", "id", "name", "file", "path", "type", "length", "size", "budget",
+                              "limit", "count", "usage", "policy"})
+MIN_PREFIXED_KEY_CHARS = 32
+PREFIXED_KEY = re.compile(r"(?:sk|pk|rk)[-_](?!live_|test_)[A-Za-z0-9_-]+")
+PLAIN_VALUES = frozenset({"none", "null", "undefined", "true", "false", "str", "string", "int", "integer", "bool",
+                          "boolean", "float"})
 PRIVATE_FOLDER = ".arty"
-SECRET_FILE_PATTERNS = (".env*", "*.env", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "credentials",
-                        "credentials*.json", "token", "token.*", "*.token", "*_token", "*_token.*", "*-token",
-                        "*-token.*", "secret", "secret.*", "secrets", "secrets.*", "*.secret", "*_secret",
-                        "*_secret.*", "*_secrets", "*_secrets.*", "password", "passwords", "passwd",
-                        "*-secret*", "*_secret*", "*-secrets*",
-                        "client_secret*", "*key.json", "*_key", "*_key.*", "*-key.json", "api_key", "api_key.*", "apikey*",
-                        "private_key*", "password.*", "credentials.*", "tokens.*", "auth.json", "cookie.txt",
-                        ".htpasswd", "kubeconfig", "*.ovpn", "service-account.json", "*.tfstate", ".pgpass",
-                        ".dockercfg",
+SECRET_FILE_PATTERNS = (".env*", "*.env", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "credentials*.json",
+                        "token", "token.*", "*.token", "*_token", "*_token.*", "*-token", "*-token.*", "secret",
+                        "secret.*", "secrets", "secrets.*", "*.secret", "passwords", "passwd", "*key.json",
+                        "*-key.json", "auth.json", "cookie.txt", ".htpasswd", "kubeconfig", "*.ovpn",
+                        "service-account.json", "*.tfstate", ".pgpass", ".dockercfg",
                         *(pattern for pattern in admin.SECRET_HOME_PATTERNS if "/" not in pattern))
+DATA_ONLY_STEMS = ("*_key", "api_key", "apikey*", "private_key*", "tokens", "password", "credentials", "*_secret*",
+                   "*-secret*", "*-secrets*", "client_secret*")
+DATA_EXTENSIONS = frozenset({"", ".json", ".yaml", ".yml", ".txt", ".ini", ".toml", ".conf", ".cfg", ".env",
+                             ".properties", ".xml", ".csv"})
 SECRET_FILE_NAMES = frozenset(PurePosixPath(name).name for name in admin.SECRET_HOME_FILES)
 SHOWN_ESCAPES = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 LEFT_OUT_SECRET, LEFT_OUT_FOREIGN = "secret-looking", "not made in this session"
@@ -305,27 +312,42 @@ def looks_like_secret(text: str) -> bool:
         return True
     if any(is_known_token(found.group()) for found in receipts.KNOWN_TOKEN.finditer(text)):
         return True
-    return any(is_secret_assignment(found.group(1), found.group(2)) for found in KEYED_VALUE.finditer(text))
+    return any(is_secret_assignment(found.group(1), found.group(2)) for found in ASSIGNMENT.finditer(text))
 
 
-def has_both_cases_and_a_digit(value: str) -> bool:
-    return (any(character.isdigit() for character in value) and any(character.islower() for character in value)
-            and any(character.isupper() for character in value))
+def has_letters_and_digits(value: str) -> bool:
+    return any(character.isdigit() for character in value) and any(character.isalpha() for character in value)
 
 
 def is_known_token(token: str) -> bool:
     if PREFIXED_KEY.fullmatch(token):
-        return has_both_cases_and_a_digit(token)
+        body = [character for character in token[3:] if character.isalnum()]
+        return len(body) >= MIN_PREFIXED_KEY_CHARS and has_letters_and_digits("".join(body))
     return True
 
 
+def name_segments(name: str) -> list[str]:
+    spaced = CAMEL_BOUNDARY.sub("_", name)
+    return [part.lower() for part in NAME_SEPARATORS.split(spaced) if part]
+
+
+def names_a_secret(segments: list[str]) -> bool:
+    if any(segment in SECRET_WORDS for segment in segments):
+        return True
+    return any(after == "key" and before in KEY_QUALIFIERS for before, after in zip(segments, segments[1:]))
+
+
+def is_non_secret_name(segments: list[str]) -> bool:
+    tail = "_".join(segments[-2:])
+    return (segments[-1] in NON_SECRET_TAILS or bool(receipts.NON_SECRET_NAME.fullmatch(tail))
+            or bool(receipts.KEY_NAMES_THAT_ARE_NOT_SECRETS.fullmatch(tail)))
+
+
 def is_secret_assignment(name: str, value: str) -> bool:
-    if receipts.NON_SECRET_NAME.search(name) or receipts.KEY_NAMES_THAT_ARE_NOT_SECRETS.search(name):
+    segments = name_segments(name)
+    if not segments or not names_a_secret(segments) or is_non_secret_name(segments):
         return False
-    has_digit = any(character.isdigit() for character in value)
-    has_letter = any(character.isalpha() for character in value)
-    is_plain = value.lower() in PLAIN_VALUES or SNAKE_IDENTIFIER.fullmatch(value)
-    return has_digit and has_letter and not is_plain
+    return value.lower() not in PLAIN_VALUES
 
 
 def refuse_secret(text: str, what: str) -> None:
@@ -511,11 +533,17 @@ def commit_message(arguments: dict, branch: str) -> str:
     return tools.clipped(f"{title}\n\n{body}" if body else title, MAX_BODY_CHARS)
 
 
+def is_secret_data_file(name: str) -> bool:
+    stem, extension = os.path.splitext(name)
+    return extension in DATA_EXTENSIONS and any(fnmatch.fnmatchcase(stem, pattern) for pattern in DATA_ONLY_STEMS)
+
+
 def is_secret_looking(path: str) -> bool:
     parts = PurePosixPath(path).parts
     name = parts[-1].lower() if parts else ""
     return (PRIVATE_FOLDER in parts[:-1] or name in SECRET_FILE_NAMES
-            or any(fnmatch.fnmatchcase(name, pattern.lower()) for pattern in SECRET_FILE_PATTERNS))
+            or any(fnmatch.fnmatchcase(name, pattern.lower()) for pattern in SECRET_FILE_PATTERNS)
+            or is_secret_data_file(name))
 
 
 def git_paths(root: Path, *words: str) -> list[str]:
