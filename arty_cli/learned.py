@@ -45,6 +45,7 @@ LEADING_CD = re.compile(r"^\s*cd\s+([\w./-]+)\s*&&\s*(.+)$", re.S)
 REMOTE_URL = re.compile(r'\[remote "origin"\][^\[]*?\burl\s*=\s*(\S+)')
 URL_CREDENTIALS = re.compile(r"(?<=//)[^/@\s]+@")
 PLAIN_FOLDER = re.compile(r"[\w./-]{1,80}")
+PLAIN_FOLDER_CHARACTERS = re.compile(r"[\w./-]+")
 PLAIN_PATH = re.compile(r"[\w./:-]+")
 PLAIN_WORD = re.compile(r"[\w.-]+")
 NUMBER_OR_AUTO = re.compile(r"\d+|auto")
@@ -290,7 +291,7 @@ def split_folder(root: Path, command: str, cwd: str) -> tuple[str, str]:
         return NO_FOLDER, ""
     if folder == ".":
         return NO_FOLDER, normalised(command)
-    given_is_plain = bool(PLAIN_FOLDER.fullmatch(given.lstrip("/") or "x")) and not given.startswith("-") \
+    given_is_plain = bool(PLAIN_FOLDER_CHARACTERS.fullmatch(given.lstrip("/") or "x")) and not given.startswith("-") \
         and ".." not in Path(given).parts
     return (folder, normalised(command)) if is_plain_folder(folder) and given_is_plain else (NO_FOLDER, "")
 

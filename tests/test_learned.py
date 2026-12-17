@@ -582,6 +582,16 @@ def test_an_absolute_cwd_inside_the_repo_is_kept_in_its_relative_form(project, t
     assert stated_lines(project, tmp_path)[0].startswith("tests: `npm test` (in web/)")
 
 
+def test_an_absolute_cwd_is_kept_however_long_the_path_to_the_repo_is(tmp_path):
+    deep_project = tmp_path / ("a-long-folder-name" * 6) / "project"
+    (deep_project / "web").mkdir(parents=True)
+    for session in ("one", "two"):
+        run(workspace_for(deep_project, learner_in(deep_project, tmp_path, session)), "npm test", PASSED,
+            cwd=str(deep_project / "web"))
+    assert len(str(deep_project / "web")) > 80
+    assert stated_lines(deep_project, tmp_path)[0].startswith("tests: `npm test` (in web/)")
+
+
 def test_an_absolute_cwd_outside_the_repo_is_rejected(project, tmp_path):
     for session in ("one", "two"):
         run(workspace_for(project, learner_in(project, tmp_path, session)), "npm test", PASSED, cwd=str(tmp_path))
