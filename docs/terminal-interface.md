@@ -133,12 +133,12 @@ Worked for 12s · 6 steps · ↓ 2.1k tokens
   running (all its parallel tool calls) has finished and before the next request to the model, it goes in as a
   message marked as a mid-job correction, and Arty acts on it in the same request. A steer typed while the model is
   writing what would be its last answer is acted on too, before the request ends. Several steers typed before that
-  point arrive together as one message, in the order you typed them. A message with an `@file` (so also a picture),
+  point arrive together as one message, in the order you typed them (a background job that finishes then goes in the same message; at the last answer only your steers count, jobs keep their own rules). A message with an `@file` or `@folder` that exists in the project (so also a picture; `@dataclass` or an address is just text),
   a `/command`, `!command`, `# note` or `?` is not a steer: it waits and runs as the next request, one after another,
   and stays in the `queued:` list until it does. A steer is only taken into the request that was running when you
   typed it; if that ended first, it runs as the next request. While Arty asks you a question (a permission, a
   choice), the box is not a steer: Enter answers the question and nothing typed then is queued. Steers are saved in
-  the conversation like any other message, so `/resume` brings them back. **Esc** stops the running request, keeping
+  the conversation like any other message, so `/resume` brings them back (an older ArtyCode showing a conversation saved with this one lists a steer as a request of its own). **Esc** stops the running request, keeping
   every step that finished (and what it showed) in the conversation and dropping only the unfinished one; the tool
   that was running is stopped with everything it started. What was queued stays queued and is held: nothing runs
   until you send a message (it goes behind what was held) or press Enter on an empty box (which sends them all). With
