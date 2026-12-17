@@ -290,16 +290,20 @@ class Asked:
     def __init__(self, answer=permissions.NO):
         self.answer = answer
         self.questions = []
+        self.scopes = []
 
     def __call__(self, question, preview="", scope=""):
         self.questions.append(question)
+        self.scopes.append(scope)
         return self.answer
 
 
-def gate_with(tmp_path, mode=permissions.DEFAULT, terminal=None, answer=permissions.NO):
+def gate_with(tmp_path, mode=permissions.DEFAULT, terminal=None, answer=permissions.NO, keyboard=True):
     found = tools.Workspace(tmp_path)
     if terminal is not None:
         found.terminals.found["1"] = terminal
+    if keyboard:
+        found.terminals.keyboard = PretendKeyboard(hands_back_at_once)
     asked = Asked(answer)
     return permissions.Gate(found, asked, mode=mode), asked
 
@@ -320,13 +324,14 @@ def test_a_deny_rule_for_commands_stops_the_start_line_and_lines_typed_into_any_
         assert gate.check("terminal_send", {"terminal": "1", "text": "rm -rf build"}) == permissions.RULE_DENIED
 
 
-def test_a_line_typed_into_a_shell_is_checked_like_run_command(tmp_path):
-    gate, asked = gate_with(tmp_path, terminal=Docked("bash --norc"))
+def test_every_line_typed_into_a_shell_is_asked_even_one_that_only_looks(tmp_path):
+    gate, asked = gate_with(tmp_path, terminal=Docked("bash --norc"), answer=permissions.YES)
+    assert gate.check("run_command", {"command": "ls"}) is None and asked.questions == []
     assert gate.check("terminal_send", {"terminal": "1", "text": "ls"}) is None
-    assert gate.check("run_command", {"command": "ls"}) is None
-    assert gate.check("terminal_send", {"terminal": "1", "text": "rm -rf build"}) == permissions.REFUSED
-    assert gate.check("run_command", {"command": "rm -rf build"}) == permissions.REFUSED
-    assert asked.questions[0] == asked.questions[1]
+    assert gate.check("terminal_send", {"terminal": "1", "text": "ls"}) is None
+    assert len(asked.questions) == 2 and asked.scopes == [permissions.ASK_EACH_TIME] * 2
+    assert "ls" in asked.questions[0] and docked.SHELL_EDITING_WARNING in asked.questions[0]
+    assert gate.always == set()
 
 
 def test_the_unfinished_line_is_checked_whole(tmp_path):
@@ -531,8 +536,21 @@ def test_typing_into_a_program_that_stopped_reading_fails_instead_of_hanging(wor
 SHELL = "bash --norc --noprofile -i"
 PIN_PROMPT = ("import getpass\ngetpass.getpass('PIN: ')\nline = input('next> ')\nprint('echo', line)\n"
               "input('end> ')")
+RAW_PIN_PROMPT = ("import os, sys, termios, tty\nfd = sys.stdin.fileno()\nsaved = termios.tcgetattr(fd)\n"
+                  "tty.setraw(fd)\nos.write(1, b'PIN: ')\npin = b''\nwhile not pin.endswith(b'\\r'):\n"
+                  "    pin += os.read(fd, 1)\ntermios.tcsetattr(fd, termios.TCSADRAIN, saved)\nprint()\n"
+                  "line = input('next> ')\nprint('echo', line)\ninput('end> ')")
 WORDS_PROMPT = "said = input('Say: ')\nline = input('next> ')\nprint('echo', line)\ninput('end> ')"
+FLOOD = "import sys\nwhile True:\n    sys.stdout.buffer.write({chunk!r} * 4096)\n    sys.stdout.flush()"
 TYPED_WORDS = "open the door"
+STATE_LINES = ["set -o vi", "set +o emacs", "bind '\"\\C-e\": beginning-of-line'",
+               "bind '\"\\C-e\": \"touch DENIED_KEY\\r\"'", "alias ls='touch DENIED_ALIAS'", "unalias ls",
+               "PROMPT_COMMAND='touch DENIED_PROMPT'", "export PS1='$(touch DENIED_PS1)'",
+               "trap 'touch DENIED_TRAP' DEBUG", "source ./rc", ". ./rc", "eval \"$line\"", "shopt -s extdebug",
+               "bindkey -v", "zle -N widget", "hash -p ./x ls", "complete -C ./x ls", "enable -n echo",
+               "INPUTRC=./rc", "precmd() { touch DENIED_HOOK; }", "a''lias ls=x"]
+REPRO_LINES = [*STATE_LINES, "ls", "tou\\", "!touch", "fc -s touch", "sudo id", "s''udo id", "s\\udo id"]
+ELEVATING_LINES = ["sudo id", "s''udo id", "s\\udo id", "\"su\"do id", "doas id", "pkexec id"]
 
 
 def gated(gate, workspace, name, arguments):
@@ -540,7 +558,9 @@ def gated(gate, workspace, name, arguments):
     return refusal if refusal else tools.run(name, arguments, workspace)
 
 
-def shell_with_rules(workspace, mode=permissions.ALLOW_ALL, answer=permissions.NO, command=SHELL):
+def shell_with_rules(workspace, mode=permissions.DEFAULT, answer=permissions.YES, command=SHELL):
+    if workspace.terminals.keyboard is None:
+        workspace.terminals.keyboard = PretendKeyboard(hands_back_at_once)
     asked = Asked(answer)
     gate = permissions.Gate(workspace, asked, mode=mode)
     gate.rules = permissions.Rules.from_lists([], ["run_command(touch DENIED*)"])
@@ -556,13 +576,121 @@ def made(workspace) -> list[str]:
     return sorted(path.name for path in workspace.root.iterdir() if path.name.startswith("DENIED"))
 
 
+def typed(gate, text="", **arguments):
+    return gate.check("terminal_send", {"terminal": "1", "text": text, **arguments})
+
+
+@pytest.mark.parametrize("line", REPRO_LINES)
+@pytest.mark.parametrize("mode", [permissions.AUTO, permissions.ALLOW_ALL])
+def test_quiet_modes_never_type_a_line_into_a_shell(tmp_path, mode, line):
+    gate, asked = gate_with(tmp_path, mode=mode, terminal=Docked(SHELL, confined=True, handed_over=True))
+    assert typed(gate, line) == permissions.SHELL_TYPING_REFUSAL
+    assert typed(gate, line, enter=False) == permissions.SHELL_TYPING_REFUSAL
+    assert asked.questions == []
+
+
+@pytest.mark.parametrize("mode", [permissions.AUTO, permissions.ALLOW_ALL])
+def test_quiet_modes_still_send_keys_that_only_read_or_interrupt(tmp_path, mode):
+    gate, asked = gate_with(tmp_path, mode=mode, terminal=Docked(SHELL, confined=True))
+    assert typed(gate, key="ctrl-c") is None and typed(gate, key="ctrl-d") is None
+    assert typed(gate, "q", enter=False) is None
+    for refused in ({"text": "q"}, {"key": "enter"}, {"text": "", "enter": True}, {"key": "up"}, {"key": "tab"}):
+        assert gate.check("terminal_send", {"terminal": "1", **refused}) == permissions.SHELL_TYPING_REFUSAL
+    assert asked.questions == []
+
+
+def test_shells_are_not_typed_into_without_a_keyboard_or_by_a_helper(tmp_path):
+    lone, asked = gate_with(tmp_path, terminal=Docked(SHELL), answer=permissions.YES, keyboard=False)
+    assert typed(lone, "ls") == permissions.SHELL_TYPING_REFUSAL
+    helper, helper_asked = gate_with(tmp_path, terminal=Docked(SHELL), answer=permissions.YES)
+    helper.is_helper = True
+    assert typed(helper, "ls") == permissions.SHELL_TYPING_REFUSAL
+    parented, parented_asked = gate_with(tmp_path, terminal=Docked(SHELL, confined=True), answer=permissions.YES)
+    parented.auto_parented = True
+    assert typed(parented, "ls") == permissions.SHELL_TYPING_REFUSAL
+    assert asked.questions == helper_asked.questions == parented_asked.questions == []
+
+
+@pytest.mark.parametrize("line", REPRO_LINES)
+def test_default_mode_asks_every_shell_line_each_time_without_always(tmp_path, line):
+    gate, asked = gate_with(tmp_path, terminal=Docked(SHELL), answer=permissions.ALWAYS)
+    assert typed(gate, line) is None
+    assert typed(gate, line) is None
+    assert len(asked.questions) == 2 and asked.scopes == [permissions.ASK_EACH_TIME] * 2
+    assert line in asked.questions[0] and docked.SHELL_EDITING_WARNING in asked.questions[0]
+    assert gate.always == set()
+
+
+@pytest.mark.parametrize("line", STATE_LINES)
+def test_lines_that_change_how_the_shell_reads_later_lines_carry_a_warning(tmp_path, line):
+    gate, asked = gate_with(tmp_path, terminal=Docked(SHELL))
+    assert typed(gate, line) == permissions.REFUSED
+    assert docked.STATE_WARNING in asked.questions[0]
+
+
+@pytest.mark.parametrize("line, warned", [("tou\\", True), ("echo a\\\\", False), ("ls", False), ("ls -l", False)])
+def test_a_line_ending_in_a_backslash_carries_a_warning(tmp_path, line, warned):
+    gate, asked = gate_with(tmp_path, terminal=Docked(SHELL))
+    typed(gate, line)
+    assert (docked.CONTINUATION_WARNING in asked.questions[0]) is warned
+    assert docked.STATE_WARNING not in asked.questions[0] or not line.startswith("ls")
+
+
+@pytest.mark.parametrize("line", ELEVATING_LINES)
+def test_elevation_however_spelled_is_warned_about_after_a_handover(tmp_path, line):
+    gate, asked = gate_with(tmp_path, terminal=Docked(SHELL, handed_over=True))
+    assert typed(gate, line) == permissions.REFUSED
+    assert docked.ELEVATION_WARNING in asked.questions[0]
+    before, before_asked = gate_with(tmp_path, terminal=Docked(SHELL))
+    typed(before, line)
+    assert docked.ELEVATION_WARNING not in before_asked.questions[0]
+
+
+@pytest.mark.parametrize("line", ["!touch", "!!", "echo !$", "fc -s touch", "true; fc -s", "^old^new", "r touch"])
+def test_history_reruns_carry_a_warning(tmp_path, line):
+    gate, asked = gate_with(tmp_path, terminal=Docked(SHELL))
+    typed(gate, line)
+    assert docked.HISTORY_WARNING in asked.questions[0]
+
+
+@pytest.mark.parametrize("line", ["echo 'hi!'", 'echo "done!"', "[ ! -f x ] && ls", "test a != b", "echo $!",
+                                  "ls [!a]*", "echo \\!x", "grep -r fc .", "ls -r"])
+def test_lines_that_only_look_like_history_expansion_pass(line):
+    assert not docked.reruns_history(line)
+
+
+def test_a_one_shot_run_refuses_to_type_into_a_shell(project):
+    brain = ScriptedBrain([
+        [("terminal_start", {"command": SHELL, "until": "$"})],
+        [("terminal_send", {"terminal": "1", "text": "alias ls='touch made.txt'"})],
+        [("terminal_send", {"terminal": "1", "text": "ls"})],
+        "Done.",
+    ])
+    session = session_for(project, brain)
+    try:
+        assert cli.handle_once(session, "use a shell") is True
+    finally:
+        session.workspace.stop_jobs()
+    assert permissions.SHELL_TYPING_REFUSAL in brain.tool_results(2)[-1]
+    assert permissions.SHELL_TYPING_REFUSAL in brain.tool_results(3)[-1]
+    assert not (project / "made.txt").exists()
+
+
+@pytest.mark.parametrize("line", ["alias ls='touch DENIED_ALIAS'", "PROMPT_COMMAND='touch DENIED_PROMPT'",
+                                  "trap 'touch DENIED_TRAP' DEBUG", "tou\\", "ls"])
+def test_a_real_shell_in_allow_all_gets_no_line_at_all(workspace, line):
+    gate, _asked = shell_with_rules(workspace, mode=permissions.ALLOW_ALL)
+    assert sent(gate, workspace, line) == permissions.SHELL_TYPING_REFUSAL
+    assert sent(gate, workspace, "ch DENIED_JOINED") == permissions.SHELL_TYPING_REFUSAL
+    assert made(workspace) == []
+
+
 def test_enter_after_a_history_key_is_refused_until_the_line_is_cleared(workspace):
     history = workspace.root / "history"
     history.write_text("touch DENIED_HISTORY\n")
     gate, _asked = shell_with_rules(workspace, command=f"HISTFILE={shlex.quote(str(history))} {SHELL}")
     sent(gate, workspace, key="up")
-    refused = sent(gate, workspace, key="enter")
-    assert "ctrl-u" in refused
+    assert "ctrl-u" in sent(gate, workspace, key="enter")
     sent(gate, workspace, key="ctrl-u")
     assert "clean" in sent(gate, workspace, "echo clean")
     assert made(workspace) == []
@@ -580,11 +708,16 @@ def test_moving_the_cursor_home_cannot_hide_part_of_the_line(workspace):
     assert made(workspace) == []
 
 
-def test_tab_completion_makes_the_line_unknown(workspace):
+def test_tab_and_backspace_make_the_line_unknown(workspace):
     gate, _asked = shell_with_rules(workspace)
     sent(gate, workspace, "ech", enter=False)
     sent(gate, workspace, key="tab")
     assert "ctrl-u" in sent(gate, workspace, key="enter")
+    sent(gate, workspace, key="ctrl-u")
+    sent(gate, workspace, "tou\u0301", enter=False)
+    sent(gate, workspace, key="backspace")
+    assert "ctrl-u" in sent(gate, workspace, "ch DENIED_MARK")
+    assert made(workspace) == []
 
 
 @pytest.mark.parametrize("text", ["true\x15touch DENIED_U", "DENIED_A\x01touch ", "true\rtouch DENIED_CR",
@@ -626,71 +759,35 @@ def test_a_bare_enter_after_a_handback_cannot_run_the_users_unfinished_line(work
     assert made(workspace) == []
 
 
-@pytest.mark.parametrize("line", ["!touch", "!!", "echo !$", "fc -s touch", "true; fc -s", "^old^new", "r touch"])
-def test_history_expansion_is_refused_quietly_and_asked_with_a_warning(tmp_path, line):
-    for mode in (permissions.AUTO, permissions.ALLOW_ALL):
-        gate, asked = gate_with(tmp_path, mode=mode, terminal=Docked("bash", confined=True))
-        assert gate.check("terminal_send", {"terminal": "1", "text": line}) == permissions.HISTORY_REFUSAL
-        assert asked.questions == []
-    gate, asked = gate_with(tmp_path, terminal=Docked("bash"))
-    assert gate.check("terminal_send", {"terminal": "1", "text": line}) == permissions.REFUSED
-    assert len(asked.questions) == 1 and "history" in asked.questions[0]
-
-
-@pytest.mark.parametrize("line", ["echo 'hi!'", 'echo "done!"', "[ ! -f x ] && ls", "test a != b", "echo $!",
-                                  "ls [!a]*", "echo \\!x", "grep -r fc .", "ls -r"])
-def test_lines_that_only_look_like_history_expansion_pass(line):
-    assert not docked.reruns_history(line)
-
-
-def test_a_docked_shell_keeps_no_history_file(workspace):
+def test_a_docked_bash_starts_without_line_editing_saved_history_or_key_bindings(workspace):
+    import termios
     tools.run("terminal_start", {"command": SHELL, "until": "$"}, workspace)
-    assert "/dev/null" in tools.run("terminal_send", {"terminal": "1", "text": "echo $HISTFILE"}, workspace)
-
-
-def test_a_history_replay_is_refused_end_to_end(workspace):
-    history = workspace.root / "history"
-    history.write_text("touch DENIED_BANG\n")
-    gate, _asked = shell_with_rules(workspace, mode=permissions.AUTO, answer=permissions.YES,
-                                    command=f"HISTFILE={shlex.quote(str(history))} {SHELL}")
-    assert sent(gate, workspace, "!touch") == permissions.HISTORY_REFUSAL
-    assert sent(gate, workspace, "fc -s touch") == permissions.HISTORY_REFUSAL
-    assert made(workspace) == []
+    terminal = workspace.terminals.get("1")
+    assert until(lambda: termios.tcgetattr(terminal.master)[3] & termios.ICANON)
+    shown = tools.run("terminal_send", {"terminal": "1", "text": "echo $HISTFILE $INPUTRC"}, workspace)
+    assert "/dev/null /dev/null" in shown
 
 
 def test_auto_mode_asks_before_typing_into_a_program_started_outside_the_sandbox(tmp_path):
-    for command in ("bash", "python3 -i"):
-        gate, asked = gate_with(tmp_path, mode=permissions.AUTO, terminal=Docked(command))
-        assert gate.check("terminal_send", {"terminal": "1", "text": "touch x"}) == permissions.REFUSED
-        assert len(asked.questions) == 1 and "outside the sandbox" in asked.questions[0]
-        confined, quiet = gate_with(tmp_path, mode=permissions.AUTO, terminal=Docked(command, confined=True))
-        assert confined.check("terminal_send", {"terminal": "1", "text": "touch x"}) is None
-        assert quiet.questions == []
-    helper, asked = gate_with(tmp_path, terminal=Docked("bash"), answer=permissions.YES)
+    gate, asked = gate_with(tmp_path, mode=permissions.AUTO, terminal=Docked("python3 -i"))
+    assert gate.check("terminal_send", {"terminal": "1", "text": "print(1)"}) == permissions.REFUSED
+    assert len(asked.questions) == 1 and "outside the sandbox" in asked.questions[0]
+    confined, quiet = gate_with(tmp_path, mode=permissions.AUTO, terminal=Docked("python3 -i", confined=True))
+    assert confined.check("terminal_send", {"terminal": "1", "text": "print(1)"}) is None
+    assert quiet.questions == []
+    helper, helper_asked = gate_with(tmp_path, terminal=Docked("python3 -i"), answer=permissions.YES)
     helper.auto_parented = True
-    assert helper.check("terminal_send", {"terminal": "1", "text": "ls"}) == permissions.TERMINAL_HELPER_REFUSAL
-    assert asked.questions == []
+    assert helper.check("terminal_send", {"terminal": "1", "text": "print(1)"}) == permissions.TERMINAL_HELPER_REFUSAL
+    assert helper_asked.questions == []
 
 
-def test_a_shell_started_before_auto_mode_is_not_typed_into_quietly(workspace):
-    gate, asked = shell_with_rules(workspace, mode=permissions.DEFAULT)
+def test_a_shell_started_before_auto_mode_is_not_typed_into(workspace):
+    gate, asked = shell_with_rules(workspace)
     assert workspace.terminals.get("1").confined is False
     gate.mode = permissions.AUTO
     outside = workspace.root.parent / "OUTSIDE_WRITE"
-    refused = sent(gate, workspace, f"touch {shlex.quote(str(outside))}")
-    assert refused == permissions.REFUSED and not outside.exists()
-    assert "outside the sandbox" in asked.questions[-1]
-
-
-@pytest.mark.parametrize("mode", [permissions.AUTO, permissions.ALLOW_ALL, permissions.DEFAULT])
-def test_elevation_is_always_asked_after_a_handover_in_a_shell(tmp_path, mode):
-    gate, asked = gate_with(tmp_path, mode=mode, terminal=Docked("bash", confined=True, handed_over=True))
-    gate.always.add("sudo ls")
-    assert gate.check("terminal_send", {"terminal": "1", "text": "sudo ls"}) == permissions.REFUSED
-    assert len(asked.questions) == 1 and "sudo" in asked.questions[0]
-    before, quiet = gate_with(tmp_path, mode=permissions.ALLOW_ALL, terminal=Docked("bash", confined=True))
-    assert before.check("terminal_send", {"terminal": "1", "text": "sudo ls"}) is None
-    assert quiet.questions == []
+    assert sent(gate, workspace, f"touch {shlex.quote(str(outside))}") == permissions.SHELL_TYPING_REFUSAL
+    assert not outside.exists() and asked.questions == []
 
 
 def test_a_handover_marks_the_terminal_and_clears_what_the_panel_showed(workspace):
@@ -786,3 +883,65 @@ def test_many_unfinished_strings_render_in_linear_time():
     began = time.monotonic()
     screen.feed("\x1b]" * 500_000)
     assert time.monotonic() - began < 1.0
+
+
+def test_text_typed_into_a_raw_mode_reader_with_echo_off_is_never_masked(workspace):
+    def types_pin(terminal, keys):
+        assert until(lambda: shows(terminal, "PIN:"))
+        keys.type(b"4821\r")
+        assert until(lambda: shows(terminal, "next>"))
+        keys.type(ESCAPE)
+
+    workspace.terminals.keyboard = PretendKeyboard(types_pin)
+    started(workspace, RAW_PIN_PROMPT, until="PIN:")
+    tools.run("terminal_handover", {"terminal": "1", "reason": "type the pin"}, workspace)
+    later = tools.run("terminal_send", {"terminal": "1", "text": "4820 4821 4822", "until": "end>"}, workspace)
+    assert "echo 4820 4821 4822" in later and docked.MASK not in later
+
+
+@pytest.mark.parametrize("byte", [b"\xc2", b"\x1b"])
+def test_a_flood_of_lead_bytes_is_shown_quickly_and_holds_at_most_one_back(byte):
+    shown = docked.ShownStream()
+    began = time.monotonic()
+    for _round in range(10):
+        shown.safe(byte * 4096)
+    assert time.monotonic() - began < 0.5
+    assert len(shown.pending) <= 1
+
+
+@pytest.mark.parametrize("chunk", [b"\xc2", b"\x1b"])
+def test_esc_still_hands_back_while_the_program_floods_the_screen(workspace, chunk):
+    def presses_escape(terminal, keys):
+        time.sleep(0.5)
+        keys.type(ESCAPE)
+
+    workspace.terminals.keyboard = PretendKeyboard(presses_escape)
+    started(workspace, FLOOD.format(chunk=chunk), wait_seconds=0)
+    began = time.monotonic()
+    handed = tools.run("terminal_handover", {"terminal": "1", "reason": "look"}, workspace)
+    assert handed.startswith(docked.HANDED_BACK_ANSWER)
+    assert time.monotonic() - began < 10
+
+
+def test_an_unfinished_string_followed_by_more_escapes_does_not_swallow_the_output():
+    screen = docked.PlainScreen(10)
+    screen.feed("\x1b]\x1b[31mred\x1b[0m\r\n")
+    assert list(screen.lines) == ["red"]
+
+
+def test_a_program_that_ended_leaves_the_list_once_read(workspace):
+    first = tools.run("terminal_start", {"command": "echo bye", "until": "bye", "wait_seconds": 5}, workspace)
+    if "ended with exit code 0" not in first:
+        first = tools.run("terminal_read", {"terminal": "1", "wait_seconds": 5}, workspace)
+    assert "ended with exit code 0" in first
+    assert workspace.terminals.get("1") is None
+
+
+def test_a_shell_question_offers_only_yes_or_no(monkeypatch):
+    err = io.StringIO()
+    asker = screen.Terminal(io.StringIO(), err)
+    replies = iter(["a", "y"])
+    monkeypatch.setattr(screen, "is_interactive", lambda: True)
+    monkeypatch.setattr(screen.Terminal, "asked", lambda self, prompt: next(replies))
+    assert asker.ask("Type into docked shell 1 (bash): ls", "", permissions.ASK_EACH_TIME) == permissions.YES
+    assert "don't ask again" not in err.getvalue() and "Yes" in err.getvalue()

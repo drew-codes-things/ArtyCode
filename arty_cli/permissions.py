@@ -198,18 +198,15 @@ SESSION_PREFIX_MARK = "run_command prefix:"
 TYPING_MARK = "terminal typing:"
 TYPING_QUESTION = ("Type into docked terminal {number} ({program}): {text}? This program runs what you type; "
                    "always lets every later line typed into it run")
+SHELL_TYPING_QUESTION = "Type into docked shell {number} ({program}){then}: {text}"
+THEN_ENTER, WITHOUT_ENTER = ", then press Enter", " (no Enter)"
+SHELL_TYPING_REFUSAL = ("Not done: this terminal is a shell; run commands with run_command, or switch to default mode "
+                        "to drive this shell line by line. Keys that only read or interrupt (ctrl-c, ctrl-d, q "
+                        "without Enter) still work.")
 UNCONFINED_TERMINAL_QUESTION = ("Type into docked terminal {number} ({program}), which runs outside the sandbox: "
                                 "{text}? Auto mode runs only confined programs without asking")
-HISTORY_QUESTION = ("Type into docked terminal {number} ({program}): {text}? Warning: this reruns earlier shell "
-                    "history, so ArtyCode can't tell what will run")
-ELEVATION_AFTER_HANDOVER_QUESTION = ("Type into docked terminal {number} ({program}): {text}? Warning: you typed in "
-                                     "this terminal before, so this may run as an administrator without asking for "
-                                     "a password")
-HISTORY_REFUSAL = ("Not done: the line reruns earlier shell history (! expansion, ^old^new, fc or r), so ArtyCode "
-                   "can't check what would run. Type the whole command out instead.")
-TERMINAL_HELPER_REFUSAL = ("Not done: a helper working for an auto session doesn't type this into a docked terminal "
-                           "(it runs outside the sandbox, or it asks for administrator rights after the user typed "
-                           "there). Say in your answer what you could not do.")
+TERMINAL_HELPER_REFUSAL = ("Not done: a helper working for an auto session doesn't type into a docked program that "
+                           "runs outside the sandbox. Say in your answer what you could not do.")
 MAX_SUBCOMMAND_WORDS = 2
 PROGRAM_WORD = re.compile(r"^[A-Za-z0-9_./+-]+$")
 SUBCOMMAND_WORD = re.compile(r"^[a-z][a-z0-9_:-]*$")
@@ -300,6 +297,7 @@ STANDARD_INPUT_FILES = {"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
 SCRIPT_FILE_OPTION = "-f"
 TEE_PROGRAM = "tee"
 KEEP_OR_PUT_BACK = "\0keep-or-put-back"
+ASK_EACH_TIME = "\0each-time"
 SSH_RESOLVE_SECONDS = 5
 SSH_USER_SETTING = "user"
 SSH_USER_CONFIG = Path(".ssh") / "config"
@@ -1290,6 +1288,21 @@ def typing_question(question: str, terminal, line: str) -> str:
     return question.format(number=terminal.number, program=terminal.command, text=line)
 
 
+def shell_typing_question(terminal, line: str, pressed_enter: bool) -> str:
+    asked = SHELL_TYPING_QUESTION.format(number=terminal.number, program=terminal.command, text=line,
+                                         then=THEN_ENTER if pressed_enter else WITHOUT_ENTER)
+    return " ".join([asked, docked.SHELL_EDITING_WARNING, *shell_line_warnings(terminal, line)])
+
+
+def shell_line_warnings(terminal, line: str) -> list[str]:
+    elevates = any(elevation.mentions_elevation_loosely(seen) for seen in (line, docked.unquoted(line)))
+    found = [(docked.changes_shell_state(line), docked.STATE_WARNING),
+             (docked.continues_line(line), docked.CONTINUATION_WARNING),
+             (docked.reruns_history(line), docked.HISTORY_WARNING),
+             (terminal.handed_over and elevates, docked.ELEVATION_WARNING)]
+    return [warning for applies, warning in found if applies]
+
+
 def hides_its_programs(command: str) -> bool:
     if not command.strip():
         return False
@@ -2171,6 +2184,7 @@ class Gate:
         self.instead = None
         self.notice = None
         self.auto_parented = False
+        self.is_helper = False
         self.last_plan = ""
         self.build_plan = None
         self.on_plan_approved = None
@@ -2457,22 +2471,33 @@ class Gate:
         refusal = docked.typing_refusal(found, typed, key, enter)
         if refusal:
             return refusal
+        if found.is_shell:
+            return self.check_shell_typing(found, typed, key, enter)
         if not typed.strip():
             return None
-        line = found.pending_line + typed
-        return self.check_shell_line(found, line) if found.is_shell else self.check_program_line(found, line)
+        return self.check_program_line(found, found.pending_line + typed)
 
-    def check_shell_line(self, terminal, line: str) -> str | None:
-        denied = self.rule_refusal("run_command", {"command": line})
+    def check_shell_typing(self, terminal, typed: str, key: str, enter: bool) -> str | None:
+        if docked.only_reads_or_interrupts(typed, key, enter):
+            return None
+        line = terminal.pending_line + typed
+        denied = self.rule_refusal("run_command", {"command": line}) if line.strip() else None
         if denied:
             return denied
-        if docked.reruns_history(line):
-            if self.mode in QUIET_MODES or self.runs_like_auto():
-                return HISTORY_REFUSAL
-            return self.confirm(typing_question(HISTORY_QUESTION, terminal, line))
-        if terminal.handed_over and elevation.mentions_elevation_loosely(line):
-            return self.confirm_typing(typing_question(ELEVATION_AFTER_HANDOVER_QUESTION, terminal, line))
-        return self.check("run_command", {"command": line}) or self.confirm_unconfined(terminal, line)
+        if not self.drives_shells():
+            return SHELL_TYPING_REFUSAL
+        pressed_enter = docked.submits(typed, key, enter)
+        if not typed and not pressed_enter:
+            return None
+        return self.confirm_each_time(shell_typing_question(terminal, line, pressed_enter))
+
+    def drives_shells(self) -> bool:
+        terminals = getattr(self.workspace, "terminals", None)
+        has_keyboard = terminals is not None and terminals.keyboard is not None
+        return has_keyboard and self.mode not in QUIET_MODES and not self.runs_like_auto() and not self.is_helper
+
+    def confirm_each_time(self, question: str) -> str | None:
+        return None if self.ask(question, "", ASK_EACH_TIME) in AGREEING else self.refused()
 
     def check_program_line(self, terminal, line: str) -> str | None:
         for piece in line.splitlines():

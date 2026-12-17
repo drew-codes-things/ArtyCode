@@ -48,7 +48,11 @@ NAMED_KEYS = {"enter": "\r", "tab": "\t", "escape": "\x1b", "backspace": "\x7f",
 LINE_CLEARING_KEYS = ("ctrl-c", "ctrl-u", "enter")
 UNTRACKED_KEYS = frozenset({"tab", "escape", "up", "down", "right", "left", "home", "end", "pageup", "pagedown"})
 SHELL_LINE_CLEAR = "\x05\x15"
-NO_HISTORY_FILE = "export HISTFILE=/dev/null; "
+SHELL_SETUP = "export HISTFILE=/dev/null INPUTRC=/dev/null; "
+BASH_AT_START = re.compile(r"^((?:\w+=\S*\s+)*(?:\S*/)?bash)(?=\s|$)")
+NO_LINE_EDITING = " --noediting"
+READ_OR_INTERRUPT_KEYS = ("ctrl-c", "ctrl-d")
+QUIT_TEXT = "q"
 SHELL_PROGRAMS = frozenset({"sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "ash", "busybox",
                             "pwsh", "powershell", "nu", "xonsh", "elvish", "rbash", "yash"})
 SHELL_OPENERS = frozenset({"ssh", "mosh", "telnet", "su", "sudo", "doas", "pkexec", "run0", "machinectl", "nsenter",
@@ -60,6 +64,13 @@ SHELL_WORD = re.compile(r"(?<![\w.-])(?:" + "|".join(sorted(map(re.escape, SHELL
 CONTROL_IN_TEXT = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 HISTORY_COMMAND = re.compile(r"(?:^|[;&|(`\n]|\$\()\s*(?:\w+=\S*\s+)*(?:builtin\s+|command\s+)?(?:fc|r)(?=\s|$|[;&|)])")
 QUICK_SUBSTITUTION = re.compile(r"(?:^|\n)\s*\^")
+STATE_COMMAND = re.compile(r"(?:^|[;&|(`{\n]|\$\(|\bthen|\bdo|\belse)\s*(?:\w+=\S*\s+)*(?:builtin\s+|command\s+)?"
+                           r"(?:alias|unalias|bind|bindkey|zle|trap|shopt|enable|source|\.|eval|setopt|unsetopt|"
+                           r"set\s+[-+]\w*o|hash\s+-\w*p|complete\s.*-[CF]|function\s+(?:precmd|preexec)|"
+                           r"precmd|preexec)(?=\s|$|[;&|()])")
+STATE_VARIABLE = re.compile(r"\b(?:PROMPT_COMMAND|PS0|PS1|PS2|PS4|BASH_ENV|ENV|INPUTRC|precmd_functions|"
+                            r"preexec_functions)\b")
+QUOTING = re.compile(r"[\\'\"]")
 NOT_EXPANDED_AFTER_BANG = " \t\n=("
 NOT_EXPANDED_BEFORE_BANG = "${["
 HIDDEN_TYPING_BREAK = "\r"
@@ -81,9 +92,15 @@ NOT_READING = ("docked terminal {number} isn't taking its input (the program has
                "read its output or stop it")
 CONTROL_REFUSAL = ("text for a docked terminal can't hold control characters or escape sequences (only \\n, which "
                    "presses Enter); press keys with key instead, one at a time")
+SHELL_EDITING_WARNING = "Line editing in this shell can change what runs; this program runs what you type."
+STATE_WARNING = ("Warning: this line changes how the shell reads or runs later lines (an alias, key binding, trap, "
+                 "option, prompt hook or sourced file).")
+CONTINUATION_WARNING = "Warning: the line ends in a backslash, so the next line joins it."
+HISTORY_WARNING = "Warning: this reruns earlier shell history, so the text shown isn't what runs."
+ELEVATION_WARNING = "Warning: you typed a password in this terminal; this line may run as root."
 LINE_UNKNOWN_REFUSAL = ("the line in docked terminal {number} may hold text ArtyCode can't check (after a key that "
-                        "edits it out of sight, such as an arrow, tab or home, or after the user typed in it), so "
-                        "Enter is refused until it is cleared: send key ctrl-u, then type the whole line")
+                        "edits it out of sight, such as an arrow, tab, home or backspace, or after the user typed "
+                        "in it), so Enter is refused until it is cleared: send key ctrl-u, then type the whole line")
 TOO_LONG = f"text is longer than {MAX_SEND_CHARS} characters; type it in parts or write it to a file"
 UNKNOWN_KEY = "key must be one of {keys}"
 HANDED_BACK_NOTE = ("[the user typed in the terminal here and handed it back; what was shown while they held the "
@@ -105,9 +122,10 @@ STRING_ESCAPE = re.compile(r"\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)")
 OTHER_ESCAPE = re.compile(r"\x1b[ -/]*[0-~]")
 UNFINISHED_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*|[\]P_^X][^\x07]*\x1b?|[ -/]*)?\Z")
 TYPED_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|O.|.)?")
-SHOWN_STRING = re.compile(rb"[\x1b\xc2]*\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)")
-SHOWN_EIGHT_BIT = re.compile(rb"[\x1b\xc2]*\xc2[\x80-\x9f]")
-HELD_TAIL = b"\x1b\xc2"
+SHOWN_STRING = re.compile(rb"\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)")
+SHOWN_EIGHT_BIT = re.compile(rb"\xc2[\x80-\x9f]")
+LEAD_RUN = re.compile(rb"[\x1b\xc2]{2,}")
+EIGHT_BIT_LEAD = b"\xc2"
 SHOWN_UNFINISHED = re.compile(rb"\x1b(?:[\]P_^X][^\x07]*\x1b?)?\Z")
 ERASE_KEYS = ("\x7f", "\b")
 CLEAR_LINE_KEY = "\x15"
@@ -164,11 +182,37 @@ def bang_expands(line: str, index: int, quote: str) -> bool:
     return index == 0 or line[index - 1] not in NOT_EXPANDED_BEFORE_BANG
 
 
+def unquoted(line: str) -> str:
+    return QUOTING.sub("", line)
+
+
+def changes_shell_state(line: str) -> bool:
+    return any(STATE_COMMAND.search(seen) or STATE_VARIABLE.search(seen) for seen in (line, unquoted(line)))
+
+
+def continues_line(line: str) -> bool:
+    last = line.rstrip("\n").rsplit("\n", 1)[-1]
+    return (len(last) - len(last.rstrip("\\"))) % 2 == 1
+
+
+def submits(text: str, key: str, enter: bool) -> bool:
+    return key == "enter" or "\n" in text or (enter and not key)
+
+
+def only_reads_or_interrupts(text: str, key: str, enter: bool) -> bool:
+    if text not in ("", QUIT_TEXT):
+        return False
+    return key in READ_OR_INTERRUPT_KEYS if key else not enter
+
+
+def without_line_editing(command: str) -> str:
+    return BASH_AT_START.sub(lambda found: found.group(1) + NO_LINE_EDITING, command, count=1)
+
+
 def typing_refusal(terminal, text: str, key: str, enter: bool) -> str:
     if CONTROL_IN_TEXT.search(text):
         return CONTROL_REFUSAL
-    submits = key == "enter" or "\n" in text or (enter and not key)
-    if terminal.is_shell and terminal.line_unknown and submits:
+    if terminal.is_shell and terminal.line_unknown and submits(text, key, enter):
         return LINE_UNKNOWN_REFUSAL.format(number=terminal.number)
     return ""
 
@@ -210,7 +254,8 @@ class PlainScreen:
         found = STRING_ESCAPE.match(text, index)
         if found:
             return found.end()
-        if len(text) - index <= MAX_PENDING_ESCAPE and UNFINISHED_ESCAPE.match(text, index):
+        last = text.find("\x1b", index + 1) < 0
+        if last and len(text) - index <= MAX_PENDING_ESCAPE and UNFINISHED_ESCAPE.match(text, index):
             self.pending = text[index:]
             return -1
         found = OTHER_ESCAPE.match(text, index)
@@ -295,14 +340,16 @@ class ShownStream:
 
     def safe(self, data: bytes) -> bytes:
         data, self.pending = self.pending + data, b""
+        data = LEAD_RUN.sub(lambda found: found.group()[-1:], data)
         kept = SHOWN_EIGHT_BIT.sub(b"", SHOWN_STRING.sub(b"", data))
         start = kept.rfind(ESCAPE_KEY)
         if start >= 0 and SHOWN_UNFINISHED.match(kept, start) and len(kept) - start <= MAX_PENDING_ESCAPE:
             self.pending = kept[start:]
             return kept[:start]
-        shown = kept.rstrip(HELD_TAIL)
-        self.pending = kept[len(shown):]
-        return shown
+        if kept.endswith(EIGHT_BIT_LEAD):
+            self.pending = EIGHT_BIT_LEAD
+            return kept[:-1]
+        return kept
 
 
 def typed_lines(chunks: list[str]) -> list[str]:
@@ -425,16 +472,25 @@ class DockedTerminal:
         with self.lock:
             return self.user_view.last_rows(count)
 
-    def reads_hidden_input(self) -> bool:
+    def local_modes(self) -> int | None:
         import termios
         with self.lock:
             if self.closing.is_set():
-                return False
+                return None
             try:
-                local = termios.tcgetattr(self.master)[3]
+                return termios.tcgetattr(self.master)[3]
             except (termios.error, OSError):
-                return False
-        return not local & termios.ECHO and bool(local & termios.ICANON)
+                return None
+
+    def reads_hidden_input(self) -> bool:
+        import termios
+        local = self.local_modes()
+        return local is not None and not local & termios.ECHO and bool(local & termios.ICANON)
+
+    def echo_is_off(self) -> bool:
+        import termios
+        local = self.local_modes()
+        return local is not None and not local & termios.ECHO
 
     def held_by_user(self) -> bool:
         with self.lock:
@@ -492,13 +548,13 @@ class DockedTerminal:
         elif key in LINE_CLEARING_KEYS:
             typed, self.line_unknown = "", False
         elif key == "backspace":
-            typed = typed[:-1]
+            typed, self.line_unknown = typed[:-1], True
         elif key == "space":
             typed += " "
         self.pending_line = typed
 
     def type_for_user(self, data: bytes) -> None:
-        hidden = self.reads_hidden_input()
+        hidden = self.echo_is_off()
         self.typed.append(HIDDEN_TYPING_BREAK if hidden else data.decode("utf-8", errors="replace"))
         self.write(data, USER)
 
@@ -588,6 +644,8 @@ class Terminals:
     def start(self, command: str, spawn: Callable[[int], object]) -> DockedTerminal:
         if not SUPPORTED:
             raise DockedError(NOT_HERE)
+        for ended in [terminal for terminal in self.listed() if not terminal.is_running()]:
+            self.forget(ended)
         with self.lock:
             running = [terminal for terminal in self.found.values() if terminal.is_running()]
             if len(running) >= MAX_TERMINALS:
@@ -631,10 +689,15 @@ class Terminals:
 
     def stop(self, number) -> DockedTerminal:
         found = self.named(number)
-        found.stop()
-        with self.lock:
-            self.found.pop(found.number, None)
+        self.forget(found)
         return found
+
+    def forget(self, terminal: DockedTerminal) -> None:
+        if not terminal.stopped:
+            terminal.stop()
+        with self.lock:
+            if self.found.get(terminal.number) is terminal:
+                del self.found[terminal.number]
 
     def stop_all(self) -> None:
         for terminal in self.listed():
@@ -754,10 +817,11 @@ DEFINITIONS = [
                                "requests until stopped, until the user presses Esc or until ArtyCode ends.",
              {"command": TEXT, "cwd": {**TEXT, "description": "folder in the project"}, **WAITING}, ["command"]),
     function("terminal_send", "Type into a docked terminal: text, then Enter (enter: false leaves the line "
-                              "unfinished), or one named key instead of Enter. A line typed into a shell is checked "
-                              "like run_command; lines for other programs are asked about. Text holds no control "
-                              "characters; in a shell, after an arrow, tab or home key or a handover, send key ctrl-u "
-                              "and type the whole line before Enter. Never type a password, token or code: when the "
+                              "unfinished), or one named key instead of Enter. Lines typed into a shell are asked "
+                              "about every time, and refused in auto mode and allow-all (use run_command there); "
+                              "lines for other programs are asked about. Text holds no control characters; in a "
+                              "shell, after an arrow, tab, home or backspace key or a handover, send key ctrl-u and "
+                              "type the whole line before Enter. Never type a password, token or code: when the "
                               "program asks for one, use terminal_handover. Returns the new output once the program "
                               "goes quiet.",
              {**TERMINAL, "text": TEXT, "enter": {"type": "boolean", "description": "press Enter after (default true)"},

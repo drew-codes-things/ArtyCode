@@ -376,6 +376,7 @@ class Helpers:
         found = permissions.Gate(workspace or self.workspace, agree_without_asking if auto_parented else self.ask,
                                  mode=mode)
         found.auto_parented = auto_parented
+        found.is_helper = True
         found.always = self.gate.always
         found.rules = self.gate.rules
         found.approved_servers = self.gate.approved_servers

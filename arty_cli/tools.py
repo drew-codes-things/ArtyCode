@@ -1607,7 +1607,10 @@ def terminal_notes(terminal: docked.DockedTerminal) -> list[str]:
 def terminal_report(workspace, terminal: docked.DockedTerminal, lead: str = "") -> str:
     terminal.settle_exit()
     shown = clipped(terminal.unread() or docked.NO_NEW_OUTPUT, workspace.result_chars)
-    return "\n".join([*([lead] if lead else []), shown, *terminal_notes(terminal), docked.state_line(terminal)])
+    report = "\n".join([*([lead] if lead else []), shown, *terminal_notes(terminal), docked.state_line(terminal)])
+    if not terminal.is_running():
+        workspace.terminals.forget(terminal)
+    return report
 
 
 def require_docked() -> None:
@@ -1621,7 +1624,8 @@ def terminal_start(workspace, command, cwd="", wait_seconds=docked.DEFAULT_WAIT_
         raise ToolError("command must name the program to start")
     run_as = in_folder(command, command_folder(workspace, cwd) if cwd else "")
     if docked.is_shell(command):
-        run_as = docked.NO_HISTORY_FILE + run_as
+        run_as = docked.SHELL_SETUP + in_folder(docked.without_line_editing(command),
+                                                command_folder(workspace, cwd) if cwd else "")
     terminal = workspace.terminals.start(command, terminal_spawn(workspace, run_as))
     terminal.wait_for_output(waited_seconds(workspace, wait_seconds), str(until or ""))
     return terminal_report(workspace, terminal)

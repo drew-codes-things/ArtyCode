@@ -27,6 +27,7 @@ OUTCOME_MARK = "└"
 ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "n": permissions.NO, "no": permissions.NO,
            "a": permissions.ALWAYS, "always": permissions.ALWAYS}
 SAVE_ANSWERS = {"s": permissions.SAVE, "save": permissions.SAVE}
+EACH_TIME_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "n": permissions.NO, "no": permissions.NO}
 KEEP_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "n": permissions.NO, "no": permissions.NO,
                 "": permissions.NO}
 PLAN_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "a": permissions.ALWAYS, "auto-edit": permissions.ALWAYS,
@@ -345,6 +346,8 @@ class Terminal:
             self.show_diff(preview)
         if scope == permissions.KEEP_OR_PUT_BACK:
             answers, choices = KEEP_ANSWERS, KEEP_CHOICES
+        elif scope == permissions.ASK_EACH_TIME:
+            answers, choices = EACH_TIME_ANSWERS, (YES_CHOICE, NO_CHOICE)
         else:
             answers = {**ANSWERS, **SAVE_ANSWERS} if self.offers_rules else ANSWERS
             saving = (scoped_choice(SAVE_CHOICE, SCOPED_SAVE, scope),) if self.offers_rules else ()

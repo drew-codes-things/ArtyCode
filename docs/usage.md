@@ -261,31 +261,44 @@ for the rest of the session.
   same way. Output comes back as plain text: colours, titles and cursor moves are removed and carriage returns and
   backspaces are applied, so a full-screen program reads poorly; the last 5000 lines are kept and each read is cut to
   the usual result size.
-- **What typing asks.** A line typed into a shell is a command, so it is checked exactly like `run_command`:
-  look-only commands run without asking, deny rules refuse it, allow rules and "always" answers apply. A shell here
-  is `bash`, `sh`, `zsh`, `fish`, PowerShell and similar, and also anything whose command line names one or opens
-  one: `env bash`, `exec bash`, `sudo -i`, `su`, `ssh host`, `docker exec -it box sh`, a Python one-liner that spawns
-  `bash`. The whole line that will run is checked, including text typed before without Enter. To keep that true:
-  - text can't hold control characters or escape sequences (only `\n`, which presses Enter); keys go one at a time
-    as named keys;
-  - after a key that edits the line out of sight (an arrow, Tab, Home, End, Page Up or Down, Esc) and after every
-    handover, the line is unknown and Enter is refused until the model sends `ctrl-u`, which ArtyCode sends to a
-    shell as Ctrl-E then Ctrl-U so the whole line goes, not only the part before the cursor. In the sandbox Ctrl-C
-    doesn't clear the line (see below), so it makes the line unknown too;
-  - history expansion (`!!`, `!touch`, `^old^new`) and `fc` or `r` rerun lines ArtyCode can't see, so they are
-    refused in auto and allow-all and asked about with a warning in the other modes. A docked shell starts with
-    `HISTFILE=/dev/null`, so it reads no saved history (unless the command sets its own);
-  - in auto mode, a line for a program that was started outside the sandbox (in another mode, or because the sandbox
-    couldn't run) is asked about every time ("which runs outside the sandbox"), and refused for a helper;
-  - after you have typed in a shell terminal, a line naming `sudo`, `doas`, `su`, `pkexec` or a similar program is
-    asked about every time, in every mode, since your password may still be cached.
+- **What typing asks.** A shell's line editor, its key bindings, aliases, traps and prompt hooks can all change
+  what a typed line runs, so ArtyCode doesn't pretend to check a shell line the way it checks `run_command`. A shell
+  here is `bash`, `sh`, `zsh`, `fish`, PowerShell and similar, and also anything whose command line names one or
+  opens one: `env bash`, `exec bash`, `sudo -i`, `su`, `ssh host`, `docker exec -it box sh`, a Python one-liner that
+  spawns `bash`.
+  - In auto mode, allow-all, for a helper and wherever nobody is at a keyboard (`-p`, the JSON outputs, editors
+    (ACP), `serve`), the model types no line into a shell at all: it is told "this terminal is a shell; run commands
+    with run_command, or switch to default mode to drive this shell line by line". Keys that only read or interrupt
+    (Ctrl-C, Ctrl-D, `q` without Enter) still go through; Enter doesn't.
+  - In default and auto-edit mode, every line typed into a shell is asked about, every time, with only yes or no
+    (there is no "always" for a shell). The question shows the exact text, says whether Enter follows, and says
+    "Line editing in this shell can change what runs; this program runs what you type". Deny rules for
+    `run_command` refuse first. An extra warning is added for a line that changes how later lines are read or run
+    (`alias`, `unalias`, `bind`, `bindkey`, `zle`, `trap`, `set -o` or `+o`, `shopt`, `enable`, `hash -p`,
+    `complete -C` or `-F`, `source`, `.`, `eval`, `PROMPT_COMMAND`, `PS0` to `PS4`, `BASH_ENV`, `ENV`, `INPUTRC`,
+    `precmd` and `preexec`), for one ending in a backslash (the next line joins it), for history reruns (`!!`,
+    `!touch`, `^old^new`, `fc`, `r`), and, once you have typed in that terminal, for a line naming `sudo`, `doas`,
+    `su`, `pkexec` or the like, also when quotes or backslashes split the name ("you typed a password in this
+    terminal; this line may run as root").
+  - Text can't hold control characters or escape sequences (only `\n`, which presses Enter); keys go one at a time
+    as named keys. After a key that edits the line out of sight (an arrow, Tab, Home, End, Page Up or Down, Esc,
+    Backspace) and after every handover, Enter is refused until the model sends `ctrl-u`, which a shell gets as
+    Ctrl-E then Ctrl-U so the whole line goes. In the sandbox Ctrl-C doesn't clear the line (see below), so it
+    counts as such a key there.
+  - A `bash` that ArtyCode starts gets `--noediting` (no readline, so keys go to the terminal's own line buffer),
+    and every docked shell starts with `HISTFILE=/dev/null` and `INPUTRC=/dev/null`. `zsh`, `fish` and others keep
+    their own line editor. Your own shell settings still apply where the shell reads them (an rc file that turns on
+    vi mode or binds keys, a shell reached through `ssh` or `sudo -i`), which is one more reason every line is
+    asked.
 
   A line typed into any other program (a REPL, `psql`) asks "Type into docked terminal N ... This program runs what
   you type; always lets every later line typed into it run" in the asking modes: answering always gives the model a
   free hand in that program until you quit, so it is as wide as it sounds. Deny and ask rules for `run_command` are
-  still checked against each line after that, by their words (REPL code isn't read as shell syntax). Keys on their
-  own are not asked about. Auto (for a program in the sandbox) and allow-all don't ask about these lines; plan mode
-  refuses all typing.
+  still checked against each line after that, by their words (REPL code isn't read as shell syntax), so code that
+  builds a command from pieces gets past them inside a REPL, as it does with `python -c`. In auto mode a line for a
+  program started outside the sandbox is asked about every time ("which runs outside the sandbox"), and refused for
+  a helper. Keys on their own are not asked about. Auto (for a program in the sandbox) and allow-all don't ask about
+  these lines; plan mode refuses all typing.
 - **Passwords and codes.** When the program turns echo off with its line still being edited (a password prompt such
   as Python's `getpass`), the model is told the program waits for hidden input and its text is
   refused. It hands you the keyboard with `terminal_handover` and a reason instead.
@@ -296,9 +309,10 @@ for the rest of the session.
   terminal. Afterwards it gets "the user typed in the terminal and handed it back" and only the output that comes
   after (ArtyCode waits until the program has been quiet for a moment, so the echo of your last keys stays hidden).
   If the program later prints a whole line you typed with echo on (four characters or more), it is shown to the
-  model as `[hidden]`; single words are left alone, and text typed with echo off (a password) is never masked, since
-  masking it would let the model find it by printing guesses. The model can still tell when a later echo of a typed
-  line was hidden. When the keyboard comes back, the panel shows what the model sees (not what you typed), and mouse
+  model as `[hidden]`; single words are left alone, and text typed while echo is off (a password prompt, or a
+  program that reads keys one at a time with echo off) is never masked, since masking it would let the model find
+  it by printing guesses. So a program that prints a typed password back shows it to the model. The model can
+  still tell when a later echo of a typed line was hidden. When the keyboard comes back, the panel shows what the model sees (not what you typed), and mouse
   reporting, bracketed paste, the kitty keyboard mode, application cursor keys and the alternate screen are switched
   back off. In the full interface **Ctrl-T** takes the keyboard yourself whenever a docked terminal is running.
 - **Known gaps.** Esc is the only key that gives the keyboard back, so a program that needs Esc itself (vim, a
