@@ -8,8 +8,9 @@ from pathlib import Path
 from arty_cli import extras as extras_module
 from arty_cli import rules
 
-from arty_cli import (agent, brain, checks, claims, context, handoff, learned, memory, mentions, models, offering, permissions, prompts,
-                      providers, prune, receipts, remote, sandbox, settings, skills, speed, tools, wake)
+from arty_cli import (agent, brain, checks, claims, context, contract, handoff, learned, memory, mentions, models, offering,
+                      permissions, prompts, providers, prune, receipts, remote, sandbox, sessions, settings, skills, speed,
+                      tools, turn_revert, wake)
 from arty_cli.screen import ERROR_MARK
 
 NOTE_MARK = "#"
@@ -159,6 +160,8 @@ class Conversation:
         self.turns = []
         self.request, self.done = "", []
         self.last_checkpoint = None
+        self.snapshot = None
+        self.put_backs = []
         client.on_thinking = terminal.count_thinking
         client.on_notice = lambda text: terminal.note(text, "error")
         self.remote = None
@@ -214,6 +217,7 @@ class Conversation:
         self.workspace.todos = list(getattr(saved, "todos", None) or [])
         self.workspace.checkpoints = list(getattr(saved, "checkpoints", None) or [])
         self.cleared_changes = list(getattr(saved, "cleared_changes", None) or [])
+        self.put_backs = [list(group) for group in getattr(saved, "put_backs", None) or []]
         self.workspace.evicted = {}
         self.workspace.undone = []
         kept = list(saved.messages or [])
@@ -321,7 +325,7 @@ class Conversation:
         self.saved.save(self.messages, self.client.model, todos=self.workspace.todos,
                         checkpoints=self.workspace.checkpoints,
                         scoped_loads=[load.stored() for load in self.scoped_loads], boundaries=self.boundaries,
-                        cleared_changes=self.cleared_changes)
+                        cleared_changes=self.cleared_changes, put_backs=self.put_backs)
 
     def offered(self) -> list[dict]:
         return agent.offered_definitions(self.extras, self.situational)
@@ -422,6 +426,7 @@ class Conversation:
         self.request, self.done = (self.request if program else text), []
         self.goal = self.goal or (self.request if program else text)
         self.last_checkpoint = self.workspace.checkpoints[-1] if self.workspace.checkpoints else None
+        self.snapshot = turn_revert.take(self.workspace, self.last_checkpoint, self.workspace.auto_revert)
         self.terminal.start_turn()
         try:
             with self.running(remote.IN_TURN), self.terminal.interruptible():
@@ -444,14 +449,118 @@ class Conversation:
             self.tell_mode()
         self.terminal.end_line()
         self.terminal.finish_turn()
+        self.put_back_regression()
         self.keep_history(str(self.messages[-1].get("content") or "") if self.messages else "")
         self.remember()
         return True
 
+    def put_back_regression(self) -> None:
+        snapshot = self.snapshot
+        if snapshot is None or not self.workspace.auto_revert or self.gate.mode == permissions.PLAN:
+            return
+        found = turn_revert.regressions(self.workspace, snapshot)
+        if not found:
+            return
+        status = rules.report_status(rules.report_sections(str(self.messages[-1].get("content") or "")))
+        if status in contract.HONEST_STATUSES:
+            self.terminal.note(turn_revert.HONEST_LINE.format(status=status))
+            return
+        plan = turn_revert.plan_for(self.workspace, snapshot.last_checkpoint, snapshot)
+        if plan.lost or not plan.revert:
+            self.tell_put_back(turn_revert.report_lines(self.workspace, turn_revert.Outcome(), plan), "error")
+            return
+        failing = self.still_failing(found)
+        if not failing:
+            return
+        why = turn_revert.describe_regressions(failing)
+        if self.gate.runs_like_auto() and plan.left_alone:
+            files = turn_revert.named([self.workspace.shown(change.path) for change in plan.left_alone])
+            self.terminal.note(turn_revert.ALL_OR_NOTHING_LINE.format(files=files), "error")
+            return
+        files = turn_revert.named([self.workspace.shown(change.path) for change in plan.revert])
+        if not self.gate.runs_like_auto() and self.gate.ask(turn_revert.QUESTION.format(listed=why, files=files),
+                                                            "") not in permissions.AGREEING:
+            self.terminal.note("Kept this request's edits.")
+            return
+        if self.settle_put_back(plan, why):
+            turn_revert.mark_unknown(self.workspace, snapshot, failing)
+
+    def still_failing(self, found: list[dict]) -> list[dict]:
+        failing = []
+        helpers = agent.Helpers(self.client, self.workspace, self.gate, self.terminal, self.extras)
+        helpers.offered = self.sent_definitions()
+        for entry in found:
+            shown = contract.shortened(entry["command"])
+            arguments = turn_revert.rerun_of(self.workspace, entry)
+            if arguments is None:
+                self.terminal.note(turn_revert.CANT_CONFIRM_LINE.format(command=shown), "error")
+                continue
+            self.terminal.note(turn_revert.RERUN_LINE.format(command=shown))
+            call = {"id": "rerun", "type": "function", "function": {"name": "run_command",
+                                                                    "arguments": json.dumps(arguments)}}
+            with turn_revert.outside_the_finish_check(self.workspace):
+                result = turn_revert.raw_result(agent.result_of(call, helpers, True, [], self.extras))
+            if not turn_revert.finished_normally(result):
+                self.terminal.note(turn_revert.CANT_CONFIRM_LINE.format(command=shown), "error")
+            elif contract.outcome_of(entry["command"], entry["kind"], result)[0]:
+                failing.append(entry)
+            else:
+                self.terminal.note(turn_revert.PASSES_AGAIN_LINE.format(command=shown))
+        return failing
+
+    def settle_put_back(self, plan, why: str = "") -> bool:
+        outcome = turn_revert.apply(self.workspace, plan)
+        self.tell_put_back(turn_revert.report_lines(self.workspace, outcome, plan, why),
+                           "green" if outcome.reverted else "error")
+        if outcome.reverted:
+            self.put_backs = sessions.kept_groups(self.put_backs + [list(outcome.reverted)])
+            files = turn_revert.named([self.workspace.shown(change.path) for change in outcome.reverted])
+            reason = turn_revert.REASON.format(listed=why) if why else ""
+            self.messages.append({"role": "user", "content": turn_revert.TELL_MODEL.format(files=files, reason=reason)})
+            self.messages.append({"role": "assistant", "content": turn_revert.MODEL_ACK})
+            self.remember()
+        return bool(outcome.reverted)
+
+    def restore_put_back(self) -> None:
+        if not self.put_backs:
+            self.terminal.note(turn_revert.NOTHING_TO_RESTORE, "error")
+            return
+        group, outside, setup = turn_revert.restorable(self.workspace, self.put_backs.pop())
+        for lead, skipped in ((turn_revert.OUTSIDE_LINE, outside), (turn_revert.SETUP_LINE, setup)):
+            if skipped:
+                self.terminal.note(lead.format(files=turn_revert.named([self.workspace.shown(c.path) for c in skipped])),
+                                   "error")
+        waiting = self.workspace.undone
+        left = []
+        for change in reversed(group):
+            self.workspace.undone = [change]
+            self.redo()
+            if self.workspace.undone:
+                left.append(change)
+        self.workspace.undone = [kept for kept in waiting if not any(kept is each for each in group)]
+        if left:
+            self.put_backs.append(list(reversed(left)))
+        self.remember()
+
+    def tell_put_back(self, lines: list[str], style: str) -> None:
+        for number, line in enumerate(lines):
+            self.terminal.note(line, style if number == 0 else "error")
+
+    def put_back_last_request(self) -> None:
+        if not self.turns:
+            self.terminal.note(turn_revert.NOTHING_TO_PUT_BACK, "error")
+            return
+        plan = turn_revert.plan_for(self.workspace, self.last_checkpoint)
+        if not (plan.revert or plan.left_alone or plan.lost):
+            self.terminal.note(turn_revert.NOTHING_TO_PUT_BACK, "error")
+            return
+        if plan.lost:
+            self.tell_put_back(turn_revert.report_lines(self.workspace, turn_revert.Outcome(), plan), "error")
+            return
+        self.settle_put_back(plan)
+
     def changes_this_request(self) -> list:
-        checkpoints = self.workspace.checkpoints
-        start = checkpoints.index(self.last_checkpoint) + 1 if self.last_checkpoint in checkpoints else 0
-        return checkpoints[start:]
+        return turn_revert.turn_changes(self.workspace, self.last_checkpoint)[0]
 
     def changed_in_turn(self) -> list[str]:
         shown = [self.workspace.shown(kept.path) for kept in self.changes_this_request()

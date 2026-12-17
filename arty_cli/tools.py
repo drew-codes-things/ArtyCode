@@ -207,6 +207,7 @@ class Workspace:
         self.checkpoints = []
         self.evicted = {}
         self.undone = []
+        self.auto_revert = True
         self.lint = None
         self.repo_map = None
         self.learner = None

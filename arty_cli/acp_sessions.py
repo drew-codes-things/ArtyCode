@@ -70,6 +70,7 @@ class Factory:
         workspace.max_command_seconds = settings.positive_number(config, "max_command_seconds") or tools.MAX_COMMAND_SECONDS
         workspace.finish_check = finish.FinishCheck(enabled=settings.is_on(config, "finish_check"))
         workspace.claim_check = claims.ClaimCheck(enabled=settings.is_on(config, "finish_check"))
+        workspace.auto_revert = settings.is_on(config, "auto_revert")
         gate = permissions.Gate(workspace, terminal.ask, mode=self.ceiling)
         try:
             client = self.make_client(config)

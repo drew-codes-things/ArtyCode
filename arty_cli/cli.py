@@ -639,6 +639,7 @@ def session_in_folder(arguments, config, terminal: Terminal) -> int:
     workspace.max_command_seconds = settings.positive_number(config, "max_command_seconds") or tools.MAX_COMMAND_SECONDS
     workspace.finish_check = finish.FinishCheck(enabled=settings.is_on(config, "finish_check"))
     workspace.claim_check = claims.ClaimCheck(enabled=settings.is_on(config, "finish_check"))
+    workspace.auto_revert = settings.is_on(config, "auto_revert")
     settings.is_on(config, "update_notice")
     try:
         return run_session(arguments, config, workspace, terminal)
@@ -720,6 +721,7 @@ def run_session(arguments, config, workspace, terminal: Terminal) -> int:
                           approved_notes=approved,
                           search_was_cut=not memory.scan_nested_notes(workspace.root).complete)
         once = arguments.once or " ".join(arguments.words)
+        workspace.auto_revert = workspace.auto_revert and not once
         if workspace.repo_map and workspace.repo_map.problem:
             terminal.note(workspace.repo_map.problem, "error")
         if once:

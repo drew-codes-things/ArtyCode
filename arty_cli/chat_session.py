@@ -12,6 +12,8 @@ MAX_LISTED_SESSIONS = 20
 THIS_SESSION = "  (this one)"
 RESUME_HINT = "Carry on with one here with /resume <id>, or start with arty-cli --resume <id>."
 NOTE_LEAD = "(I added this note to the project's ARTY.md; follow it from now on:)"
+UNDO_TURN = "turn"
+UNDO_TURN_BACK = "turn back"
 UNDO_LEAD = "(I undid your last file change with /undo:)"
 REDO_LEAD = "(I put back the change I had undone with /redo:)"
 SHELL_LEAD = "(I ran `"
@@ -30,7 +32,7 @@ HELP_GROUPS = (
         "/diff, /apply, /discard": "in a sandbox copy: see its changes, bring them into your folder, or throw them away",
     }),
     ("Going back", {
-        "/undo": "put back the last file change Arty made (again for the one before)",
+        "/undo [turn|turn back]": "put back the last file change Arty made, or all of the last request's; turn back restores what ArtyCode put back by itself",
         "/redo": "make the change you just undid again",
         "/rewind [number]": "list your requests, or go back to before one and its file changes",
         "/clear": "start a fresh conversation",
@@ -107,7 +109,13 @@ class Session(Conversation):
         self.remember()
         self.terminal.note(f"Added to {path}", "green")
 
-    def undo(self) -> None:
+    def undo(self, scope: str = "") -> None:
+        if scope == UNDO_TURN:
+            self.put_back_last_request()
+            return
+        if scope == UNDO_TURN_BACK:
+            self.restore_put_back()
+            return
         outcome = self.workspace.undo_last()
         self.terminal.note(outcome, "green" if outcome.startswith("Undid") else "error")
         if outcome.startswith("Undid"):
@@ -621,7 +629,7 @@ class Session(Conversation):
             "/context": lambda: self.context_command(rest.strip()),
             "/compact": self.compact,
             "/transcripts": lambda: self.search_transcripts(rest.strip()),
-            "/undo": self.undo,
+            "/undo": lambda: self.undo(rest.strip()),
             "/redo": self.redo,
             "/rewind": lambda: self.rewind(rest.strip()),
             "/resume": lambda: self.resume(rest.strip()),

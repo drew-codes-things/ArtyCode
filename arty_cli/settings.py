@@ -26,8 +26,8 @@ DEFAULT_MODEL = "arty/bonsai2.5-27b-ptq1:latest"
 RETIRED_DEFAULT_MODELS = ("arty/qwen2.5-coder:14b",)
 RETIRED_MODEL_PATH = "arty/hf.co/"
 PRIVATE_FILE_MODE = 0o600
-OPTIONAL_SETTINGS = ("context_tokens", "max_command_seconds", "search_with", "finish_check", "notify", "outside_url",
-                     "outside_key", "outside_protocol", "remote_servers", "model_overrides", "update_notice", "skipped_update")
+OPTIONAL_SETTINGS = ("context_tokens", "max_command_seconds", "search_with", "finish_check", "auto_revert", "notify",
+                     "outside_url", "outside_key", "outside_protocol", "remote_servers", "model_overrides", "update_notice", "skipped_update")
 PROJECT_SETTINGS = Path(".arty") / "settings.json"
 GLOB_CHARACTERS = "*?["
 NOT_STORED = ("project_model_overrides",)
@@ -53,6 +53,7 @@ ENVIRONMENT_NAMES = {
     "max_command_seconds": "ARTY_CLI_MAX_COMMAND_SECONDS",
     "search_with": "ARTY_CLI_SEARCH_WITH",
     "finish_check": "ARTY_CLI_FINISH_CHECK",
+    "auto_revert": "ARTY_CLI_AUTO_REVERT",
     "notify": "ARTY_CLI_NOTIFY",
     "update_notice": "ARTY_CLI_UPDATE_NOTICE",
 }
@@ -95,6 +96,7 @@ class Settings:
     max_command_seconds: str = ""
     search_with: str = ""
     finish_check: str = ""
+    auto_revert: str = ""
     notify: str = ""
     update_notice: str = ""
     skipped_update: str = ""

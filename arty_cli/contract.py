@@ -48,6 +48,8 @@ class CheckRun:
     tool: str = ""
     could_not_run: bool = False
     carried: bool = False
+    ran_cwd: str = ""
+    timeout: float = 0
 
 
 class Declared(dict):
@@ -152,11 +154,11 @@ def trimmed(declared: Declared) -> None:
         del declared[oldest]
 
 
-def noted(declared: Declared, command: str, cwd: str, result: str, step: int) -> None:
+def noted(declared: Declared, command: str, cwd: str, result: str, step: int, timeout: float = 0) -> None:
     kind, tool = identity_of(command)
     if not kind:
         return
-    cwd = folder_of(cwd, command)
+    ran_cwd, cwd = cwd, folder_of(cwd, command)
     failed, summary, could_not_run = outcome_of(command, kind, result)
     key = key_of(cwd, command)
     for other in [other for other, run in declared.items()
@@ -164,13 +166,14 @@ def noted(declared: Declared, command: str, cwd: str, result: str, step: int) ->
         del declared[other]
     declared.pop(key, None)
     declared.dropped.pop(key, None)
-    declared[key] = CheckRun(command, kind, failed, summary, step, cwd, tool, could_not_run)
+    declared[key] = CheckRun(command, kind, failed, summary, step, cwd, tool, could_not_run, False, ran_cwd, timeout)
     trimmed(declared)
 
 
 def carried(declared: dict) -> Declared:
-    return Declared({key: CheckRun(run.command, run.kind, run.failed, run.summary, 0, run.cwd, run.tool, False, True)
-                     for key, run in declared.items()}, dropped=getattr(declared, "dropped", None))
+    return Declared({key: CheckRun(run.command, run.kind, run.failed, run.summary, 0, run.cwd, run.tool, False, True,
+                                   run.ran_cwd, run.timeout) for key, run in declared.items()},
+                    dropped=getattr(declared, "dropped", None))
 
 
 def is_unrun(run: CheckRun, changed_at: int) -> bool:
