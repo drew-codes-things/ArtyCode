@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import admin, settings, wake, webfetch
+from arty_cli import admin, docked, settings, wake, webfetch
 
 DEFAULT_RESULT_CHARS = 16_000
 TRANSCRIPT_TOOL = "search_transcripts"
@@ -203,6 +203,7 @@ class Workspace:
         self.todos = []
         self.max_command_seconds = MAX_COMMAND_SECONDS
         self.jobs = {}
+        self.terminals = docked.Terminals(end_terminal_process)
         self.seen = {}
         self.checkpoints = []
         self.evicted = {}
@@ -320,8 +321,14 @@ class Workspace:
         for inner in list(self.helper_workspaces):
             inner.stop_watching()
 
+    def stop_terminals(self) -> None:
+        self.terminals.stop_all()
+        for inner in list(self.helper_workspaces):
+            inner.stop_terminals()
+
     def stop_jobs(self) -> None:
         self.stop_watching()
+        self.terminals.stop_all()
         for job in self.jobs.values():
             if job.process.poll() is None:
                 stop(job.process)
@@ -1389,7 +1396,9 @@ def resumed_trees(roots: list[int]) -> None:
 
 
 def running_job_roots(workspace) -> list[int]:
-    return [job.process.pid for job in workspace.jobs.values() if job.process.poll() is None]
+    terminals = getattr(workspace, "terminals", None)
+    docked_pids = terminals.running_pids() if terminals is not None else []
+    return [job.process.pid for job in workspace.jobs.values() if job.process.poll() is None] + docked_pids
 
 
 @contextlib.contextmanager
@@ -1560,6 +1569,96 @@ def run_command(workspace, command, timeout_seconds=DEFAULT_COMMAND_SECONDS, bac
     return clipped(output, workspace.result_chars) + f"\n[exit code {process.returncode}]"
 
 
+def end_terminal_process(process: subprocess.Popen) -> None:
+    table = process_table() if sys.platform != "win32" else None
+    for pid in reversed(job_processes([process.pid], table) if table else []):
+        signalled(pid, signal.SIGKILL)
+    stop(process)
+    try:
+        process.wait(timeout=docked.STOP_WAIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def terminal_spawn(workspace, run_as: str):
+    def spawn(follower: int) -> subprocess.Popen:
+        pipes = {"cwd": workspace.root, "stdin": follower, "stdout": follower, "stderr": follower}
+        if workspace.sandbox is not None:
+            sandboxed = workspace.sandbox.start(run_as, confined=CONFINED.get(), **pipes)
+            if sandboxed is not None:
+                return sandboxed
+        arguments, options = shell_command(run_as)
+        return subprocess.Popen(arguments, **pipes, **options, preexec_fn=docked.take_controlling_terminal)
+
+    return spawn
+
+
+def waited_seconds(workspace, wait_seconds) -> float:
+    return min(max(float(wait_seconds), 0), workspace.max_command_seconds)
+
+
+def terminal_notes(terminal: docked.DockedTerminal) -> list[str]:
+    if terminal.held_by_user():
+        return [docked.USER_HOLDS_NOTE]
+    return [docked.HIDDEN_INPUT_NOTE] if terminal.reads_hidden_input() else []
+
+
+def terminal_report(workspace, terminal: docked.DockedTerminal, lead: str = "") -> str:
+    terminal.settle_exit()
+    shown = clipped(terminal.unread() or docked.NO_NEW_OUTPUT, workspace.result_chars)
+    return "\n".join([*([lead] if lead else []), shown, *terminal_notes(terminal), docked.state_line(terminal)])
+
+
+def require_docked() -> None:
+    if not docked.SUPPORTED:
+        raise ToolError(docked.NOT_HERE)
+
+
+def terminal_start(workspace, command, cwd="", wait_seconds=docked.DEFAULT_WAIT_SECONDS, until=""):
+    require_docked()
+    if not str(command or "").strip():
+        raise ToolError("command must name the program to start")
+    run_as = in_folder(command, command_folder(workspace, cwd) if cwd else "")
+    terminal = workspace.terminals.start(command, terminal_spawn(workspace, run_as))
+    terminal.wait_for_output(waited_seconds(workspace, wait_seconds), str(until or ""))
+    return terminal_report(workspace, terminal)
+
+
+def terminal_send(workspace, terminal, text="", enter=True, key="", wait_seconds=docked.DEFAULT_WAIT_SECONDS,
+                  until=""):
+    require_docked()
+    found = workspace.terminals.running(terminal)
+    found.type_for_model(str(text or ""), str(key or ""), enter is not False)
+    found.wait_for_output(waited_seconds(workspace, wait_seconds), str(until or ""))
+    return terminal_report(workspace, found)
+
+
+def terminal_read(workspace, terminal, wait_seconds=docked.DEFAULT_WAIT_SECONDS, until=""):
+    require_docked()
+    found = workspace.terminals.named(terminal)
+    if found.is_running() and not found.held_by_user():
+        found.wait_for_output(waited_seconds(workspace, wait_seconds), str(until or ""))
+    return terminal_report(workspace, found)
+
+
+def terminal_handover(workspace, terminal, reason=""):
+    require_docked()
+    found = workspace.terminals.running(terminal)
+    keyboard = workspace.terminals.keyboard
+    if keyboard is None:
+        raise ToolError(docked.NO_KEYBOARD)
+    outcome = keyboard.hand_over(found, str(reason or ""))
+    lead = docked.HANDED_BACK_ANSWER if outcome == docked.HANDED_BACK else docked.PROGRAM_ENDED_ANSWER
+    return terminal_report(workspace, found, lead)
+
+
+def terminal_stop(workspace, terminal):
+    require_docked()
+    found = workspace.terminals.named(terminal)
+    found.stop()
+    return terminal_report(workspace, found)
+
+
 def search_transcripts(workspace, query):
     if not isinstance(query, str):
         raise wrong_type("query", "text", query)
@@ -1594,6 +1693,11 @@ HANDLERS = {
     "todo_write": todo_write,
     "web_fetch": web_fetch,
     TRANSCRIPT_TOOL: search_transcripts,
+    "terminal_start": terminal_start,
+    "terminal_send": terminal_send,
+    "terminal_read": terminal_read,
+    "terminal_handover": terminal_handover,
+    "terminal_stop": terminal_stop,
 }
 
 
@@ -1676,6 +1780,7 @@ DEFINITIONS = [
              {"url": TEXT}, ["url"]),
     function(TRANSCRIPT_TOOL, "Search saved earlier conversation. All words must match.",
              {"query": TEXT}, ["query"]),
+    *docked.OFFERED,
 ]
 
 PROPERTIES = {definition["function"]["name"]: definition["function"]["parameters"]["properties"]

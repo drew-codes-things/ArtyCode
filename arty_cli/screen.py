@@ -5,7 +5,7 @@ import os
 import sys
 import time
 
-from arty_cli import agent, context, permissions, prompt_line, remote, stopkey, view, waiting, wrap
+from arty_cli import agent, context, docked, permissions, prompt_line, remote, stopkey, view, waiting, wrap
 
 PERMISSION_PROMPT, PLAN_APPROVAL = "permission_prompt", "plan_approval"
 NOTIFICATION_LEADS = {PERMISSION_PROMPT: "ArtyCode needs your permission",
@@ -165,6 +165,17 @@ class Terminal:
 
     def keys_paused(self):
         return self.stop_key.paused() if self.stop_key else contextlib.nullcontext()
+
+    def hand_over(self, terminal: docked.DockedTerminal, reason: str) -> str:
+        handing = getattr(self.console, "hand_over", None)
+        if handing is not None:
+            return handing(terminal, reason)
+        if not is_interactive():
+            raise docked.DockedError(docked.NO_KEYBOARD)
+        self.end_line()
+        self.err.flush()
+        with self.keys_paused():
+            return docked.hand_over(terminal, sys.stdin.fileno(), docked.writer_to(self.err.fileno()), reason)
 
     def paint(self, text: str, colour: str) -> str:
         return f"{self.colours[colour]}{text}{self.colours['reset']}" if self.colour else text

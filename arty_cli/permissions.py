@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import admin, elevation, eyes, finish, pullrequests, rules, safe_git, sandbox, settings, tools
+from arty_cli import admin, docked, elevation, eyes, finish, pullrequests, rules, safe_git, sandbox, settings, tools
 
 YES, NO, ALWAYS, SAVE = "y", "n", "a", "s"
 AUTO_ANSWER = "u"
@@ -99,7 +99,9 @@ COMMENT_MARK = "#"
 LINE_CONTINUATION = "\\\n"
 CARRIAGE_RETURN = "\r"
 READING_TOOLS = ("read_file", "list_files", "search", "search_code", "impact", eyes.VIEW_IMAGE)
-FREE_TOOLS = ("command_output", "stop_command", "todo_write", tools.TRANSCRIPT_TOOL)
+FREE_TOOLS = ("command_output", "stop_command", "todo_write", tools.TRANSCRIPT_TOOL, *docked.FREE_TOOLS)
+TYPING_TOOLS = (docked.START_TOOL, docked.SEND_TOOL)
+CONFINED_TOOLS = ("run_command", docked.START_TOOL)
 EDITS = "edits"
 WEB_SEARCH = "web_search"
 DEFAULT, AUTO_EDIT, AUTO, PLAN, ALLOW_ALL = "default", "auto-edit", "auto", "plan", "allow-all"
@@ -185,6 +187,8 @@ NOT_PLANNING = "Error: plan mode isn't on, so there is nothing to approve; carry
 EMPTY_PLAN = "Error: the plan is empty; write it out step by step."
 PREFIX_RULE_END = ":*"
 SESSION_PREFIX_MARK = "run_command prefix:"
+TYPING_MARK = "terminal typing:"
+TYPING_QUESTION = "Type into docked terminal {number} ({program}): {text}"
 MAX_SUBCOMMAND_WORDS = 2
 PROGRAM_WORD = re.compile(r"^[A-Za-z0-9_./+-]+$")
 SUBCOMMAND_WORD = re.compile(r"^[a-z][a-z0-9_:-]*$")
@@ -881,8 +885,10 @@ def call_target(workspace, name: str, arguments: dict) -> str:
             return str(arguments.get("path") or "")
     if name == "list_files":
         return str(arguments.get("pattern") or "")
-    if name == "run_command":
+    if name in CONFINED_TOOLS:
         return str(arguments.get("command") or "").strip()
+    if name == docked.SEND_TOOL:
+        return str(arguments.get("text") or "").strip()
     if name == "web_fetch":
         return str(arguments.get("url") or "")
     if name in LOOKING_TOOLS:
@@ -2351,6 +2357,8 @@ class Gate:
                                    [prefix_rule(prefix) for prefix in prefixes], scope_text(prefixes))
 
     def check(self, name: str, arguments: dict) -> str | None:
+        if name in TYPING_TOOLS:
+            return self.rule_refusal(name, arguments) or self.check_docked(name, arguments)
         denied = self.rule_refusal(name, arguments)
         if denied:
             return denied
@@ -2390,6 +2398,32 @@ class Gate:
             return self.check_command(str(arguments.get("command", "")), bool(arguments.get("background")),
                                       self.command_folder(arguments))
         return self.check_other(name, read_only=False, arguments=arguments)
+
+    def check_docked(self, name: str, arguments: dict) -> str | None:
+        if name == docked.START_TOOL:
+            return self.check("run_command", {"command": str(arguments.get("command") or ""), "background": True,
+                                              "cwd": str(arguments.get("cwd") or "")})
+        if self.mode == PLAN:
+            return PLAN_REFUSAL
+        terminals = getattr(self.workspace, "terminals", None)
+        found = terminals.get(arguments.get("terminal") or "") if terminals is not None else None
+        typed = str(arguments.get("text") or "")
+        if found is None or not typed.strip():
+            return None
+        return self.check_typed_line(found, found.pending_line + typed)
+
+    def check_typed_line(self, terminal, line: str) -> str | None:
+        if terminal.is_shell:
+            return self.check("run_command", {"command": line})
+        for piece in line.splitlines():
+            denied = self.rule_refusal("run_command", {"command": piece})
+            if denied:
+                return denied
+        remembered = f"{TYPING_MARK}{terminal.number}"
+        if self.mode in QUIET_MODES or remembered in self.always:
+            return None
+        question = TYPING_QUESTION.format(number=terminal.number, program=terminal.command, text=line)
+        return self.confirm(question, remember=remembered)
 
     def confirm_unreadable(self, command: str) -> str | None:
         if command in self.always or not hides_its_programs(command):
@@ -2507,7 +2541,7 @@ class Gate:
         return self.mode == AUTO or self.auto_parented
 
     def confines(self, name: str, arguments: dict) -> bool:
-        return name == "run_command" and self.runs_like_auto()
+        return name in CONFINED_TOOLS and self.runs_like_auto()
 
     def confirm_reaching_out(self, question: str, remember: str = "", rule: str = "") -> str | None:
         return AUTO_HELPER_REFUSAL if self.auto_parented else self.confirm(question, remember=remember, rule=rule)

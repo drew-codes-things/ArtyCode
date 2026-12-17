@@ -437,6 +437,7 @@ class Conversation:
                                on_round=self.after_round,
                                offered=self.sent_definitions())
         except KeyboardInterrupt:
+            self.workspace.stop_terminals()
             self.abandon_turn(self.done, (self.remote.stop_reason() if self.remote else "") or "Stopped.")
             self.keep_dropped_wakes(held)
             return False

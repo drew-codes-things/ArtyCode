@@ -3,12 +3,13 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from arty_cli import eyes, pullrequests, repomap, tools
+from arty_cli import docked, eyes, pullrequests, repomap, tools
 
 NOTEBOOK_TOOL = "notebook_edit"
 PICTURE_TOOLS = (eyes.VIEW_IMAGE, eyes.SCREENSHOT)
 CODE_TOOLS = ("search_code", "impact")
-SITUATIONAL_TOOLS = (NOTEBOOK_TOOL, *PICTURE_TOOLS, *CODE_TOOLS, tools.TRANSCRIPT_TOOL, pullrequests.TOOL)
+SITUATIONAL_TOOLS = (NOTEBOOK_TOOL, *PICTURE_TOOLS, *CODE_TOOLS, tools.TRANSCRIPT_TOOL, pullrequests.TOOL,
+                     *docked.TOOL_NAMES)
 DROPPABLE_TOOLS = (NOTEBOOK_TOOL, *PICTURE_TOOLS)
 MAX_SCANNED_FILES = 5000
 MIN_SOURCE_FILES_FOR_CODE_TOOLS = 25
@@ -18,6 +19,9 @@ PICTURE_SUFFIXES = {".html", ".htm", ".css", ".jsx", ".tsx", ".vue", ".svelte", 
 NOTEBOOK_WORDS = re.compile(r"\b(notebooks?|jupyter|ipynb)\b", re.I)
 PICTURE_WORDS = re.compile(r"\b(pictures?|images?|screenshots?|photos?|web ?pages?|websites?|sites?|html|css|"
                            r"front[- ]?end|ui|layout|browser|png|jpe?g|svg|gif)\b", re.I)
+TERMINAL_WORDS = re.compile(r"\b(repl|interactive(?:ly)?|log ?in|logins?|sign ?in|passwords?|passphrases?|2fa|mfa|otp|"
+                            r"one[- ]time codes?|terminals?|tty|pty|shells?|ssh|consoles?|wizard|keyboard|irb|ipython|"
+                            r"psql|mysql|sqlite3?|gdb|pdb|debugger)\b", re.I)
 
 
 def suffixes_in(root: Path) -> Counter:
@@ -44,6 +48,8 @@ def wanted_tools(root: Path, request: str = "", dropped=frozenset()) -> set[str]
         wanted.update(PICTURE_TOOLS)
     if pullrequests.is_available(root):
         wanted.add(pullrequests.TOOL)
+    if TERMINAL_WORDS.search(request):
+        wanted.update(docked.TOOL_NAMES)
     return wanted
 
 

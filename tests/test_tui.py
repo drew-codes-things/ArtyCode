@@ -1,4 +1,5 @@
 import re
+import shlex
 import stat
 import sys
 import threading
@@ -12,7 +13,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from prompt_toolkit.output import DummyOutput
 
-from arty_cli import context, context_slider, permissions, prompt_line, tui, view, wake
+from arty_cli import context, context_slider, docked, permissions, prompt_line, tools, tui, view, wake
 
 COMMANDS = {"/model": "switch model", "/mode": "how much is asked", "/help": "this list"}
 MODELS = {"arty/qwen3:14b": "14B, all tools", "arty/big-35b:latest": "35B, sees images"}
@@ -1336,3 +1337,65 @@ def test_a_typed_line_wins_over_the_wake_check(started):
     interface, _typed = started
     interface.messages.put("hello")
     assert interface.next_message(lambda: True) == "hello"
+
+
+DOCKED_LOOP = "while True:\n    line = input('calc> ')\n    print('got', line[::-1])"
+needs_docked = pytest.mark.skipif(not docked.SUPPORTED, reason="the docked terminal needs a POSIX pseudo-terminal")
+
+
+@contextmanager
+def docked_loop(tmp_path):
+    workspace = tools.Workspace(tmp_path)
+    command = f"{shlex.quote(sys.executable)} -c {shlex.quote(DOCKED_LOOP)}"
+    tools.run("terminal_start", {"command": command, "until": "calc>"}, workspace)
+    try:
+        yield workspace.terminals.get("1")
+    finally:
+        workspace.stop_jobs()
+
+
+def screen_shows(terminal, text):
+    return text in "\n".join(terminal.screen_rows(docked.MAX_KEPT_LINES))
+
+
+@needs_docked
+def test_a_running_docked_terminal_shows_in_its_own_panel(started, tmp_path):
+    interface, _typed = started
+    assert interface.terminal_text() == []
+    with docked_loop(tmp_path) as terminal:
+        interface.host.docked_terminal = lambda: terminal
+        shown = plain(interface.terminal_text())
+    assert "Terminal 1 · running ·" in shown and "calc>" in shown and "ctrl+t" in shown
+
+
+@needs_docked
+def test_the_handed_over_keyboard_types_into_the_program_and_never_into_the_chat(started, tmp_path):
+    interface, typed = started
+    with docked_loop(tmp_path) as terminal:
+        outcome = []
+        handing = threading.Thread(target=lambda: outcome.append(interface.hand_over(terminal, "type a word")))
+        handing.start()
+        assert until(terminal.held_by_user)
+        typed.send_text("pretend-word\r")
+        assert until(lambda: screen_shows(terminal, "got drow-dneterp"))
+        typed.send_text(ESCAPE)
+        handing.join(PATIENCE_SECONDS)
+        assert outcome == [docked.HANDED_BACK]
+        assert "pretend-word" not in terminal.unread()
+    assert interface.buffer.text == ""
+    assert not any("pretend-word" in line for line in interface.sent)
+
+
+@needs_docked
+def test_ctrl_t_takes_the_keyboard_and_esc_gives_it_back(started, tmp_path):
+    interface, typed = started
+    with docked_loop(tmp_path) as terminal:
+        interface.host.docked_terminal = lambda: terminal
+        typed.send_text("\x14")
+        assert until(terminal.held_by_user)
+        typed.send_text("abc\r")
+        assert until(lambda: screen_shows(terminal, "got cba"))
+        typed.send_text(ESCAPE)
+        assert until(lambda: not terminal.held_by_user())
+        assert docked.HANDED_BACK_NOTE in terminal.unread()
+    assert interface.buffer.text == ""

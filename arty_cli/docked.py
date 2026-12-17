@@ -1,0 +1,682 @@
+import codecs
+import contextlib
+import os
+import re
+import select
+import shlex
+import struct
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+
+SUPPORTED = os.name == "posix"
+TOOL_NAMES = ("terminal_start", "terminal_send", "terminal_read", "terminal_handover", "terminal_stop")
+START_TOOL, SEND_TOOL, READ_TOOL, HANDOVER_TOOL, STOP_TOOL = TOOL_NAMES
+FREE_TOOLS = (READ_TOOL, HANDOVER_TOOL, STOP_TOOL)
+MAX_TERMINALS = 3
+MAX_KEPT_LINES = 5000
+MAX_LINE_CHARS = 2000
+MAX_SEND_CHARS = 4000
+MAX_PENDING_ESCAPE = 4096
+MAX_HELD_BYTES = 1_000_000
+READ_BYTES = 4096
+ROWS, COLUMNS = 24, 100
+TAB_STOP = 8
+DEFAULT_WAIT_SECONDS = 2
+QUIET_SECONDS = 0.5
+POLL_SECONDS = 0.03
+SETTLE_SECONDS = 0.3
+MOST_SETTLE_SECONDS = 2.0
+STOP_WAIT_SECONDS = 5.0
+EXIT_WAIT_SECONDS = 1.0
+WRITE_WAIT_SECONDS = 5.0
+JOIN_SECONDS = 2.0
+SHOWN_ROWS = 20
+MIN_MASKED_CHARS = 4
+MASK = "[hidden]"
+MODEL, USER = "model", "user"
+HANDED_BACK, PROGRAM_ENDED = "handed back", "program ended"
+ESCAPE_KEY = b"\x1b"
+NAMED_KEYS = {"enter": "\r", "tab": "\t", "escape": "\x1b", "backspace": "\x7f", "space": " ",
+              "up": "\x1b[A", "down": "\x1b[B", "right": "\x1b[C", "left": "\x1b[D",
+              "home": "\x1b[H", "end": "\x1b[F", "pageup": "\x1b[5~", "pagedown": "\x1b[6~",
+              "ctrl-c": "\x03", "ctrl-d": "\x04", "ctrl-z": "\x1a", "ctrl-l": "\x0c", "ctrl-u": "\x15"}
+LINE_CLEARING_KEYS = ("ctrl-c", "ctrl-u", "enter")
+SHELL_PROGRAMS = frozenset({"sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "ash", "busybox",
+                            "pwsh", "powershell", "nu", "xonsh", "elvish", "rbash", "yash"})
+NOT_HERE = ("the docked terminal needs a POSIX pseudo-terminal (Linux or macOS), which this system doesn't have; use "
+            "run_command, or ask the user to run an interactive program themselves")
+NO_KEYBOARD = ("there is no keyboard for the user in this run (a one-shot run, an editor connection or a helper), "
+               "so the keyboard can't be handed over. Tell the user what to type and where, or carry on without it")
+TOO_MANY = ("{count} docked terminals are already running, the most at once; end one with terminal_stop first "
+            "(running: {running})")
+NO_TERMINAL = "there is no docked terminal {number}"
+NOT_RUNNING = "docked terminal {number} is not running any more ({state}); start it again with terminal_start"
+HELD_BY_USER = ("the user holds the keyboard of docked terminal {number} now; wait for them to hand it back, then "
+                "read it with terminal_read")
+ALREADY_HELD = "the user already holds the keyboard of docked terminal {number}"
+HIDDEN_INPUT_REFUSAL = ("docked terminal {number} is reading hidden input (echo is off, as at a password prompt), so "
+                        "text isn't typed into it. Hand the keyboard to the user with terminal_handover; never type a "
+                        "password, token or code yourself")
+NOT_READING = ("docked terminal {number} isn't taking its input (the program has stopped reading what is typed); "
+               "read its output or stop it")
+TOO_LONG = f"text is longer than {MAX_SEND_CHARS} characters; type it in parts or write it to a file"
+UNKNOWN_KEY = "key must be one of {keys}"
+HANDED_BACK_NOTE = ("[the user typed in the terminal here and handed it back; what was shown while they held the "
+                    "keyboard is hidden]")
+HIDDEN_INPUT_NOTE = ("[the program is waiting for hidden input (echo is off, as at a password prompt): hand the "
+                     "keyboard to the user with terminal_handover; never type a password, token or code yourself]")
+USER_HOLDS_NOTE = "[the user holds the keyboard now; what they type and what is shown meanwhile stays hidden]"
+HANDED_BACK_ANSWER = "The user typed in the terminal and handed it back."
+PROGRAM_ENDED_ANSWER = "The program ended while the user held the keyboard."
+NO_NEW_OUTPUT = "(no new output)"
+MISSED_LINES = "... {count} earlier lines dropped ..."
+HEADING = "── Terminal {number}: {command} · you have the keyboard · Esc gives it back to Arty ──"
+REASON_LINE = "Arty: {reason}"
+BACK_LINE = "── the keyboard is back with Arty ──"
+CSI = re.compile(r"\x1b\[([0-?]*)[ -/]*([@-~])")
+STRING_ESCAPE = re.compile(r"\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)")
+OTHER_ESCAPE = re.compile(r"\x1b[ -/]*[0-~]")
+UNFINISHED_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*|[\]P_^X][^\x07]*\x1b?|[ -/]*)?\Z")
+TYPED_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|O.|.)?")
+SHOWN_STRING = re.compile(rb"\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)")
+SHOWN_UNFINISHED = re.compile(rb"\x1b(?:[\]P_^X][^\x07]*\x1b?)?\Z")
+ERASE_KEYS = ("\x7f", "\b")
+CLEAR_LINE_KEY = "\x15"
+LINE_ENDS = ("\r", "\n")
+
+
+class DockedError(ValueError):
+    pass
+
+
+def definitions_for(platform: str) -> list[dict]:
+    return [] if platform == "win32" else list(DEFINITIONS)
+
+
+def program_name(command: str) -> str:
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    first = next((word for word in words if "=" not in word), "")
+    return os.path.basename(first).lower().removesuffix(".exe")
+
+
+def is_shell(command: str) -> bool:
+    return program_name(command) in SHELL_PROGRAMS
+
+
+def printable(text: str) -> str:
+    return "".join(char for char in text if char >= " " and char != "\x7f" and not "\x80" <= char <= "\x9f")
+
+
+class PlainScreen:
+    def __init__(self, max_lines: int):
+        self.max_lines = max_lines
+        self.lines = deque()
+        self.current = []
+        self.column = 0
+        self.pending = ""
+        self.dropped = 0
+
+    def finished(self) -> int:
+        return self.dropped + len(self.lines)
+
+    def feed(self, text: str) -> None:
+        text, self.pending = self.pending + text, ""
+        index = 0
+        while index < len(text):
+            char = text[index]
+            if char == "\x1b":
+                index = self.escape_at(text, index)
+                if index < 0:
+                    return
+                continue
+            self.put(char)
+            index += 1
+
+    def escape_at(self, text: str, index: int) -> int:
+        found = CSI.match(text, index)
+        if found:
+            self.apply_csi(found.group(1), found.group(2))
+            return found.end()
+        found = STRING_ESCAPE.match(text, index)
+        if found:
+            return found.end()
+        rest = text[index:]
+        if UNFINISHED_ESCAPE.match(rest) and len(rest) <= MAX_PENDING_ESCAPE:
+            self.pending = rest
+            return -1
+        found = OTHER_ESCAPE.match(text, index)
+        return found.end() if found else index + 1
+
+    def put(self, char: str) -> None:
+        if char == "\n":
+            self.finish_line()
+        elif char == "\r":
+            self.column = 0
+        elif char == "\b":
+            self.column = max(self.column - 1, 0)
+        elif char == "\t":
+            self.write(" " * (TAB_STOP - self.column % TAB_STOP))
+        elif char >= " " and char != "\x7f" and not "\x80" <= char <= "\x9f":
+            self.write(char)
+
+    def write(self, text: str) -> None:
+        for char in text:
+            if self.column >= MAX_LINE_CHARS:
+                return
+            if self.column < len(self.current):
+                self.current[self.column] = char
+            else:
+                self.current.extend(" " * (self.column - len(self.current)))
+                self.current.append(char)
+            self.column += 1
+
+    def apply_csi(self, parameters: str, final: str) -> None:
+        count = int(parameters) if parameters.isdigit() else 0
+        if final == "K":
+            self.erase_in_line(count)
+        elif final == "C":
+            self.column = min(self.column + max(count, 1), MAX_LINE_CHARS)
+        elif final == "D":
+            self.column = max(self.column - max(count, 1), 0)
+        elif final == "G":
+            self.column = min(max(count, 1) - 1, MAX_LINE_CHARS)
+        elif final == "P":
+            del self.current[self.column:self.column + max(count, 1)]
+        elif final == "@":
+            self.current[self.column:self.column] = [" "] * min(max(count, 1), MAX_LINE_CHARS)
+            del self.current[MAX_LINE_CHARS:]
+        elif final == "X":
+            width = min(max(count, 1), max(len(self.current) - self.column, 0))
+            self.current[self.column:self.column + width] = [" "] * width
+
+    def erase_in_line(self, how: int) -> None:
+        if how == 0:
+            del self.current[self.column:]
+        elif how == 1:
+            self.current[:self.column] = [" "] * min(self.column, len(self.current))
+        elif how == 2:
+            self.current = []
+
+    def finish_line(self) -> None:
+        self.lines.append("".join(self.current).rstrip())
+        self.current, self.column = [], 0
+        while len(self.lines) > self.max_lines:
+            self.lines.popleft()
+            self.dropped += 1
+
+    def partial(self) -> str:
+        return "".join(self.current)
+
+    def since(self, line_number: int) -> tuple[str, int]:
+        missed = max(self.dropped - line_number, 0)
+        start = max(line_number - self.dropped, 0)
+        kept = list(self.lines)[start:]
+        partial = self.partial()
+        return "\n".join(kept + ([partial] if partial.strip() else [])), missed
+
+    def last_rows(self, count: int) -> list[str]:
+        partial = self.partial()
+        rows = list(self.lines)[-count:] + ([partial] if partial else [])
+        return rows[-count:] if count > 0 else []
+
+
+class ShownStream:
+    def __init__(self):
+        self.pending = b""
+
+    def safe(self, data: bytes) -> bytes:
+        data, self.pending = self.pending + data, b""
+        kept = SHOWN_STRING.sub(b"", data)
+        start = kept.rfind(ESCAPE_KEY)
+        if start >= 0 and SHOWN_UNFINISHED.match(kept, start) and len(kept) - start <= MAX_PENDING_ESCAPE:
+            self.pending = kept[start:]
+            return kept[:start]
+        return kept
+
+
+def typed_lines(chunks: list[str]) -> list[str]:
+    lines, current = [], []
+    for char in TYPED_ESCAPE.sub("", "".join(chunks)):
+        if char in LINE_ENDS:
+            lines.append("".join(current))
+            current = []
+        elif char in ERASE_KEYS:
+            current = current[:-1]
+        elif char == CLEAR_LINE_KEY:
+            current = []
+        elif char >= " ":
+            current.append(char)
+    return lines + ["".join(current)]
+
+
+def typed_pieces(chunks: list[str]) -> set[str]:
+    pieces = set()
+    for line in typed_lines(chunks):
+        for piece in (line.strip(), *line.split()):
+            if len(piece) >= MIN_MASKED_CHARS:
+                pieces.add(piece)
+    return pieces
+
+
+def masked(text: str, pieces: set[str]) -> str:
+    for piece in sorted(pieces, key=len, reverse=True):
+        text = text.replace(piece, MASK)
+    return text
+
+
+def set_size(descriptor: int, rows: int, columns: int) -> None:
+    import fcntl
+    import termios
+    fcntl.ioctl(descriptor, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+
+
+def take_controlling_terminal() -> None:
+    import fcntl
+    import termios
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
+def size_of(descriptor: int) -> tuple[int, int] | None:
+    try:
+        found = os.get_terminal_size(descriptor)
+    except OSError:
+        return None
+    return found.lines, found.columns
+
+
+class DockedTerminal:
+    def __init__(self, number: str, command: str, process, master: int, end_process: Callable, clock=time.monotonic):
+        self.number = number
+        self.command = command
+        self.is_shell = is_shell(command)
+        self.process = process
+        self.master = master
+        self.end_process = end_process
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.user_view = PlainScreen(MAX_KEPT_LINES)
+        self.model_view = PlainScreen(MAX_KEPT_LINES)
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.read_upto = 0
+        self.holder = MODEL
+        self.typed = []
+        self.secret_pieces = set()
+        self.held_output = bytearray()
+        self.pending_line = ""
+        self.last_output_at = clock()
+        self.stopped = False
+        self.closing = threading.Event()
+        self.output_ended = threading.Event()
+        self.give_back = threading.Event()
+        self.reader = threading.Thread(target=self.collect, daemon=True)
+        self.reader.start()
+
+    def collect(self) -> None:
+        try:
+            while not self.closing.is_set():
+                ready, _writable, _failed = select.select([self.master], [], [], POLL_SECONDS)
+                if not ready:
+                    continue
+                try:
+                    data = os.read(self.master, READ_BYTES)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    return
+                if not data:
+                    return
+                self.take(data)
+        finally:
+            self.output_ended.set()
+            with self.lock:
+                self.closing.set()
+                os.close(self.master)
+
+    def take(self, data: bytes) -> None:
+        text = self.decoder.decode(data)
+        with self.lock:
+            self.user_view.feed(text)
+            if self.holder == MODEL:
+                self.model_view.feed(text)
+            elif len(self.held_output) < MAX_HELD_BYTES:
+                self.held_output += data
+            self.last_output_at = self.clock()
+
+    def is_running(self) -> bool:
+        return not self.stopped and self.process.poll() is None
+
+    def state(self) -> str:
+        if self.stopped:
+            return "stopped"
+        code = self.process.poll()
+        return "running" if code is None else f"ended with exit code {code}"
+
+    def screen_rows(self, count: int) -> list[str]:
+        with self.lock:
+            return self.user_view.last_rows(count)
+
+    def reads_hidden_input(self) -> bool:
+        import termios
+        with self.lock:
+            if self.closing.is_set():
+                return False
+            try:
+                local = termios.tcgetattr(self.master)[3]
+            except (termios.error, OSError):
+                return False
+        return not local & termios.ECHO and bool(local & termios.ICANON)
+
+    def held_by_user(self) -> bool:
+        return self.holder == USER
+
+    def write(self, data: bytes) -> None:
+        deadline = self.clock() + WRITE_WAIT_SECONDS
+        while data:
+            data = data[self.written_now(data):]
+            if not data:
+                return
+            if self.clock() > deadline:
+                raise DockedError(NOT_READING.format(number=self.number))
+            time.sleep(POLL_SECONDS)
+
+    def written_now(self, data: bytes) -> int:
+        with self.lock:
+            if self.closing.is_set():
+                raise DockedError(NOT_RUNNING.format(number=self.number, state=self.state()))
+            try:
+                return os.write(self.master, data)
+            except BlockingIOError:
+                return 0
+
+    def type_for_model(self, text: str, key: str = "", enter: bool = True) -> None:
+        if not self.is_running():
+            raise DockedError(NOT_RUNNING.format(number=self.number, state=self.state()))
+        if self.held_by_user():
+            raise DockedError(HELD_BY_USER.format(number=self.number))
+        if len(text) > MAX_SEND_CHARS:
+            raise DockedError(TOO_LONG)
+        if key and key not in NAMED_KEYS:
+            raise DockedError(UNKNOWN_KEY.format(keys=", ".join(NAMED_KEYS)))
+        if text and self.reads_hidden_input():
+            raise DockedError(HIDDEN_INPUT_REFUSAL.format(number=self.number))
+        ending = NAMED_KEYS[key] if key else ("\r" if enter else "")
+        self.write((text.replace("\n", "\r") + ending).encode("utf-8"))
+        self.note_line(text, key or ("enter" if enter else ""))
+
+    def note_line(self, text: str, key: str) -> None:
+        typed = self.pending_line + text
+        if key in LINE_CLEARING_KEYS:
+            typed = ""
+        elif key == "backspace":
+            typed = typed[:-1]
+        self.pending_line = typed
+
+    def type_for_user(self, data: bytes) -> None:
+        self.typed.append(data.decode("utf-8", errors="replace"))
+        self.write(data)
+
+    def take_keyboard(self, size: tuple[int, int] | None = None) -> None:
+        with self.lock:
+            if self.holder == USER:
+                raise DockedError(ALREADY_HELD.format(number=self.number))
+            if self.closing.is_set():
+                raise DockedError(NOT_RUNNING.format(number=self.number, state=self.state()))
+            self.holder = USER
+            self.give_back.clear()
+            self.held_output.clear()
+            if size is not None:
+                set_size(self.master, *size)
+
+    def held_output_taken(self) -> bytes:
+        with self.lock:
+            data = bytes(self.held_output)
+            self.held_output.clear()
+        return data
+
+    def settle(self) -> None:
+        started = self.clock()
+        while self.clock() - started < MOST_SETTLE_SECONDS and not self.output_ended.is_set():
+            if self.clock() - max(self.last_output_at, started) >= SETTLE_SECONDS:
+                return
+            time.sleep(POLL_SECONDS)
+
+    def give_keyboard_back(self, settled: bool = False) -> None:
+        if not settled:
+            self.settle()
+        with self.lock:
+            self.secret_pieces |= typed_pieces(self.typed)
+            self.typed = []
+            self.held_output.clear()
+            self.pending_line = ""
+            self.model_view.feed(f"\r\n{HANDED_BACK_NOTE}\r\n")
+            self.holder = MODEL
+
+    def peek(self) -> str:
+        with self.lock:
+            text, _missed = self.model_view.since(self.read_upto)
+        return masked(text, self.secret_pieces)
+
+    def unread(self) -> str:
+        with self.lock:
+            text, missed = self.model_view.since(self.read_upto)
+            self.read_upto = self.model_view.finished()
+        shown = masked(text, self.secret_pieces)
+        return f"{MISSED_LINES.format(count=missed)}\n{shown}" if missed else shown
+
+    def wait_for_output(self, seconds: float, until: str = "") -> None:
+        started = self.clock()
+        while self.clock() - started < seconds and not self.output_ended.is_set():
+            if until and until in self.peek():
+                return
+            fresh = self.last_output_at > started
+            if not until and fresh and self.clock() - self.last_output_at >= QUIET_SECONDS:
+                return
+            time.sleep(POLL_SECONDS)
+
+    def settle_exit(self) -> None:
+        if self.output_ended.is_set() and not self.stopped:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.process.wait(timeout=EXIT_WAIT_SECONDS)
+
+    def stop(self) -> None:
+        self.stopped = True
+        self.give_back.set()
+        self.end_process(self.process)
+        self.closing.set()
+        self.reader.join(JOIN_SECONDS)
+
+
+class Terminals:
+    def __init__(self, end_process: Callable):
+        self.end_process = end_process
+        self.found = {}
+        self.lock = threading.Lock()
+        self.keyboard = None
+        self.last_used = None
+        self.count = 0
+
+    def start(self, command: str, spawn: Callable[[int], object]) -> DockedTerminal:
+        if not SUPPORTED:
+            raise DockedError(NOT_HERE)
+        with self.lock:
+            running = [terminal for terminal in self.found.values() if terminal.is_running()]
+            if len(running) >= MAX_TERMINALS:
+                listed = ", ".join(f"{terminal.number} ({terminal.command})" for terminal in running)
+                raise DockedError(TOO_MANY.format(count=len(running), running=listed))
+            number = str(self.count + 1)
+            terminal = started_terminal(number, command, spawn, self.end_process)
+            self.count += 1
+            self.found[number] = terminal
+            self.last_used = number
+        return terminal
+
+    def get(self, number) -> DockedTerminal | None:
+        return self.found.get(str(number).strip())
+
+    def named(self, number) -> DockedTerminal:
+        found = self.get(number)
+        if found is None:
+            raise DockedError(NO_TERMINAL.format(number=number))
+        self.last_used = found.number
+        return found
+
+    def running(self, number) -> DockedTerminal:
+        found = self.named(number)
+        if not found.is_running():
+            raise DockedError(NOT_RUNNING.format(number=found.number, state=found.state()))
+        return found
+
+    def listed(self) -> list[DockedTerminal]:
+        with self.lock:
+            return list(self.found.values())
+
+    def shown(self) -> DockedTerminal | None:
+        last = self.found.get(self.last_used or "")
+        if last is not None and last.is_running():
+            return last
+        return next((terminal for terminal in reversed(self.listed()) if terminal.is_running()), None)
+
+    def running_pids(self) -> list[int]:
+        return [terminal.process.pid for terminal in self.listed() if terminal.is_running()]
+
+    def stop_all(self) -> None:
+        for terminal in self.listed():
+            if not terminal.stopped:
+                terminal.stop()
+
+
+def started_terminal(number: str, command: str, spawn: Callable[[int], object], end_process: Callable):
+    import pty
+    master, follower = pty.openpty()
+    try:
+        set_size(master, ROWS, COLUMNS)
+        os.set_blocking(master, False)
+        process = spawn(follower)
+    except BaseException:
+        os.close(master)
+        raise
+    finally:
+        os.close(follower)
+    return DockedTerminal(number, command, process, master, end_process)
+
+
+@contextlib.contextmanager
+def raw_keys(descriptor: int):
+    if not os.isatty(descriptor):
+        yield
+        return
+    import termios
+    import tty
+    saved = termios.tcgetattr(descriptor)
+    tty.setraw(descriptor)
+    try:
+        yield
+    finally:
+        termios.tcsetattr(descriptor, termios.TCSADRAIN, saved)
+
+
+def heading(terminal: DockedTerminal, reason: str) -> bytes:
+    lines = [HEADING.format(number=terminal.number, command=printable(terminal.command))]
+    if reason.strip():
+        lines.append(REASON_LINE.format(reason=printable(reason.strip())))
+    rows = terminal.screen_rows(SHOWN_ROWS)
+    return ("\r\n" + "\r\n".join(lines + rows)).encode("utf-8")
+
+
+def show_held(terminal: DockedTerminal, stream: ShownStream, show: Callable[[bytes], None]) -> None:
+    data = terminal.held_output_taken()
+    if data:
+        show(stream.safe(data))
+
+
+def typed_until_handed_back(terminal: DockedTerminal, keys: int, show: Callable[[bytes], None],
+                            stream: ShownStream) -> str:
+    while True:
+        show_held(terminal, stream, show)
+        if terminal.give_back.is_set():
+            return HANDED_BACK
+        if terminal.process.poll() is not None or terminal.output_ended.is_set():
+            return PROGRAM_ENDED
+        ready, _writable, _failed = select.select([keys], [], [], POLL_SECONDS)
+        if not ready:
+            continue
+        typed = os.read(keys, READ_BYTES)
+        if not typed or typed == ESCAPE_KEY:
+            return HANDED_BACK
+        terminal.type_for_user(typed)
+
+
+def hand_over(terminal: DockedTerminal, keys: int, show: Callable[[bytes], None], reason: str = "") -> str:
+    terminal.take_keyboard(size_of(keys))
+    stream = ShownStream()
+    try:
+        show(heading(terminal, reason))
+        with raw_keys(keys):
+            outcome = typed_until_handed_back(terminal, keys, show, stream)
+    finally:
+        terminal.settle()
+        show_held(terminal, stream, show)
+        terminal.give_keyboard_back(settled=True)
+    show(f"\r\n{BACK_LINE}\r\n".encode("utf-8"))
+    return outcome
+
+
+def writer_to(descriptor: int) -> Callable[[bytes], None]:
+    def write(data: bytes) -> None:
+        while data:
+            written = os.write(descriptor, data)
+            data = data[written:]
+
+    return write
+
+
+def state_line(terminal: DockedTerminal) -> str:
+    return f"[terminal {terminal.number} {terminal.state()}]"
+
+
+def function(name, description, properties, required):
+    return {"type": "function", "function": {"name": name, "description": description,
+                                             "parameters": {"type": "object", "properties": properties,
+                                                            "required": required}}}
+
+
+TEXT = {"type": "string"}
+NUMBER = {"type": "integer"}
+WAITING = {"wait_seconds": {**NUMBER, "description": f"most seconds to wait for output (default "
+                                                     f"{DEFAULT_WAIT_SECONDS})"},
+           "until": {**TEXT, "description": "wait until this text shows (a prompt, say)"}}
+TERMINAL = {"terminal": {**TEXT, "description": "the docked terminal's number"}}
+DEFINITIONS = [
+    function("terminal_start", "Start a program that needs a keyboard (a REPL, a login, an interactive installer or "
+                               "prompt) in a docked terminal the user watches. It asks first like run_command and "
+                               "runs where run_command would. Returns its first output; drive it with terminal_send "
+                               "and terminal_read, end it with terminal_stop. Use run_command for anything that runs "
+                               f"to the end by itself. At most {MAX_TERMINALS} run at once; they keep running between "
+                               "requests until stopped, until the user presses Esc or until ArtyCode ends.",
+             {"command": TEXT, "cwd": {**TEXT, "description": "folder in the project"}, **WAITING}, ["command"]),
+    function("terminal_send", "Type into a docked terminal: text, then Enter (enter: false leaves the line "
+                              "unfinished), or one named key instead of Enter. A line typed into a shell is checked "
+                              "like run_command; lines for other programs are asked about. Never type a password, "
+                              "token or code: when the program asks for one, use terminal_handover. Returns the new "
+                              "output once the program goes quiet.",
+             {**TERMINAL, "text": TEXT, "enter": {"type": "boolean", "description": "press Enter after (default true)"},
+              "key": {"type": "string", "enum": list(NAMED_KEYS), "description": "a key to press after the text"},
+              **WAITING}, ["terminal"]),
+    function("terminal_read", "Read new output from a docked terminal, as plain text. Waits until the program goes "
+                              "quiet, the until text shows, or wait_seconds pass.",
+             {**TERMINAL, **WAITING}, ["terminal"]),
+    function("terminal_handover", "Hand the keyboard to the user so they type into a docked terminal themselves: a "
+                                  "password, a 2FA code, a login, or anything only they should type. Waits until "
+                                  "they hand it back with Esc. You never see what they type or what was shown "
+                                  "meanwhile, only what comes after. Say in reason what they need to do.",
+             {**TERMINAL, "reason": TEXT}, ["terminal", "reason"]),
+    function("terminal_stop", "Stop a docked terminal's program and everything it started.", TERMINAL, ["terminal"]),
+]
+OFFERED = definitions_for(sys.platform)
