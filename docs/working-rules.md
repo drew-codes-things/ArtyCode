@@ -71,7 +71,7 @@ They are also checked, not only told:
   one request's edits can be undone exactly. When a request ends with a check that passed before it now failing, and
   its report does not say PARTIAL, BLOCKED or UNVERIFIED, ArtyCode runs that check once more, exactly as it was run (the
   same command, folder and time limit, through the same mode, sandbox and hooks as any command), but only when every
-  part of the command is itself a check; a compound command that does anything else, or a re-run that is stopped by
+  part of the command is itself a check (a `sh -c` or similar wrapper, or a command substitution, is never re-run); a compound command that does anything else, or a re-run that is stopped by
   the time limit or can't start, counts as not confirmed and the edits are kept. Only if it still fails does it put
   back that request's edits to files, and only the ones still exactly as Arty left them: a file you (or a command)
   changed since is left alone and named. Auto mode does it on its own and says so in one line, but puts back all or

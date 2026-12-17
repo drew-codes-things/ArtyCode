@@ -1,3 +1,5 @@
+import contextlib
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -192,9 +194,32 @@ def rerun_of(workspace, entry: dict) -> dict | None:
             **({"timeout_seconds": int(run.timeout)} if run.timeout else {})}
 
 
+SHELL_WRAPPER = re.compile(r"\b(?:sh|bash|zsh|dash|ksh|cmd|powershell|pwsh)(?:\.exe)?\s+(?:-\w*c\b|/c\b|-Command\b)",
+                           re.I)
+EXIT_MARKER = re.compile(r"(?:^|\n)\[exit code -?\d+\]")
+RUNS_OTHER_THINGS = ("`", "$(")
+
+
 def is_only_checks(command: str) -> bool:
+    if SHELL_WRAPPER.search(command or "") or any(mark in (command or "") for mark in RUNS_OTHER_THINGS):
+        return False
     pieces = finish.command_pieces(contract.LEADING_CD.sub("", command or "", count=1))
     return bool(pieces) and all(contract.piece_identity(words)[0] for words in pieces)
+
+
+def raw_result(result: str) -> str:
+    ends = [found.end() for found in EXIT_MARKER.finditer(result)]
+    return result[:ends[-1]] if ends else result
+
+
+@contextlib.contextmanager
+def outside_the_finish_check(workspace):
+    held = getattr(workspace, "finish_check", None)
+    workspace.finish_check = None
+    try:
+        yield
+    finally:
+        workspace.finish_check = held
 
 
 def finished_normally(result: str) -> bool:

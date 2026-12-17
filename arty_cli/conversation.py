@@ -484,7 +484,8 @@ class Conversation:
             self.terminal.note(turn_revert.RERUN_LINE.format(command=shown))
             call = {"id": "rerun", "type": "function", "function": {"name": "run_command",
                                                                     "arguments": json.dumps(arguments)}}
-            result = agent.result_of(call, helpers, True, [], self.extras)
+            with turn_revert.outside_the_finish_check(self.workspace):
+                result = turn_revert.raw_result(agent.result_of(call, helpers, True, [], self.extras))
             if not turn_revert.finished_normally(result):
                 self.terminal.note(turn_revert.CANT_CONFIRM_LINE.format(command=shown), "error")
             elif contract.outcome_of(entry["command"], entry["kind"], result)[0]:

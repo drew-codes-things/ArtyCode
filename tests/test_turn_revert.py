@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from arty_cli import agent, checks, cli, permissions, rules, sessions, settings, tools, turn_revert
+from arty_cli import agent, checks, cli, extras as extras_module, finish, hooks, permissions, rules, sessions, settings, tools, turn_revert
 from tests import scripted
 from tests.portable import python_call
 from tests.scripted import project
@@ -487,3 +487,50 @@ def test_undo_turn_back_refuses_a_file_in_the_git_or_arty_folders(project):
 def test_a_saved_group_with_no_valid_entries_is_dropped():
     assert sessions.put_backs_from([[{"path": 3}], [{"path": "/a", "before": None, "after": "x"}]]) == [
         [tools.Checkpoint(Path("/a"), None, "x")]]
+
+
+def test_a_regression_is_put_back_with_the_finish_check_on_and_the_re_run_adds_no_notice(project):
+    steps = [RUN_TESTS, "ok", RUN_TESTS, READ_TESTS, BREAK_TESTS, RUN_TESTS]
+    session, _asked, notes = session_with(project, steps)
+    session.workspace.finish_check = finish.FinishCheck(enabled=True)
+    session.gate.mode = permissions.AUTO
+    break_the_tests_in_a_second_request(session)
+    assert (project / "pytest.py").read_text() == PASSING
+    assert len([note for note in notes if "Tests check" in note]) <= 1
+    assert not any("could not be run again" in note for note in notes)
+
+
+def test_a_regression_is_put_back_when_a_post_tool_hook_adds_context(project, monkeypatch):
+    real = extras_module.Extras.hook
+
+    def with_context(self, event, payload, tool_name=""):
+        return hooks.Outcome(context="lint ok") if event == "PostToolUse" else real(self, event, payload, tool_name)
+
+    monkeypatch.setattr(extras_module.Extras, "hook", with_context)
+    session, _asked, notes = session_with(project, regress_steps())
+    session.gate.mode = permissions.AUTO
+    break_the_tests_in_a_second_request(session)
+    assert (project / "pytest.py").read_text() == PASSING
+    assert not any("could not be run again" in note for note in notes)
+
+
+def test_a_shell_wrapped_check_is_not_re_run(project):
+    command = f"sh -c 'echo x >> pushed.txt; {TEST_COMMAND}'"
+    run_it = [("run_command", {"command": command})]
+    session, _asked, notes = session_with(project, [run_it, "ok", READ_TESTS, BREAK_TESTS, run_it])
+    session.gate.mode = permissions.AUTO
+    break_the_tests_in_a_second_request(session)
+    assert (project / "pushed.txt").read_text().count("x") == 2
+    assert (project / "pytest.py").read_text() == FAILING
+    assert any("could not be run again" in note for note in notes)
+
+
+def test_a_check_with_a_backtick_substitution_is_not_re_run(project):
+    command = f"{TEST_COMMAND} `echo x >> pushed.txt`"
+    run_it = [("run_command", {"command": command})]
+    session, _asked, notes = session_with(project, [run_it, "ok", READ_TESTS, BREAK_TESTS, run_it])
+    session.gate.mode = permissions.AUTO
+    break_the_tests_in_a_second_request(session)
+    assert (project / "pushed.txt").read_text().count("x") == 2
+    assert (project / "pytest.py").read_text() == FAILING
+    assert any("could not be run again" in note for note in notes)
