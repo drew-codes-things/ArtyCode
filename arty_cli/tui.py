@@ -29,7 +29,7 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar
 
-from arty_cli import agent, context, context_slider, look, permissions, prompt_line, remote, suggest, tools, view, wake, waiting, wrap
+from arty_cli import agent, context, context_slider, conversation, input_queue, look, permissions, prompt_line, remote, suggest, tools, view, wake, waiting, wrap
 
 HISTORY_FOLDER = "history"
 PROJECT_KEY_CHARS = 16
@@ -74,6 +74,7 @@ REFUSAL_KEY = "n"
 ANSWER_PAUSE_SECONDS = 0.5
 LINE_CONTINUES = "\\"
 QUEUED_LEAD = "  queued: "
+HELD_HINT = "  held after the stop · enter sends them · esc takes the last one back to edit"
 POINTER = "❯"
 QUIT_HINT = "  Press Ctrl-C again to quit"
 CHOICE_HINT = "  ↑↓ or its letter to choose · enter to confirm · esc to refuse"
@@ -94,7 +95,7 @@ DRAFT_HISTORY_KEYS = (("c-p",), ("c-n",), ("escape", "<"), ("escape", ">"), ("c-
 SHORT_SHORTCUTS_HINT = "  enter for /help · esc to close"
 CHOICE_HANG = 4
 SHORTEST_LABEL = 16
-BUSY_PLACEHOLDER = "Type your next message; it waits until Arty finishes"
+BUSY_PLACEHOLDER = "Type to steer this job, or a /command to run after it"
 SHORTCUTS_MARK = "?"
 SHORTCUTS_LABEL = "? for shortcuts"
 HELP_COMMAND = "/help"
@@ -657,8 +658,7 @@ class Interface:
         self.history_file = history_file
         self.interrupt = interrupt
         self.clock = clock
-        self.messages = queue.Queue()
-        self.queued = []
+        self.messages = input_queue.InputQueue(conversation.is_steering_text)
         self.lock = threading.Lock()
         self.busy = False
         self.leaving = False
@@ -893,6 +893,8 @@ class Interface:
             self.answer_line(text)
             return
         if not text.strip():
+            if self.messages.release():
+                self.redraw()
             return
         self.buffer.reset(append_to_history=True)
         self.transcript.follow()
@@ -1033,11 +1035,12 @@ class Interface:
         self.partial = text
         self.redraw()
 
+    @property
+    def queued(self) -> list[str]:
+        return self.messages.texts()
+
     def submit(self, text: str) -> None:
-        with self.lock:
-            if self.busy:
-                self.queued.append(text)
-        self.messages.put(text)
+        self.messages.put(text, busy=self.busy)
 
     def escape(self) -> None:
         if self.sliding is not None:
@@ -1050,9 +1053,23 @@ class Interface:
             self.refuse()
         elif self.busy:
             self.buffer.cancel_completion()
+            self.hold_queue()
             self.interrupt()
         elif self.buffer.complete_state is not None:
             self.buffer.cancel_completion()
+        elif not self.buffer.text:
+            self.edit_last_queued()
+
+    def edit_last_queued(self) -> None:
+        text = self.messages.pop_last()
+        if text is not None:
+            self.buffer.reset()
+            self.buffer.insert_text(text)
+            self.redraw()
+
+    def hold_queue(self) -> None:
+        self.messages.hold()
+        self.redraw()
 
     def control_c(self) -> None:
         if self.sliding is not None:
@@ -1272,16 +1289,10 @@ class Interface:
         finally:
             with self.lock:
                 self.busy = False
+            self.messages.end_turn()
 
     def take_queued(self, wanted) -> list[str]:
-        with self.lock:
-            waiting = []
-            while not self.messages.empty():
-                waiting.append(self.messages.get_nowait())
-            taken = [text for text in waiting if wanted(text)]
-            for text in waiting:
-                if text not in taken:
-                    self.messages.put(text)
+        taken = self.messages.take_steers(wanted)
         for text in taken:
             self.show_request(text)
         return taken
@@ -1296,9 +1307,6 @@ class Interface:
         return None
 
     def show_request(self, text: str) -> None:
-        with self.lock:
-            if text in self.queued:
-                self.queued.remove(text)
         theme = getattr(self.host, "theme", look.Theme(colour=False))
         shown = look.user_block(text, self.room(), theme)
         gap = [""] if self.scroll.last_line else []
@@ -1351,6 +1359,8 @@ class Interface:
     def queued_text(self):
         room = self.room()
         rows = [f"{QUEUED_LEAD}{text.splitlines()[0] if text.strip() else ''}"[:room] for text in list(self.queued)]
+        if self.messages.held:
+            rows.append(HELD_HINT[:room])
         return [("class:dim", "\n".join(rows))]
 
     def status_text(self):

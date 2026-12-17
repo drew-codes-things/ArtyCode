@@ -1612,3 +1612,29 @@ def test_an_editor_http_server_refusing_with_a_token_error_is_not_told_to_log_in
             server.result_of({"id": 1, "error": error}, "initialize")
         assert not isinstance(raised.value, mcp.AuthRequired)
         assert "login" not in str(raised.value) and not server.needs_sign_in
+
+
+def test_a_second_prompt_sent_while_a_turn_runs_waits_and_is_not_injected_into_it(made, project):
+    release = threading.Event()
+    reached = threading.Event()
+
+    def hold_the_first_turn(_messages):
+        reached.set()
+        release.wait(10)
+        return "First answer."
+
+    client = made([hold_the_first_turn, "Second answer."])
+    client.initialize()
+    session_id = client.new_session(project)
+    first = client.start("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "do the first thing"}]})
+    assert reached.wait(5)
+    second = client.start("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": "now the second thing"}]})
+    time.sleep(0.5)
+    assert second not in client.responses
+    release.set()
+    assert client.wait_for(first)["result"]["stopReason"] == "end_turn"
+    assert client.wait_for(second)["result"]["stopReason"] == "end_turn"
+    asked = client.brain.prompts
+    assert len(asked) == 2
+    assert "second thing" not in json.dumps(asked[0])
+    assert "second thing" in json.dumps(asked[1])

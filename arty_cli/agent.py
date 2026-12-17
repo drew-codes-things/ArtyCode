@@ -1126,6 +1126,10 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
             if stop_hooks and asked_to_carry_on(messages, extras, screen, continued):
                 continued += 1
                 continue
+            late_steers = steer() if steer else []
+            if late_steers:
+                messages.extend(late_steers)
+                continue
             statement = checks.contract_statement(workspace, gate.mode == permissions.PLAN, content) if stop_hooks else ""
             if statement:
                 content = f"{statement}\n\n{content}"

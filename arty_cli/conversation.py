@@ -27,7 +27,8 @@ CARRIED_FILE_SHARE = 2
 CARRIED_STATE_SHARE = 1 / CARRIED_OUTPUT_SHARE + 1 / CARRIED_FILE_SHARE
 PRUNED_NOTE = "The conversation is long, so older results were dropped to make room."
 COMMAND_STEP = "run_command "
-STEER_LEAD = "(I sent this while you were working; take it into account from here:)"
+STEER_LEAD = "(Mid-job correction from me, sent while you were working. Act on it now, in this same job, then carry on:)"
+EARLIER_STEER_LEAD = "(I sent this while you were working; take it into account from here:)"
 NOT_STEERING_MARKS = ("/", SHELL_MARK, NOTE_MARK, HELP_MARK)
 REQUEST_LEAD = "The request you are working on:"
 CHECKLIST_LEAD = "Your checklist:"
@@ -56,7 +57,7 @@ UNUSABLE_SAVED_PATH = "Ignored a saved rules file that can't be used: {path!r}."
 FOLLOWING_NOTE = "Following {path} for files under {folder}/"
 TODO_MARKS = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}
 SUMMARY_LEADS = (COMPACTED_LEAD, SUMMARY_LEAD, SUMMARY_HEADING, NO_SUMMARY_LEAD)
-PROGRAM_LEADS = SUMMARY_LEADS + (SCOPED_LEAD, START_CONTEXT_LEAD, STEER_LEAD, wake.WAKE_LEAD)
+PROGRAM_LEADS = SUMMARY_LEADS + (SCOPED_LEAD, START_CONTEXT_LEAD, STEER_LEAD, EARLIER_STEER_LEAD, wake.WAKE_LEAD)
 
 
 def saved_calls_in(messages: list) -> int:
@@ -643,15 +644,17 @@ class Conversation:
         taking = getattr(self.terminal.console, "take_queued", None)
         if taking is None:
             return []
-        steered = []
+        corrections = []
         for text in taking(is_steering_text):
             allowed = self.prompt_hook(text)
             if allowed is None:
                 continue
             self.tell_remote({"type": "user", "text": text})
             self.request = f"{self.request}\n{text}"
-            steered.append({"role": "user", "content": mentions.expand(f"{STEER_LEAD}\n{allowed}", self.workspace)})
-        return steered
+            corrections.append(allowed)
+        if not corrections:
+            return []
+        return [{"role": "user", "content": "\n\n".join([STEER_LEAD, *corrections])}]
 
     def finished_upto(self) -> int:
         index = kept = self.turn_start + 1
@@ -986,4 +989,4 @@ class Conversation:
 
 
 def is_steering_text(text: str) -> bool:
-    return bool(text.strip()) and not text.startswith(NOT_STEERING_MARKS)
+    return bool(text.strip()) and not text.startswith(NOT_STEERING_MARKS) and not mentions.MENTION.search(text)
