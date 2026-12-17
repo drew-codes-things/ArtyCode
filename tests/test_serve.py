@@ -302,8 +302,8 @@ def test_browser_requests_and_cors_preflights_are_refused(tmp_path):
 
 def test_bodies_must_be_small_counted_json(tmp_path):
     with running(tmp_path) as served:
-        big = json.dumps({"prompt": "x" * (serve.MAX_BODY_BYTES + 1)}).encode()
-        assert call(served, "POST", "/v1/sessions", raw=big)[0] == 413
+        too_long = {"Content-Length": str(serve.MAX_BODY_BYTES + 1)}
+        assert call(served, "POST", "/v1/sessions", raw=b"", headers=too_long)[0] == 413
         assert call(served, "POST", "/v1/sessions", raw=b"{}", headers={"Content-Type": "text/plain"})[0] == 415
         assert call(served, "POST", "/v1/sessions", raw=b"{}", headers={"Content-Length": None})[0] == 411
         assert call(served, "POST", "/v1/sessions", raw=b"[1]")[0] == 400
