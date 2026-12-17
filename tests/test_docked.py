@@ -2,8 +2,10 @@ import io
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -28,6 +30,10 @@ ECHO_CHANGES = ("import sys, termios\nfd = sys.stdin.fileno()\nsaved = termios.t
                 "termios.tcsetattr(fd, termios.TCSANOW, quiet)\nprint('hidden now', flush=True)\n"
                 "sys.stdin.readline()\ntermios.tcsetattr(fd, termios.TCSANOW, saved)\n"
                 "print('shown again', flush=True)\nsys.stdin.readline()")
+CASE_FOLDING_ON = ("import sys, termios; fd = sys.stdin.fileno(); modes = termios.tcgetattr(fd); "
+                   "modes[0] |= termios.IUCLC; termios.tcsetattr(fd, termios.TCSANOW, modes)")
+SANDBOX_PRIVATE_TMP = Path("/tmp")
+LASTING_TEMP = Path("/var/tmp")
 CHATTY = "import sys\nfor number in range(30000):\n    print('line', number, 'x' * 20)\ninput('done> ')"
 
 
@@ -114,6 +120,21 @@ def workspace(tmp_path):
     found = tools.Workspace(tmp_path)
     yield found
     found.stop_jobs()
+
+
+@pytest.fixture
+def beyond_the_private_tmp():
+    folder = Path(tempfile.mkdtemp(prefix="arty-outside-", dir=LASTING_TEMP))
+    yield folder
+    shutil.rmtree(folder)
+
+
+def sandboxed_workspace(folder: Path, keyboard) -> tools.Workspace:
+    folder.mkdir()
+    found = tools.Workspace(folder)
+    found.sandbox = sandbox.Sandbox(folder, sandbox.Choice(sandbox.ON, False))
+    found.terminals.keyboard = keyboard
+    return found
 
 
 def started(workspace, code: str, **arguments) -> str:
@@ -509,14 +530,10 @@ def test_a_one_shot_run_drives_the_terminal_but_refuses_the_handover(project):
 
 
 @pytest.mark.skipif(not sandbox.linux_sandbox_works(), reason="bubblewrap can't run here")
-def test_a_docked_program_runs_in_the_sandbox_and_still_reads_a_password(tmp_path):
+def test_a_docked_program_runs_in_the_sandbox_and_still_reads_a_password(tmp_path, beyond_the_private_tmp):
     folder = tmp_path / "project"
-    folder.mkdir()
-    workspace = tools.Workspace(folder)
-    workspace.sandbox = sandbox.Sandbox(folder, sandbox.Choice(sandbox.ON, False))
-    keyboard = PretendKeyboard(types_password)
-    workspace.terminals.keyboard = keyboard
-    outside = tmp_path / "outside.txt"
+    workspace = sandboxed_workspace(folder, PretendKeyboard(types_password))
+    outside = beyond_the_private_tmp / "outside.txt"
     try:
         walled = tools.run("terminal_start", {"command": f"touch made.txt {shlex.quote(str(outside))}",
                                               "until": "Read-only"}, workspace)
@@ -530,6 +547,22 @@ def test_a_docked_program_runs_in_the_sandbox_and_still_reads_a_password(tmp_pat
         workspace.stop_jobs()
     assert handed.startswith(docked.HANDED_BACK_ANSWER)
     assert MADE_UP_PASSWORD not in handed
+
+
+@pytest.mark.skipif(not sandbox.linux_sandbox_works(), reason="bubblewrap can't run here")
+def test_a_docked_program_writing_to_tmp_writes_only_the_sandboxs_own_tmp(tmp_path):
+    workspace = sandboxed_workspace(tmp_path / "project", PretendKeyboard(hands_back_at_once))
+    scratch = SANDBOX_PRIVATE_TMP / f"arty-private-{os.getpid()}-{time.monotonic_ns()}.txt"
+    try:
+        answer = tools.run("terminal_start", {"command": f"touch {scratch} && test -e {scratch} && "
+                                                         "printf '%s-%s\\n' kept inside", "until": "kept-inside"},
+                           workspace)
+        reached_the_real_tmp = scratch.exists()
+    finally:
+        workspace.stop_jobs()
+        scratch.unlink(missing_ok=True)
+    assert "kept-inside" in answer
+    assert not reached_the_real_tmp
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="macOS discards input nobody reads, so a write never fills up")
@@ -1234,8 +1267,10 @@ def test_signal_keys_turned_off_stop_all_typing(workspace, shell):
 @pytest.mark.skipif(not has_input_case_folding(), reason="this platform has no input case folding")
 @pytest.mark.parametrize("shell", SHELLS)
 def test_input_case_folding_stops_all_typing(workspace, shell):
+    import termios
     gate, _asked = plain_shell(workspace, command=shell)
-    sent(gate, workspace, "stty iuclc")
+    sent(gate, workspace, program(CASE_FOLDING_ON))
+    assert until(lambda: workspace.terminals.get("1").line_settings().modes[0] & termios.IUCLC)
     answer = sent(gate, workspace, "TOUCH PWNED_IUCLC")
     time.sleep(0.5)
     assert not (workspace.root / "pwned_iuclc").exists()
