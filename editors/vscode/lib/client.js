@@ -5,6 +5,7 @@ const { CANCELLED, cleanText } = require('./view');
 const PROTOCOL_VERSION = 1;
 const KILL_GRACE_MS = 1500;
 const STDERR_TAIL_LINES = 8;
+const STDERR_PARTIAL_CHARS = 4096;
 const STOPPED_MESSAGE = 'ArtyCode was stopped';
 
 class AcpClient {
@@ -55,7 +56,7 @@ class AcpClient {
   keepStderr(chunk) {
     this.stderrPartial = (this.stderrPartial || '') + chunk.toString('utf8');
     const lines = this.stderrPartial.split('\n');
-    this.stderrPartial = lines.pop();
+    this.stderrPartial = lines.pop().slice(-STDERR_PARTIAL_CHARS);
     this.stderrLines.push(...lines.map((line) => cleanText(line)).filter((line) => line.trim() !== ''));
     this.stderrLines = this.stderrLines.slice(-STDERR_TAIL_LINES);
   }

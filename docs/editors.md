@@ -75,8 +75,8 @@ code --install-extension editors/vscode/Arty-for-VS-Code.vsix
 ```
 
 Log in once in a terminal first (`arty-cli login`). The settings are `arty.cliPath` (default `arty-cli`) and
-`arty.extraArgs` (such as `--auto-edit`), both read from your user settings only. On Windows the default finds
-`arty-cli.exe` in the install folder rather than the `.cmd` shim; see [editors/vscode/README.md](../editors/vscode/README.md).
+`arty.extraArgs` (such as `--auto-edit`), both read from your user settings only. A bare name is looked up only in
+absolute PATH folders, and on Windows the default finds `arty-cli.exe` in the install folder rather than the `.cmd` shim; see [editors/vscode/README.md](../editors/vscode/README.md).
 
 Another editor, or VS Code with a different ACP client extension, works the same way as the ones above: add ArtyCode
 as a custom agent whose command is `arty-cli` with the argument `acp`, over standard input and output.

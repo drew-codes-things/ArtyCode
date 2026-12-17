@@ -8,6 +8,7 @@ const { confinePath } = require('./lib/paths');
 const { panelHtml, makeNonce } = require('./lib/panel_html');
 const { trustedSetting } = require('./lib/settings');
 const { resolveProgram, DEFAULT_NAME } = require('./lib/program');
+const { ChatEpoch, runTurn } = require('./lib/turn');
 const { TextStore } = require('./lib/texts');
 const { toPanelMessage, diffOf, outcomeFor, cleanText } = require('./lib/view');
 
@@ -50,6 +51,7 @@ class ChatController {
     this.starting = null;
     this.startingClient = null;
     this.busy = false;
+    this.epoch = new ChatEpoch();
   }
 
   attach(view) {
@@ -101,6 +103,7 @@ class ChatController {
       env: process.env,
       exists: (file) => fs.existsSync(file),
       join: path.join,
+      isAbsolute: path.isAbsolute,
       delimiter: path.delimiter,
     });
     const client = new AcpClient({
@@ -151,17 +154,16 @@ class ChatController {
 
   async sendPrompt(text) {
     if (this.busy) return;
-    this.setBusy(true);
-    try {
-      const client = await this.ensureClient();
-      const stop = await client.prompt(text);
-      if (stop === 'cancelled') this.notice('Stopped.');
-    } catch (error) {
-      this.notice(error.message);
-    } finally {
-      this.post({ type: 'endTurn' });
-      this.setBusy(false);
-    }
+    await runTurn({
+      epoch: this.epoch,
+      getClient: () => this.ensureClient(),
+      text,
+      ui: {
+        notice: (message) => this.notice(message),
+        endTurn: () => this.post({ type: 'endTurn' }),
+        setBusy: (value) => this.setBusy(value),
+      },
+    });
   }
 
   stop() {
@@ -169,6 +171,7 @@ class ChatController {
   }
 
   newChat() {
+    this.epoch.next();
     this.disposeClient();
     this.post({ type: 'reset' });
     this.setBusy(false);

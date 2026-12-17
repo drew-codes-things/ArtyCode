@@ -14,13 +14,34 @@ function windows(existing, env = {}) {
       env: { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local', ...env },
       exists: (file) => existing.includes(file),
       join: path.win32.join,
+      isAbsolute: path.win32.isAbsolute,
       delimiter: ';',
     });
 }
 
-test('on Linux and macOS the setting is used as it is', () => {
-  const found = resolveProgram({ setting: 'arty-cli', platform: 'linux', env: {}, exists: () => false, join: path.join, delimiter: ':' });
-  assert.strictEqual(found, 'arty-cli');
+function posix(existing, env, setting) {
+  return resolveProgram({ setting, platform: 'linux', env, exists: (file) => existing.includes(file), join: path.posix.join, isAbsolute: path.posix.isAbsolute, delimiter: ':' });
+}
+
+test('on Linux a bare name is resolved against absolute PATH entries to an absolute path', () => {
+  assert.strictEqual(posix(['/usr/bin/arty-cli'], { PATH: '/usr/bin:/bin' }, 'arty-cli'), '/usr/bin/arty-cli');
+});
+
+test('relative PATH entries are dropped, so a planted program in the workspace is never found', () => {
+  assert.throws(() => posix(['./arty-cli', 'bin/arty-cli', '/arty-cli'], { PATH: '.:bin::' }, 'arty-cli'), /not found/);
+  assert.strictEqual(posix(['bin/arty-cli', '/usr/bin/arty-cli'], { PATH: 'bin:/usr/bin' }, 'arty-cli'), '/usr/bin/arty-cli');
+});
+
+test('an absolute setting is kept and a relative path setting is refused', () => {
+  assert.strictEqual(posix([], {}, '/opt/arty/arty-cli'), '/opt/arty/arty-cli');
+  assert.throws(() => posix([], {}, './arty-cli'), /full path/);
+  assert.throws(() => posix([], {}, 'tools/arty-cli'), /full path/);
+});
+
+test('on Windows a bare custom name is resolved on the absolute PATH, never the current folder', () => {
+  const onPath = path.win32.join('E:\\tools', 'mine.exe');
+  assert.strictEqual(windows([onPath, 'mine.exe', '.\\mine.exe'], { PATH: '.;E:\\tools' })('mine'), onPath);
+  assert.throws(() => windows(['mine.exe'], { PATH: '.' })('mine.exe'), /not found/);
 });
 
 test('on Windows the default resolves to the installed exe, not the cmd shim', () => {

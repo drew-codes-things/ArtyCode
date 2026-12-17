@@ -170,3 +170,10 @@ test('disposing during start stops the start and leaves no process', async () =>
   assert.strictEqual(client.sessionId, null);
   assert.strictEqual(events.exits.length, 0);
 });
+
+test('an unfinished stderr line is capped to its last few thousand characters', () => {
+  const { client } = makeWith('');
+  client.keepStderr(Buffer.from('a'.repeat(100000) + 'END'));
+  assert.ok(client.stderrPartial.length <= 4096);
+  assert.ok(client.stderrTail().endsWith('END'));
+});
