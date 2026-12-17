@@ -21,6 +21,13 @@ def origin_of(url: str) -> tuple[str, str, int | None]:
     return scheme, ascii_host(parts.hostname or ""), parts.port or DEFAULT_PORTS.get(scheme)
 
 
+def without_userinfo(url: str) -> str:
+    parts = urlsplit(url)
+    if "@" not in parts.netloc:
+        return url
+    return parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl()
+
+
 def shown_origin(url: str) -> str:
     scheme, host, port = origin_of(url)
     return f"{scheme}://{host}:{port}"

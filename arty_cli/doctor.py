@@ -111,17 +111,17 @@ def coding_check(client) -> Check:
     return extra(False, "Coding models aren't marked by this brain, so /model lists every model")
 
 
-def context_check(client) -> Check:
+def context_check(client, place: str = "brain") -> Check:
     try:
         window = client.context_tokens()
     except brain.BrainError as error:
         return extra(False, f"Context window: {error}")
     if not window:
-        return extra(False, "Context window: the brain doesn't report it, so ArtyCode assumes "
+        return extra(False, f"Context window: the {place} doesn't report it, so ArtyCode assumes "
                             f"{context.DEFAULT_WINDOW_TOKENS} tokens")
     if window < SMALL_WINDOW_TOKENS:
         return extra(False, f"Context window: {window} tokens ({context.window_origin(client)}), below {SMALL_WINDOW_TOKENS}, so long files and long "
-                            "jobs are cut down and summarised often; give the model a bigger num_ctx on the brain")
+                            f"jobs are cut down and summarised often; give the model a bigger num_ctx on the {place}")
     return extra(True, f"Context window: {window} tokens ({context.window_origin(client)})")
 
 
@@ -149,7 +149,7 @@ def server_check(client, server: settings.RemoteServer) -> Check:
     except brain.BrainError as error:
         return missing(f"Server {server.name}: {error}")
     count = f"{len(listed)} model{'' if len(listed) == 1 else 's'}"
-    return good(f"Server {server.name} answered at {server.url}: {count}")
+    return good(f"Server {server.name} answered at {origins.without_userinfo(server.url)}: {count}")
 
 
 def outside_checks(world: World, config: settings.Settings) -> list[Check]:
@@ -157,7 +157,8 @@ def outside_checks(world: World, config: settings.Settings) -> list[Check]:
     checks = [server_check(client, server) for server in config.servers()]
     if not all(check.passed for check in checks):
         return checks
-    return checks + [models_check(client, config), context_check(client)]
+    checks += [models_check(client, config), context_check(client, "server")]
+    return checks + [extra(False, notice) for notice in getattr(client, "notices", [])]
 
 
 def brain_checks(world: World, config: settings.Settings) -> list[Check]:

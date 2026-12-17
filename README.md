@@ -24,8 +24,9 @@ ArtyCode (the `arty` command, also `arty-cli`) is a coding assistant for the ter
 runs the tests. The file tools and the shell always run on your computer. The thinking happens on any
 OpenAI-compatible model server you log in to (see [Logging in](#logging-in)), or on your own
 [Arty](https://github.com/drew-codes-things/Arty) brain (its own coding model unless you pick another: the first `arty/` model it marks for coding, or
-`arty/bonsai2.5-27b-ptq1:latest` (Bonsai 2.5 27B) when it marks none or can't be asked quickly; this is never saved as your choice), so your
-code only ever goes to your own server. You need an Arty API key, or you can approve this computer in Arty from your browser.
+`arty/bonsai2.5-27b-ptq1:latest` (Bonsai 2.5 27B) when it marks none or can't be asked quickly; this is never saved as your choice), so with
+Arty your code only goes to your own server, and with any other server your code goes to that server. For Arty you
+need an Arty API key, or you can approve this computer in Arty from your browser.
 The brain runs its models on [ArtyEngine](https://github.com/drew-codes-things/ArtyEngine), Arty's own
 model engine. ArtyCode sends its model requests only to the
 brain, never to the engine directly. ArtyEngine is a separate project under its own licence, PolyForm Strict 1.0.0, not ArtyCode's
@@ -194,7 +195,7 @@ Every command is in [Use](docs/usage.md#in-the-chat), and every key in
 
 ## Safety and permissions
 
-- The file tools and the shell run on your computer; your code only goes to your own Arty brain.
+- The file tools and the shell run on your computer; with Arty your code only goes to your own Arty brain; with any other server it goes to that server.
 - In the default mode every edit and command asks first, showing the diff or the command. Look-only commands such as
   `ls`, `cat`, `grep` and `git status` that stay inside the project run without a question.
 - `--permission-mode` (or `/mode`) sets how much is asked: `default`, `auto-edit` (edits inside the project without

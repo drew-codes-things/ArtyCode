@@ -1,6 +1,8 @@
 import json
 import os
+import socket
 import stat
+import threading
 
 import pytest
 
@@ -198,3 +200,30 @@ def test_an_offline_arty_model_is_marked_in_the_model_list():
         found = dict(brain.Brain(settings.Settings(remote_url=f"{arty_url}/v1", api_key=ARTY_KEY)).available_models())
     assert found["arty/remote/starfire/model"] == "all tools (offline)"
     assert found["arty/qwen3:14b"] == "14.8B · all tools"
+
+
+def cut_short_server():
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+
+    def answer():
+        connection, _ = listener.accept()
+        connection.recv(4096)
+        connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{\"data\"")
+        connection.close()
+        listener.close()
+
+    threading.Thread(target=answer, daemon=True).start()
+    return f"http://127.0.0.1:{listener.getsockname()[1]}/v1"
+
+
+def test_a_model_list_cut_short_is_a_plain_error_not_a_crash():
+    with pytest.raises(brain.BrainError) as problem:
+        brain.outside_listing(cut_short_server(), GOOD_KEY)
+    assert "Couldn't get the models" in str(problem.value)
+
+
+def test_a_password_in_a_server_address_is_left_out_of_its_label():
+    label = brain.outside_label("http://someone:secretpw@models.example/v1", name="mine")
+    assert "secretpw" not in label and "someone" not in label and "models.example" in label

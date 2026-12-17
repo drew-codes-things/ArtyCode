@@ -53,6 +53,9 @@ class FakeClient:
     def desktop_search(self, query):
         return FakeClient.desktop_page
 
+    def context_origin(self):
+        return "" if self.settings.has_arty() else "server"
+
     def context_tokens(self):
         return FakeClient.window
 
@@ -233,9 +236,9 @@ def test_a_notice_from_the_client_is_shown_as_an_optional_line(world, monkeypatc
     assert f"{doctor.CROSS} Found that this is the Messages API server, but couldn't save that {doctor.OPTIONAL}" in shown
 
 
-def outside_only(world, *names):
+def outside_only(world, *names, address="127.0.0.1:9"):
     path = settings.config_path(world.environ)
-    servers = tuple(settings.RemoteServer(name, f"http://127.0.0.1:9/{name}/v1", "key-for-" + name, "openai") for name in names)
+    servers = tuple(settings.RemoteServer(name, f"http://{address}/{name}/v1", "key-for-" + name, "openai") for name in names)
     settings.save(settings.Settings(remote_servers=servers, model=f"outside/{names[0]}/alpha"), path)
     return world
 
@@ -243,7 +246,8 @@ def outside_only(world, *names):
 def test_an_outside_server_alone_passes_without_any_arty_brain(world):
     code, shown = report(outside_only(world, "mine"))
     assert code == 0, shown
-    assert "brain" not in line_about(shown, "mine") and "No brain" not in shown
+    assert "Arty's brain" not in shown and "No brain" not in shown
+    assert line_about(shown, "mine").startswith(f"{doctor.TICK} Server mine answered")
     assert "mine" in shown and "2 models" in shown and "key-for-mine" not in shown
     assert shown.splitlines()[-1] == doctor.ALL_GOOD
 
@@ -254,3 +258,28 @@ def test_each_outside_server_gets_a_line_and_a_down_one_fails_the_run(world):
     assert code == 1
     assert line_about(shown, "first").startswith(doctor.TICK)
     assert line_about(shown, "second").startswith(doctor.CROSS) and "didn't answer" in line_about(shown, "second")
+
+
+def test_an_outside_window_that_is_not_reported_names_the_server_not_the_brain(world):
+    FakeClient.window = None
+    _code, shown = report(outside_only(world, "mine"))
+    assert "the server doesn't report" in line_about(shown, "Context window")
+    assert "brain" not in line_about(shown, "Context window")
+
+
+def test_a_small_outside_window_hint_names_the_server(world):
+    FakeClient.window = 8_192
+    _code, shown = report(outside_only(world, "mine"))
+    assert "on the server" in line_about(shown, "Context window") and "brain" not in line_about(shown, "Context window")
+
+
+def test_a_client_notice_is_shown_for_an_outside_server_too(world, monkeypatch):
+    monkeypatch.setattr(FakeClient, "notices", ["Found the kind of server, but couldn't save that"], raising=False)
+    _code, shown = report(outside_only(world, "mine"))
+    assert f"{doctor.CROSS} Found the kind of server, but couldn't save that {doctor.OPTIONAL}" in shown
+
+
+def test_a_password_in_a_server_address_is_never_printed(world):
+    _code, shown = report(outside_only(world, "mine", address="someone:secretpw@127.0.0.1:9"))
+    assert "secretpw" not in shown and "someone" not in shown
+    assert "127.0.0.1:9" in line_about(shown, "mine")
