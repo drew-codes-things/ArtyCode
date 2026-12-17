@@ -54,7 +54,9 @@ NEUTRAL_VALUES = tuple((re.compile(pattern, re.IGNORECASE | re.DOTALL), value) f
     (r"submodule\..+\.update", "none"),
     (r"trailer\..+\.(command|cmd)", NO_PROGRAM),
     (r"tar\..+\.command", NO_PROGRAM),
-    (r"(sendemail\.sendmailcmd|imap\.tunnel|browser\..+\.cmd)", NO_PROGRAM),
+    (r"imap\.tunnel", NO_PROGRAM),
+    (r"sendemail\.(.+\.)?(sendmailcmd|tocmd|cccmd|headercmd)", NO_PROGRAM),
+    (r"(browser|man)\..+\.(cmd|path)|guitool\..+\.cmd", NO_PROGRAM),
 ))
 UNSWITCHABLE = re.compile(r"remote\..+\.(uploadpack|receivepack|vcs)|core\.gitproxy|gc\.recentobjectshook",
                           re.IGNORECASE | re.DOTALL)
@@ -65,13 +67,16 @@ REFUSED = ("ArtyCode did not run git {subcommand}: this project's git setting {n
 SHOWING_DIFFS = frozenset({"diff", "log", "show", "whatchanged"})
 SHOWING_TEXT = frozenset({"blame", "annotate"})
 RECURSING = frozenset({"fetch", "pull", "checkout", "switch", "reset"})
+LOOKING_AT_WORK_TREES = frozenset({"status", "diff-index", "diff-files"})
 NO_SUBMODULES = "--ignore-submodules=all"
 ADDED_WORDS = {
     **{name: ("--no-ext-diff", "--no-textconv", NO_SUBMODULES) for name in SHOWING_DIFFS},
     **{name: ("--no-textconv",) for name in SHOWING_TEXT},
     **{name: ("--no-recurse-submodules",) for name in RECURSING},
-    "status": (NO_SUBMODULES,),
+    **{name: (NO_SUBMODULES,) for name in LOOKING_AT_WORK_TREES},
 }
+VALUED_GLOBAL_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
+                                   "--attr-source"})
 
 
 def environment(environ=os.environ) -> dict:
@@ -173,11 +178,27 @@ def settings_environment(pairs) -> dict:
     return {"GIT_CONFIG_COUNT": str(len(pairs)), **named, **valued}
 
 
+def subcommand_place(words: list[str]) -> int | None:
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if not word.startswith("-"):
+            return index
+        index += 2 if word in VALUED_GLOBAL_OPTIONS else 1
+    return None
+
+
+def subcommand_of(words) -> str:
+    place = subcommand_place(list(words))
+    return words[place] if place is not None else ""
+
+
 def without_programs(words) -> list[str]:
-    if not words:
-        return []
-    subcommand, rest = words[0], list(words[1:])
-    return [subcommand, *ADDED_WORDS.get(subcommand, ()), *rest]
+    words = list(words)
+    place = subcommand_place(words)
+    if place is None:
+        return words
+    return [*words[:place + 1], *ADDED_WORDS.get(words[place], ()), *words[place + 1:]]
 
 
 def unswitchable_setting(entries) -> str:
@@ -199,8 +220,8 @@ def run(start: list[str], words, run=subprocess.run, environ=os.environ, **optio
     entries = setting_entries(listed.stdout or "", planted_test(places, quiet))
     blocked = unswitchable_setting(entries)
     if blocked:
-        subcommand = words[0] if words else ""
-        return subprocess.CompletedProcess([*start, *words], 1, "", REFUSED.format(subcommand=subcommand, name=blocked))
+        return subprocess.CompletedProcess([*start, *words], 1, "", REFUSED.format(subcommand=subcommand_of(words),
+                                                                                     name=blocked))
     lazy = [NO_LAZY_FETCH] if is_partial_clone(entries) else []
     if "input" not in options:
         options.setdefault("stdin", subprocess.DEVNULL)
