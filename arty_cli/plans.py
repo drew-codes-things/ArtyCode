@@ -1,6 +1,7 @@
 import os
 import re
 import secrets
+import stat
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +17,7 @@ STAMP_FORMAT = "%Y%m%d-%H%M%S-%f"
 SAVED_FORMAT = "%Y-%m-%d %H:%M"
 PRIVATE_FOLDER_MODE = 0o700
 MAX_STEPS = 40
+MAX_PLAN_FILE_BYTES = 1_000_000
 MAX_STEP_CHARS = 200
 MAX_SEND_BACKS = 2
 MAX_LISTED_FILES = 12
@@ -101,6 +103,7 @@ class Plan:
         return PLAN_FILE_UNREADABLE.format(path=self.path, error=error)
 
     def lock(self):
+        private_folder(self.path.parent)
         return file_lock.held(self.path.with_name(f"{self.path.name}{LOCK_SUFFIX}"))
 
     def tick(self, number: int) -> str:
@@ -216,7 +219,17 @@ def section_between(lines: list[str], start: int, end: int) -> str:
     return unescaped("\n".join(lines[start + 1:end]).strip())
 
 
+def is_readable_plan_file(path: Path) -> bool:
+    try:
+        found = path.stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(found.st_mode) and found.st_size <= MAX_PLAN_FILE_BYTES
+
+
 def read_plan(path: Path) -> Plan | None:
+    if not is_readable_plan_file(path):
+        return None
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
         request = lines.index(REQUEST_HEADING)
@@ -244,14 +257,19 @@ def store_folder(root: Path, environ=os.environ) -> Path:
     return plans_root(environ) / settings.project_folder_name(root)
 
 
+def private_folder(folder: Path) -> None:
+    created = [each for each in (folder.parent, folder) if not each.exists()]
+    folder.mkdir(mode=PRIVATE_FOLDER_MODE, parents=True, exist_ok=True)
+    for each in created:
+        each.chmod(PRIVATE_FOLDER_MODE)
+
+
 class Store:
     def __init__(self, folder: Path):
         self.folder = Path(folder)
 
     def save(self, request: str, files, body: str, plan_model: str = "") -> Plan:
-        self.folder.mkdir(mode=PRIVATE_FOLDER_MODE, parents=True, exist_ok=True)
-        for folder in (self.folder.parent, self.folder):
-            folder.chmod(PRIVATE_FOLDER_MODE)
+        private_folder(self.folder)
         moment = datetime.now()
         while (self.folder / f"{moment.strftime(STAMP_FORMAT)}.md").exists():
             moment = moment.replace(microsecond=(moment.microsecond + 1) % 1_000_000)
@@ -347,9 +365,11 @@ def is_plan_file(workspace, arguments: dict) -> bool:
     given = arguments.get("path")
     if not given:
         return False
-    place = Path(str(given)).expanduser()
-    place = place if place.is_absolute() else Path(workspace.root) / place
-    return place.resolve().is_relative_to(plans_root().resolve())
+    try:
+        place = workspace.resolve(str(given))
+    except (tools.ToolError, OSError, ValueError):
+        return False
+    return place.is_relative_to(plans_root().resolve())
 
 
 def begin_building(workspace) -> str:

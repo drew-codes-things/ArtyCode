@@ -443,7 +443,9 @@ def build_mode_chosen(terminal: "Terminal", answered_elsewhere: str) -> str:
     if answered_elsewhere:
         return ""
     prompt = terminal.show_choices(BUILD_MODE_QUESTION, BUILD_MODE_CHOICES)
-    choice, _by = terminal.answer(prompt, PLAN_ANSWERS, BUILD_MODE_QUESTION)
+    choice, by = terminal.answer(prompt, PLAN_ANSWERS, BUILD_MODE_QUESTION)
+    if by:
+        return ""
     if choice == permissions.YES:
         return permissions.DEFAULT
     return permissions.PLAN_MODES.get(choice, "")

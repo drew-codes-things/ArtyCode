@@ -145,6 +145,8 @@ presents a plan, or when either phase fails. `--plan-then-build` without `-p` is
 
 The numbers of the steps are counted from the file each time, so adding or removing a checklist line in the middle of a build renumbers the later steps; a resumed build carries on from the file as it is then. A plan file that has lost its `## Steps`, `## Request`, `## Files` or `## Plan` heading can't be read: `/plan list` skips it, a resume says so, and a build in progress says the checklist can't be kept.
 
+A `PreToolUse` hook that answers allow skips the plan-file guard, like every other permission rule. The `.lock` files next to the plans stay behind.
+
 The hand-off is sent to the model as program text, so `UserPromptSubmit` hooks don't see it and `@words` in it are not expanded.
 
 Over the Agent Client Protocol and the local API, plans are approved as before; the save-and-build answer and the plan

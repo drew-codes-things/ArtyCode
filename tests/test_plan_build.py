@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from arty_cli import capabilities, cli, chat_session, permissions, plans, screen, sessions, settings
+from arty_cli import capabilities, cli, chat_session, permissions, plan_build, plans, screen, sessions, settings
 from tests.scripted import ScriptedBrain, project, session_for
 
 PLAN_TEXT = "Approach: wrap the call.\n\n1. Read a.py\n2. Add the retry loop\n3. Run the tests\n"
@@ -456,3 +456,38 @@ def test_a_refused_build_model_in_one_command_reports_the_reason_and_the_saved_p
     assert code == cli.FAILED
     assert "arty/tiny" in out.err and "did not present" not in out.err
     assert event["plan"]["id"] == store_of(printing).latest().id
+
+
+class Remote:
+    def __init__(self, choice, by):
+        self.choice, self.by = choice, by
+
+    def answer(self, prompt, answers, question, details=""):
+        return self.choice, self.by
+
+
+def test_a_build_mode_allowed_from_the_phone_after_the_keyboard_chose_fresh_cancels_the_build():
+    terminal = cli.Terminal(out=io.StringIO(), err=io.StringIO())
+    terminal.remote = Remote(permissions.YES, "phone")
+    assert screen.build_mode_chosen(terminal, "") == ""
+
+
+def test_a_plan_file_that_breaks_before_the_build_starts_is_reported_not_raised(project):
+    session = planning_session(project, PhaseBrain([]), mode=permissions.ALLOW_ALL)
+    plan = store_of(project).save(REQUEST, (), PLAN_TEXT, "")
+    plan.path.write_text("nothing useful", encoding="utf-8")
+    assert not plan_build.build_from(session, plan, permissions.ALLOW_ALL)
+    assert "can't be read" in notes_of(session) and session.workspace.plan is None
+
+
+def test_a_plans_folder_that_cannot_be_written_is_a_note_not_a_crash(project):
+    brain = PhaseBrain(planning_steps())
+    session = planning_session(project, brain)
+    root = plans.plans_root()
+    root.parent.mkdir(parents=True, exist_ok=True)
+    root.write_text("in the way", encoding="utf-8")
+    assert session.ask(REQUEST)
+    assert "Couldn't save the plan" in notes_of(session)
+    session.gate.build_plan = (PLAN_TEXT, permissions.DEFAULT)
+    plan_build.keep_pending(session)
+    assert notes_of(session).count("Couldn't save the plan") == 2

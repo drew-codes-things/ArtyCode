@@ -389,3 +389,78 @@ def test_the_file_tools_cannot_rewrite_any_projects_plan_file_even_with_no_plan_
     workspace = tools.Workspace(tmp_path)
     gate = permissions.Gate(workspace, permissions.refuse, mode=permissions.ALLOW_ALL)
     assert gate.check("write_file", {"path": str(other.path), "content": "x"}) == plans.PLAN_FILE_REFUSAL
+
+
+@pytest.mark.parametrize("attached", [False, True])
+@pytest.mark.parametrize("mode", [permissions.DEFAULT, permissions.AUTO_EDIT, permissions.PLAN, permissions.ALLOW_ALL])
+def test_a_path_naming_a_user_that_does_not_exist_is_not_a_plan_file_and_does_not_raise(tmp_path, attached, mode):
+    store, plan = made_plan(tmp_path)
+    workspace = tools.Workspace(tmp_path)
+    workspace.plan = plan if attached else None
+    gate = permissions.Gate(workspace, permissions.refuse, mode=mode)
+    for name in ("write_file", "edit_file", "multi_edit", "notebook_edit"):
+        assert gate.check(name, {"path": "~nosuchuser/x"}) != plans.PLAN_FILE_REFUSAL
+
+
+def test_a_plan_file_is_refused_by_any_spelling_of_its_path(tmp_path, monkeypatch):
+    import os
+    store, plan = made_plan(tmp_path)
+    root = tmp_path / "project"
+    (root / "sub").mkdir(parents=True)
+    workspace = tools.Workspace(root)
+    gate = permissions.Gate(workspace, permissions.refuse, mode=permissions.ALLOW_ALL)
+    home = settings.state_dir().parent
+    monkeypatch.setenv("HOME", str(home))
+    spellings = [str(plan.path), os.path.relpath(plan.path, root), f"~/{plan.path.relative_to(home)}",
+                 str(root / "sub" / ".." / os.path.relpath(plan.path, root)),
+                 str(plan.path.parent / ".." / plan.path.parent.name / plan.path.name)]
+    for spelling in spellings:
+        assert gate.check("write_file", {"path": spelling, "content": "x"}) == plans.PLAN_FILE_REFUSAL, spelling
+
+
+def test_a_plan_file_reached_through_a_link_with_dot_dot_is_refused_like_the_tools_resolve_it(tmp_path):
+    store, plan = made_plan(tmp_path)
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "link").symlink_to(plan.path.parent)
+    workspace = tools.Workspace(root)
+    gate = permissions.Gate(workspace, permissions.refuse, mode=permissions.ALLOW_ALL)
+    assert gate.check("write_file", {"path": f"link/{plan.path.name}", "content": "x"}) == plans.PLAN_FILE_REFUSAL
+
+
+def test_code_scripts_are_not_offered_the_plan_progress_tool():
+    from arty_cli import agent
+    assert plans.PROGRESS_TOOL in agent.NOT_FROM_SCRIPTS
+
+
+def test_a_plan_file_that_is_not_a_regular_file_or_is_huge_is_unreadable_not_a_hang(tmp_path):
+    import os
+    store, plan = made_plan(tmp_path)
+    fifo = plan.path.parent / "20200101-000000-000000.md"
+    os.mkfifo(fifo)
+    assert plans.read_plan(fifo) is None
+    huge = plan.path.parent / "20200102-000000-000000.md"
+    huge.write_text(plan.path.read_text(encoding="utf-8") + "x" * (plans.MAX_PLAN_FILE_BYTES + 1), encoding="utf-8")
+    assert plans.read_plan(huge) is None
+    link = plan.path.parent / "20200103-000000-000000.md"
+    link.symlink_to("/dev/zero")
+    assert plans.read_plan(link) is None
+    assert [found.id for found in store.listed()] == [plan.id]
+
+
+def test_ticking_in_a_plans_folder_that_was_deleted_makes_it_private_again(tmp_path):
+    import shutil
+    store, plan = made_plan(tmp_path)
+    shutil.rmtree(store.folder.parent)
+    assert "can't be read" in plan.tick(1)
+    assert store.folder.stat().st_mode & 0o777 == 0o700
+    assert store.folder.parent.stat().st_mode & 0o777 == 0o700
+
+
+def test_a_parent_folder_that_already_exists_is_left_as_it_was(tmp_path):
+    folder = plans.store_folder(tmp_path / "proj")
+    folder.parent.mkdir(parents=True)
+    folder.parent.chmod(0o755)
+    plans.Store(folder).save("x", (), "1. a", "")
+    assert folder.parent.stat().st_mode & 0o777 == 0o755
+    assert folder.stat().st_mode & 0o777 == 0o700

@@ -16,6 +16,7 @@ NO_SAVED_PLANS = "No saved plans in this project."
 FOLDER_LINE = "Plans are kept in {folder}."
 MODELS_LINE = "{phase} phase model: {model}"
 CURRENT_MODEL = "the current model"
+NOT_SAVED = "Couldn't save the plan: {error}. /plan save tries again."
 NOT_BUILDING = "Not building now; the plan stays saved."
 STOPPED_BEFORE_BUILD = "Stopped before the build started. The plan is saved; /plan build {id} builds it."
 NOT_PRESENTED = "The model did not present a plan, so there is nothing to build."
@@ -105,6 +106,9 @@ def choose_build_model(session, plan: plans.Plan, message: str) -> str | None:
 
 
 def build_from(session, plan: plans.Plan, mode: str) -> bool:
+    if not plan.refresh():
+        session.terminal.note(plan.unreadable(plans.PLAN_FILE_MISSING), "error")
+        return False
     message = plans.handoff_message(plan)
     model = choose_build_model(session, plan, message)
     if model is None:
@@ -113,6 +117,8 @@ def build_from(session, plan: plans.Plan, mode: str) -> bool:
     session.client.model = model
     session.terminal.note(BUILDING_WITH.format(model=model))
     session.start_fresh_for(plan)
+    if session.workspace.plan is None:
+        return False
     session.gate.mode = mode if mode != permissions.PLAN else permissions.DEFAULT
     problems = (session.workspace.plan.set_header(plans.BUILD_MODEL_KEY, model),
                 plans.begin_building(session.workspace))
@@ -123,12 +129,22 @@ def build_from(session, plan: plans.Plan, mode: str) -> bool:
     return True
 
 
+def saved_or_noted(session, body: str) -> plans.Plan | None:
+    try:
+        return save_plan(session, body)
+    except OSError as error:
+        session.terminal.note(NOT_SAVED.format(error=error), "error")
+        return None
+
+
 def build_pending(session) -> None:
     pending, session.gate.build_plan = session.gate.build_plan, None
     if pending is None:
         return
     body, mode = pending
-    plan = save_plan(session, body)
+    plan = saved_or_noted(session, body)
+    if plan is None:
+        return
     session.terminal.note(SAVED_NOTE.format(path=plan.path, id=plan.id), "green")
     if not mode:
         session.terminal.note(NOT_BUILDING)
@@ -143,7 +159,9 @@ def keep_pending(session) -> None:
     pending, session.gate.build_plan = session.gate.build_plan, None
     if pending is None:
         return
-    plan = save_plan(session, pending[0])
+    plan = saved_or_noted(session, pending[0])
+    if plan is None:
+        return
     session.terminal.note(KEPT_NOTE.format(path=plan.path, id=plan.id), "green")
 
 
@@ -177,7 +195,9 @@ class Commands:
         if not body.strip():
             self.terminal.note(NO_PLAN_YET, "error")
             return
-        plan = save_plan(self.session, body)
+        plan = saved_or_noted(self.session, body)
+        if plan is None:
+            return
         self.terminal.note(SAVED_NOTE.format(path=plan.path, id=plan.id), "green")
 
     def build(self, wanted: str) -> None:

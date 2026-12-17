@@ -137,7 +137,8 @@ EXPLORE_DEFINITION = tools.function(
 EXPLORER_PROMPT = ("You are a helper inside ArtyCode. Answer the one question you are given by looking through the "
                    "project with your tools. Only look; never try to change anything. Reply briefly with what you "
                    "found, naming files and line numbers.")
-NOT_FROM_SCRIPTS = frozenset({codemode.TOOL, EXPLORE_NAME, HELPER_TOOL, permissions.PLAN_TOOL, finish.UNDO_TOOL})
+NOT_FROM_SCRIPTS = frozenset({codemode.TOOL, EXPLORE_NAME, HELPER_TOOL, permissions.PLAN_TOOL, plans.PROGRESS_TOOL,
+                              finish.UNDO_TOOL})
 PLAN_DEFINITION = tools.function(
     permissions.PLAN_TOOL,
     "Plan mode is on. When you have looked enough, present your plan here: the steps, the files you will change "
