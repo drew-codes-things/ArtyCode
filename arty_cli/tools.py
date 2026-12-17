@@ -201,6 +201,7 @@ class Workspace:
         self.repo_map = None
         self.code_map = None
         self.ignore_rules = {}
+        self.ignore_lock = threading.Lock()
         self.sandbox = None
         self.rules = None
         self.receipts = None

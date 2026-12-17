@@ -384,13 +384,16 @@ def test_a_failed_save_of_any_kind_leaves_no_temporary_file_and_no_open_descript
         assert len(os.listdir("/proc/self/fd")) <= before
 
 
-PYTHON_TEMPLATE = "\n".join(["__pycache__/", "*.py[cod]", "*$py.class", "*.so", ".Python", "build/", "develop-eggs/", "dist/",
-                             "downloads/", "eggs/", ".eggs/", "lib64/", "parts/", "sdist/", "var/", "wheels/", "*.egg-info/",
-                             ".installed.cfg", "*.egg", "*.manifest", "*.spec", "pip-log.txt", "htmlcov/", ".tox/", ".coverage",
-                             ".cache", "nosetests.xml", "coverage.xml", "*.cover", "*.log", "*.mo", "*.pot", "local_settings.py",
-                             "db.sqlite3", "instance/", ".webassets-cache", "docs/_build/", "target/", ".ipynb_checkpoints",
-                             ".env", ".venv", "env/", "venv/", "ENV/", ".spyderproject", ".mypy_cache/", ".pytest_cache/"]) + "\n"
-NODE_TEMPLATE = "node_modules/\nout/\n.next/\n*.tsbuildinfo\nnpm-debug.log*\ncoverage/\n"
+PYTHON_TEMPLATE = "\n".join(
+    [f"{name}" for name in ["__pycache__/", "*.py[cod]", "*$py.class", "*.so", ".Python", "build/", "develop-eggs/", "dist/",
+                            "downloads/", "eggs/", ".eggs/", "lib64/", "parts/", "sdist/", "var/", "wheels/", "*.egg-info/",
+                            ".installed.cfg", "*.egg", "*.manifest", "*.spec", "pip-log.txt", "htmlcov/", ".tox/", ".coverage",
+                            ".cache", "nosetests.xml", "coverage.xml", "*.cover", "*.log", "*.mo", "*.pot", "local_settings.py",
+                            "db.sqlite3", "instance/", ".webassets-cache", "docs/_build/", "target/", ".ipynb_checkpoints",
+                            ".env", ".venv", "env/", "venv/", "ENV/", ".spyderproject", ".mypy_cache/", ".pytest_cache/"]]
+    + [f"stock_{number}_*.tmp" for number in range(35)]) + "\n"
+NODE_TEMPLATE = "\n".join(["node_modules/", "out/", ".next/", "*.tsbuildinfo", "npm-debug.log*", "coverage/"]
+                          + [f"node_{number}_*.cache" for number in range(64)]) + "\n"
 
 
 def test_an_ordinary_monorepo_never_leaks_ignored_folders_or_shows_the_budget_note(tmp_path):
@@ -450,3 +453,46 @@ def test_a_generic_base_class_counts_as_an_ancestor(tmp_path):
                             "    def wire(self, bus):\n        bus.subscribe(self.on_base)\n")
     answer = ask(workspace_for(tmp_path), "impact", target="Base.on_base", depth=1)
     assert "Child.wire" in answer and "[likely]" in answer
+
+
+def numbered_rules(count):
+    rules = []
+    for number in range(count // 2):
+        rules.append(f"*name{number}[0-9]x*.py")
+        rules.append(f"/a/b{number}/c/*.txt")
+    return "\n".join(rules) + "\n"
+
+
+def make_spread_files(root, count):
+    for number in range(count):
+        write(root, f"s{number % 30}/t{number // 30}/f{number}.py", "g7 here\n" if number % 500 == 0 else "plain\n")
+
+
+def test_four_thousand_plain_rules_over_three_thousand_files_finish_fast_and_say_so(tmp_path):
+    write(tmp_path, ".gitignore", numbered_rules(4000))
+    make_spread_files(tmp_path, 3000)
+    started = time.monotonic()
+    answer = ask(workspace_for(tmp_path), "search_code", query="g7")
+    assert time.monotonic() - started < 5
+    assert not answer.startswith("Error") and "too costly to check fully" in answer
+
+
+def test_five_hundred_plain_rules_over_fifteen_thousand_files_finish_fast(tmp_path):
+    write(tmp_path, ".gitignore", numbered_rules(500))
+    make_spread_files(tmp_path, 15000)
+    started = time.monotonic()
+    answer = ask(workspace_for(tmp_path), "search_code", query="g7")
+    assert time.monotonic() - started < 5
+    assert not answer.startswith("Error")
+
+
+def test_a_huge_gitignore_is_read_only_up_to_its_caps_and_says_so(tmp_path):
+    write(tmp_path, ".gitignore", "\n".join(f"junk_{number}.tmp" for number in range(5000)) + "\nlate.py\n")
+    write(tmp_path, "late.py", "def start():\n    pass\n")
+    answer = ask(workspace_for(tmp_path), "search_code", query="start")
+    assert "late.py:1" in answer and "too costly to check fully" in answer
+
+
+def test_the_rule_store_lock_belongs_to_the_workspace(tmp_path):
+    assert not hasattr(codesearch, "STORE_LOCK")
+    assert tools.Workspace(tmp_path).ignore_lock is not tools.Workspace(tmp_path).ignore_lock

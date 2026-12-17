@@ -1,4 +1,5 @@
 import fnmatch
+import functools
 import math
 import os
 import re
@@ -30,11 +31,14 @@ BM25_B = 0.75
 NAME_WEIGHT = 3
 ANY_FOLDERS = "**"
 MAX_RULE_SEGMENTS = 64
-STORE_LOCK = threading.Lock()
+MAX_RULES_PER_FILE = 2000
+MAX_GITIGNORE_BYTES = 256 * 1024
+PLAIN_RULE_BUDGET = 1_000_000
 MAX_ANCESTORS = 50
 MAX_RULE_DOUBLE_STARS = 8
 IGNORE_WORK_BUDGET = 200_000
-IGNORE_BUDGET_NOTE = ("The .gitignore rules were too costly to check fully; some ignored files may be listed.")
+IGNORE_BUDGET_NOTE = ("Some .gitignore rules were too costly to check fully and were skipped, so some ignored files may be "
+                      "listed and some files may be missing.")
 MODULE_FILE = "<module>"
 FILE_AND_LINE = re.compile(r"^(.+):(\d+)$")
 IDENTIFIER_WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
@@ -104,6 +108,7 @@ class Caller:
     candidates: int
 
 
+@functools.lru_cache(maxsize=8192)
 def is_secret_name(name: str) -> bool:
     return any(fnmatch.fnmatch(name.lower(), pattern) for pattern in SECRET_NAMES)
 
@@ -111,30 +116,41 @@ def is_secret_name(name: str) -> bool:
 @dataclass(frozen=True)
 class IgnoreRule:
     segments: tuple
+    compiled: tuple
     anchored: bool
     negated: bool
     folders_only: bool
-
-    @property
-    def has_double_star(self) -> bool:
-        return ANY_FOLDERS in self.segments
+    double_star: bool
 
     def matches(self, inside: str, spend) -> bool:
-        parts = inside.split("/")
         if not self.anchored:
-            return spend(1) and segment_matches(parts[-1], self.segments[0])
-        return path_matches(self.segments, parts, spend)
+            return spend(1) and segment_matches(inside.rpartition("/")[2], self.compiled[0])
+        return path_matches(self.compiled, inside.split("/"), spend)
 
 
-def free_work(steps: int) -> bool:
-    return True
-
-
-def segment_matches(name: str, pattern: str) -> bool:
-    try:
-        return fnmatch.fnmatchcase(name, pattern)
-    except re.error:
+def plain_hit(rule: "IgnoreRule", parts: list[str]) -> bool:
+    expressions = rule.compiled
+    if not rule.anchored:
+        return expressions[0].match(parts[-1]) is not None
+    if len(expressions) != len(parts):
         return False
+    return all(expression.match(part) is not None for expression, part in zip(expressions, parts))
+
+
+NEVER_MATCHES = re.compile(r"(?!)")
+
+
+def compiled_segment(pattern: str) -> re.Pattern | None:
+    if pattern == ANY_FOLDERS:
+        return None
+    try:
+        return re.compile(fnmatch.translate(pattern))
+    except re.error:
+        return NEVER_MATCHES
+
+
+def segment_matches(name: str, expression: re.Pattern) -> bool:
+    return expression.match(name) is not None
 
 
 def path_matches(pattern: tuple, parts: list[str], spend) -> bool:
@@ -147,7 +163,7 @@ def path_matches(pattern: tuple, parts: list[str], spend) -> bool:
                 memo[key] = False
             elif slot == len(pattern):
                 memo[key] = place == len(parts)
-            elif pattern[slot] == ANY_FOLDERS:
+            elif pattern[slot] is None:
                 last = slot == len(pattern) - 1
                 memo[key] = place < len(parts) if last else any(at(slot + 1, step) for step in range(place, len(parts) + 1))
             else:
@@ -168,7 +184,8 @@ def ignore_rule(line: str) -> IgnoreRule | None:
     segments = collapsed_segments(part for part in text.split("/") if part)
     if not segments or len(segments) > MAX_RULE_SEGMENTS or segments.count(ANY_FOLDERS) > MAX_RULE_DOUBLE_STARS:
         return None
-    return IgnoreRule(segments, "/" in text, negated, folders_only)
+    return IgnoreRule(segments, tuple(map(compiled_segment, segments)), "/" in text, negated, folders_only,
+                      ANY_FOLDERS in segments)
 
 
 def collapsed_segments(parts) -> tuple:
@@ -210,13 +227,21 @@ def file_stamp(place: Path) -> tuple | None:
 
 
 class Ignores:
-    def __init__(self, root: Path, store: dict | None = None):
+    def __init__(self, root: Path, store: dict | None = None, lock=None):
         self.root = root
         self.rules = {}
         self.verdicts = {}
         self.store = store if store is not None else {}
+        self.lock = lock if lock is not None else threading.Lock()
         self.work_left = IGNORE_WORK_BUDGET
+        self.plain_left = PLAIN_RULE_BUDGET
         self.exhausted = False
+        self.plain_exhausted = False
+        self.dropped_rules = False
+
+    @property
+    def limited(self) -> bool:
+        return self.exhausted or self.plain_exhausted or self.dropped_rules
 
     def spend(self, steps: int) -> bool:
         if self.work_left < steps:
@@ -229,27 +254,38 @@ class Ignores:
         return self.root / folder / ".gitignore" if folder else self.root / ".gitignore"
 
     def signature(self) -> tuple:
-        with STORE_LOCK:
-            places = list(self.store)
+        with self.lock:
+            places = [place for place, kept in self.store.items() if kept[0] is not None]
         return tuple(sorted((place, file_stamp(Path(place))) for place in places))
 
     def rules_in(self, folder: str) -> list[IgnoreRule]:
         if folder not in self.rules:
             place = self.gitignore_place(folder)
             stamp = file_stamp(place)
-            with STORE_LOCK:
+            with self.lock:
                 kept = self.store.get(str(place))
-            if kept is not None and kept[0] == stamp:
-                self.rules[folder] = kept[1]
-            else:
-                try:
-                    lines = [] if stamp is None else tools.read_text(place).splitlines()
-                except OSError:
-                    lines = []
-                self.rules[folder] = [rule for rule in map(ignore_rule, lines) if rule]
-                with STORE_LOCK:
-                    self.store[str(place)] = (stamp, self.rules[folder])
+            if kept is None or kept[0] != stamp:
+                kept = (stamp, *self.parsed_rules(place, stamp))
+                with self.lock:
+                    self.store[str(place)] = kept
+            self.rules[folder] = kept[1]
+            self.dropped_rules = self.dropped_rules or kept[2]
         return self.rules[folder]
+
+    def parsed_rules(self, place: Path, stamp) -> tuple[list[IgnoreRule], bool]:
+        if stamp is None:
+            return [], False
+        try:
+            if stamp[1] > MAX_GITIGNORE_BYTES:
+                with place.open("rb") as handle:
+                    text = handle.read(MAX_GITIGNORE_BYTES).decode("utf-8", errors="replace")
+                lines, cut = text.splitlines()[:-1], True
+            else:
+                lines, cut = tools.read_text(place).splitlines(), False
+        except OSError:
+            return [], False
+        cut = cut or len(lines) > MAX_RULES_PER_FILE
+        return [rule for rule in map(ignore_rule, lines[:MAX_RULES_PER_FILE]) if rule], cut
 
     def matches(self, relative: str, is_folder: bool) -> bool:
         key = (relative, is_folder)
@@ -259,11 +295,21 @@ class Ignores:
         for depth in range(len(parts)):
             folder = "/".join(parts[:depth])
             inside = "/".join(parts[depth:])
+            rest = parts[depth:]
             for rule in self.rules_in(folder):
-                if rule.has_double_star and self.exhausted:
-                    continue
-                spend = self.spend if rule.has_double_star else free_work
-                if (is_folder or not rule.folders_only) and rule.matches(inside, spend):
+                if rule.double_star:
+                    if self.exhausted or (rule.folders_only and not is_folder):
+                        continue
+                    hit = rule.matches(inside, self.spend)
+                else:
+                    if self.plain_left <= 0:
+                        self.plain_exhausted = True
+                        continue
+                    self.plain_left -= 1
+                    if rule.folders_only and not is_folder:
+                        continue
+                    hit = plain_hit(rule, rest)
+                if hit:
                     verdict = not rule.negated
         self.verdicts[key] = verdict
         return verdict
@@ -466,7 +512,7 @@ class Index:
 
 def code_index(workspace) -> Index:
     mapper = mapper_for(workspace)
-    ignores = Ignores(workspace.root, workspace.ignore_rules)
+    ignores = Ignores(workspace.root, workspace.ignore_rules, workspace.ignore_lock)
     with mapper.lock:
         entries = mapper.entries()
         unread, truncated = mapper.unread, mapper.truncated
@@ -477,7 +523,8 @@ def code_index(workspace) -> Index:
         return remembered[1]
     index = Index(entries, unread, ignores, truncated)
     after = ignores.signature()
-    if all(dict(after).get(place) == stamp for place, stamp in before):
+    stamps_after = dict(after)
+    if all(stamps_after.get(place) == stamp for place, stamp in before):
         with mapper.lock:
             mapper.index_of = (entries, index, after)
     return index
@@ -592,7 +639,7 @@ def index_notes(index: Index) -> list[str]:
         notes.append(NOT_BUILT_NOTE.format(unread=index.unread, seconds=repomap.BUILD_SECONDS))
     if index.truncated:
         notes.append(TRUNCATED_NOTE.format(limit=repomap.MAX_FILES))
-    if index.ignores.exhausted:
+    if index.ignores.limited:
         notes.append(IGNORE_BUDGET_NOTE)
     return notes
 
@@ -764,7 +811,7 @@ def search_code(workspace, query, path=".", glob="*"):
     if not folder.is_relative_to(workspace.root):
         raise tools.ToolError(OUTSIDE_PROJECT.format(path=path, tool="search_code"))
     relative_place = "" if folder == workspace.root else folder.relative_to(workspace.root).as_posix()
-    ignores = Ignores(workspace.root, workspace.ignore_rules)
+    ignores = Ignores(workspace.root, workspace.ignore_rules, workspace.ignore_lock)
     hidden = (relative_place and (is_hidden_from_search(relative_place, ignores) if folder.is_file()
                                   else is_folder_hidden_from_search(relative_place, ignores)))
     if hidden:
@@ -797,6 +844,6 @@ def search_code(workspace, query, path=".", glob="*"):
     if meaning:
         out += ["Related by meaning (names, paths, docstrings):", *[f"  {definition_line(found)}" for found in meaning]]
     out.extend(note for note in index_notes(index))
-    if ignores.exhausted and IGNORE_BUDGET_NOTE not in out:
+    if ignores.limited and IGNORE_BUDGET_NOTE not in out:
         out.append(IGNORE_BUDGET_NOTE)
     return tools.clipped("\n".join(out), workspace.result_chars)
