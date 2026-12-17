@@ -30,12 +30,19 @@ SAVE_ANSWERS = {"s": permissions.SAVE, "save": permissions.SAVE}
 KEEP_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "n": permissions.NO, "no": permissions.NO,
                 "": permissions.NO}
 PLAN_ANSWERS = {"y": permissions.YES, "yes": permissions.YES, "a": permissions.ALWAYS, "auto-edit": permissions.ALWAYS,
-                "u": permissions.AUTO_ANSWER, "auto": permissions.AUTO_ANSWER, "n": permissions.NO, "no": permissions.NO}
+                "u": permissions.AUTO_ANSWER, "auto": permissions.AUTO_ANSWER, "n": permissions.NO, "no": permissions.NO,
+                "f": permissions.BUILD_FRESH, "fresh": permissions.BUILD_FRESH}
 PLAN_QUESTION = "Approve the plan?"
 PLAN_CHOICES = (("y", "Yes, carry it out, asking before each change"),
                 ("a", "Yes, and make its edits without asking (auto-edit)"),
                 ("u", "Yes, and never ask: commands run in the sandbox where there is one (auto)"),
+                ("f", "Yes, save it and build it in a fresh conversation"),
                 ("n", "No, keep planning"))
+BUILD_MODE_QUESTION = "Build it in which mode?"
+BUILD_MODE_CHOICES = (("y", "Ask before each change"),
+                      ("a", "Make edits without asking (auto-edit)"),
+                      ("u", "Never ask: commands run in the sandbox where there is one (auto)"),
+                      ("n", "Don't build now, just keep the plan"))
 PLAN_FEEDBACK_QUESTION = "What should change? (Enter to skip) "
 YES_CHOICE = ("y", "Yes")
 ALWAYS_CHOICE = ("a", "Yes, and don't ask again for this until you quit")
@@ -432,6 +439,18 @@ def reply_tokens(reply: dict) -> int:
     return context.text_tokens(str(reply.get("content") or "") + calls)
 
 
+def build_mode_chosen(terminal: "Terminal", answered_elsewhere: str) -> str:
+    if answered_elsewhere:
+        return ""
+    prompt = terminal.show_choices(BUILD_MODE_QUESTION, BUILD_MODE_CHOICES)
+    choice, by = terminal.answer(prompt, PLAN_ANSWERS, BUILD_MODE_QUESTION)
+    if by:
+        return ""
+    if choice == permissions.YES:
+        return permissions.DEFAULT
+    return permissions.PLAN_MODES.get(choice, "")
+
+
 def plan_review(terminal: "Terminal", plan: str) -> tuple[str, str]:
     if not is_interactive() and not terminal.remote:
         terminal.note("Can't approve a plan without a terminal to ask in; staying in plan mode.", "error")
@@ -441,6 +460,9 @@ def plan_review(terminal: "Terminal", plan: str) -> tuple[str, str]:
     terminal.show_plan(plan)
     prompt = terminal.show_choices(PLAN_QUESTION, PLAN_CHOICES)
     choice, by = terminal.answer(prompt, PLAN_ANSWERS, PLAN_QUESTION, plan)
+    if choice == permissions.BUILD_FRESH:
+        mode = build_mode_chosen(terminal, by)
+        return (permissions.build_decision(mode) if mode else permissions.BUILD_CANCELLED), ""
     if choice != permissions.NO or by or not is_interactive():
         return choice, ""
     return permissions.NO, terminal.asked(PLAN_FEEDBACK_QUESTION).strip()

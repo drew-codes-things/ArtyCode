@@ -29,7 +29,7 @@ no rule fits, **s** lasts the session like **a**. When there's no terminal to as
 `--permission-mode` (or `/mode` in the chat) sets how much is asked: `default`; `auto-edit` (edits inside the project
 without asking, apart from `.arty` and `.git` folders); `auto` (below); `plan` (look and plan only, nothing changed or run; `/plan` switches it; when the model has a plan it
 presents it with the `present_plan` tool and you answer **y** to approve it, so plan mode ends and the work carries on
-in `default`, **a** to approve it and carry on in `auto-edit`, **u** to approve it and carry on in `auto`, or **n** to keep planning, with what should change); `allow-all` (nothing asked,
+in `default`, **a** to approve it and carry on in `auto-edit`, **u** to approve it and carry on in `auto`, **f** to save it and build it in a fresh conversation (see [Plan, then a fresh build](usage.md#plan-then-a-fresh-build)), or **n** to keep planning, with what should change); `allow-all` (nothing asked,
 apart from a command ArtyCode can't read, such as one with `$` or a wildcard where the program's name goes; only for a
 folder you can throw away). **Shift+Tab** moves on to the next mode, keeping what you have typed: default,
 auto-edit, auto, plan, then default again. allow-all is never reached with Shift+Tab, only with `/mode allow-all` or the flag.

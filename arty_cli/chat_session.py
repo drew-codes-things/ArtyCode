@@ -3,11 +3,11 @@ import sys
 from pathlib import Path
 
 from arty_cli import (checks, commands, context, context_slider, context_view, handoff, helpers, hooks, learned, mcp, mcp_sign_in, memory,
-                      models, oauth, permissions, providers, pullrequests, remote, replay, review, rules, sandbox, screen, sessions,
+                      models, oauth, permissions, plan_build, providers, pullrequests, remote, replay, review, rules, sandbox, screen, sessions,
                       settings, sign_ins, skills, slider_prompt, suggest, tools, view, worktrees)
 from arty_cli.conversation import NOTE_ACK, RESUME, SUMMARY_ACK, SUMMARY_LEADS, TODO_MARKS, Conversation
 
-SESSIONS_FOLDER = "sessions"
+SESSIONS_FOLDER = sessions.SESSIONS_FOLDER
 MAX_LISTED_SESSIONS = 20
 THIS_SESSION = "  (this one)"
 RESUME_HINT = "Carry on with one here with /resume <id>, or start with arty-cli --resume <id>."
@@ -44,7 +44,7 @@ HELP_GROUPS = (
     ("Settings", {
         "/model [number|name]": "list Arty's models, or switch to one (remembered)",
         "/mode [name]": f"how much is asked first: {', '.join(permissions.MODES)}",
-        "/plan": "plan mode on or off (look and plan, change nothing)",
+        "/plan [save|build|list|models|model|build-model]": "plan mode on or off (look and plan, change nothing); save, list or build plans in a fresh conversation; pick a model per phase",
         "/status": "model, mode, project and conversation size",
         "/remote [off]": "share this chat with your phone or starfire.ai (off to stop)",
         "/rules [on|tell-only|off]": "built-in working rules: told and checked, told only, or off",
@@ -621,7 +621,6 @@ class Session(Conversation):
             "/clear": self.clear,
             "/model": lambda: self.change_model(rest.strip()),
             "/mode": lambda: self.set_mode(rest.strip()) if rest.strip() else self.terminal.note(f"Mode: {self.gate.mode}"),
-            "/plan": lambda: self.set_mode(permissions.DEFAULT if self.gate.mode == permissions.PLAN else permissions.PLAN),
             "/status": self.show_status,
             "/todos": self.show_todos,
             "/memory": self.show_memory,
@@ -648,6 +647,8 @@ class Session(Conversation):
             return False
         if name == "/worktree":
             return worktrees.Commands(self).run(rest.strip())
+        if name == "/plan":
+            return plan_build.Commands(self).run(rest.strip())
         if name == "/pr":
             return pullrequests.Commands(self).run(rest.strip())
         if name in review.COMMANDS:
