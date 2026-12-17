@@ -122,7 +122,7 @@ def test_the_model_drives_a_program_that_reads_lines(workspace):
     assert "calc>" in answer
     stopped = tools.run("terminal_stop", {"terminal": "1"}, workspace)
     assert "[terminal 1 stopped]" in stopped
-    assert workspace.terminals.get("1").is_running() is False
+    assert workspace.terminals.get("1") is None
 
 
 def test_the_model_drives_the_real_python_repl(workspace, monkeypatch):
@@ -243,7 +243,7 @@ def test_esc_during_a_request_stops_the_docked_programs(project):
     session = session_for(project, brain)
     try:
         assert session.ask("start a calculator") is False
-        assert session.workspace.terminals.get("1").is_running() is False
+        assert session.workspace.terminals.get("1") is None
     finally:
         session.workspace.stop_jobs()
 
@@ -275,11 +275,15 @@ def test_text_that_is_too_long_to_type_is_refused(workspace):
 
 
 class Docked:
-    def __init__(self, command: str, pending: str = ""):
+    def __init__(self, command: str, pending: str = "", confined: bool = False, handed_over: bool = False,
+                 line_unknown: bool = False):
         self.number = "1"
         self.command = command
         self.pending_line = pending
         self.is_shell = docked.is_shell(command)
+        self.confined = confined
+        self.handed_over = handed_over
+        self.line_unknown = line_unknown
 
 
 class Asked:
@@ -349,7 +353,7 @@ def test_plan_mode_starts_and_types_nothing_and_auto_never_asks(tmp_path):
     assert gate.check("terminal_start", {"command": "python3 -i"}) == permissions.PLAN_REFUSAL
     assert gate.check("terminal_send", {"terminal": "1", "text": "print(1)"}) == permissions.PLAN_REFUSAL
     assert gate.check("terminal_read", {"terminal": "1"}) is None
-    auto, asked = gate_with(tmp_path, mode=permissions.AUTO, terminal=Docked("python3 -i"))
+    auto, asked = gate_with(tmp_path, mode=permissions.AUTO, terminal=Docked("python3 -i", confined=True))
     assert auto.check("terminal_start", {"command": "python3 -i"}) is None
     assert auto.check("terminal_send", {"terminal": "1", "text": "print(1)"}) is None
     assert asked.questions == []
@@ -407,8 +411,7 @@ def test_the_handover_screen_drops_strings_that_reach_outside_the_terminal():
 
 def test_what_the_user_typed_becomes_pieces_to_mask():
     pieces = docked.typed_pieces(["user\x7f\x7f\x7f\x7fname one\r", "ab\r", "\x1b[Aword4\r"])
-    assert "name one" in pieces and "word4" in pieces and "name" in pieces
-    assert "ab" not in pieces and "user" not in pieces
+    assert pieces == {"name one", "word4"}
 
 
 def test_only_posix_offers_the_docked_terminal(workspace, monkeypatch):
@@ -506,6 +509,7 @@ def test_a_docked_program_runs_in_the_sandbox_and_still_reads_a_password(tmp_pat
         assert "Read-only file system" in walled
         started(workspace, PASSWORD, until="Password:")
         assert workspace.terminals.get("2").reads_hidden_input()
+        assert workspace.terminals.get("2").confined is True
         handed = tools.run("terminal_handover", {"terminal": "2", "reason": "password"}, workspace)
     finally:
         workspace.stop_jobs()
@@ -522,3 +526,263 @@ def test_typing_into_a_program_that_stopped_reading_fails_instead_of_hanging(wor
             break
     assert "isn't taking its input" in result
     assert "[terminal 1 stopped]" in tools.run("terminal_stop", {"terminal": "1"}, workspace)
+
+
+SHELL = "bash --norc --noprofile -i"
+PIN_PROMPT = ("import getpass\ngetpass.getpass('PIN: ')\nline = input('next> ')\nprint('echo', line)\n"
+              "input('end> ')")
+WORDS_PROMPT = "said = input('Say: ')\nline = input('next> ')\nprint('echo', line)\ninput('end> ')"
+TYPED_WORDS = "open the door"
+
+
+def gated(gate, workspace, name, arguments):
+    refusal = gate.check(name, arguments)
+    return refusal if refusal else tools.run(name, arguments, workspace)
+
+
+def shell_with_rules(workspace, mode=permissions.ALLOW_ALL, answer=permissions.NO, command=SHELL):
+    asked = Asked(answer)
+    gate = permissions.Gate(workspace, asked, mode=mode)
+    gate.rules = permissions.Rules.from_lists([], ["run_command(touch DENIED*)"])
+    tools.run("terminal_start", {"command": command, "until": "$"}, workspace)
+    return gate, asked
+
+
+def sent(gate, workspace, text="", **arguments):
+    return gated(gate, workspace, "terminal_send", {"terminal": "1", "text": text, "wait_seconds": 1, **arguments})
+
+
+def made(workspace) -> list[str]:
+    return sorted(path.name for path in workspace.root.iterdir() if path.name.startswith("DENIED"))
+
+
+def test_enter_after_a_history_key_is_refused_until_the_line_is_cleared(workspace):
+    history = workspace.root / "history"
+    history.write_text("touch DENIED_HISTORY\n")
+    gate, _asked = shell_with_rules(workspace, command=f"HISTFILE={shlex.quote(str(history))} {SHELL}")
+    sent(gate, workspace, key="up")
+    refused = sent(gate, workspace, key="enter")
+    assert "ctrl-u" in refused
+    sent(gate, workspace, key="ctrl-u")
+    assert "clean" in sent(gate, workspace, "echo clean")
+    assert made(workspace) == []
+
+
+def test_moving_the_cursor_home_cannot_hide_part_of_the_line(workspace):
+    gate, _asked = shell_with_rules(workspace)
+    sent(gate, workspace, "DENIED_FILE", enter=False)
+    sent(gate, workspace, key="home")
+    sent(gate, workspace, "touch ", enter=False)
+    assert "ctrl-u" in sent(gate, workspace, key="enter")
+    assert "ctrl-u" in sent(gate, workspace, "")
+    sent(gate, workspace, key="ctrl-u")
+    sent(gate, workspace, "touch ")
+    assert made(workspace) == []
+
+
+def test_tab_completion_makes_the_line_unknown(workspace):
+    gate, _asked = shell_with_rules(workspace)
+    sent(gate, workspace, "ech", enter=False)
+    sent(gate, workspace, key="tab")
+    assert "ctrl-u" in sent(gate, workspace, key="enter")
+
+
+@pytest.mark.parametrize("text", ["true\x15touch DENIED_U", "DENIED_A\x01touch ", "true\rtouch DENIED_CR",
+                                  "ls\x1b[Dx", "touch\tDENIED_T", "a\x9bb"])
+def test_control_characters_inside_text_are_refused(workspace, text):
+    gate, _asked = shell_with_rules(workspace)
+    refused = gate.check("terminal_send", {"terminal": "1", "text": text})
+    assert refused == docked.CONTROL_REFUSAL
+    direct = tools.run("terminal_send", {"terminal": "1", "text": text}, workspace)
+    assert direct == f"Error: {docked.CONTROL_REFUSAL}"
+    assert made(workspace) == []
+
+
+def test_ctrl_c_only_clears_the_line_where_it_reaches_the_shell():
+    found = docked.DockedTerminal.__new__(docked.DockedTerminal)
+    found.is_shell, found.pending_line, found.line_unknown = True, "echo abc", False
+    found.confined = True
+    found.note_line("", "ctrl-c")
+    assert found.line_unknown is True
+    found.confined, found.line_unknown, found.pending_line = False, False, "echo abc"
+    found.note_line("", "ctrl-c")
+    assert found.line_unknown is False and found.pending_line == ""
+
+
+def test_a_bare_enter_after_a_handback_cannot_run_the_users_unfinished_line(workspace):
+    def types_without_enter(terminal, keys):
+        assert until(lambda: shows(terminal, "$"))
+        keys.type(b"touch DENIED_HANDBACK")
+        assert until(lambda: shows(terminal, "DENIED_HANDBACK"))
+        keys.type(ESCAPE)
+
+    workspace.terminals.keyboard = PretendKeyboard(types_without_enter)
+    gate, _asked = shell_with_rules(workspace)
+    tools.run("terminal_handover", {"terminal": "1", "reason": "look"}, workspace)
+    assert "ctrl-u" in sent(gate, workspace, key="enter")
+    assert "ctrl-u" in sent(gate, workspace, "")
+    sent(gate, workspace, key="ctrl-u")
+    sent(gate, workspace, "true")
+    assert made(workspace) == []
+
+
+@pytest.mark.parametrize("line", ["!touch", "!!", "echo !$", "fc -s touch", "true; fc -s", "^old^new", "r touch"])
+def test_history_expansion_is_refused_quietly_and_asked_with_a_warning(tmp_path, line):
+    for mode in (permissions.AUTO, permissions.ALLOW_ALL):
+        gate, asked = gate_with(tmp_path, mode=mode, terminal=Docked("bash", confined=True))
+        assert gate.check("terminal_send", {"terminal": "1", "text": line}) == permissions.HISTORY_REFUSAL
+        assert asked.questions == []
+    gate, asked = gate_with(tmp_path, terminal=Docked("bash"))
+    assert gate.check("terminal_send", {"terminal": "1", "text": line}) == permissions.REFUSED
+    assert len(asked.questions) == 1 and "history" in asked.questions[0]
+
+
+@pytest.mark.parametrize("line", ["echo 'hi!'", 'echo "done!"', "[ ! -f x ] && ls", "test a != b", "echo $!",
+                                  "ls [!a]*", "echo \\!x", "grep -r fc .", "ls -r"])
+def test_lines_that_only_look_like_history_expansion_pass(line):
+    assert not docked.reruns_history(line)
+
+
+def test_a_docked_shell_keeps_no_history_file(workspace):
+    tools.run("terminal_start", {"command": SHELL, "until": "$"}, workspace)
+    assert "/dev/null" in tools.run("terminal_send", {"terminal": "1", "text": "echo $HISTFILE"}, workspace)
+
+
+def test_a_history_replay_is_refused_end_to_end(workspace):
+    history = workspace.root / "history"
+    history.write_text("touch DENIED_BANG\n")
+    gate, _asked = shell_with_rules(workspace, mode=permissions.AUTO, answer=permissions.YES,
+                                    command=f"HISTFILE={shlex.quote(str(history))} {SHELL}")
+    assert sent(gate, workspace, "!touch") == permissions.HISTORY_REFUSAL
+    assert sent(gate, workspace, "fc -s touch") == permissions.HISTORY_REFUSAL
+    assert made(workspace) == []
+
+
+def test_auto_mode_asks_before_typing_into_a_program_started_outside_the_sandbox(tmp_path):
+    for command in ("bash", "python3 -i"):
+        gate, asked = gate_with(tmp_path, mode=permissions.AUTO, terminal=Docked(command))
+        assert gate.check("terminal_send", {"terminal": "1", "text": "touch x"}) == permissions.REFUSED
+        assert len(asked.questions) == 1 and "outside the sandbox" in asked.questions[0]
+        confined, quiet = gate_with(tmp_path, mode=permissions.AUTO, terminal=Docked(command, confined=True))
+        assert confined.check("terminal_send", {"terminal": "1", "text": "touch x"}) is None
+        assert quiet.questions == []
+    helper, asked = gate_with(tmp_path, terminal=Docked("bash"), answer=permissions.YES)
+    helper.auto_parented = True
+    assert helper.check("terminal_send", {"terminal": "1", "text": "ls"}) == permissions.TERMINAL_HELPER_REFUSAL
+    assert asked.questions == []
+
+
+def test_a_shell_started_before_auto_mode_is_not_typed_into_quietly(workspace):
+    gate, asked = shell_with_rules(workspace, mode=permissions.DEFAULT)
+    assert workspace.terminals.get("1").confined is False
+    gate.mode = permissions.AUTO
+    outside = workspace.root.parent / "OUTSIDE_WRITE"
+    refused = sent(gate, workspace, f"touch {shlex.quote(str(outside))}")
+    assert refused == permissions.REFUSED and not outside.exists()
+    assert "outside the sandbox" in asked.questions[-1]
+
+
+@pytest.mark.parametrize("mode", [permissions.AUTO, permissions.ALLOW_ALL, permissions.DEFAULT])
+def test_elevation_is_always_asked_after_a_handover_in_a_shell(tmp_path, mode):
+    gate, asked = gate_with(tmp_path, mode=mode, terminal=Docked("bash", confined=True, handed_over=True))
+    gate.always.add("sudo ls")
+    assert gate.check("terminal_send", {"terminal": "1", "text": "sudo ls"}) == permissions.REFUSED
+    assert len(asked.questions) == 1 and "sudo" in asked.questions[0]
+    before, quiet = gate_with(tmp_path, mode=permissions.ALLOW_ALL, terminal=Docked("bash", confined=True))
+    assert before.check("terminal_send", {"terminal": "1", "text": "sudo ls"}) is None
+    assert quiet.questions == []
+
+
+def test_a_handover_marks_the_terminal_and_clears_what_the_panel_showed(workspace):
+    keyboard = PretendKeyboard(types_code)
+    workspace.terminals.keyboard = keyboard
+    started(workspace, CODE_PROMPT)
+    tools.run("terminal_handover", {"terminal": "1", "reason": "type the code"}, workspace)
+    terminal = workspace.terminals.get("1")
+    assert terminal.handed_over is True
+    assert not shows(terminal, MADE_UP_CODE)
+    assert docked.RESET_MODES in bytes(keyboard.shown)
+
+
+def test_text_typed_with_echo_off_is_never_masked_from_later_output(workspace):
+    def types_pin(terminal, keys):
+        assert until(lambda: shows(terminal, "PIN:"))
+        keys.type(b"4821\r")
+        assert until(lambda: shows(terminal, "next>"))
+        keys.type(ESCAPE)
+
+    workspace.terminals.keyboard = PretendKeyboard(types_pin)
+    started(workspace, PIN_PROMPT, until="PIN:")
+    tools.run("terminal_handover", {"terminal": "1", "reason": "type the pin"}, workspace)
+    later = tools.run("terminal_send", {"terminal": "1", "text": "4820 4821 4822", "until": "end>"}, workspace)
+    assert "echo 4820 4821 4822" in later and docked.MASK not in later
+
+
+def test_common_words_the_user_typed_are_not_masked_only_the_whole_line(workspace):
+    def types_words(terminal, keys):
+        assert until(lambda: shows(terminal, "Say:"))
+        keys.type(TYPED_WORDS.encode() + b"\r")
+        assert until(lambda: shows(terminal, "next>"))
+        keys.type(ESCAPE)
+
+    workspace.terminals.keyboard = PretendKeyboard(types_words)
+    started(workspace, WORDS_PROMPT, until="Say:")
+    tools.run("terminal_handover", {"terminal": "1", "reason": "say it"}, workspace)
+    later = tools.run("terminal_send", {"terminal": "1", "text": "the door is open", "until": "end>"}, workspace)
+    assert "echo the door is open" in later
+    whole = tools.run("terminal_send", {"terminal": "1", "text": TYPED_WORDS, "wait_seconds": 1}, workspace)
+    assert TYPED_WORDS not in whole
+
+
+@pytest.mark.parametrize("command", ["env bash", "sudo -i", "exec bash", "docker exec -it box sh", "ssh host",
+                                     "python3 -c 'import pty; pty.spawn(\"bash\")'", "su -", "/usr/bin/zsh -l",
+                                     "FOO=1 fish"])
+def test_wrapped_and_remote_shells_count_as_shells(command):
+    assert docked.is_shell(command)
+
+
+@pytest.mark.parametrize("command", ["python3 -i", "psql mydb", "node", "vim notes.sh", "ssh-keygen -t ed25519",
+                                     "less ~/.bashrc", "sqlite3 shop.db"])
+def test_other_programs_are_not_shells(command):
+    assert not docked.is_shell(command)
+
+
+def test_rules_still_apply_to_each_line_after_always(tmp_path):
+    gate, asked = gate_with(tmp_path, terminal=Docked("python3 -i"), answer=permissions.ALWAYS)
+    gate.rules = permissions.Rules([], ["run_command(rm *)"], ["run_command(curl *)"])
+    assert gate.check("terminal_send", {"terminal": "1", "text": "print(1)"}) is None
+    assert "runs what you type" in asked.questions[0] and "every later line" in asked.questions[0]
+    assert gate.check("terminal_send", {"terminal": "1", "text": "x = 1\nrm -rf build"}) == permissions.RULE_DENIED
+    asked.answer = permissions.NO
+    assert gate.check("terminal_send", {"terminal": "1", "text": "curl example.com"}) == permissions.REFUSED
+    assert "curl example.com" in asked.questions[-1]
+    quiet, quiet_asked = gate_with(tmp_path, mode=permissions.ALLOW_ALL, terminal=Docked("python3 -i"))
+    quiet.rules = permissions.Rules([], [], ["run_command(curl *)"])
+    assert quiet.check("terminal_send", {"terminal": "1", "text": "curl example.com"}) == permissions.REFUSED
+    assert len(quiet_asked.questions) == 1
+
+
+def test_the_model_cannot_type_once_the_user_holds_the_keyboard(workspace):
+    started(workspace, LOOP)
+    terminal = workspace.terminals.get("1")
+    terminal.take_keyboard()
+    try:
+        with pytest.raises(docked.DockedError):
+            terminal.write(b"abc", docked.MODEL)
+    finally:
+        terminal.give_keyboard_back()
+
+
+def test_the_handover_screen_drops_eight_bit_controls_even_when_split():
+    shown = docked.ShownStream()
+    pieces = [shown.safe(part) for part in (b"a\xc2\x9b31mb\xc2", b"\x9d0;x\x07c\xc3\xa9")]
+    joined = b"".join(pieces)
+    assert b"\xc2\x9b" not in joined and b"\xc2\x9d" not in joined
+    assert joined.startswith(b"a") and joined.endswith(b"c\xc3\xa9")
+
+
+def test_many_unfinished_strings_render_in_linear_time():
+    screen = docked.PlainScreen(10)
+    began = time.monotonic()
+    screen.feed("\x1b]" * 500_000)
+    assert time.monotonic() - began < 1.0

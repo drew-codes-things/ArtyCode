@@ -1582,14 +1582,14 @@ def end_terminal_process(process: subprocess.Popen) -> None:
 
 
 def terminal_spawn(workspace, run_as: str):
-    def spawn(follower: int) -> subprocess.Popen:
+    def spawn(follower: int) -> tuple[subprocess.Popen, bool]:
         pipes = {"cwd": workspace.root, "stdin": follower, "stdout": follower, "stderr": follower}
         if workspace.sandbox is not None:
             sandboxed = workspace.sandbox.start(run_as, confined=CONFINED.get(), **pipes)
             if sandboxed is not None:
-                return sandboxed
+                return sandboxed, True
         arguments, options = shell_command(run_as)
-        return subprocess.Popen(arguments, **pipes, **options, preexec_fn=docked.take_controlling_terminal)
+        return subprocess.Popen(arguments, **pipes, **options, preexec_fn=docked.take_controlling_terminal), False
 
     return spawn
 
@@ -1620,6 +1620,8 @@ def terminal_start(workspace, command, cwd="", wait_seconds=docked.DEFAULT_WAIT_
     if not str(command or "").strip():
         raise ToolError("command must name the program to start")
     run_as = in_folder(command, command_folder(workspace, cwd) if cwd else "")
+    if docked.is_shell(command):
+        run_as = docked.NO_HISTORY_FILE + run_as
     terminal = workspace.terminals.start(command, terminal_spawn(workspace, run_as))
     terminal.wait_for_output(waited_seconds(workspace, wait_seconds), str(until or ""))
     return terminal_report(workspace, terminal)
@@ -1655,8 +1657,7 @@ def terminal_handover(workspace, terminal, reason=""):
 
 def terminal_stop(workspace, terminal):
     require_docked()
-    found = workspace.terminals.named(terminal)
-    found.stop()
+    found = workspace.terminals.stop(terminal)
     return terminal_report(workspace, found)
 
 

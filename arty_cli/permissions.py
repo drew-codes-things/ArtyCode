@@ -20,7 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import admin, docked, elevation, eyes, finish, plans, pullrequests, rules, safe_git, sandbox, settings, tools
+from arty_cli import (admin, docked, elevation, eyes, finish, plans, pullrequests, rules, safe_git, sandbox, settings,
+                      tools)
 
 YES, NO, ALWAYS, SAVE = "y", "n", "a", "s"
 AUTO_ANSWER = "u"
@@ -195,7 +196,20 @@ EMPTY_PLAN = "Error: the plan is empty; write it out step by step."
 PREFIX_RULE_END = ":*"
 SESSION_PREFIX_MARK = "run_command prefix:"
 TYPING_MARK = "terminal typing:"
-TYPING_QUESTION = "Type into docked terminal {number} ({program}): {text}"
+TYPING_QUESTION = ("Type into docked terminal {number} ({program}): {text}? This program runs what you type; "
+                   "always lets every later line typed into it run")
+UNCONFINED_TERMINAL_QUESTION = ("Type into docked terminal {number} ({program}), which runs outside the sandbox: "
+                                "{text}? Auto mode runs only confined programs without asking")
+HISTORY_QUESTION = ("Type into docked terminal {number} ({program}): {text}? Warning: this reruns earlier shell "
+                    "history, so ArtyCode can't tell what will run")
+ELEVATION_AFTER_HANDOVER_QUESTION = ("Type into docked terminal {number} ({program}): {text}? Warning: you typed in "
+                                     "this terminal before, so this may run as an administrator without asking for "
+                                     "a password")
+HISTORY_REFUSAL = ("Not done: the line reruns earlier shell history (! expansion, ^old^new, fc or r), so ArtyCode "
+                   "can't check what would run. Type the whole command out instead.")
+TERMINAL_HELPER_REFUSAL = ("Not done: a helper working for an auto session doesn't type this into a docked terminal "
+                           "(it runs outside the sandbox, or it asks for administrator rights after the user typed "
+                           "there). Say in your answer what you could not do.")
 MAX_SUBCOMMAND_WORDS = 2
 PROGRAM_WORD = re.compile(r"^[A-Za-z0-9_./+-]+$")
 SUBCOMMAND_WORD = re.compile(r"^[a-z][a-z0-9_:-]*$")
@@ -1270,6 +1284,10 @@ def hides_programs_from_rules(command: str, folder: Path) -> bool:
             return True
         variable_set = variable_set or sets_git_variable(words)
     return False
+
+
+def typing_question(question: str, terminal, line: str) -> str:
+    return question.format(number=terminal.number, program=terminal.command, text=line)
 
 
 def hides_its_programs(command: str) -> bool:
@@ -2432,23 +2450,58 @@ class Gate:
             return PLAN_REFUSAL
         terminals = getattr(self.workspace, "terminals", None)
         found = terminals.get(arguments.get("terminal") or "") if terminals is not None else None
-        typed = str(arguments.get("text") or "")
-        if found is None or not typed.strip():
+        if found is None:
             return None
-        return self.check_typed_line(found, found.pending_line + typed)
+        typed = str(arguments.get("text") or "")
+        key, enter = str(arguments.get("key") or ""), arguments.get("enter") is not False
+        refusal = docked.typing_refusal(found, typed, key, enter)
+        if refusal:
+            return refusal
+        if not typed.strip():
+            return None
+        line = found.pending_line + typed
+        return self.check_shell_line(found, line) if found.is_shell else self.check_program_line(found, line)
 
-    def check_typed_line(self, terminal, line: str) -> str | None:
-        if terminal.is_shell:
-            return self.check("run_command", {"command": line})
+    def check_shell_line(self, terminal, line: str) -> str | None:
+        denied = self.rule_refusal("run_command", {"command": line})
+        if denied:
+            return denied
+        if docked.reruns_history(line):
+            if self.mode in QUIET_MODES or self.runs_like_auto():
+                return HISTORY_REFUSAL
+            return self.confirm(typing_question(HISTORY_QUESTION, terminal, line))
+        if terminal.handed_over and elevation.mentions_elevation_loosely(line):
+            return self.confirm_typing(typing_question(ELEVATION_AFTER_HANDOVER_QUESTION, terminal, line))
+        return self.check("run_command", {"command": line}) or self.confirm_unconfined(terminal, line)
+
+    def check_program_line(self, terminal, line: str) -> str | None:
         for piece in line.splitlines():
-            denied = self.rule_refusal("run_command", {"command": piece})
-            if denied:
-                return denied
+            refusal = self.program_line_refusal(piece)
+            if refusal:
+                return refusal
+        if self.runs_like_auto() and not terminal.confined:
+            return self.confirm_unconfined(terminal, line)
         remembered = f"{TYPING_MARK}{terminal.number}"
         if self.mode in QUIET_MODES or remembered in self.always:
             return None
-        question = TYPING_QUESTION.format(number=terminal.number, program=terminal.command, text=line)
-        return self.confirm(question, remember=remembered)
+        return self.confirm(typing_question(TYPING_QUESTION, terminal, line), remember=remembered)
+
+    def program_line_refusal(self, piece: str) -> str | None:
+        if self.rules.denies("run_command", piece):
+            return RULE_DENIED
+        if not self.rules.asks("run_command", piece):
+            return None
+        if self.runs_like_auto():
+            return RULE_ASKED_IN_AUTO
+        return self.confirm_rule_ask("run_command", {"command": piece})
+
+    def confirm_unconfined(self, terminal, line: str) -> str | None:
+        if not self.runs_like_auto() or terminal.confined:
+            return None
+        return self.confirm_typing(typing_question(UNCONFINED_TERMINAL_QUESTION, terminal, line))
+
+    def confirm_typing(self, question: str) -> str | None:
+        return TERMINAL_HELPER_REFUSAL if self.auto_parented else self.confirm(question)
 
     def confirm_unreadable(self, command: str) -> str | None:
         if command in self.always or not hides_its_programs(command):

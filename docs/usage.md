@@ -261,13 +261,31 @@ for the rest of the session.
   same way. Output comes back as plain text: colours, titles and cursor moves are removed and carriage returns and
   backspaces are applied, so a full-screen program reads poorly; the last 5000 lines are kept and each read is cut to
   the usual result size.
-- **What typing asks.** A line typed into a shell (`bash`, `sh`, `zsh`, `fish`, PowerShell and similar) is a
-  command, so it is checked exactly like `run_command`: look-only commands run without asking, deny rules refuse it,
-  allow rules and "always" answers apply. The whole line that will run is checked, including text typed before
-  without Enter. A line typed into any other program (a REPL, `psql`, `ssh`) asks "Type into docked terminal N" in
-  the asking modes; answering always stops the questions for that terminal until you quit. Deny rules for
-  `run_command` refuse such a line too. Keys on their own (Ctrl-C, arrows) are not asked about. Auto and allow-all
-  never ask about these lines; plan mode refuses all typing.
+- **What typing asks.** A line typed into a shell is a command, so it is checked exactly like `run_command`:
+  look-only commands run without asking, deny rules refuse it, allow rules and "always" answers apply. A shell here
+  is `bash`, `sh`, `zsh`, `fish`, PowerShell and similar, and also anything whose command line names one or opens
+  one: `env bash`, `exec bash`, `sudo -i`, `su`, `ssh host`, `docker exec -it box sh`, a Python one-liner that spawns
+  `bash`. The whole line that will run is checked, including text typed before without Enter. To keep that true:
+  - text can't hold control characters or escape sequences (only `\n`, which presses Enter); keys go one at a time
+    as named keys;
+  - after a key that edits the line out of sight (an arrow, Tab, Home, End, Page Up or Down, Esc) and after every
+    handover, the line is unknown and Enter is refused until the model sends `ctrl-u`, which ArtyCode sends to a
+    shell as Ctrl-E then Ctrl-U so the whole line goes, not only the part before the cursor. In the sandbox Ctrl-C
+    doesn't clear the line (see below), so it makes the line unknown too;
+  - history expansion (`!!`, `!touch`, `^old^new`) and `fc` or `r` rerun lines ArtyCode can't see, so they are
+    refused in auto and allow-all and asked about with a warning in the other modes. A docked shell starts with
+    `HISTFILE=/dev/null`, so it reads no saved history (unless the command sets its own);
+  - in auto mode, a line for a program that was started outside the sandbox (in another mode, or because the sandbox
+    couldn't run) is asked about every time ("which runs outside the sandbox"), and refused for a helper;
+  - after you have typed in a shell terminal, a line naming `sudo`, `doas`, `su`, `pkexec` or a similar program is
+    asked about every time, in every mode, since your password may still be cached.
+
+  A line typed into any other program (a REPL, `psql`) asks "Type into docked terminal N ... This program runs what
+  you type; always lets every later line typed into it run" in the asking modes: answering always gives the model a
+  free hand in that program until you quit, so it is as wide as it sounds. Deny and ask rules for `run_command` are
+  still checked against each line after that, by their words (REPL code isn't read as shell syntax). Keys on their
+  own are not asked about. Auto (for a program in the sandbox) and allow-all don't ask about these lines; plan mode
+  refuses all typing.
 - **Passwords and codes.** When the program turns echo off with its line still being edited (a password prompt such
   as Python's `getpass`), the model is told the program waits for hidden input and its text is
   refused. It hands you the keyboard with `terminal_handover` and a reason instead.
@@ -277,12 +295,22 @@ for the rest of the session.
   kept for the model, written to the conversation, the receipts or any log, and the model can't type into that
   terminal. Afterwards it gets "the user typed in the terminal and handed it back" and only the output that comes
   after (ArtyCode waits until the program has been quiet for a moment, so the echo of your last keys stays hidden).
-  If the program later prints something you typed (four characters or more, a whole line or one word of it), it is
-  shown to the model as `[hidden]`. In the full interface **Ctrl-T** takes the keyboard yourself whenever a docked
-  terminal is running.
+  If the program later prints a whole line you typed with echo on (four characters or more), it is shown to the
+  model as `[hidden]`; single words are left alone, and text typed with echo off (a password) is never masked, since
+  masking it would let the model find it by printing guesses. The model can still tell when a later echo of a typed
+  line was hidden. When the keyboard comes back, the panel shows what the model sees (not what you typed), and mouse
+  reporting, bracketed paste, the kitty keyboard mode, application cursor keys and the alternate screen are switched
+  back off. In the full interface **Ctrl-T** takes the keyboard yourself whenever a docked terminal is running.
+- **Known gaps.** Esc is the only key that gives the keyboard back, so a program that needs Esc itself (vim, a
+  program using the kitty keyboard protocol) can't get it during a handover. A line you edit with the arrow keys
+  may not match what was masked; secrets of three characters or fewer aren't masked; a program that prints a secret
+  slowly, a character at a time, may show its first characters before the whole line is known.
 - **Ending.** At most three docked terminals run at once. They last between requests, so a REPL keeps its state, and
   end with `terminal_stop`, with **Esc** while a request runs (stopping the request stops every docked program too),
-  or when ArtyCode ends. Stopping kills the program and everything it started.
+  or when ArtyCode ends. Stopping kills the program and everything it started, and the terminal leaves the list.
+  In the sandbox the program has no controlling terminal, so Ctrl-C reaches it as a key but raises no interrupt
+  signal. Outside the sandbox there is no parent-death signal: if ArtyCode itself is killed with SIGKILL, a docked
+  program started outside the sandbox keeps running (the sandbox ends its programs with ArtyCode).
 - **Where it works.** Linux; macOS has the same kind of pseudo-terminal but hasn't been tried. On Windows the docked terminal isn't offered yet: Windows has a pseudo-console
   (ConPTY), but it isn't wired up and couldn't be tested, so `run_command` is the way there. `-p`, the JSON outputs,
   editors (ACP) and `serve` can start and drive a docked terminal behind the same questions, but refuse a handover,
