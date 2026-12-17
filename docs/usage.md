@@ -281,3 +281,79 @@ secret-looking names (the sandbox's list of secret files and folders, such as `.
 `token.txt`, `service-account.json`, `*.pem`, `*.key`, plus `.env*`, `id_rsa*`, `credentials*` and `secrets.*`). `search_code`
 refuses a folder outside the project and a `path` that is itself ignored or secret. Neither asks first in any permission mode, and a deny rule on `search_code`'s
 `path` applies as it does for `search`.
+
+## Code Mode: several tool calls in one script
+
+Code Mode lets a model write a few lines that call several tools and hand back only the answer, instead of calling the
+tools one by one and reading every result. It is off by default and is offered only to the models you turn it on for.
+Turn it on with `"code_mode": true` in a model's entry in `model_overrides` in your own settings file (see
+[Configuration](configuration.md)); a pattern such as `"outside/work/qwen*"` covers several models, and
+`"code_mode": false` in a more exact entry keeps it off for one of them. A project's `.arty/settings.json` can't turn it
+on. Test a model with the scoring script below before you turn it on for it.
+
+With it on, the model also gets a tool called `run_tools`, whose one argument is a short script:
+
+```python
+found = []
+for path in ["a.py", "b.py", "c.py"]:
+    if "TODO" in read_file(path):
+        found.append(path)
+return found
+```
+
+- **The language** is a small part of Python, run by ArtyCode's own interpreter from the parsed script; nothing in it is
+  ever run as Python. It has names, `if`, `for` and `while` (with `break` and `continue`), lists, dicts, list and dict
+  comprehensions, f-strings, arithmetic and comparisons, `return`, and these functions: `len`, `str`, `int`, `float`,
+  `bool`, `list`, `dict`, `range`, `min`, `max`, `sum`, `sorted`, `abs`, `round`, `enumerate`, `zip`, `any`, `all` and
+  `print`. After a dot only these methods work: on text `lower`, `upper`, `strip`, `lstrip`, `rstrip`, `split`,
+  `rsplit`, `splitlines`, `startswith`, `endswith`, `find`, `rfind`, `index`, `rindex`, `count`, `replace`, `join`,
+  `isdigit`, `isalpha`, `isalnum`, `isspace`, `isupper`, `islower`, `title`, `capitalize`, `partition`, `rpartition`,
+  `removeprefix` and `removesuffix`; on lists `append`, `extend`, `insert`, `pop`, `index`, `count`, `reverse`, `sort`,
+  `copy`, `clear` and `remove`; on dicts `get`, `keys`, `values`, `items`, `pop`, `setdefault`, `update`, `copy` and
+  `clear`. There is no `import`, `def`, `lambda`, `class`, `try`, `with`, `del`, `global`, `:=`, `*` or `**` unpacking,
+  sets, generator expressions, `%` on text or `.format`, no name that starts with `_`, no other attribute, and no
+  `eval`, `exec`, `open`, `getattr` or `type`. A pair such as `(a, b)` is a list, so only text, numbers, `True`, `False`
+  and `None` can be dict keys. A script that uses anything else is refused before it starts, with the line and the
+  reason.
+- **Tools are functions** with the tool's own name and arguments, given in order (`read_file("app.py")`) or by name
+  (`read_file(path="app.py")`); `use_tool("name", {...})` calls one whose name isn't a plain word, such as an MCP tool
+  with a dash in it. Each returns the tool's result as text, cut to the same size the model would see, and a tool's own
+  error (a missing file, an edit that didn't match) comes back as that text for the script to look at. Only the tools
+  the model is offered at that moment can be called; `run_tools` itself, `explore`, `helper`, `present_plan` and the
+  undo tool can't be.
+- **Every call is checked like a direct call.** Each one goes through the same hooks, permission rules, questions and
+  mode as if the model had sent it itself: the same question with the same diff in the default mode, nothing asked in
+  auto mode, the same refusals (a deny rule, an ask rule in auto mode, plan mode, a file that runs code later, a
+  `PreToolUse` hook that blocks it). Each call shows as its own step with its outcome, under a `Run a tool script` step
+  that shows the script. A call that is refused or blocked stops the script at once: nothing after it runs, and the
+  answer starts with the refusal, followed by the line and the call it stopped at. Esc stops a script and the tool it
+  is running, as it stops anything else.
+- **What comes back** is only what the script returns (or, with no `return`, the value of its last line when that is
+  an expression), what it printed (up to 4,000 characters), and one short line for each call it made, such as
+  `Read a.py: 120 lines`. Full tool results stay out of the conversation unless the script returns them. A script that
+  stops on an error says `Error: the script stopped at line N:` and why.
+- **Limits:** a script is at most 8,000 characters, 2,000 pieces and 40 levels deep; its loops run at most 10,000 rounds
+  in all; it calls at most 30 tools; it gets 5 seconds of its own time (time spent inside tools, such as waiting for a
+  command or for your answer, doesn't count) and 1,000,000 steps of work, where building a list or text counts its
+  size; text is at most 500,000 characters, a list or dict 50,000 items and a whole number 256 bits; and a value that is
+  printed, compared, sorted, returned or sent to a tool is at most 100,000 parts, 2,000,000 characters and 50 levels
+  deep. Growth is checked before it happens, so `"a" * 10 ** 9` stops at once without using the memory. Going past any
+  limit stops the script with an error that names it.
+- Helpers (`explore` and your own) never get `run_tools`.
+
+### Testing Code Mode on a model
+
+`tests/code_mode_scores.py` sends 12 tasks that each need several tool calls (count TODOs across files, find where a
+function is defined, rename a constant in three files, and so on) to a model, once with direct calls only and once with
+`run_tools` offered as well, in a fresh copy of a small project for each. Every task is scored as done or not (from
+words its answer must and must not hold, and from the files it should have changed), with the calls the model sent,
+the tool steps that ran (calls inside scripts included), the model rounds, the prompt tokens the server reported,
+and the reply tokens (as reported, or worked out from the reply's text when the server doesn't say). Edits inside the copy are allowed without asking, and every other question is answered no. From the
+repository folder:
+
+```bash
+.venv/bin/python -m tests.code_mode_scores --model <model as /model shows it>
+.venv/bin/python -m tests.code_mode_scores --model <model> --arm code --task "count todos" --save scores.json
+```
+
+It uses your normal settings to reach the model and doesn't need `code_mode` turned on.
