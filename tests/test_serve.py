@@ -691,6 +691,16 @@ def test_sessions_are_ended_side_by_side_when_the_server_stops(tmp_path, monkeyp
     assert all(session.process.poll() is not None for session in sessions)
 
 
+def test_ending_the_sessions_waits_until_the_killed_process_has_exited(tmp_path, monkeypatch):
+    monkeypatch.setattr(serve, "END_GRACE_SECONDS", 0.5)
+    real_kill = serve.kill_leader
+    monkeypatch.setattr(serve, "kill_leader", lambda session: threading.Timer(0.2, real_kill, args=(session,)).start())
+    hub = serve.Hub(tmp_path, permissions.DEFAULT, 1, stubborn_start(tmp_path))
+    session = hub.start(permissions.DEFAULT, "", "", "")
+    hub.end_all()
+    assert session.process.poll() is not None
+
+
 def test_a_second_ctrl_c_while_stopping_still_stops_every_session(tmp_path, monkeypatch):
     hub = serve.Hub(tmp_path, permissions.DEFAULT, 2, stubborn_start(tmp_path))
     sessions = [hub.start(permissions.DEFAULT, "", "", "") for _ in range(2)]

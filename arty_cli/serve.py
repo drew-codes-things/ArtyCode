@@ -466,7 +466,15 @@ def stop_later(session: ApiSession) -> None:
             session.process.wait(END_GRACE_SECONDS)
         except subprocess.TimeoutExpired:
             stop_now(session)
+            wait_for_exit(session)
     stop_left_behind(session.id)
+
+
+def wait_for_exit(session: ApiSession) -> None:
+    try:
+        session.process.wait(END_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        session.add(note_event("The session did not exit after it was killed."))
 
 
 def opened_pidfd(pid: int) -> int | None:
