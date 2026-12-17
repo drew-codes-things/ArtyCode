@@ -92,9 +92,10 @@ NOTHING_CHANGED_YET = ("You haven't changed anything since the plan was approved
                        "Make the changes with your tools now, then say what you changed.")
 HELPER_TOOL = "helper"
 MAX_STEP_CHARS = 100
-STEP_TARGETS = ("path", "pattern", "command", "url", "query", "task", "job", "name")
+STEP_TARGETS = ("path", "pattern", "command", "url", "query", "target", "task", "job", "name")
 STEP_LABELS = {"read_file": "Read", "write_file": "Write", "edit_file": "Edit", "multi_edit": "Edit",
-               "notebook_edit": "Edit the notebook", "list_files": "List", "search": "Search for", "run_command": "Run",
+               "notebook_edit": "Edit the notebook", "list_files": "List", "search": "Search for", "search_code": "Search the code for",
+               "impact": "Check what depends on", "run_command": "Run",
                "command_output": "Read the output of job", "stop_command": "Stop job",
                "todo_write": "Update the checklist", "web_fetch": "Fetch", "search_transcripts": "Search the transcripts for", "web_search": "Search the web for",
                "explore": "Explore", HELPER_TOOL: "Hand to the helper", "skill": "Load the skill",
@@ -103,7 +104,8 @@ STEP_JOINS = {"explore": ": "}
 ACTIVE_LEADS = (("Read the output of job", "Reading the output of job"), ("Search the web for", "Searching the web for"), ("Search the transcripts for", "Searching the transcripts for"),
                 ("Update the checklist", "Updating the checklist"), ("Present the plan", "Presenting the plan"),
                 ("Hand to the helper", "Handing to the helper"), ("Edit the notebook", "Editing the notebook"),
-                ("Load the skill", "Loading the skill"), ("Search for", "Searching for"), ("Stop job", "Stopping job"),
+                ("Load the skill", "Loading the skill"), ("Search for", "Searching for"), ("Search the code for", "Searching the code for"),
+                ("Check what depends on", "Checking what depends on"), ("Stop job", "Stopping job"),
                 ("Explore", "Exploring"), ("Write", "Writing"), ("Read", "Reading"), ("Edit", "Editing"),
                 ("List", "Listing"), ("Run", "Running"), ("Fetch", "Fetching"))
 MCP_PREFIX, MCP_SEPARATOR = "mcp__", "__"
@@ -123,7 +125,7 @@ HELPER_ROLE = ("You are a helper inside ArtyCode, called by the main agent for o
 MAX_HELPERS = 4
 HELPER_STOPPED = "The helper was stopped."
 HELPER_JOIN_SECONDS = 0.2
-EXPLORE_TOOLS = ("read_file", "list_files", "search", "web_fetch", "run_command")
+EXPLORE_TOOLS = ("read_file", "list_files", "search", "search_code", "impact", "web_fetch", "run_command")
 EXPLORE_DEFINITION = tools.function(
     "explore",
     "Hand a looking-only job to a helper with a fresh conversation, e.g. 'find where sessions are saved and how' "

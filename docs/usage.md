@@ -239,3 +239,45 @@ the edge moved to the next line; code blocks, diffs and the output of `!commands
 took steps ends, one line says how long it worked, how many steps it took and how many tokens the model wrote.
 Esc stops the current request (so does Ctrl-C at the plain prompt) in every state: while a reply streams, a command and its child processes run, a slow request waits or a many-step turn loops, and the prompt comes straight back with the conversation intact, so `/remote` or anything else can be typed next. A chat at a terminal takes Ctrl-C back even when ArtyCode was started with it ignored (by `nohup` or a launcher), so Esc still works; a `-p` run, or one without a terminal, leaves it as it found it, so the commands of a script started in the background with `&` are not stopped by a Ctrl-C at that terminal. It stops helpers too (what it already changed or ran, MCP calls too, stays noted
 in the conversation); a question waiting for your answer reads keys normally. Ctrl-D leaves.
+
+## What could this break, and one search for code
+
+Two read-only tools let the model check a change before it makes it and find code without guessing the exact word. They
+are offered once the project has 25 or more source files (a tiny project is better served by `search`). Both
+work from the same cached project map as the map at the start of a conversation (the config folder's `repomap/`), which
+now also keeps, for every function, class and method, where it is defined and who calls it. Only files whose size or
+modification time changed are read again, so after the first build an answer takes well under a second on a project like
+ArtyCode itself. The first build reads at most 10 seconds' worth of files; if the project is bigger the answer says the
+index is partly built and the next call carries on. Only the first 3,000 source files are indexed, and the answer says so when the project has more. With `"repoMap": false`
+(or in a helper's folder with no map) the tools still work from a map kept in memory for the session, which carries on
+building between calls, but nothing is saved to disk.
+
+- `impact` takes a function or method name (`Class.method` works), a `file:line`, or a file. For a name or `file:line`
+  it lists who calls it with `file:line` and the calling function, then who calls those, up to `depth` levels (2 by
+  default, 4 at most), about 60 lines at most. Tests are marked `[test]`, and the end of the answer lists every test
+  that reaches the symbol through calls (up to 6 levels; ambiguous callers are not followed, and the answer says when that
+  may have hidden a test), or says that none does. For a file it lists each definition in
+  it that other files use, with a few of the places. A function passed around as a value (a handler table, a callback)
+  is listed as `(referenced, not called)`; that includes `self.method` handed over inside its own class (a callback, a thread target), and a method inherited from a base class or mixin (matched by class name, so marked `[likely]`), but not a method
+  handed over as some other object's attribute.
+- `search_code` takes words, an identifier or a regular expression, and optionally `path` (a folder inside the project)
+  and `glob`. The answer has three parts: definitions named exactly that, exact matching lines (up to 25), and
+  definitions related by meaning (up to 12). The first line says how meaning was matched. ArtyCode has no embedding
+  model of its own, so it ranks with a local lexical method (BM25 over the words in names, paths and docstrings, with
+  `camelCase` and `snake_case` split into words); the line says so, and says it again if that ever changes.
+
+How sure an answer is: Python is read with its real parser, so a call it can resolve (a function defined in the same
+file, a name imported from a file in the project, `self.method()` inside its own class) is shown as is. A call it can
+only match by name is marked `[likely]` when one definition has that name or the receiver's name points at one class,
+and `[ambiguous: N candidates]` when several do; ambiguous callers are not followed further. JavaScript, TypeScript, Go,
+Rust, Java, C#, Kotlin and Ruby are read with patterns, so every caller there is matched by name and the answer says
+approximate. Any answer ends with "Approximate" and the reason when it applies: names matched without a type, a
+language read with patterns, or files that make dynamic calls (`getattr` with a computed name, `eval`, an import by
+name) that cannot be followed, which it names.
+
+Neither tool reads files that `.gitignore` files in the project exclude (read in a simplified way: patterns, `!`
+exceptions and folder rules, but not `.git/info/exclude` or your global ignore file), the `.arty` folder, or files with
+secret-looking names (the sandbox's list of secret files and folders, such as `.netrc`, `.git-credentials`, `.vault-token`,
+`token.txt`, `service-account.json`, `*.pem`, `*.key`, plus `.env*`, `id_rsa*`, `credentials*` and `secrets.*`). `search_code`
+refuses a folder outside the project and a `path` that is itself ignored or secret. Neither asks first in any permission mode, and a deny rule on `search_code`'s
+`path` applies as it does for `search`.

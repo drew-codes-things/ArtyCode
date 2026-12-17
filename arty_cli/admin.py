@@ -369,7 +369,7 @@ SECRET_HOME_FILES = (".netrc", ".git-credentials", ".npmrc", ".pypirc", ".arty-a
                      ".gradle/gradle.properties", ".m2/settings.xml", ".gem/credentials",
                      ".terraform.d/credentials.tfrc.json", ".vault-token", ".android/adbkey", ".bash_history",
                      ".zsh_history", ".python_history", ".psql_history", ".mysql_history", ".node_repl_history",
-                     ".local/share/fish/fish_history")
+                     ".local/share/fish/fish_history", "token.txt", "service-account.json")
 SECRET_HOME_PATTERNS = (".config/*chrome*", "*.jks", "*.keystore", "*.p12", "*.pfx", "*.pem", "*.key")
 ANSI_C_STRING = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.DOTALL)
 ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}|c.|.)", re.DOTALL)

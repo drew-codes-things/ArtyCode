@@ -1,14 +1,17 @@
 import os
 import re
+from collections import Counter
 from pathlib import Path
 
-from arty_cli import eyes, pullrequests, tools
+from arty_cli import eyes, pullrequests, repomap, tools
 
 NOTEBOOK_TOOL = "notebook_edit"
 PICTURE_TOOLS = (eyes.VIEW_IMAGE, eyes.SCREENSHOT)
-SITUATIONAL_TOOLS = (NOTEBOOK_TOOL, *PICTURE_TOOLS, tools.TRANSCRIPT_TOOL, pullrequests.TOOL)
+CODE_TOOLS = ("search_code", "impact")
+SITUATIONAL_TOOLS = (NOTEBOOK_TOOL, *PICTURE_TOOLS, *CODE_TOOLS, tools.TRANSCRIPT_TOOL, pullrequests.TOOL)
 DROPPABLE_TOOLS = (NOTEBOOK_TOOL, *PICTURE_TOOLS)
 MAX_SCANNED_FILES = 5000
+MIN_SOURCE_FILES_FOR_CODE_TOOLS = 25
 NOTEBOOK_SUFFIXES = {tools.NOTEBOOK_SUFFIX}
 PICTURE_SUFFIXES = {".html", ".htm", ".css", ".jsx", ".tsx", ".vue", ".svelte", ".png", ".jpg", ".jpeg", ".gif",
                     ".webp", ".svg"}
@@ -17,12 +20,12 @@ PICTURE_WORDS = re.compile(r"\b(pictures?|images?|screenshots?|photos?|web ?page
                            r"front[- ]?end|ui|layout|browser|png|jpe?g|svg|gif)\b", re.I)
 
 
-def suffixes_in(root: Path) -> set[str]:
-    found, scanned = set(), 0
+def suffixes_in(root: Path) -> Counter:
+    found, scanned = Counter(), 0
     for current, folders, files in os.walk(root):
         folders[:] = [name for name in folders if name not in tools.SKIPPED_FOLDERS and not name.startswith(".")]
         for name in files:
-            found.add(Path(name).suffix.lower())
+            found[Path(name).suffix.lower()] += 1
             scanned += 1
             if scanned >= MAX_SCANNED_FILES:
                 return found
@@ -30,8 +33,11 @@ def suffixes_in(root: Path) -> set[str]:
 
 
 def wanted_tools(root: Path, request: str = "", dropped=frozenset()) -> set[str]:
-    suffixes = suffixes_in(root)
+    counts = suffixes_in(root)
+    suffixes = set(counts)
     wanted = set()
+    if sum(counts[suffix] for suffix in repomap.MAPPED_SUFFIXES) >= MIN_SOURCE_FILES_FOR_CODE_TOOLS:
+        wanted.update(CODE_TOOLS)
     if (suffixes & NOTEBOOK_SUFFIXES and NOTEBOOK_TOOL not in dropped) or NOTEBOOK_WORDS.search(request):
         wanted.add(NOTEBOOK_TOOL)
     if (suffixes & PICTURE_SUFFIXES and not set(PICTURE_TOOLS) <= dropped) or PICTURE_WORDS.search(request):

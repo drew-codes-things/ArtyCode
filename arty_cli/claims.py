@@ -16,6 +16,7 @@ log = logging.getLogger(__name__)
 COMMAND_TOOL, JOB_OUTPUT_TOOL = "run_command", "command_output"
 COMMAND_TOOLS = (COMMAND_TOOL, JOB_OUTPUT_TOOL)
 WEB_SEARCH, WEB_FETCH, PROJECT_SEARCH, READ_FILE = "web_search", "web_fetch", "search", "read_file"
+CODE_SEARCH, IMPACT = "search_code", "impact"
 FILE, TESTS, ACTION = "file", "tests", "action"
 ERROR_LEAD = "Error"
 TIMED_OUT_LEAD = tools.STOPPED_LEAD
@@ -24,7 +25,8 @@ NOT_RUN_EXIT_CODES = (126, 127)
 MAX_ACTIONS = 500
 OUTCOME_CHARS = 120
 CLAIM_CHARS = 90
-TARGET_KEYS = {COMMAND_TOOL: "command", WEB_FETCH: "url", WEB_SEARCH: "query", PROJECT_SEARCH: "pattern"}
+TARGET_KEYS = {COMMAND_TOOL: "command", WEB_FETCH: "url", WEB_SEARCH: "query", PROJECT_SEARCH: "pattern",
+               CODE_SEARCH: "query", IMPACT: "target"}
 WHOLE_SUITE = "the whole suite"
 WHOLE_SUITE_SELECTORS = {".", "./...", "...", "test", "tests", "spec", "specs", "test/", "tests/", "spec/", "specs/",
                          "run"}
@@ -175,8 +177,8 @@ MANAGER_FILES = {
 }
 LOCKFILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "cargo.lock", "go.sum"}
 SEARCHED, FETCHED, INSTALLED = "search", "fetch", "install"
-SEARCH_TOOLS, WEB_TOOLS = (WEB_SEARCH, WEB_FETCH, PROJECT_SEARCH), (WEB_SEARCH, WEB_FETCH)
-FETCH_TOOLS = (WEB_FETCH, WEB_SEARCH, READ_FILE, PROJECT_SEARCH)
+SEARCH_TOOLS, WEB_TOOLS = (WEB_SEARCH, WEB_FETCH, PROJECT_SEARCH, CODE_SEARCH, IMPACT), (WEB_SEARCH, WEB_FETCH)
+FETCH_TOOLS = (WEB_FETCH, WEB_SEARCH, READ_FILE, PROJECT_SEARCH, CODE_SEARCH)
 
 NOTE_LEAD = "ArtyCode check: your reply says these happened, but no step that worked backs them:"
 NOTE_ASK = ("Correct your report now: say plainly what did not happen or was not checked, and claim only what the "
