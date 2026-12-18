@@ -26,6 +26,7 @@ function panelHtml({ cspSource, scriptUri, styleUri, nonce }) {
 </head>
 <body>
 <div id="log"></div>
+<div id="chips"></div>
 <form id="form">
 <textarea id="input" rows="3" placeholder="Ask ArtyCode"></textarea>
 <div><button id="send" type="submit">Send</button><button id="stop" type="button">Stop</button></div>

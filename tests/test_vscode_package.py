@@ -40,3 +40,13 @@ def test_every_file_the_extension_requires_is_packaged(packager, tmp_path):
         stem = relative[2:]
         assert any(name in (f"extension/{stem}.js", f"extension/lib/{stem.split('/')[-1]}.js") for name in names), relative
 
+
+
+def test_ask_arty_about_this_is_a_command_and_an_editor_menu_entry():
+    manifest = json.loads((FOLDER / "package.json").read_text())
+    commands = {entry["command"]: entry["title"] for entry in manifest["contributes"]["commands"]}
+    assert commands["arty.askAboutSelection"] == "Ask Arty about this"
+    menu = manifest["contributes"]["menus"]["editor/context"]
+    assert [entry["command"] for entry in menu] == ["arty.askAboutSelection"]
+    assert "arty.askAboutSelection" in (FOLDER / "extension.js").read_text()
+    assert "onCommand:arty.askAboutSelection" in manifest["activationEvents"]

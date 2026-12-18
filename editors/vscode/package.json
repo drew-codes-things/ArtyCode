@@ -8,7 +8,7 @@
   "engines": { "vscode": "^1.80.0" },
   "categories": ["AI", "Chat"],
   "main": "./extension.js",
-  "activationEvents": ["onView:arty.chat"],
+  "activationEvents": ["onView:arty.chat", "onCommand:arty.askAboutSelection"],
   "capabilities": {
     "untrustedWorkspaces": { "supported": false, "description": "Arty for VS Code starts a program that reads and edits files in the folder." },
     "virtualWorkspaces": false
@@ -22,10 +22,14 @@
     },
     "commands": [
       { "command": "arty.newChat", "title": "Arty: New chat" },
+      { "command": "arty.askAboutSelection", "title": "Ask Arty about this" },
       { "command": "arty.stop", "title": "Arty: Stop" },
       { "command": "arty.openSettings", "title": "Arty: Open settings" }
     ],
     "menus": {
+      "editor/context": [
+        { "command": "arty.askAboutSelection", "when": "editorTextFocus", "group": "9_arty" }
+      ],
       "view/title": [
         { "command": "arty.newChat", "when": "view == arty.chat", "group": "navigation@1" },
         { "command": "arty.stop", "when": "view == arty.chat", "group": "navigation@2" }

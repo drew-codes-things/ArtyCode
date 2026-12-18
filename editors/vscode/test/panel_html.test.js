@@ -23,3 +23,13 @@ test('the panel script never writes model text as markup', () => {
   const script = fs.readFileSync(path.join(__dirname, '..', 'media', 'panel.js'), 'utf8');
   assert.doesNotMatch(script, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(/);
 });
+
+test('the panel has a place for attachment chips above the input', () => {
+  assert.ok(html.indexOf('id="chips"') > 0 && html.indexOf('id="chips"') < html.indexOf('id="form"'));
+});
+
+test('the panel script shows a removable chip for each attachment and tells the extension which one went', () => {
+  const script = fs.readFileSync(path.join(__dirname, '..', 'media', 'panel.js'), 'utf8');
+  assert.match(script, /message\.type === 'attachments'/);
+  assert.match(script, /type: 'removeAttachment', id: item\.id/);
+});

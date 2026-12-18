@@ -40,6 +40,16 @@ test('start, prompt, stream, permission ask, refused fs write, end of turn', asy
   client.dispose();
 });
 
+test('a prompt may be a list of content blocks, so attachments travel with the text', async () => {
+  const { client, events } = make();
+  await client.start();
+  const blocks = [{ type: 'text', text: 'there' }, { type: 'resource', resource: { uri: 'file:///w/a.py#L1-2', text: 'x' } }];
+  assert.strictEqual(await client.prompt(blocks), 'end_turn');
+  const text = events.updates.filter((u) => u.sessionUpdate === 'agent_message_chunk').map((u) => u.content.text).join('');
+  assert.strictEqual(text, 'Hello there [resource file:///w/a.py#L1-2]');
+  client.dispose();
+});
+
 test('a rejected or dismissed permission ask fails the tool call', async () => {
   const { client, events } = make({ answer: { outcome: 'cancelled' } });
   await client.start();

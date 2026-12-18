@@ -121,11 +121,11 @@ class AcpClient {
     if (!this.disposed) this.onExit(code, signal, this.stderrTail());
   }
 
-  async prompt(text) {
+  async prompt(content) {
     if (!this.sessionId) throw new Error('no ArtyCode session is open');
     const result = await this.connection.request('session/prompt', {
       sessionId: this.sessionId,
-      prompt: [{ type: 'text', text }],
+      prompt: Array.isArray(content) ? content : [{ type: 'text', text: content }],
     });
     if (!result || typeof result.stopReason !== 'string') throw new Error('ArtyCode answered without a usable result');
     return result.stopReason;

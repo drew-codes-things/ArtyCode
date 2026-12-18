@@ -20,6 +20,14 @@ Open a folder, then the Arty icon in the activity bar. Type a request and press 
 ArtyCode works in the first folder of the workspace.
 
 - **Stop** (the panel button or the `Arty: Stop` command) ends the running step, as Esc does in a terminal.
+- **Ask Arty about this** (right-click in an editor, or the command palette) attaches your selection, or the cursor
+  line when nothing is selected, as a chip above the input showing the file and line range. Remove it with its x before
+  sending. A question box opens at once: type "explain this" to send, or press Escape to keep the chip and write in the
+  panel. The attachment remembers the file's content when you picked it. If the file has changed by the time Arty reads
+  it, the range follows the same lines when they moved; if they cannot be found it is not attached and Arty says so.
+  Files that look like secrets, files the project ignores and files outside the folder are never attached. A request
+  such as "change it" goes through the usual diff and permission question. In a terminal the same thing is
+  `@path:10-40` in a message.
 - **Arty: New chat** stops ArtyCode and starts a fresh conversation.
 - **Arty: Open settings** opens the settings below.
 

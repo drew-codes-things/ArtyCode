@@ -77,7 +77,7 @@ lines.on('line', (line) => {
     if (!message.params.cwd) send({ id: message.id, error: { code: -32602, message: 'cwd missing' } });
     else send({ id: message.id, result: { sessionId: 's1' } });
   } else if (message.method === 'session/prompt') {
-    runPrompt(message.id, message.params.prompt[0].text);
+    runPrompt(message.id, message.params.prompt[0].text + message.params.prompt.slice(1).map((block) => ' [' + block.type + ' ' + block.resource.uri + ']').join(''));
   } else if (message.method === 'session/cancel') {
     const done = waiting.get('cancel');
     if (done) done();

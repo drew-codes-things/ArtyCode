@@ -10,6 +10,7 @@ const { trustedSetting } = require('./lib/settings');
 const { resolveProgram, DEFAULT_NAME } = require('./lib/program');
 const { ChatEpoch, runTurn } = require('./lib/turn');
 const { TextStore } = require('./lib/texts');
+const { AttachmentList, lineRangeOf, pick } = require('./lib/attachments');
 const { toPanelMessage, diffOf, outcomeFor, cleanText } = require('./lib/view');
 
 const VIEW_ID = 'arty.chat';
@@ -52,6 +53,7 @@ class ChatController {
     this.startingClient = null;
     this.busy = false;
     this.epoch = new ChatEpoch();
+    this.attachments = new AttachmentList();
   }
 
   attach(view) {
@@ -87,6 +89,65 @@ class ChatController {
     if (!message || typeof message !== 'object') return;
     if (message.type === 'prompt' && typeof message.text === 'string') this.sendPrompt(message.text);
     else if (message.type === 'stop') this.stop();
+    else if (message.type === 'removeAttachment' && Number.isInteger(message.id)) this.removeAttachment(message.id);
+    else if (message.type === 'ready') this.showAttachments();
+  }
+
+  showAttachments() {
+    this.post({ type: 'attachments', items: this.attachments.chips() });
+  }
+
+  removeAttachment(id) {
+    this.attachments.remove(id);
+    this.showAttachments();
+  }
+
+  attachSelection(editor) {
+    const folder = this.workingFolder();
+    if (!folder) throw new Error('Open a folder first: Arty works inside the first folder of the workspace.');
+    const document = editor.document;
+    const inside = confinePath(folder, document.uri.fsPath);
+    const selection = editor.selection;
+    const range = lineRangeOf({
+      startLine: selection.start.line,
+      startCharacter: selection.start.character,
+      endLine: selection.end.line,
+      endCharacter: selection.end.character,
+      isEmpty: selection.isEmpty,
+    });
+    const lines = [];
+    for (let number = range.start; number <= range.end; number += 1) lines.push(document.lineAt(number - 1).text);
+    const attachment = pick({
+      path: path.relative(fs.realpathSync(folder), inside).split(path.sep).join('/'),
+      startLine: range.start,
+      endLine: range.end,
+      pickedText: lines.join('\n'),
+      wholeText: document.getText(),
+    });
+    const id = this.attachments.add(attachment);
+    this.showAttachments();
+    return id;
+  }
+
+  async askAboutSelection() {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) return this.notice('Open a file and select some code first.');
+    try {
+      this.attachSelection(editor);
+    } catch (error) {
+      return this.notice(error.message);
+    }
+    await vscode.commands.executeCommand(`${VIEW_ID}.focus`);
+    const chips = this.attachments.chips();
+    const question = await vscode.window.showInputBox({
+      title: 'Ask Arty about this',
+      prompt: chips.map((chip) => chip.label).join(', '),
+      placeHolder: 'Explain this, or describe the change you want. Escape keeps it attached for the panel.',
+    });
+    if (question && question.trim()) {
+      this.post({ type: 'user', text: `${question.trim()}\n[attached: ${chips.map((chip) => chip.label).join(', ')}]` });
+      await this.sendPrompt(question.trim());
+    }
   }
 
   async ensureClient() {
@@ -154,10 +215,13 @@ class ChatController {
 
   async sendPrompt(text) {
     if (this.busy) return;
+    const content = this.attachments.blocks(text, (relative) => vscode.Uri.file(path.join(this.workingFolder(), relative)).toString());
+    this.attachments.clear();
+    this.showAttachments();
     await runTurn({
       epoch: this.epoch,
       getClient: () => this.ensureClient(),
-      text,
+      content,
       ui: {
         notice: (message) => this.notice(message),
         endTurn: () => this.post({ type: 'endTurn' }),
@@ -172,6 +236,8 @@ class ChatController {
 
   newChat() {
     this.epoch.next();
+    this.attachments.clear();
+    this.showAttachments();
     this.disposeClient();
     this.post({ type: 'reset' });
     this.setBusy(false);
@@ -233,6 +299,7 @@ function activate(context) {
       { webviewOptions: { retainContextWhenHidden: true } }
     ),
     vscode.commands.registerCommand('arty.newChat', () => controller.newChat()),
+    vscode.commands.registerCommand('arty.askAboutSelection', () => controller.askAboutSelection()),
     vscode.commands.registerCommand('arty.stop', () => controller.stop()),
     vscode.commands.registerCommand('arty.openSettings', () =>
       vscode.commands.executeCommand('workbench.action.openSettings', '@ext:drew-codes-things.arty-for-vscode')

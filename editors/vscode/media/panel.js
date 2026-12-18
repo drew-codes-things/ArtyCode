@@ -57,6 +57,28 @@
     add('tool', 'Plan\n' + entries.map((entry) => '- [' + entry.status + '] ' + entry.text).join('\n'));
   }
 
+  const chips = document.getElementById('chips');
+  let chipLabels = [];
+
+  function showChips(items) {
+    chips.textContent = '';
+    chipLabels = items.map((item) => item.label);
+    for (const item of items) {
+      const chip = document.createElement('span');
+      chip.className = 'chip';
+      chip.title = item.preview;
+      chip.textContent = item.label + ' ';
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'remove';
+      remove.setAttribute('aria-label', 'Remove ' + item.label);
+      remove.textContent = 'x';
+      remove.addEventListener('click', () => vscode.postMessage({ type: 'removeAttachment', id: item.id }));
+      chip.appendChild(remove);
+      chips.appendChild(chip);
+    }
+  }
+
   function setBusy(busy) {
     send.disabled = busy;
     input.disabled = busy;
@@ -69,6 +91,8 @@
     else if (message.type === 'tool') showTool(message);
     else if (message.type === 'plan') showPlan(message.entries);
     else if (message.type === 'notice') add('notice', message.text);
+    else if (message.type === 'attachments') showChips(message.items);
+    else if (message.type === 'user') add('user', message.text);
     else if (message.type === 'busy') setBusy(message.value);
     else if (message.type === 'reset') {
       log.textContent = '';
@@ -85,7 +109,7 @@
     event.preventDefault();
     const text = input.value.trim();
     if (!text) return;
-    add('user', text);
+    add('user', chipLabels.length ? text + '\n[attached: ' + chipLabels.join(', ') + ']' : text);
     input.value = '';
     currentAgent = null;
     currentThought = null;

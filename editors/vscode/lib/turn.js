@@ -15,12 +15,12 @@ class ChatEpoch {
   }
 }
 
-async function runTurn({ epoch, getClient, text, ui }) {
+async function runTurn({ epoch, getClient, content, ui }) {
   const mine = epoch.value;
   ui.setBusy(true);
   try {
     const client = await getClient();
-    const stop = await client.prompt(text);
+    const stop = await client.prompt(content);
     if (stop === 'cancelled' && epoch.isCurrent(mine)) ui.notice('Stopped.');
   } catch (error) {
     if (epoch.isCurrent(mine)) ui.notice(error.message);
