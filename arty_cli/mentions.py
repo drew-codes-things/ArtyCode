@@ -36,13 +36,12 @@ def text_block(name: str, path, workspace) -> str | None:
     return f'<file path="{name}">\n{numbered}\n</file>'
 
 
-def expand(text: str, workspace, refuse=None):
-    return expand_noting(text, workspace, refuse)[0]
+def expand(text: str, workspace, refuse=None, picks=()):
+    return expand_noting(text, workspace, refuse, picks)[0]
 
 
-def expand_noting(text: str, workspace, refuse=None):
-    attached = attachments.attach(text, workspace, refuse)
-    text = attached.text
+def expand_noting(text: str, workspace, refuse=None, picks=()):
+    attached = attachments.attach(text, workspace, refuse, picks)
     blocks, pictures = [], []
     for name, path in mentioned_files(text, workspace):
         picture = image_part(path)

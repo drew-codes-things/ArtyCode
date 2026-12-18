@@ -4,8 +4,17 @@ const crypto = require('node:crypto');
 const VERSION_LENGTH = 12;
 const MAX_PICKED_CHARS = 200000;
 
+const BYTE_ORDER_MARK = /^\ufeff/;
+const LINE_BREAKS = /\r\n|\r/g;
+
 function versionOf(wholeText) {
-  return crypto.createHash('sha256').update(wholeText, 'utf8').digest('hex').slice(0, VERSION_LENGTH);
+  const plain = wholeText.replace(BYTE_ORDER_MARK, '').replace(LINE_BREAKS, '\n');
+  return crypto.createHash('sha256').update(plain, 'utf8').digest('hex').slice(0, VERSION_LENGTH);
+}
+
+function decideAskSend({ busy, question }) {
+  if (typeof question !== 'string' || !question.trim()) return 'keep';
+  return busy ? 'busy' : 'send';
 }
 
 function labelOf(attachment) {
@@ -71,4 +80,4 @@ class AttachmentList {
   }
 }
 
-module.exports = { AttachmentList, lineRangeOf, pick, versionOf, labelOf };
+module.exports = { AttachmentList, decideAskSend, lineRangeOf, pick, versionOf, labelOf };

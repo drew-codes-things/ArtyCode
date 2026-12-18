@@ -173,15 +173,19 @@ def file_in_project(uri: str, root: Path) -> str | None:
         return None
 
 
-def picked_range_text(resource: dict, root: Path) -> str:
+def pick_of_block(block, root: Path):
+    resource = block.get("resource") if isinstance(block, dict) and block.get("type") == "resource" else None
+    if not isinstance(resource, dict):
+        return None
     uri = str(resource.get("uri") or "")
     inside = file_in_project(uri, root)
-    meta = resource.get("_meta") if isinstance(resource.get("_meta"), dict) else {}
-    arty = meta.get("arty") if isinstance(meta.get("arty"), dict) else {}
-    version = arty.get("version") if isinstance(arty.get("version"), str) else ""
-    if not inside or not isinstance(resource.get("text"), str) or not re.fullmatch(r"[0-9a-f]{12}|", version):
-        return ""
-    return attachments.resource_text(inside, urlparse(uri).fragment, version, resource["text"]) or ""
+    return attachments.pick_from_resource(resource, inside, urlparse(uri).fragment) if inside else None
+
+
+def prompt_picks(blocks, root: Path) -> list:
+    if not isinstance(blocks, list):
+        return []
+    return [pick for pick in (pick_of_block(block, root) for block in blocks) if pick]
 
 
 def block_text(block, root: Path) -> str:
@@ -196,9 +200,8 @@ def block_text(block, root: Path) -> str:
         return f"@{inside}" if inside else f"{block.get('name') or uri} ({uri})"
     if kind == "resource":
         resource = block.get("resource") if isinstance(block.get("resource"), dict) else {}
-        picked = picked_range_text(resource, root)
-        if picked:
-            return picked
+        if pick_of_block(block, root):
+            return ""
         if isinstance(resource.get("text"), str):
             return f"Contents of {resource.get('uri') or 'an attachment'}:\n{resource['text']}"
     return ""
@@ -208,7 +211,7 @@ def prompt_text(blocks, root: Path) -> str:
     if not isinstance(blocks, list):
         raise RpcError(INVALID_PARAMS, "prompt must be a list of content blocks")
     text = "\n\n".join(part for part in (block_text(block, root) for block in blocks) if part).strip()
-    if not text:
+    if not text and not prompt_picks(blocks, root):
         raise RpcError(INVALID_PARAMS, "the prompt has no text ArtyCode can read")
     return text
 
@@ -629,13 +632,14 @@ class Server:
         self.used(wanted)
         try:
             text = prompt_text(params.get("prompt"), found.session.workspace.root)
+            picks = prompt_picks(params.get("prompt"), found.session.workspace.root)
         except RpcError:
             self.uninterrupted(lambda: self.drop_queued_prompt({"method": "session/prompt", "params": params}))
             raise
         if not self.uninterrupted(lambda: self.start_turn(flags)):
             return {"stopReason": STOP_CANCELLED}
         try:
-            found.session.ask(text)
+            found.session.ask(text, picks=picks)
         except KeyboardInterrupt:
             pass
         finally:

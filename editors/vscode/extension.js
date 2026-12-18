@@ -10,7 +10,7 @@ const { trustedSetting } = require('./lib/settings');
 const { resolveProgram, DEFAULT_NAME } = require('./lib/program');
 const { ChatEpoch, runTurn } = require('./lib/turn');
 const { TextStore } = require('./lib/texts');
-const { AttachmentList, lineRangeOf, pick } = require('./lib/attachments');
+const { AttachmentList, decideAskSend, lineRangeOf, pick } = require('./lib/attachments');
 const { toPanelMessage, diffOf, outcomeFor, cleanText } = require('./lib/view');
 
 const VIEW_ID = 'arty.chat';
@@ -106,6 +106,7 @@ class ChatController {
     const folder = this.workingFolder();
     if (!folder) throw new Error('Open a folder first: Arty works inside the first folder of the workspace.');
     const document = editor.document;
+    if (document.isDirty) throw new Error('Save the file first: Arty reads the saved copy, so the lines you see must be the saved ones.');
     const inside = confinePath(folder, document.uri.fsPath);
     const selection = editor.selection;
     const range = lineRangeOf({
@@ -122,7 +123,7 @@ class ChatController {
       startLine: range.start,
       endLine: range.end,
       pickedText: lines.join('\n'),
-      wholeText: document.getText(),
+      wholeText: fs.readFileSync(inside, 'utf8'),
     });
     const id = this.attachments.add(attachment);
     this.showAttachments();
@@ -144,7 +145,9 @@ class ChatController {
       prompt: chips.map((chip) => chip.label).join(', '),
       placeHolder: 'Explain this, or describe the change you want. Escape keeps it attached for the panel.',
     });
-    if (question && question.trim()) {
+    const decision = decideAskSend({ busy: this.busy, question });
+    if (decision === 'busy') return this.notice('Arty is still answering, so your question was not sent. The attachment is kept: send it from the panel when it finishes.');
+    if (decision === 'send') {
       this.post({ type: 'user', text: `${question.trim()}\n[attached: ${chips.map((chip) => chip.label).join(', ')}]` });
       await this.sendPrompt(question.trim());
     }

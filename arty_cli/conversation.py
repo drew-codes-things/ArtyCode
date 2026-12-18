@@ -443,7 +443,7 @@ class Conversation:
         finally:
             self.terminal.stopped_listening()
 
-    def ask(self, text: str, program: bool = False, label: str = "") -> bool:
+    def ask(self, text: str, program: bool = False, label: str = "", picks=()) -> bool:
         self.gate.build_plan = None
         plan_build.settle_plan_phase(self)
         if not program:
@@ -461,7 +461,7 @@ class Conversation:
         self.refresh_budget()
         content = allowed
         if not program:
-            content, notes, ranged = mentions.expand_noting(allowed, self.workspace, self.refuses_reading)
+            content, notes, ranged = mentions.expand_noting(allowed, self.workspace, self.refuses_reading, picks)
             self.touched |= ranged | {path for _name, path in mentions.mentioned_files(allowed, self.workspace)}
             for note in notes:
                 self.terminal.note(note, "dim")

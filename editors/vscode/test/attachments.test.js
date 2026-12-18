@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
-const { AttachmentList, lineRangeOf, pick, versionOf, labelOf } = require('../lib/attachments');
+const { AttachmentList, decideAskSend, lineRangeOf, pick, versionOf, labelOf } = require('../lib/attachments');
 
 const whole = 'a\nb\nc\nd\n';
 const picked = (overrides = {}) => pick({ path: 'src/app.py', startLine: 2, endLine: 3, pickedText: 'b\nc', wholeText: whole, ...overrides });
@@ -66,4 +66,17 @@ test('an empty selection means the cursor line, and a selection ending at the st
   assert.deepStrictEqual(lineRangeOf({ startLine: 4, startCharacter: 2, endLine: 7, endCharacter: 3, isEmpty: false }), { start: 5, end: 8 });
   assert.deepStrictEqual(lineRangeOf({ startLine: 4, startCharacter: 0, endLine: 7, endCharacter: 0, isEmpty: false }), { start: 5, end: 7 });
   assert.deepStrictEqual(lineRangeOf({ startLine: 4, startCharacter: 1, endLine: 4, endCharacter: 6, isEmpty: false }), { start: 5, end: 5 });
+});
+
+test('the version ignores a byte order mark and the style of line endings, and matches the program', () => {
+  for (const whole of ['a\nb\n', '\ufeffa\nb\n', 'a\r\nb\r\n', '\ufeffa\r\nb\r\n', 'a\rb\r']) {
+    assert.strictEqual(versionOf(whole), '911169ddaaf1');
+  }
+});
+
+test('a question is sent only when there is one and nothing is running, and a busy refusal is named', () => {
+  assert.strictEqual(decideAskSend({ busy: false, question: ' explain ' }), 'send');
+  assert.strictEqual(decideAskSend({ busy: true, question: 'explain' }), 'busy');
+  assert.strictEqual(decideAskSend({ busy: false, question: '   ' }), 'keep');
+  assert.strictEqual(decideAskSend({ busy: true, question: undefined }), 'keep');
 });

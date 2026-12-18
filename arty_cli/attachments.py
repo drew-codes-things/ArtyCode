@@ -3,11 +3,23 @@ from dataclasses import dataclass, field
 
 from arty_cli import codesearch, tools
 
-RANGE = re.compile(r"(?<![\w@])@([^\s@:#]+):(\d+)(?:-(\d+))?(?:#([0-9a-f]{12}))?(?![\w-])")
-PICKED = re.compile(r'<picked path="([^"]+)" lines="(\d+)-(\d+)">\n(.*?)\n</picked>', re.DOTALL)
+RANGE = re.compile(r'(?<![\w@])@(?:"([^"\n]+)"|([^\s@:#"]+)):(\d+)(?:-(\d+))?(?:#([0-9a-f]{12}))?(?![\w-])')
+SPACED_NAME = re.compile(r'(?<![\w@])@[^\s@"]+ [^\s@"]*\.\w+:\d+(?:-\d+)?')
 FRAGMENT = re.compile(r"^L(\d+)(?:-L?(\d+))?$")
+VERSION = re.compile(r"[0-9a-f]{12}")
 VERSION_LENGTH = 12
 MAX_RANGE_LINES = 2_000
+BYTE_ORDER_MARK = "\ufeff"
+QUOTING_NOTE = 'not attached: a name with spaces needs quotes, as @"my file.py":3-4'
+
+
+@dataclass(frozen=True)
+class Pick:
+    path: str
+    start: int
+    end: int
+    version: str
+    text: str
 
 
 @dataclass
@@ -19,25 +31,19 @@ class Attached:
 
 
 def version_of(whole: str) -> str:
-    return tools.digest_of(whole)[:VERSION_LENGTH]
+    plain = whole.removeprefix(BYTE_ORDER_MARK).replace("\r\n", "\n").replace("\r", "\n")
+    return tools.digest_of(plain)[:VERSION_LENGTH]
 
 
-def range_mention(name: str, start: int, end: int, version: str = "") -> str:
-    tag = f"#{version}" if version else ""
-    return f"@{name}:{start}-{end}{tag}"
-
-
-def picked_block(name: str, start: int, end: int, picked: str) -> str:
-    return f'<picked path="{name}" lines="{start}-{end}">\n{picked}\n</picked>'
-
-
-def resource_text(name: str, fragment: str, version: str, picked: str) -> str | None:
+def pick_from_resource(resource: dict, inside: str, fragment: str) -> Pick | None:
     found = FRAGMENT.match(fragment)
-    if not found:
+    meta = resource.get("_meta") if isinstance(resource.get("_meta"), dict) else {}
+    arty = meta.get("arty") if isinstance(meta.get("arty"), dict) else {}
+    version = arty.get("version") if isinstance(arty.get("version"), str) else ""
+    if not found or not isinstance(resource.get("text"), str) or not (VERSION.fullmatch(version) or version == ""):
         return None
     start = int(found.group(1))
-    end = int(found.group(2) or start)
-    return f"{range_mention(name, start, end, version)}\n\n{picked_block(name, start, end, picked)}"
+    return Pick(inside, start, int(found.group(2) or start), version, resource["text"])
 
 
 def refusal_for(path, workspace, refuse) -> str:
@@ -75,9 +81,8 @@ def numbered(lines: list, start: int, end: int) -> str:
     return "\n".join(f"{number}\t{lines[number - 1]}" for number in range(start, end + 1))
 
 
-def one_range(match, picked: dict, workspace, refuse) -> tuple[str, str, object]:
-    name, start = match.group(1), int(match.group(2))
-    end = int(match.group(3) or start)
+def one_range(pick: Pick, workspace, refuse) -> tuple[str, str, object]:
+    name, start, end = pick.path, pick.start, pick.end
     where = f"{name} lines {start}-{end}"
     if end < start or start < 1 or end - start >= MAX_RANGE_LINES:
         return "", f"not attached: {where} is not a usable range (1 to {MAX_RANGE_LINES} lines)", None
@@ -91,8 +96,8 @@ def one_range(match, picked: dict, workspace, refuse) -> tuple[str, str, object]
         return "", f"not attached: {where}: {reason}", None
     workspace.note_seen(path, whole)
     lines = whole.splitlines()
-    bound = picked.get((name, start, end))
-    changed = bool(match.group(4)) and match.group(4) != version_of(whole)
+    changed = bool(pick.version) and pick.version != version_of(whole)
+    bound = pick.text if pick.text else None
     start, end, state = followed_range(lines, start, end, bound) if changed else (start, end, "current")
     if end > len(lines):
         return "", f"not attached: {name} has only {len(lines)} lines", None
@@ -102,19 +107,29 @@ def one_range(match, picked: dict, workspace, refuse) -> tuple[str, str, object]
     note += {"moved": " (the file changed and the lines moved, so the range was refreshed)",
              "same": " (the file changed elsewhere; these lines are as picked)",
              "unpicked": " (the file changed since it was picked; its current lines are attached)"}.get(state, "")
-    block = (f'<file path="{name}" lines="{start}-{end}" of="{len(lines)}">\n{numbered(lines, start, end)}\n</file>')
+    block = f'<file path="{name}" lines="{start}-{end}" of="{len(lines)}">\n{numbered(lines, start, end)}\n</file>'
     return block, note, path
 
 
-def attach(text: str, workspace, refuse=None) -> Attached:
-    picked = {(m.group(1), int(m.group(2)), int(m.group(3))): m.group(4) for m in PICKED.finditer(text)}
-    result = Attached(PICKED.sub("", text).rstrip() if picked else text)
+def typed_picks(text: str) -> list:
+    found = []
+    for match in RANGE.finditer(text):
+        name = match.group(1) or match.group(2)
+        start = int(match.group(3))
+        found.append(Pick(name, start, int(match.group(4) or start), match.group(5) or "", ""))
+    return found
+
+
+def attach(text: str, workspace, refuse=None, picks=()) -> Attached:
+    result = Attached(text)
+    if SPACED_NAME.search(text) and not RANGE.search(text):
+        result.notes.append(QUOTING_NOTE)
     seen = set()
-    for match in RANGE.finditer(result.text):
-        if match.group(0) in seen:
+    for pick in [*picks, *typed_picks(text)]:
+        if pick in seen:
             continue
-        seen.add(match.group(0))
-        block, note, path = one_range(match, picked, workspace, refuse)
+        seen.add(pick)
+        block, note, path = one_range(pick, workspace, refuse)
         result.notes.append(note)
         if block:
             result.blocks.append(block)

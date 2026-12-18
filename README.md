@@ -174,7 +174,7 @@ arty serve                                   # a local HTTP API with a key, for 
 | In the chat | What it does |
 |---|---|
 | `@path` | Attach a file with numbered lines, as if Arty had read it (so it can edit it at once); pictures go to the model's vision |
-| `@path:10-40` | Attach only those lines (`@path:10` for one), shown as a note before the request goes out. Secret files, files the project ignores and files outside it are refused. A change to them goes through the usual edit question |
+| `@path:10-40` | Attach only those lines (`@path:10` for one; write a name with spaces or colons in quotes, `@"my file.py":10-40`), shown as a note before the request goes out. Secret files, files the project ignores and files outside it are refused. A change to them goes through the usual edit question |
 | `!command` | Run a command yourself; the model sees the output |
 | `/undo` | Put back the last file change Arty made (again for the one before); a file Arty created is removed. Refused if the file changed again since |
 | `/redo` | Make the change you just undid again (and again for the one before it). It is a write, so your mode applies: plan mode refuses, the default mode asks, auto never asks and leaves alone what auto may not write. Refused if the file changed since the undo; any new change, or a `/rewind`, clears what could be redone |
