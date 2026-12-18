@@ -108,7 +108,7 @@ def one_range(match, picked: dict, workspace, refuse) -> tuple[str, str, object]
 
 def attach(text: str, workspace, refuse=None) -> Attached:
     picked = {(m.group(1), int(m.group(2)), int(m.group(3))): m.group(4) for m in PICKED.finditer(text)}
-    result = Attached(PICKED.sub("", text).rstrip())
+    result = Attached(PICKED.sub("", text).rstrip() if picked else text)
     seen = set()
     for match in RANGE.finditer(result.text):
         if match.group(0) in seen:

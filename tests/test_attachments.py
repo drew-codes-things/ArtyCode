@@ -11,6 +11,11 @@ def workspace_with(folder, name="app.py", text=SOURCE):
     return tools.Workspace(folder)
 
 
+def test_a_request_without_picked_text_is_passed_on_exactly_as_typed(project):
+    typed = "build it with care \n"
+    assert mentions.expand(typed, tools.Workspace(project)) == typed
+
+
 def test_a_file_and_line_range_is_attached_with_its_own_line_numbers(project):
     workspace = workspace_with(project)
     content, notes, paths = mentions.expand_noting("explain @app.py:3-5", workspace)
