@@ -63,6 +63,7 @@ Programs that want a session to keep going, send it more requests and answer its
 | In the chat | What it does |
 |---|---|
 | `@path` | Attach a file with numbered lines, as if Arty had read it (so it can edit it at once); pictures go to the model's vision |
+| `@path:10-40` | Attach only those lines (`@path:10` for one), shown as a note before the request goes out. Secret files, files the project ignores and files outside it are refused. A change to them goes through the usual edit question |
 | `# note` | Add a line to this project's `ARTY.md`; the model is told at once |
 | `!command` | Run a command yourself; the model sees the output |
 | `line \` | Carry on typing on the next line |

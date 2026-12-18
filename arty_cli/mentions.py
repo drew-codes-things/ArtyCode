@@ -2,7 +2,7 @@ import base64
 import mimetypes
 import re
 
-from arty_cli import tools
+from arty_cli import attachments, tools
 
 MENTION = re.compile(r"(?<![\w@])@([^\s@]+)")
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
@@ -36,7 +36,13 @@ def text_block(name: str, path, workspace) -> str | None:
     return f'<file path="{name}">\n{numbered}\n</file>'
 
 
-def expand(text: str, workspace):
+def expand(text: str, workspace, refuse=None):
+    return expand_noting(text, workspace, refuse)[0]
+
+
+def expand_noting(text: str, workspace, refuse=None):
+    attached = attachments.attach(text, workspace, refuse)
+    text = attached.text
     blocks, pictures = [], []
     for name, path in mentioned_files(text, workspace):
         picture = image_part(path)
@@ -46,7 +52,6 @@ def expand(text: str, workspace):
         block = text_block(name, path, workspace)
         if block:
             blocks.append(block)
-    combined = "\n\n".join([text, *blocks])
-    if not pictures:
-        return combined
-    return [{"type": "text", "text": combined}, *pictures]
+    combined = "\n\n".join([text, *attached.blocks, *blocks])
+    content = combined if not pictures else [{"type": "text", "text": combined}, *pictures]
+    return content, attached.notes, attached.paths

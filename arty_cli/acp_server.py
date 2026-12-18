@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from arty_cli import __version__, cli, permissions, remote, rules
+from arty_cli import __version__, attachments, cli, permissions, remote, rules
 from arty_cli.acp_mcp import editor_servers
 from arty_cli.acp_sessions import Factory, SetupFailed, mode_state, modes_up_to
 from arty_cli.acp_terminal import AcpTerminal
@@ -173,6 +173,17 @@ def file_in_project(uri: str, root: Path) -> str | None:
         return None
 
 
+def picked_range_text(resource: dict, root: Path) -> str:
+    uri = str(resource.get("uri") or "")
+    inside = file_in_project(uri, root)
+    meta = resource.get("_meta") if isinstance(resource.get("_meta"), dict) else {}
+    arty = meta.get("arty") if isinstance(meta.get("arty"), dict) else {}
+    version = arty.get("version") if isinstance(arty.get("version"), str) else ""
+    if not inside or not isinstance(resource.get("text"), str) or not re.fullmatch(r"[0-9a-f]{12}|", version):
+        return ""
+    return attachments.resource_text(inside, urlparse(uri).fragment, version, resource["text"]) or ""
+
+
 def block_text(block, root: Path) -> str:
     if not isinstance(block, dict):
         raise RpcError(INVALID_PARAMS, "each prompt block must be an object")
@@ -185,6 +196,9 @@ def block_text(block, root: Path) -> str:
         return f"@{inside}" if inside else f"{block.get('name') or uri} ({uri})"
     if kind == "resource":
         resource = block.get("resource") if isinstance(block.get("resource"), dict) else {}
+        picked = picked_range_text(resource, root)
+        if picked:
+            return picked
         if isinstance(resource.get("text"), str):
             return f"Contents of {resource.get('uri') or 'an attachment'}:\n{resource['text']}"
     return ""

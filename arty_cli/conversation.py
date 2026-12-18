@@ -349,6 +349,9 @@ class Conversation:
                            if part)
         return [{"role": "system", "content": prompts.system_prompt(self.workspace, notes)}]
 
+    def refuses_reading(self, relative: str) -> bool:
+        return bool(self.gate.rule_refusal("read_file", {"path": relative}))
+
     def prompt_hook(self, text: str) -> str | None:
         outcome = self.extras.hook("UserPromptSubmit", {"prompt": text})
         for problem in outcome.problems:
@@ -456,9 +459,12 @@ class Conversation:
         self.turn_start, self.compacted_in_turn = len(self.messages), False
         speed.begin_turn(self.client)
         self.refresh_budget()
+        content = allowed
         if not program:
-            self.touched |= {path for _name, path in mentions.mentioned_files(allowed, self.workspace)}
-        content = allowed if program else mentions.expand(allowed, self.workspace)
+            content, notes, ranged = mentions.expand_noting(allowed, self.workspace, self.refuses_reading)
+            self.touched |= ranged | {path for _name, path in mentions.mentioned_files(allowed, self.workspace)}
+            for note in notes:
+                self.terminal.note(note, "dim")
         content = f"{content}\n\n{held}" if held else content
         self.messages.append({"role": "user", "content": content})
         self.turns.append(Turn(self.turn_start, len(self.workspace.checkpoints), label or (wake.WOKEN_TURN if program else text),
