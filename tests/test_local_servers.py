@@ -3,12 +3,14 @@ import json
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 from anthropic import Anthropic as MessagesClient
 
 from arty_cli import brain, cli, local_servers, login_flow, settings
 from arty_cli.screen import Terminal
+from tests.ticking_clock import TickingClock
 
 REAL_SCAN = local_servers.scan
 SDK_PREFIX = MessagesClient.__module__.split(".")[0].upper()
@@ -213,6 +215,25 @@ def test_a_server_that_drips_its_answer_cannot_hold_the_scan_up(monkeypatch):
     import time
     from http.server import BaseHTTPRequestHandler
 
+    sent_everything = threading.Event()
+    probe_seconds, total_seconds, clock_step = 1, 2, 0.125
+    clock = TickingClock(clock_step)
+    scan_threads, join_timeouts, socket_timeouts = [], [], []
+    real_open = local_servers.origins.open_at_origin
+
+    class RecordedThread(threading.Thread):
+        def __init__(self, *arguments, **options):
+            super().__init__(*arguments, **options)
+            scan_threads.append(self)
+
+        def join(self, timeout=None):
+            join_timeouts.append(timeout)
+            super().join(timeout)
+
+    def opened(request, timeout):
+        socket_timeouts.append(timeout)
+        return real_open(request, timeout=timeout)
+
     class Drip(BaseHTTPRequestHandler):
         def log_message(self, *arguments):
             pass
@@ -222,21 +243,30 @@ def test_a_server_that_drips_its_answer_cannot_hold_the_scan_up(monkeypatch):
             self.end_headers()
             self.wfile.write(b'{"data": [{"id": "m"}] ')
             self.wfile.flush()
-            for _ in range(20):
-                time.sleep(0.3)
+            for _ in range(600):
+                time.sleep(0.05)
                 try:
                     self.wfile.write(b" ")
                     self.wfile.flush()
                 except OSError:
                     return
+            sent_everything.set()
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Drip)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    started = time.monotonic()
-    found = REAL_SCAN((server.server_address[1],), seconds=1, total_seconds=2)
+    monkeypatch.setattr(local_servers, "time", SimpleNamespace(monotonic=clock.monotonic))
+    monkeypatch.setattr(local_servers, "threading", SimpleNamespace(Thread=RecordedThread))
+    monkeypatch.setattr(local_servers.origins, "open_at_origin", opened)
+    found = REAL_SCAN((server.server_address[1],), seconds=probe_seconds, total_seconds=total_seconds)
+    asked_of_the_scan = list(join_timeouts)
+    [probing] = scan_threads
+    threading.Thread.join(probing, 60)
     server.shutdown()
-    assert found == [] and time.monotonic() - started < 3
+    assert found == [] and not probing.is_alive() and not sent_everything.is_set()
+    assert asked_of_the_scan and None not in asked_of_the_scan and max(asked_of_the_scan) <= total_seconds
+    assert socket_timeouts == [probe_seconds]
+    assert clock.read_up_to(probing) == clock_step + probe_seconds
 
 
 def test_model_names_with_control_characters_are_dropped_and_the_list_is_capped():

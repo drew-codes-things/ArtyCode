@@ -1491,21 +1491,38 @@ def test_plain_not_found_answers_with_no_hint_still_mean_no_sign_in(home, probe_
     assert settings_table()["mcpServers"]["clean"] == {"type": "http", "url": f"{holder.address}/mcp"}
 
 
+DRIP_DEADLINE_SECONDS = 3
+DRIP_DELAY_SECONDS = 0.5
+
+
 def test_a_dripping_401_body_is_stopped_at_the_deadline(home, probe_server, monkeypatch):
+    silent_until = threading.Event()
+
     def dripping(handler, message):
-        time.sleep(1)
+        time.sleep(DRIP_DELAY_SECONDS)
         handler.send_response(401)
         handler.send_header("Content-Length", "10")
         handler.end_headers()
         handler.wfile.write(b"x")
         handler.wfile.flush()
-        time.sleep(4)
+        silent_until.wait(30)
 
+    socket_timeouts = []
+    real_set_read_timeout = oauth.set_read_timeout
+
+    def set_and_read_back(answer, seconds):
+        real_set_read_timeout(answer, seconds)
+        found = oauth.socket_of(answer)
+        socket_timeouts.append(None if found is None else found.gettimeout())
+
+    monkeypatch.setattr(oauth, "set_read_timeout", set_and_read_back)
     holder = probe_server(dripping)
-    monkeypatch.setattr(mcp_sign_in, "OPEN_DEADLINE_SECONDS", 2)
-    started = time.monotonic()
+    monkeypatch.setattr(mcp_sign_in, "OPEN_DEADLINE_SECONDS", DRIP_DEADLINE_SECONDS)
     code, shown = signed_in_through_cli(f"{holder.address}/mcp", name="drip")
-    assert code == mcp_sign_in.EXIT_FAILED and time.monotonic() - started < 2.7
+    silent_until.set()
+    assert code == mcp_sign_in.EXIT_FAILED
+    assert socket_timeouts and None not in socket_timeouts
+    assert max(socket_timeouts) <= DRIP_DEADLINE_SECONDS - DRIP_DELAY_SECONDS
 
 
 def test_the_deadline_messages_end_with_one_full_stop(home, probe_server, monkeypatch):

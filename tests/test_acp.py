@@ -17,6 +17,7 @@ from arty_cli import (acp_mcp, acp_request, acp_server, acp_sessions, acp_termin
 from tests.acp_client import FakeClient, StreamingBrain, hang_forever
 from tests import fake_http_mcp
 from tests.portable import python_call
+from tests.scaling import assert_grows_linearly
 from tests.scripted import OPEN_DESCRIPTORS, project, require_raw_byte_names
 
 __all__ = ["project"]
@@ -1789,11 +1790,9 @@ def test_ordinary_backslashes_and_text_are_left_alone():
     assert view.marked_exactly("C:\\new\\path and x = 'tab\\t'") == "C:\\new\\path and x = 'tab\\t'"
 
 
-def test_marking_the_largest_diff_stays_fast():
-    for text in ("\x01\u202e" * 100_000, "\x1bP" * 100_000, "\x1b[" * 100_000, "\\" * 200_000):
-        started = time.perf_counter()
-        view.marked_exactly(text)
-        assert time.perf_counter() - started < 3.0
+@pytest.mark.parametrize("unit", ["\x01\u202e", "\x1bP", "\x1b[", "\\"])
+def test_marking_the_largest_diff_stays_fast(unit):
+    assert_grows_linearly(lambda count: view.marked_exactly(unit * count), 12_500)
 
 
 FAKE_MCP_SERVER = str(Path(__file__).with_name("fake_mcp_server.py"))

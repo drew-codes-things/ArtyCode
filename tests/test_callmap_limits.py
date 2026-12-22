@@ -4,7 +4,9 @@ import time
 import pytest
 
 from arty_cli import cli, codesearch, repomap, tools
+from tests.scaling import assert_costs_like, assert_grows_linearly
 from tests.scripted import OPEN_DESCRIPTORS, ScriptedBrain, project, session_for
+from tests.work_meter import IgnoreWork
 
 __all__ = ["project"]
 
@@ -24,6 +26,38 @@ def workspace_for(root):
 
 def ask(workspace, name, **arguments):
     return tools.run(name, arguments, workspace)
+
+
+def ignore_each(root, paths):
+    ignores = codesearch.Ignores(root)
+    for path in paths:
+        ignores.is_ignored(path)
+
+
+SEGMENT_MATCHES = 300_000
+PLAIN_LOOKUPS = 40_000
+PLAIN_RULES_OF_EACH_KIND = 600
+
+
+def bare_match(name, expression):
+    return expression.match(name) is not None
+
+
+def bare_lookup(names, suffixes, paths, inside, name):
+    best = max(names.get(name, -1), paths.get(inside, -1))
+    for start in range(len(name) + 1):
+        best = max(best, suffixes.get(name[start:], -1))
+    return best
+
+
+def files_and_folders_under(root):
+    return sum(1 for _ in root.rglob("*"))
+
+
+def assert_plain_rules_cost_one_pass(work, root):
+    assert work.most_verdicts_on_one_path() == 1
+    assert work.most_segment_matches_in_one_pass() == work.most_path_steps_in_one_pass() == 0
+    assert 0 < work.most_alternatives_in_one_pass() <= codesearch.MAX_RULES_PER_FILE * files_and_folders_under(root)
 
 
 DEEP_TABLE = "TEXT = (\n" + "".join(f"    'line {number}' +\n" for number in range(1000)) + "    '')\n\n\ndef used():\n    return TEXT\n"
@@ -51,12 +85,41 @@ def test_the_tools_still_list_what_a_deeply_nested_file_defines(tmp_path, source
     assert f"{name}" in ask(workspace, "search_code", query=name)
 
 
+def test_one_segment_match_costs_about_one_regex_match():
+    expression = codesearch.compiled_segment("*a*b*c")
+
+    def match_repeatedly(match):
+        for _ in range(SEGMENT_MATCHES):
+            match("abc", expression)
+
+    assert_costs_like(lambda: match_repeatedly(codesearch.segment_matches), lambda: match_repeatedly(bare_match))
+
+
+def test_a_plain_rule_lookup_costs_about_a_few_dictionary_reads(tmp_path):
+    numbers = range(PLAIN_RULES_OF_EACH_KIND)
+    names = {f"name{number}": number for number in numbers}
+    suffixes = {f".end{number}": number for number in numbers}
+    paths = {f"folder/path{number}": number for number in numbers}
+    lines = [*names, *(f"*{suffix}" for suffix in suffixes), *paths]
+    matcher = codesearch.PlainMatcher(list(enumerate(map(codesearch.ignore_rule, lines))))
+    ignores = codesearch.Ignores(tmp_path)
+    inside, name = "src/app/module.py", "module.py"
+
+    def look_up_repeatedly(lookup):
+        for _ in range(PLAIN_LOOKUPS):
+            lookup()
+
+    assert matcher.lookup("folder/path7", "path7", ignores) == lines.index("folder/path7")
+    assert_costs_like(lambda: look_up_repeatedly(lambda: matcher.lookup(inside, name, ignores)),
+                      lambda: look_up_repeatedly(lambda: bare_lookup(names, suffixes, paths, inside, name)))
+
+
 def test_a_gitignore_with_a_slow_looking_pattern_is_answered_at_once(tmp_path):
-    write(tmp_path, ".gitignore", "**a**a**a**a**a**a**a**a**a**a**a**a**c\n")
+    write(tmp_path, ".gitignore", "**a**a**a**a**a**c\n")
     write(tmp_path, "a" * 60 + "/" + "a" * 60 + "1.py", "def start():\n    pass\n")
-    started = time.monotonic()
+    assert_costs_like(lambda: ignore_each(tmp_path, ["a" * 60 + "/" + "a" * 60 + "1.py"]),
+                      lambda: ignore_each(tmp_path, ["b" * 60 + "/" + "b" * 60 + "1.py"]))
     assert "start" in ask(workspace_for(tmp_path), "impact", target="start")
-    assert time.monotonic() - started < 5
 
 
 def test_a_gitignore_with_a_backwards_range_does_not_break_the_tools(tmp_path):
@@ -82,18 +145,13 @@ def test_gitignore_patterns_keep_their_meaning(tmp_path, line, hidden, shown):
     assert not ignores.is_ignored(shown)
 
 
-def test_many_calls_in_a_javascript_file_are_read_in_linear_time(tmp_path):
-    write(tmp_path, "big.js", "function f(){g()}\n" * 16000)
-    started = time.monotonic()
-    repomap.RepoMap(tmp_path, None).entries()
-    assert time.monotonic() - started < 2
+@pytest.mark.parametrize("name,line", [("big.js", "function f(){g()}\n"), ("big.go", "func f() { g() }\n")])
+def test_many_calls_in_a_file_are_read_in_linear_time(tmp_path, name, line):
+    def read(lines):
+        path = write(tmp_path, name, line * lines)
+        assert repomap.RepoMap(tmp_path, None).fresh_entry(path, [])["calls"] is not None
 
-
-def test_many_calls_in_a_go_file_are_read_in_linear_time(tmp_path):
-    write(tmp_path, "big.go", "func f() { g() }\n" * 17000)
-    started = time.monotonic()
-    repomap.RepoMap(tmp_path, None).entries()
-    assert time.monotonic() - started < 2
+    assert_grows_linearly(read, 4000)
 
 
 def test_a_file_that_runs_out_of_time_is_left_unread_not_half_written(tmp_path, monkeypatch):
@@ -189,13 +247,13 @@ def stars_rule(count, tail="x.py"):
     return "/".join(["**"] * count) + "/" + tail
 
 
-def test_a_thousand_rules_of_a_hundred_double_stars_are_answered_at_once(tmp_path):
+def test_a_thousand_rules_of_a_hundred_double_stars_are_answered_at_once(tmp_path, monkeypatch):
     write(tmp_path, ".gitignore", "\n".join(stars_rule(100, f"n{number}.py") for number in range(1000)) + "\n")
     write(tmp_path, "/".join(f"d{level}" for level in range(12)) + "/app.py", "def start():\n    pass\n")
-    started = time.monotonic()
+    work = IgnoreWork(monkeypatch)
     answer = ask(workspace_for(tmp_path), "impact", target="start")
     assert "app.py:1" in answer and not answer.startswith("Error")
-    assert time.monotonic() - started < 2
+    assert 0 < work.most_path_steps_in_one_pass() <= codesearch.IGNORE_WORK_BUDGET
 
 
 def test_a_rule_of_two_thousand_double_stars_gives_no_error_in_either_tool(tmp_path):
@@ -284,31 +342,31 @@ def test_a_rule_with_more_than_eight_double_stars_is_dropped(tmp_path):
     assert ignores.is_ignored("/".join(["x"] * 8 + ["y.py"]))
 
 
-def test_a_thousand_costly_rules_in_a_deep_folder_stay_fast_and_say_so(tmp_path):
+def test_a_thousand_costly_rules_in_a_deep_folder_stay_fast_and_say_so(tmp_path, monkeypatch):
     write(tmp_path, ".gitignore", "\n".join(alternating_rule(8, f"n{number}.py") for number in range(1000)) + "\n")
     deep = "/".join(f"d{level}" for level in range(30))
     for number in range(20):
         write(tmp_path, f"{deep}/app{number}.py", f"def start{number}():\n    pass\n")
     workspace = workspace_for(tmp_path)
+    work = IgnoreWork(monkeypatch)
     for name, arguments in (("impact", {"target": "start3"}), ("search_code", {"query": "start3"})):
-        started = time.monotonic()
         answer = ask(workspace, name, **arguments)
-        assert time.monotonic() - started < 3, name
+        assert 0 < work.most_path_steps_in_one_pass() <= codesearch.IGNORE_WORK_BUDGET, name
         assert not answer.startswith("Error") and "app3.py:1" in answer
     assert "too costly to check fully" in ask(workspace, "impact", target="start3")
 
 
-def test_nested_gitignores_with_many_rules_stay_fast(tmp_path):
+def test_nested_gitignores_with_many_rules_stay_fast(tmp_path, monkeypatch):
     folder = ""
     for level in range(31):
         folder = f"{folder}/n{level}" if folder else "n0"
         write(tmp_path, f"{folder}/.gitignore", "\n".join(alternating_rule(8, f"q{number}.py") for number in range(100)) + "\n")
     write(tmp_path, f"{folder}/app.py", "def start():\n    pass\n")
     workspace = workspace_for(tmp_path)
+    work = IgnoreWork(monkeypatch)
     for name, arguments in (("impact", {"target": "start"}), ("search_code", {"query": "start"})):
-        started = time.monotonic()
         assert "app.py:1" in ask(workspace, name, **arguments)
-        assert time.monotonic() - started < 3, name
+        assert 0 < work.most_path_steps_in_one_pass() <= codesearch.IGNORE_WORK_BUDGET, name
 
 
 def test_the_index_is_built_without_holding_the_map_lock(tmp_path, monkeypatch):
@@ -410,15 +468,15 @@ def test_an_ordinary_monorepo_never_leaks_ignored_folders_or_shows_the_budget_no
     assert "too costly" not in answer
 
 
-def test_the_costly_rules_stay_fast_even_though_plain_rules_cost_nothing(tmp_path):
+def test_the_costly_rules_stay_fast_even_though_plain_rules_cost_nothing(tmp_path, monkeypatch):
     write(tmp_path, ".gitignore", "\n".join(alternating_rule(8, f"n{number}.py") for number in range(1000)) + "\nout/\n")
     deep = "/".join(f"d{level}" for level in range(30))
     for number in range(20):
         write(tmp_path, f"{deep}/app{number}.py", f"def start{number}():\n    pass\n")
     write(tmp_path, "out/hidden.py", "def start3():\n    pass\n")
-    started = time.monotonic()
+    work = IgnoreWork(monkeypatch)
     answer = ask(workspace_for(tmp_path), "search_code", query="start3")
-    assert time.monotonic() - started < 3
+    assert 0 < work.most_path_steps_in_one_pass() <= codesearch.IGNORE_WORK_BUDGET
     assert "out/hidden.py" not in answer and "too costly" in answer
 
 
@@ -469,21 +527,21 @@ def make_spread_files(root, count):
         write(root, f"s{number % 30}/t{number // 30}/f{number}.py", "g7 here\n" if number % 500 == 0 else "plain\n")
 
 
-def test_four_thousand_plain_rules_over_three_thousand_files_finish_fast_and_say_so(tmp_path):
+def test_four_thousand_plain_rules_over_three_thousand_files_finish_fast_and_say_so(tmp_path, monkeypatch):
     write(tmp_path, ".gitignore", numbered_rules(4000))
     make_spread_files(tmp_path, 3000)
-    started = time.monotonic()
+    work = IgnoreWork(monkeypatch)
     answer = ask(workspace_for(tmp_path), "search_code", query="g7")
-    assert time.monotonic() - started < 5
+    assert_plain_rules_cost_one_pass(work, tmp_path)
     assert not answer.startswith("Error") and "too costly to check fully" in answer
 
 
-def test_five_hundred_plain_rules_over_fifteen_thousand_files_finish_fast(tmp_path):
+def test_five_hundred_plain_rules_over_fifteen_thousand_files_finish_fast(tmp_path, monkeypatch):
     write(tmp_path, ".gitignore", numbered_rules(500))
     make_spread_files(tmp_path, 15000)
-    started = time.monotonic()
+    work = IgnoreWork(monkeypatch)
     answer = ask(workspace_for(tmp_path), "search_code", query="g7")
-    assert time.monotonic() - started < 5
+    assert_plain_rules_cost_one_pass(work, tmp_path)
     assert not answer.startswith("Error")
 
 
@@ -499,7 +557,7 @@ def test_the_rule_store_lock_belongs_to_the_workspace(tmp_path):
     assert tools.Workspace(tmp_path).ignore_lock is not tools.Workspace(tmp_path).ignore_lock
 
 
-def test_a_realistic_template_set_over_fifteen_thousand_files_never_leaks_or_gives_up(tmp_path):
+def test_a_realistic_template_set_over_fifteen_thousand_files_never_leaks_or_gives_up(tmp_path, monkeypatch):
     write(tmp_path, ".gitignore", PYTHON_TEMPLATE + NODE_TEMPLATE)
     write(tmp_path, "apps/web/.gitignore", NODE_TEMPLATE)
     for number in range(15000):
@@ -509,9 +567,9 @@ def test_a_realistic_template_set_over_fifteen_thousand_files_never_leaks_or_giv
     for leak in leaks:
         write(tmp_path, leak, "LEAKMARK\n")
     write(tmp_path, "zz/kept.txt", "LEAKMARK kept\n")
-    started = time.monotonic()
+    work = IgnoreWork(monkeypatch)
     answer = ask(workspace_for(tmp_path), "search_code", query="LEAKMARK")
-    assert time.monotonic() - started < 5
+    assert_plain_rules_cost_one_pass(work, tmp_path)
     assert "zz/kept.txt" in answer and "too costly" not in answer
     assert not [leak for leak in leaks if leak in answer]
 
@@ -581,9 +639,9 @@ def test_two_star_rules_against_long_repetitive_names_stay_fast(tmp_path):
     write(tmp_path, ".gitignore", "\n".join(f"*a*X{number}" for number in range(2000)) + "\n")
     for number in range(1500):
         write(tmp_path, f"d{number % 20}/{'a' * 200}{number}.txt", "g7 here\n")
-    started = time.monotonic()
+    assert_costs_like(lambda: ignore_each(tmp_path, [f"{'a' * 1000}{number}.txt" for number in range(4)]),
+                      lambda: ignore_each(tmp_path, [f"{'b' * 1000}{number}.txt" for number in range(4)]))
     answer = ask(workspace_for(tmp_path), "search_code", query="g7")
-    assert time.monotonic() - started < 5
     assert not answer.startswith("Error")
 
 
