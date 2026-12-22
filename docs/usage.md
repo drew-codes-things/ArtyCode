@@ -447,7 +447,8 @@ link that leaves the project, or that leads to a file that can hold secrets (`.e
 is never followed, not even in a folder you trust: a line names the file and it is left out, without showing what is in
 it. The same goes for the project's `.arty/settings.json` and `.arty/mcp.json`; since `settings.json` can hold deny
 rules, ArtyCode doesn't start in that folder until the link is replaced by a file. A `# note` isn't written through
-such a link either, and a project `/command` can't attach a secret file with `@`.
+such a link either. A project `/command`, a review checklist or a hook can't attach a secret file with `@`, also not by
+completing a name with your words: it goes only when you type the whole `@name` yourself.
 
 **What asks again after you trusted a folder.** Editing your own `ARTY.md`, `AGENTS.md` or `/commands` never asks. The
 next start lists these and asks once, and until you say yes only they are left out: a notes file or command that has

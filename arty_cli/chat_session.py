@@ -665,7 +665,7 @@ class Session(Conversation):
                 self.terminal.note(str(error), "error")
         elif name in custom:
             self.ask(commands.prompt_for(custom[name], self.workspace, self.project_trusted, rest),
-                     template=custom[name].template if custom[name].source == commands.PROJECT_SOURCE else "")
+                     own_words=commands.own_words(custom[name], rest))
         else:
             self.terminal.note(unknown_command_note(name, self.slash_choices()), "error")
         return True

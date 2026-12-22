@@ -72,6 +72,10 @@ def find(workspace, personal_folder: Path, include_project: bool = True) -> dict
     return found
 
 
+def own_words(command: Command, arguments: str) -> str:
+    return arguments if command.source == PROJECT_SOURCE else command.prompt(arguments)
+
+
 def git_output(root: Path, *words: str) -> str | None:
     try:
         git = admin.system_program(admin.GIT_PROGRAM, Path(root))

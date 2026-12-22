@@ -1,7 +1,7 @@
 import re
 from dataclasses import dataclass, field
 
-from arty_cli import codesearch, tools
+from arty_cli import codesearch, secret_files, tools
 
 RANGE = re.compile(r'(?<![\w@])@(?:"([^"\n]+)"|([^\s@:#"]+)):(\d+)(?:-(\d+))?(?:#([0-9a-f]{12}))?(?![\w-])')
 SPACED_NAME = re.compile(r'(?<![\w@])@[^\s@"]+ [^\s@"]*\.\w+:\d+(?:-\d+)?')
@@ -49,7 +49,7 @@ def pick_from_resource(resource: dict, inside: str, fragment: str) -> Pick | Non
 def refusal_for(path, workspace, refuse) -> str:
     if not path.is_file() or not path.is_relative_to(workspace.root):
         return "it is not a file inside the project"
-    if codesearch.is_secret_name(path.name):
+    if secret_files.is_secret_place(path.relative_to(workspace.root)):
         return "it looks like a secret file"
     relative = path.relative_to(workspace.root).as_posix()
     if codesearch.Ignores(workspace.root, workspace.ignore_rules, workspace.ignore_lock).is_ignored(relative):

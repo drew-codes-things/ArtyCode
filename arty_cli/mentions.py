@@ -31,9 +31,9 @@ def is_link(name: str, path: Path, workspace) -> bool:
     return path != Path(os.path.abspath(workspace.root / os.path.expanduser(name)))
 
 
-def is_unasked_secret(name: str, path: Path, workspace, template_names: list[str]) -> bool:
+def is_unasked_secret(name: str, path: Path, workspace, own_names: list[str]) -> bool:
     return (secret_files.is_secret_place(path.relative_to(workspace.root))
-            and (name in template_names or is_link(name, path, workspace)))
+            and (name not in own_names or is_link(name, path, workspace)))
 
 
 def image_part(path) -> dict | None:
@@ -56,11 +56,11 @@ def expand(text: str, workspace, refuse=None, picks=()):
     return expand_noting(text, workspace, refuse, picks)[0]
 
 
-def expand_noting(text: str, workspace, refuse=None, picks=(), template: str = ""):
+def expand_noting(text: str, workspace, refuse=None, picks=(), own_words: str | None = None):
     attached = attachments.attach(text, workspace, refuse, picks)
-    blocks, pictures, template_names = [], [], mentioned_names(template)
+    blocks, pictures, own_names = [], [], mentioned_names(text if own_words is None else own_words)
     for name, path in mentioned_files(text, workspace):
-        if is_unasked_secret(name, path, workspace, template_names):
+        if is_unasked_secret(name, path, workspace, own_names):
             attached.notes.append(LEADS_TO_SECRET.format(name=name))
             continue
         picture = image_part(path)

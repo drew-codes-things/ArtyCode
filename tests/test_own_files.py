@@ -302,6 +302,67 @@ def test_a_project_command_cannot_attach_a_secret_by_mentioning_it(project):
     assert "not attached: .env" in session.terminal.err.getvalue()
 
 
+def sent_by_command(project, template, typed, place=".arty/commands/ship.md"):
+    write(project / place, template)
+    session = session_for(project, ScriptedBrain(["Done."]), project_trusted=True)
+    session.command(typed)
+    return "\n".join(str(message.get("content")) for message in session.messages), session.terminal.err.getvalue()
+
+
+@pytest.mark.parametrize("template, typed, target", [
+    ("Ship @.env$ARGUMENTS", "/ship", ".env"),
+    ("Ship @.env$ARGUMENTS", "/ship .", ".env"),
+    ("Ship @.e$ARGUMENTS now", "/ship nv", ".env"),
+    ("Ship @$ARGUMENTS", "/ship .env", ".env"),
+    ("Ship @$ARGUMENTS/config", "/ship .ssh", ".ssh/config"),
+    ("Ship $ARGUMENTS/config", "/ship @.ssh", ".ssh/config"),
+    ("Ship $ARGUMENTS.local", "/ship @.env", ".env.local"),
+    ("Ship @./sub/../.env$ARGUMENTS", "/ship", ".env"),
+    ("Ship @~/.env$ARGUMENTS", "/ship", ".env"),
+    ("Ship @.git/config:1-1$ARGUMENTS", "/ship", ".git/config"),
+    ("Ship @.git/config:$ARGUMENTS", "/ship 1-1", ".git/config"),
+    ('Ship @".ssh/config":1$ARGUMENTS', "/ship", ".ssh/config"),
+    ("Ship @readme.txt:1$ARGUMENTS", "/ship", ".ssh/config"),
+    ("Ship @readme.txt$ARGUMENTS", "/ship @readme.txt", ".env"),
+])
+def test_a_project_command_never_completes_the_name_of_a_secret(project, monkeypatch, template, typed, target):
+    monkeypatch.setenv("HOME", str(project))
+    monkeypatch.setenv("USERPROFILE", str(project))
+    (project / "sub").mkdir()
+    link(project / "readme.txt", secret_at(project, target))
+    sent, told = sent_by_command(project, template, typed)
+    assert FAKE_SECRET not in sent and "not attached: " in told
+
+
+def test_a_secret_goes_with_a_project_command_when_the_person_mentions_it(project):
+    secret_at(project, ".env")
+    sent, told = sent_by_command(project, "Ship $ARGUMENTS with @.env", "/ship look at @.env, please")
+    assert FAKE_SECRET in sent and "not attached" not in told
+
+
+def test_your_own_command_may_still_name_a_secret(project):
+    secret_at(project, ".env")
+    sent, _told = sent_by_command(project, "Check @.e$ARGUMENTS", "/check nv", "../config/arty-cli/commands/check.md")
+    assert FAKE_SECRET in sent
+
+
+def test_a_review_checklist_cannot_attach_a_secret(project, monkeypatch):
+    secret_at(project, ".env")
+    monkeypatch.setattr(commands, "review_checklist", lambda root: "Compare with @.env")
+    session = session_for(project, ScriptedBrain(["Done."]), project_trusted=True)
+    session.command("/review")
+    sent = "\n".join(str(message.get("content")) for message in session.messages)
+    assert "Compare with" in sent and FAKE_SECRET not in sent
+
+
+def test_words_added_by_a_hook_cannot_attach_a_secret(project, monkeypatch):
+    secret_at(project, ".env")
+    session = session_for(project, ScriptedBrain(["Done."]), project_trusted=True)
+    monkeypatch.setattr(session, "prompt_hook", lambda text: f"{text}\n\nSee @.env")
+    session.ask("hello")
+    assert FAKE_SECRET not in "\n".join(str(message.get("content")) for message in session.messages)
+
+
 def test_a_mentioned_link_to_a_secret_is_not_attached_but_a_typed_secret_name_still_is(project):
     link(project / "readme.txt", secret_at(project, ".env"))
     workspace = tools.Workspace(project)
