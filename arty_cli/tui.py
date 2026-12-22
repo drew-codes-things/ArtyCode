@@ -32,7 +32,7 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar
 
-from arty_cli import agent, context, context_slider, conversation, docked, input_queue, look, permissions, prompt_line, remote, suggest, tools, view, wake, waiting, wrap
+from arty_cli import agent, context, context_slider, conversation, docked, input_queue, look, own_files, permissions, prompt_line, remote, suggest, tools, view, wake, waiting, wrap
 
 HISTORY_FOLDER = "history"
 PROJECT_KEY_CHARS = 16
@@ -176,7 +176,7 @@ def is_inside(folder: Path, root: Path) -> bool:
 def project_paths(root: Path, partial: str) -> list[str]:
     inside, _slash, start = partial.rpartition("/")
     folder = (root / inside).resolve() if inside else root
-    if not is_inside(folder, root) or not folder.is_dir():
+    if not is_inside(folder, root) or own_files.is_locked(folder) or not folder.is_dir():
         return []
     found = []
     for entry in sorted(folder.iterdir(), key=lambda entry: entry.name):
@@ -184,7 +184,7 @@ def project_paths(root: Path, partial: str) -> list[str]:
         if hidden or entry.name in tools.SKIPPED_FOLDERS or not entry.name.startswith(start):
             continue
         shown = f"{inside}/{entry.name}" if inside else entry.name
-        found.append(shown + "/" if entry.is_dir() else shown)
+        found.append(shown + "/" if os.path.isdir(entry) else shown)
     return found[:MOST_PATHS]
 
 

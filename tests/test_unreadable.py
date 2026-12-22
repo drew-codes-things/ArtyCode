@@ -5,7 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from arty_cli import cli, commands, hooks, lint, mcp, memory, own_files, permissions, repomap, sandbox, settings, skills, tools
+from arty_cli import (cli, commands, hooks, lint, mcp, memory, mentions, own_files, permissions, repomap, sandbox, settings,
+                      skills, tools, tui)
 from tests.test_cli import FakeBrain, ready
 
 pytestmark = pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
@@ -241,3 +242,20 @@ def test_an_unreadable_note_or_skill_is_not_loaded_before_it_is_shown(ready, mon
     loaded = memory.instructions(workspace, settings.config_dir()) + str(
         skills.find(settings.config_dir(), workspace, True))
     assert target.rsplit("/", 1)[-1] in shown and "LATE rule." in loaded
+
+
+@pytest.mark.parametrize("folder_bits, typed", [(NO_ACCESS, "@locked/file.txt"), (LIST_ONLY, "@locked/file.txt"),
+                                                (NO_ACCESS, "@locked/")])
+def test_mentioning_something_locked_gives_a_short_note(tmp_path, folder_bits, typed):
+    made(tmp_path / "locked" / "file.txt")
+    with locked(tmp_path / "locked", folder_bits):
+        content, notes, _paths = mentions.expand_noting(f"read {typed}", tools.Workspace(tmp_path))
+    assert content == f"read {typed}"
+    assert notes == [f"not attached: {typed[1:]}: it can't be read"]
+
+
+@pytest.mark.parametrize("bits, partial", [(NO_ACCESS, "locked/"), (LIST_ONLY, "locked/")])
+def test_completing_inside_a_locked_folder_does_not_raise(tmp_path, bits, partial):
+    made(tmp_path / "locked" / "sub" / "file.txt")
+    with locked(tmp_path / "locked", bits):
+        tui.project_paths(tmp_path, partial)
