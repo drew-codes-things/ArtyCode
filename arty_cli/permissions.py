@@ -308,6 +308,9 @@ SCRIPT_FILE_OPTION = "-f"
 TEE_PROGRAM = "tee"
 KEEP_OR_PUT_BACK = "\0keep-or-put-back"
 ASK_EACH_TIME = "\0each-time"
+BLOCKED_SANDBOX_QUESTION = ("The sandbox can't start here: {reason}.\nRun this without the sandbox: {command}?")
+BLOCKED_SANDBOX_HELPER = ("Not run: the sandbox can't start here ({reason}), and a helper has nobody to ask before "
+                          "running a command without it.")
 SSH_RESOLVE_SECONDS = 5
 SSH_USER_SETTING = "user"
 SSH_USER_CONFIG = Path(".ssh") / "config"
@@ -2505,6 +2508,18 @@ class Gate:
         return self.confirm_scoped(question, "", [SESSION_PREFIX_MARK + prefix for prefix in prefixes],
                                    [prefix_rule(prefix) for prefix in prefixes], scope_text(prefixes))
 
+    def blocked_sandbox(self) -> str:
+        box = getattr(self.workspace, "sandbox", None)
+        if box is None or box.active or not (self.mode in QUIET_MODES or self.auto_parented):
+            return ""
+        problem = box.auto_problem() if self.runs_like_auto() else getattr(box, "reason", "")
+        return problem if isinstance(problem, sandbox.Blocked) else ""
+
+    def confirm_without_sandbox(self, command: str, reason: str) -> str | None:
+        if self.auto_parented:
+            return BLOCKED_SANDBOX_HELPER.format(reason=reason)
+        return self.confirm_each_time(BLOCKED_SANDBOX_QUESTION.format(reason=reason, command=command))
+
     def check(self, name: str, arguments: dict) -> str | None:
         if name in TYPING_TOOLS:
             return self.rule_refusal(name, arguments) or self.check_typing_rule(name, arguments)
@@ -2515,6 +2530,9 @@ class Gate:
             return plans.PLAN_FILE_REFUSAL
         if self.mode != PLAN and rules.is_record_change(self.workspace, name, arguments):
             return rules.append_only_refusal(self.workspace, name, arguments)
+        unsandboxed = self.blocked_sandbox() if name == "run_command" else ""
+        if unsandboxed:
+            return self.confirm_without_sandbox(str(arguments.get("command") or ""), unsandboxed)
         if self.rule_asks(name, arguments) and not (self.mode == PLAN and self.changes_things(name, arguments)):
             return self.confirm_rule_ask(name, arguments)
         if name == pullrequests.TOOL:
@@ -2767,7 +2785,10 @@ class Gate:
 
     def auto_sandboxed(self) -> bool:
         box = getattr(self.workspace, "sandbox", None)
-        return box is not None and (box.active or not box.auto_problem())
+        if box is None:
+            return False
+        problem = "" if box.active else box.auto_problem()
+        return not problem or isinstance(problem, sandbox.Blocked)
 
     def later_place_reason(self, place: Path) -> str:
         private = sandbox.named_private_folders(Path.home())

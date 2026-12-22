@@ -5,6 +5,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -52,6 +53,20 @@ AUTO_SANDBOXED = ("commands run in the auto sandbox: the project, temp folders a
                   "writable apart from ArtyCode's own files and what runs later, the rest is read-only and admin "
                   "rights can't be gained")
 AUTO_UNSANDBOXED = "auto without the sandbox: commands run directly, nothing asks ({reason})"
+AUTO_BLOCKED = "auto, but the sandbox is blocked, so each command is asked first: {reason}"
+BLOCKED_PLACE = re.compile(r"(?:source path|chdir to|create file at|mkdir|mount on) (?P<place>/.*): (?P<why>[^:]+)$",
+                           re.S)
+BLOCKED_REMEDIES = (
+    ("Permission denied", "give yourself rights to it (chmod u+rwx) or move it away, then start ArtyCode again"),
+    ("No such file", "make it again or remove what points at it, then start ArtyCode again"),
+    ("number of arguments", "too many places need protecting, often a great many git repositories in the project: "
+                            "remove them or start ArtyCode in a smaller folder"),
+    ("Argument list too long", "too many places need protecting, often a great many git repositories in the project: "
+                               "remove them or start ArtyCode in a smaller folder"),
+)
+OTHER_REMEDY = "put that right, then start ArtyCode again"
+MAX_PROBLEM_LENGTH = 600
+BOX_NOT_BUILT = "Not run: the sandbox couldn't be set up ({reason}). Nothing ran outside it."
 AUTO_PLATFORM_PROBLEM = "there is no auto sandbox for {platform}"
 BWRAP_MISSING = "bubblewrap (bwrap) isn't installed"
 BWRAP_UNTRUSTED = ("bubblewrap (bwrap) was only found where you or a command can change it ({path}), so it isn't "
@@ -154,7 +169,30 @@ def hidden_paths(home: Path, extra: tuple = ()) -> list[Path]:
     home = Path(home)
     patterned = sorted(path for pattern in SECRET_PATTERNS for path in home.glob(pattern))
     candidates = [home / name for name in SECRET_FOLDERS + SECRET_FILES] + patterned + [Path(path) for path in extra]
-    return list(dict.fromkeys(path for path in candidates if own_files.is_there(path)))
+    return list(dict.fromkeys(path for path in candidates if is_reachable(path)))
+
+
+def is_reachable(path: Path) -> bool:
+    try:
+        return own_files.is_there(path)
+    except PermissionError:
+        return False
+
+
+def nearest_reachable(path: Path) -> Path | None:
+    try:
+        return path if own_files.is_there(path) else None
+    except PermissionError:
+        return next((parent for parent in path.parents if is_reachable(parent)), None)
+
+
+def places_to_protect(places, root: Path, home: Path) -> list[Path]:
+    found = []
+    for place in places:
+        near = nearest_reachable(Path(place))
+        if near == Path(place) or (near is not None and near != Path(home) and not holds_project(near, root)):
+            found.append(near)
+    return list(dict.fromkeys(found))
 
 
 def is_secret_name(name: str) -> bool:
@@ -175,22 +213,27 @@ def session_paths(environ) -> list[Path]:
     runtime = Path(environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
     agent = [Path(environ["SSH_AUTH_SOCK"])] if environ.get("SSH_AUTH_SOCK") else []
     candidates = [runtime, *agent, *bus_paths(environ.get("DBUS_SESSION_BUS_ADDRESS", ""))]
-    found = [path for path in dict.fromkeys(candidates) if path.exists()]
+    found = [path for path in dict.fromkeys(candidates) if is_reachable(path)]
     return [path for path in found if not any(path != other and path.is_relative_to(other) for other in found)]
 
 
 def git_folders_held(git: Path) -> list[Path]:
-    if git.is_file() or git.is_symlink() or not git.is_dir():
+    if os.path.isfile(git) or os.path.islink(git) or not os.path.isdir(git):
         return []
     return [git, *admin.inner_git_folders(git)]
 
 
 def protected_places(root: Path) -> list[Path]:
     git = Path(root) / GIT_FOLDER
-    candidates = [git] if git.is_file() else [folder / part for folder in git_folders_held(git)
-                                               for part in PROTECTED_GIT_PARTS]
+    candidates = [git] if os.path.isfile(git) else [place for folder in git_folders_held(git)
+                                                     for place in protected_parts(folder)]
     candidates.append(Path(root) / ARTY_FOLDER)
-    return [path for path in dict.fromkeys(candidates) if own_files.is_there(path) and not path.is_symlink()]
+    found = (nearest_reachable(path) for path in candidates if not os.path.islink(path))
+    return list(dict.fromkeys(path for path in found if path is not None and path != Path(root)))
+
+
+def protected_parts(folder: Path) -> list[Path]:
+    return [folder] if admin.is_shut(folder) else [folder / part for part in PROTECTED_GIT_PARTS]
 
 
 def plain_mounts(root: Path) -> list[tuple[Path, str]]:
@@ -242,7 +285,7 @@ def is_arty_worktree(top: Path, common: Path) -> bool:
 
 def verified_worktree_git(root: Path) -> LinkedGit | None:
     marker = nearest_git_marker(Path(root).resolve())
-    if marker is None or marker.is_symlink() or not marker.is_file():
+    if marker is None or os.path.islink(marker) or not os.path.isfile(marker):
         return None
     own = admin.linked_git_folder(marker)
     common = admin.named_common_folder(own) if own is not None else None
@@ -261,11 +304,11 @@ def worktree_git_mounts(linked: LinkedGit | None) -> list[tuple[Path, str]]:
     common, own = linked.common, linked.own
     writable = [common / name for name in WORKTREE_SHARED_WRITABLE]
     guarded = [own / part for part in PROTECTED_GIT_PARTS] + [common / "objects" / "info"]
-    if any(place.is_symlink() for place in (*writable, *guarded, own)):
+    if any(os.path.islink(place) for place in (*writable, *guarded, own)):
         return []
     mounts = [(common, READ_ONLY_BIND), (linked.top / GIT_FOLDER, READ_ONLY_BIND),
-              *((place, WRITABLE_BIND) for place in (*writable, own) if place.is_dir()),
-              *((place, READ_ONLY_BIND) for place in guarded if own_files.is_there(place))]
+              *((place, WRITABLE_BIND) for place in (*writable, own) if os.path.isdir(place)),
+              *((place, READ_ONLY_BIND) for place in map(nearest_reachable, guarded) if place is not None)]
     return sorted(mounts, key=lambda mount: len(mount[0].parts))
 
 
@@ -286,7 +329,7 @@ def linux_arguments(bwrap: str, root: Path, command: str, network: bool, hidden:
 
 
 def unique_places(paths) -> list[Path]:
-    found = [Path(os.path.realpath(path)) for path in paths if own_files.may_be_there(path)]
+    found = [Path(os.path.realpath(path)) for path in paths if is_reachable(path)]
     return sorted(dict.fromkeys(found), key=lambda place: len(place.parts))
 
 
@@ -312,7 +355,10 @@ def named_own_settings(root: Path, home: Path, environ) -> list[Path]:
 
 
 def own_settings_folders(root: Path, home: Path, environ) -> list[Path]:
-    return unique_places([place for place in named_own_settings(root, home, environ) if made(place)])
+    named = named_own_settings(root, home, environ)
+    for place in named:
+        made(place)
+    return unique_places(places_to_protect(named, root, home))
 
 
 def is_inside_any(place: Path, folders: list[Path]) -> bool:
@@ -346,12 +392,16 @@ def git_markers(repositories: admin.RepositorySearch | None) -> list[Path]:
 def later_running_places(root: Path, home: Path, environ, repositories=None) -> list[Path]:
     home = Path(home)
     reading = admin.read_start_files(home, environ)
-    hooks, git_files = admin.git_places(root, repositories)
+    in_reach = admin.git_folders_in_reach(root, repositories)
+    hooks, git_files = admin.places_in_git_folders(in_reach)
+    shut = [folder for folder in in_reach if admin.is_shut(folder)]
+    hidden = [*agent_sockets(home, environ), *display_cookies(home, environ)]
+    shut_away = [place for place in hidden if not is_reachable(place)]
     git_folders = [hook.parent / name for hook in hooks for name in (admin.GIT_INFO, GIT_WORKTREES)]
     found = [*named_private_folders(home, environ), *hooks, *git_folders, *git_files, *git_markers(repositories),
-             *reading.files, *reading.folders, *admin.path_link_holders(environ)]
-    return [place for place in found
-            if own_files.may_be_there(place) and place != home and not holds_project(place, root)]
+             *reading.files, *reading.folders, *admin.path_link_holders(environ), *shut, *shut_away]
+    return [place for place in places_to_protect(found, root, home)
+            if place != home and not holds_project(place, root)]
 
 
 def prepared_places(root: Path, home: Path, environ) -> list[Path]:
@@ -359,7 +409,8 @@ def prepared_places(root: Path, home: Path, environ) -> list[Path]:
 
 
 def without_nested(places: list[Path]) -> list[Path]:
-    return [place for place in places if not any(place != other and place.is_relative_to(other) for other in places)]
+    held = set(places)
+    return [place for place in places if held.isdisjoint(place.parents)]
 
 
 def auto_protected_places(root: Path, home: Path, environ, binds: list[tuple[Path, str]],
@@ -374,7 +425,7 @@ def auto_protected_places(root: Path, home: Path, environ, binds: list[tuple[Pat
 def linked_part(place: Path, binds: list[tuple[Path, str]]) -> Path | None:
     for part in (*reversed(place.parents), place):
         holder = Path(os.path.realpath(part.parent))
-        if part.is_symlink() and is_writable_in(holder, binds):
+        if os.path.islink(part) and is_writable_in(holder, binds):
             return part
     return None
 
@@ -406,7 +457,8 @@ def pinned_folders(places: list[Path], binds: list[tuple[Path, str]]) -> list[Pa
         holder = holding_folder(place, binds)
         if holder is not None:
             found += [parent for parent in place.parents if parent != holder and parent.is_relative_to(holder)]
-    outside = [folder for folder in dict.fromkeys(found) if not is_inside_any(folder, places)]
+    held = set(places)
+    outside = [folder for folder in dict.fromkeys(found) if folder not in held and held.isdisjoint(folder.parents)]
     return sorted(outside, key=lambda folder: len(folder.parts))
 
 
@@ -486,7 +538,7 @@ def auto_arguments(bwrap: str, root: Path, command: str, home: Path, environ, re
     binds = auto_binds(root, home, linked)
     mounts = [(place, [kind, str(place), str(place)]) for place, kind in binds]
     runtime = runtime_folder(environ)
-    mounts += [(runtime, ["--tmpfs", str(runtime)])] if runtime.is_dir() else []
+    mounts += [(runtime, ["--tmpfs", str(runtime)])] if os.path.isdir(runtime) else []
     protected = auto_protected_places(root, home, environ, binds, repositories)
     mounts += [(place, [WRITABLE_BIND, str(place), str(place)]) for place in pinned_folders(protected, binds)]
     mounts += [(place, [READ_ONLY_BIND, str(place), str(place)]) for place in protected]
@@ -523,17 +575,49 @@ def auto_problem(root: Path, home: Path, environ=os.environ, repositories=None, 
         return missing
     linked = linked_own_place(root, home, environ)
     if linked is not None:
-        return LINKED_OWN_PLACE.format(path=linked)
+        said = LINKED_OWN_PLACE.format(path=linked)
+        planted_in_project = linked.is_relative_to(Path(root))
+        return blocked(said) if planted_in_project and bare_sandbox_works(bwrap) else said
     if holds_project(Path(root), home):
         return HOME_PROJECT
-    probe = auto_arguments(bwrap, root, "true", home, environ, repositories)
+    return start_problem(bwrap, lambda: auto_arguments(bwrap, root, "true", home, environ, repositories))
+
+
+class Blocked(str):
+    pass
+
+
+def blocked(said: str) -> Blocked:
+    named = BLOCKED_PLACE.search(said)
+    what = f"{named['place']} stops it ({named['why']})" if named else said
+    remedy = next((advice for sign, advice in BLOCKED_REMEDIES if sign in said), OTHER_REMEDY)
+    return Blocked(f"{what}; {remedy}")
+
+
+def probe_problem(arguments: list[str]) -> str:
     try:
-        finished = subprocess.run(probe, capture_output=True, text=True, timeout=PROBE_SECONDS, errors="replace")
+        finished = subprocess.run(arguments, capture_output=True, text=True, timeout=PROBE_SECONDS, errors="replace")
     except (OSError, subprocess.TimeoutExpired) as error:
         return f"bwrap didn't start: {error}"
     if finished.returncode != 0:
-        return f"bwrap failed: {(finished.stderr.strip() or f'exit code {finished.returncode}')[:200]}"
+        said = finished.stderr.strip() or f"exit code {finished.returncode}"
+        return f"bwrap failed: {said[:MAX_PROBLEM_LENGTH]}"
     return ""
+
+
+def bare_sandbox_works(bwrap: str, *isolation: str) -> bool:
+    return not probe_problem([bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", *LINUX_ISOLATION,
+                              *isolation, LINUX_SHELL, "-c", "true"])
+
+
+def start_problem(bwrap: str, built: Callable[[], list[str]], *isolation: str) -> str:
+    try:
+        said = probe_problem(built())
+    except OSError as error:
+        said = f"the sandbox couldn't be set up: {error}"
+    if not said:
+        return ""
+    return blocked(said) if bare_sandbox_works(bwrap, *isolation) else said
 
 
 def is_read_only_home_place(path: str, home: Path, binds: list[tuple[Path, str]]) -> bool:
@@ -584,14 +668,8 @@ def linux_problem(root: Path, bwrap=None) -> str:
     missing = bwrap_problem(bwrap)
     if missing:
         return missing
-    probe = linux_arguments(bwrap, root, "true", network=False, hidden=[])
-    try:
-        finished = subprocess.run(probe, capture_output=True, text=True, timeout=PROBE_SECONDS, errors="replace")
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return f"bwrap didn't start: {error}"
-    if finished.returncode != 0:
-        return f"bwrap failed: {(finished.stderr.strip() or f'exit code {finished.returncode}')[:200]}"
-    return ""
+    return start_problem(bwrap, lambda: linux_arguments(bwrap, root, "true", network=False, hidden=[]),
+                         "--unshare-net")
 
 
 def linux_sandbox_works(root: Path = Path.home()) -> bool:
@@ -654,6 +732,8 @@ class Sandbox:
         if self.active:
             return self.status(), bool(self.problem)
         problem = self.auto_problem()
+        if isinstance(problem, Blocked):
+            return AUTO_BLOCKED.format(reason=problem), True
         if problem:
             return AUTO_UNSANDBOXED.format(reason=problem), True
         capped = self.repositories().note()
@@ -699,8 +779,12 @@ class Sandbox:
             if self.choice.mode == REQUIRED:
                 raise tools.ToolError(self.problem)
             return None
-        hidden = hidden_paths(self.home, self.secret_paths + tuple(session_paths(os.environ)))
-        return linux_arguments(self.bwrap_program(), self.root, command, self.choice.network, hidden, self.linked_git)
+        try:
+            hidden = hidden_paths(self.home, self.secret_paths + tuple(session_paths(os.environ)))
+            return linux_arguments(self.bwrap_program(), self.root, command, self.choice.network, hidden,
+                                   self.linked_git)
+        except OSError as error:
+            raise tools.ToolError(BOX_NOT_BUILT.format(reason=error)) from None
 
     def prepare_auto(self) -> None:
         prepared_places(self.root, self.home, os.environ)

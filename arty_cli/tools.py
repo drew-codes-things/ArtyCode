@@ -375,7 +375,7 @@ def refuse_linked_place(root: Path, place: Path) -> None:
 
 
 def real_existing(paths) -> list[Path]:
-    found = [Path(os.path.realpath(path)) for path in paths if Path(path).exists()]
+    found = [Path(os.path.realpath(path)) for path in paths if os.path.exists(path)]
     return sorted(dict.fromkeys(found), key=lambda place: len(place.parts))
 
 
