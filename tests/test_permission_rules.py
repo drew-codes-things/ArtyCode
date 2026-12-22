@@ -818,3 +818,22 @@ def test_run0_and_busybox_shell_applets_are_followed(places, line):
     gate, asker = gate_with(places, [rule("run_command", "deny", "curl:*")], permissions.ALLOW_ALL)
     assert gate.check("run_command", command(line)) is not None
     assert asker.questions == []
+
+
+@pytest.mark.parametrize("name, arguments", [("terminal_start", command("python3 -i")),
+                                             ("terminal_send", {"terminal": "1", "text": "print(1)"})])
+def test_an_ask_rule_for_a_terminal_tool_asks_where_the_mode_and_the_allow_rules_would_not(places, name, arguments):
+    listed = [rule("run_command", "allow"), rule("terminal_*", "allow"), rule(name, "ask")]
+    gate, asker = gate_with(places, listed, permissions.ALLOW_ALL, permissions.NO, permissions.YES)
+    assert gate.check(name, arguments) == permissions.REFUSED
+    assert gate.check(name, arguments) is None
+    assert len(asker.questions) == 2 and all("permission rule" in question for question in asker.questions)
+    gate.mode = permissions.PLAN
+    assert gate.check(name, arguments) == permissions.PLAN_REFUSAL and len(asker.questions) == 2
+
+
+def test_an_ask_rule_for_starting_a_terminal_never_lifts_a_deny_rule_for_the_command(places):
+    gate, asker = gate_with(places, [rule("terminal_start", "ask"), rule("run_command", "deny", "rm *")],
+                            permissions.DEFAULT, permissions.YES)
+    assert gate.check("terminal_start", command("rm -rf build")) == permissions.RULE_DENIED
+    assert asker.questions == []

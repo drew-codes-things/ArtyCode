@@ -2414,7 +2414,7 @@ class Gate:
 
     def check(self, name: str, arguments: dict) -> str | None:
         if name in TYPING_TOOLS:
-            return self.rule_refusal(name, arguments) or self.check_docked(name, arguments)
+            return self.rule_refusal(name, arguments) or self.check_typing_rule(name, arguments)
         denied = self.rule_refusal(name, arguments)
         if denied:
             return denied
@@ -2456,6 +2456,13 @@ class Gate:
             return self.check_command(str(arguments.get("command", "")), bool(arguments.get("background")),
                                       self.command_folder(arguments))
         return self.check_other(name, read_only=False, arguments=arguments)
+
+    def check_typing_rule(self, name: str, arguments: dict) -> str | None:
+        if self.mode == PLAN or not self.rule_asks(name, arguments):
+            return self.check_docked(name, arguments)
+        if name == docked.START_TOOL:
+            return self.rule_refusal("run_command", arguments) or self.confirm_rule_ask(name, arguments)
+        return self.confirm_rule_ask(name, arguments) or self.check_docked(name, arguments)
 
     def check_docked(self, name: str, arguments: dict) -> str | None:
         if name == docked.START_TOOL:
