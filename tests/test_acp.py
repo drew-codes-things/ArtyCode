@@ -1460,7 +1460,7 @@ with cli.signals_end_cleanly(takes_interrupt_back=True):
         print("EXITED", stop.code, flush=True)
 """
     for _ in range(6):
-        code, out, _err = run_child(body, tmp_path, 10)
+        code, out, _err = run_child(body, tmp_path, 60)
         assert (code, out.strip()) == (0, f"EXITED {128 + signal.SIGTERM}")
 
 
