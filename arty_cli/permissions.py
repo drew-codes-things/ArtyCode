@@ -139,7 +139,7 @@ UNCHECKABLE_COMMAND = ("A permission rule in the settings forbids some commands,
                        "is allowed, write it again as plain words without those; don't try another way round the rule.")
 UNCHECKABLE_QUESTION = "Run: {command}? (allow-all still asks: ArtyCode can't tell which programs this runs)"
 RULE_SHAPE = re.compile(r"^([A-Za-z0-9_*?\[\]-]+)(?:\((.*)\))?$", re.DOTALL)
-TOOL_PATTERN = re.compile(r"^[A-Za-z0-9_*?\[\]-]+$")
+TOOL_PATTERN = re.compile(r"[A-Za-z0-9_*?\[\]-]+")
 ALLOW_WORD, ASK_WORD, DENY_WORD = "allow", "ask", "deny"
 RULE_WORDS = (ALLOW_WORD, ASK_WORD, DENY_WORD)
 RULE_LIST_KEYS = (ALLOW_WORD, DENY_WORD)
@@ -1958,7 +1958,7 @@ def entry_problem(entry: object) -> str:
     if entry.get("do") not in RULE_WORDS:
         return f"do should be allow, ask or deny, not {entry.get('do')!r}"
     tool = entry.get("tool")
-    if not isinstance(tool, str) or not TOOL_PATTERN.match(tool):
+    if not isinstance(tool, str) or not TOOL_PATTERN.fullmatch(tool):
         return f"tool should be a tool name (letters, digits, _ and -, with * ? [ ] as wildcards), not {tool!r}"
     return pattern_problem(entry)
 
