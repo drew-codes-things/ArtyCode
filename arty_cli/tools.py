@@ -97,6 +97,8 @@ NOT_SHOWN = ("{path} could not be changed this way when the user was asked ({rea
              "nothing was written. Read the file, then send the edit again")
 FOLDER_CHANGED = ("the folder {place} was moved or replaced after this command was shown, so the command was not run. "
                   "Look at the folder, then send the command again")
+FOLDER_CLOSED = "ArtyCode has no permission to enter the folder {place}, so the command was not run"
+NAME_END = "."
 HELD_FOLDER_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
 COMMAND_FOLDER_FLAGS = HELD_FOLDER_FLAGS | getattr(os, "O_PATH", 0)
 MAC_PATH_BYTES = 1024
@@ -1505,10 +1507,14 @@ def held_folder(workspace, cwd: str):
 def refuse_changed_folder(held: HeldFolder) -> None:
     try:
         is_same = os.path.samestat(os.stat(held.place), held.identity) and held.place.resolve() == held.place
+    except PermissionError:
+        raise ToolError(FOLDER_CLOSED.format(place=held.place)) from None
     except OSError:
         is_same = False
     if not is_same:
         raise ToolError(FOLDER_CHANGED.format(place=held.place))
+    if not os.access(held.place, os.X_OK):
+        raise ToolError(FOLDER_CLOSED.format(place=held.place))
 
 
 def in_folder(command: str, held: HeldFolder) -> str:
@@ -1517,7 +1523,9 @@ def in_folder(command: str, held: HeldFolder) -> str:
         return command if held.name == "." else f"Set-Location -LiteralPath '{quoted}' -ErrorAction Stop; {command}"
     place = shlex.quote(str(held.place))
     refusal = shlex.quote(f"Error: {FOLDER_CHANGED.format(place=held.place)}")
-    return f'cd -- {place} && [ "$(env pwd -P)" = {place} ] || {{ echo {refusal}; exit 1; }}; {command}'
+    printed = shlex.quote(f"{held.place}\n{NAME_END}")
+    return (f'cd -- {place} && [ "$(env pwd -P; echo {NAME_END})" = {printed} ] || {{ echo {refusal}; exit 1; }}; '
+            f"{command}")
 
 
 def asked_command(workspace) -> asked_call.AskedCall | None:

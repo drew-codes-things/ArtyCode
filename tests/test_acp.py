@@ -446,6 +446,62 @@ def test_a_command_is_refused_when_the_folder_shown_was_replaced_before_the_answ
     assert marked_folders(two_folders) == [] and "the command was not run" in result
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows folder names can't end in a line break")
+@pytest.mark.parametrize("name, arguments", FOLDER_TOOLS)
+@pytest.mark.parametrize("folder", ["ends in a break\n", "two\n\n", "it's $HOME\n"])
+def test_a_command_runs_in_a_folder_whose_name_ends_in_a_line_break(made, two_folders, name, arguments, folder):
+    (two_folders / folder).mkdir()
+    shown, _result = ran_while_asked(made, two_folders, name, {**arguments, "cwd": folder}, lambda _project: None)
+    assert shown["cwd"] == str(two_folders.resolve() / folder)
+    assert marked_folders(two_folders) == [folder]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the shell checks its own folder on POSIX only")
+def test_a_folder_named_like_the_shown_one_without_its_line_break_is_not_run_in(made, two_folders, monkeypatch):
+    (two_folders / "shown\n").mkdir()
+    checked = tools.refuse_changed_folder
+
+    def checked_then_swapped(held):
+        checked(held)
+        (two_folders / "shown\n").rmdir()
+        (two_folders / "shown\n").symlink_to("shown", target_is_directory=True)
+
+    monkeypatch.setattr(tools, "refuse_changed_folder", checked_then_swapped)
+    _shown, result = ran_while_asked(made, two_folders, "run_command", {"cwd": "shown\n"}, lambda _project: None)
+    assert marked_folders(two_folders) == [] and "moved or replaced" in result
+
+
+def is_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+@pytest.fixture
+def closing(two_folders):
+    closed = two_folders / "shown"
+    yield lambda _project=None: closed.chmod(0)
+    if closed.exists():
+        closed.chmod(0o700)
+
+
+@pytest.mark.skipif(sys.platform == "win32" or is_root(), reason="needs a folder this user can't enter")
+@pytest.mark.parametrize("name, arguments", FOLDER_TOOLS)
+def test_a_folder_closed_to_this_user_before_the_answer_is_refused_with_that_reason(made, two_folders, closing, name,
+                                                                                    arguments):
+    _shown, result = ran_while_asked(made, two_folders, name, {**arguments, "cwd": "shown"}, closing)
+    assert marked_folders(two_folders) == []
+    assert "no permission to enter" in result and "shown" in result and "moved or replaced" not in result
+
+
+@pytest.mark.skipif(sys.platform == "win32" or is_root(), reason="needs a folder this user can't enter")
+@pytest.mark.parametrize("cwd", ["shown", "shown/inner"])
+def test_a_folder_already_closed_to_this_user_is_refused_with_that_reason(two_folders, closing, cwd):
+    (two_folders / "shown" / "inner").mkdir()
+    workspace = tools.Workspace(two_folders)
+    closing()
+    result = tools.run("run_command", {"command": MARK_FOLDER, "cwd": cwd}, workspace)
+    assert result.startswith("Error") and "ermission" in result and "moved or replaced" not in result
+
+
 def test_a_command_is_refused_when_the_project_itself_was_replaced_before_the_answer(made, two_folders):
     _shown, result = ran_while_asked(made, two_folders, "run_command", {}, replace_the_project)
     assert marked_folders(two_folders.parent) == [] and "the command was not run" in result
