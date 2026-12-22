@@ -2,13 +2,14 @@ import errno
 import functools
 import operator
 import os
+import re
 import stat
 from pathlib import Path
 
 LONG_PATH_LEAD = "\\\\?\\"
 LONG_SHARE_LEAD = "\\\\?\\unc\\"
 SHARE_LEAD = "\\\\"
-VOLUME_LEAD = "\\\\?\\volume{"
+WHOLE_VOLUME = re.compile(r"\\\\\?\\volume\{[0-9a-f-]+\}\\?", re.IGNORECASE)
 JUNCTION_TAG = 0xA0000003
 MISSING_FLAGS = ("this system has no {names}, which ArtyCode needs here to be sure it doesn't follow a link, so nothing "
                  "was opened")
@@ -45,7 +46,7 @@ def without_long_lead(path: str) -> str:
 def is_folder_junction(path) -> bool:
     try:
         tag = getattr(os.lstat(path), "st_reparse_tag", 0)
-        return tag == JUNCTION_TAG and not os.readlink(path).lower().startswith(VOLUME_LEAD)
+        return tag == JUNCTION_TAG and not WHOLE_VOLUME.fullmatch(os.readlink(path))
     except OSError:
         return False
 

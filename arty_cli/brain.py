@@ -242,6 +242,11 @@ def open_network_problem(url: str, addresses: tuple[str, ...] | None, saved: tup
     return OPEN_TO_READERS.format(what=saved[0], url=origins.without_userinfo(url))
 
 
+def route_problem(settings, route: Route) -> str:
+    return (open_network_problem(route.url, settings.key_addresses, SAVED_KEY)
+            or (open_network_problem(route.url, settings.secret_addresses, SAVED_SECRET) if route.headers else ""))
+
+
 def remote_route(settings) -> Route:
     url, places = settings.remote_url.rstrip("/"), settings.secret_addresses
     if not settings.access_client_id:
@@ -832,7 +837,7 @@ class Brain:
         self.settings = settings_module.with_project_profiles(self.settings, root, trusted)
 
     def pick_route(self) -> Route:
-        if self.route and not open_network_problem(self.route.url, self.settings.key_addresses, SAVED_KEY):
+        if self.route and not route_problem(self.settings, self.route):
             self.reached = self.route.url
             return self.route
         self.route = None

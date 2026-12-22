@@ -246,9 +246,67 @@ def test_a_public_looking_address_in_our_own_network_is_home(ours, theirs, is_ho
     assert login_flow.reaches_the_internet("http://brain.lan:8081/v1") is not is_home
 
 
-def test_no_public_ipv4_address_counts_as_our_own_network(monkeypatch):
+@pytest.mark.parametrize("address", [PUBLIC, "::ffff:8.8.8.8", "64:ff9b::808:808", "64:ff9b:1::808:808", "2002:808:808::1",
+                                     "2001:0:808:808::1", "::808:808", "198.18.0.1",
+                                     "0.0.0.0", "224.0.0.1", "ff02::1"])
+def test_no_other_way_to_write_an_outside_address_counts_as_home(address, monkeypatch):
     monkeypatch.setattr(origins, "own_address_towards", lambda address: address)
-    assert origins.leaves_home(PUBLIC)
+    assert origins.leaves_home(address)
+
+
+@pytest.mark.parametrize("address", [PRIVATE, f"::ffff:{PRIVATE}", "10.0.0.2", "100.64.0.9", "127.0.0.1", "::1", "169.254.3.4",
+                                     "fe80::1%wlan0", "fd00::5"])
+def test_the_addresses_of_a_home_network_are_home(address, monkeypatch):
+    monkeypatch.setattr(origins, "own_address_towards", lambda address: "2a00:23c7:1:2::1")
+    assert not origins.leaves_home(address)
+
+
+def test_our_own_address_is_asked_for_and_not_the_other_one(monkeypatch):
+    asked = []
+
+    class Unsent:
+        def __init__(self, *kind):
+            asked.append(kind)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_ended):
+            return False
+
+        def connect(self, place):
+            asked.append(place)
+
+        def getsockname(self):
+            return "2a00:23c7:1:2::1", 50000, 0, 0
+
+    monkeypatch.setattr(origins.socket, "socket", Unsent)
+    assert origins.own_address_towards("2606:4700::1") == "2a00:23c7:1:2::1"
+    assert asked == [(socket.AF_INET6, socket.SOCK_DGRAM), ("2606:4700::1", origins.DISCARD_PORT)]
+
+
+def test_remote_control_stops_when_its_name_starts_to_lead_outside(monkeypatch):
+    with listening() as (url, seen):
+        settings.save(settings.Settings(api_key=KEY, base_url=url))
+        relay = remote.relay_for(brain.Brain(settings.load()))
+        before = len(seen)
+        monkeypatch.setattr(origins, "is_on_home_network", lambda url: False)
+        with pytest.raises(remote.RelayError, match="plain http"):
+            relay.inbox("s1")
+    assert before and len(seen) == before
+
+
+def test_a_kept_route_loses_the_saved_secret_when_its_name_leads_outside(monkeypatch):
+    monkeypatch.setenv("ARTY_API_KEY", OWN_KEY)
+    with listening() as (url, seen):
+        settings.save(settings.Settings(remote_url=url, access_client_id="id", access_client_secret=SECRET))
+        client = brain.Brain(settings.load())
+        chat(client)
+        assert SECRET in secrets_in(seen)
+        seen.clear()
+        monkeypatch.setattr(origins, "is_on_home_network", lambda url: False)
+        chat(client)
+    assert OWN_KEY in secrets_in(seen) and SECRET not in secrets_in(seen)
 
 
 def test_a_name_that_starts_to_lead_outside_during_a_chat_gets_no_key(monkeypatch):

@@ -1,8 +1,9 @@
+import os
 from urllib.parse import urlparse
 
 import pytest
 
-from arty_cli import acp_server, admin
+from arty_cli import acp_server, admin, tools
 
 HOME = "C:\\Users\\me\\1st"
 
@@ -35,3 +36,23 @@ def test_an_editor_link_to_a_project_file_is_found(tmp_path):
 
 def test_a_home_folder_with_backslashes_replaces_the_tilde_as_it_is():
     assert admin.with_variables("source ~/x.sh", {"HOME": HOME}) == f"source {HOME}/x.sh"
+
+
+@pytest.mark.parametrize("quote", ["'", "\u2018", "\u2019", "\u201a", "\u201b"])
+def test_no_quote_in_a_folder_name_ends_the_name_early(quote, monkeypatch, tmp_path):
+    monkeypatch.setattr(tools.sys, "platform", "win32")
+    held = tools.HeldFolder(f"docs{quote}; calc; {quote}", tmp_path, os.stat(tmp_path))
+    assert tools.in_folder("dir", held) == (f"Set-Location -LiteralPath 'docs{quote * 2}; calc; {quote * 2}' "
+                                            "-ErrorAction Stop; dir")
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH") or not os.getuid(), reason="needs a folder this user may enter but not list")
+def test_a_command_runs_in_a_folder_that_may_be_entered_but_not_listed(tmp_path):
+    folder = tmp_path / "entered"
+    folder.mkdir()
+    folder.chmod(0o100)
+    try:
+        with tools.held_folder(tools.Workspace(tmp_path), "entered") as held:
+            assert held.place == folder.resolve()
+    finally:
+        folder.chmod(0o700)

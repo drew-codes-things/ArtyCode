@@ -4,12 +4,15 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
-from arty_cli import webfetch
-
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 DEFAULT_PORTS = {"http": 80, "https": 443}
 PLAIN_HTTP = "http"
 HOME_PREFIX_BITS = 64
+HOME_NETWORKS = tuple(ipaddress.ip_network(network) for network in (
+    "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "::1/128",
+    "fc00::/7", "fe80::/10", "fec0::/10"))
+ORDINARY_IPV6 = ipaddress.ip_network("2000::/3")
+TUNNELLED_IPV6 = tuple(ipaddress.ip_network(network) for network in ("2001::/32", "2002::/16"))
 DISCARD_PORT = 9
 UNCLEAR_IN_ADDRESS = "\\@?#"
 MOVED_ELSEWHERE = ("{old} sent the request on to {new}, a different address, so it was not followed and the key "
@@ -99,18 +102,20 @@ def own_address_towards(address: str) -> str:
         return unsent.getsockname()[0]
 
 
-def shares_our_ipv6_network(address: str) -> bool:
+def shares_our_ipv6_network(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if address not in ORDINARY_IPV6 or any(address in network for network in TUNNELLED_IPV6):
+        return False
     try:
-        if ipaddress.ip_address(address).version != 6:
-            return False
-        ours = own_address_towards(address).split("%", 1)[0]
-        return ipaddress.ip_address(address) in ipaddress.ip_network(f"{ours}/{HOME_PREFIX_BITS}", strict=False)
+        ours = own_address_towards(str(address)).split("%", 1)[0]
+        return address in ipaddress.ip_network(f"{ours}/{HOME_PREFIX_BITS}", strict=False)
     except (OSError, ValueError):
         return False
 
 
 def leaves_home(address: str) -> bool:
-    return webfetch.is_public(address) and not shares_our_ipv6_network(address)
+    found = ipaddress.ip_address(address.split("%", 1)[0])
+    meant = getattr(found, "ipv4_mapped", None) or found
+    return not any(meant in network for network in HOME_NETWORKS) and not shares_our_ipv6_network(meant)
 
 
 def is_on_home_network(url: str) -> bool:

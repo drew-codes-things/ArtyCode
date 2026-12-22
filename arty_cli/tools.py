@@ -99,6 +99,7 @@ FOLDER_CHANGED = ("the folder {place} was moved or replaced after this command w
                   "Look at the folder, then send the command again")
 FOLDER_CLOSED = "ArtyCode has no permission to enter the folder {place}, so the command was not run"
 NAME_END = "."
+POWERSHELL_QUOTE = re.compile("['\u2018-\u201b]")
 HELD_FOLDER_FLAGS = link_safety.flags("O_RDONLY", "O_DIRECTORY")
 COMMAND_FOLDER_FLAGS = HELD_FOLDER_FLAGS | getattr(os, "O_PATH", 0)
 MAC_PATH_BYTES = 1024
@@ -1512,7 +1513,7 @@ def refuse_changed_folder(held: HeldFolder) -> None:
 
 def in_folder(command: str, held: HeldFolder) -> str:
     if sys.platform == "win32":
-        quoted = held.name.replace("'", "''")
+        quoted = POWERSHELL_QUOTE.sub(r"\g<0>\g<0>", held.name)
         return command if held.name == "." else f"Set-Location -LiteralPath '{quoted}' -ErrorAction Stop; {command}"
     place = shlex.quote(str(held.place))
     refusal = shlex.quote(f"Error: {FOLDER_CHANGED.format(place=held.place)}")

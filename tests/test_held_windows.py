@@ -47,6 +47,40 @@ def test_a_link_met_while_writing_is_told_like_everywhere_else(project, monkeypa
         tools.remove_beneath(project / "src" / "a.txt", project)
 
 
+class FoldersThatMove:
+    def __init__(self, places):
+        self.places = places
+
+    def opened(self, path, *_options):
+        return path
+
+    def attributes(self, _handle, _path):
+        return held_windows.AttributeTag(held_windows.FOLDER_ATTRIBUTE, 0)
+
+    def place_of(self, handle, _path):
+        return self.places.get(handle, handle)
+
+    def close_handle(self, _handle):
+        pass
+
+
+@pytest.mark.parametrize("moved, is_refused", [(False, False), (True, True)])
+def test_a_folder_reached_through_a_swapped_parent_is_refused(project, outside, monkeypatch, moved, is_refused):
+    inner = str(project / "src" / "sub")
+    places = {inner: str(outside / "sub")} if moved else {}
+    monkeypatch.setattr(held_windows, "FileApi", lambda: FoldersThatMove(places))
+    monkeypatch.setattr(held_windows, "refuse_odd_name", lambda name: None)
+    folders = held_windows.HeldFolders()
+    folders.start(project)
+    folders.enter("src", False)
+    if is_refused:
+        with pytest.raises(held_windows.LinkedFolder):
+            folders.enter("sub", False)
+    else:
+        folders.enter("sub", False)
+        assert folders.place == inner
+
+
 @on_windows
 def test_files_are_made_replaced_and_removed_in_new_and_old_folders(project):
     place = project / "new" / "deep \u65e5" / "b.bin"

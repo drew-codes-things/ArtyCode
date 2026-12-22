@@ -107,7 +107,7 @@ def test_a_folder_link_counts_as_a_link_and_a_folder_does_not(tmp_path):
     assert os.path.samefile(link_safety.link_target(tmp_path / "link"), tmp_path / "real")
 
 
-@pytest.mark.parametrize("target, expected", [("\\\\?\\C:\\elsewhere", True), ("\\\\?\\Volume{0a}\\", False)])
+@pytest.mark.parametrize("target, expected", [("\\\\?\\C:\\elsewhere", True), ("\\\\?\\Volume{0a}\\", False), ("\\\\?\\Volume{0a}\\folder", True)])
 def test_a_junction_is_a_link_but_a_mounted_disk_is_a_folder(monkeypatch, target, expected):
     faked = SimpleNamespace(lstat=lambda path: SimpleNamespace(st_reparse_tag=link_safety.JUNCTION_TAG),
                             readlink=lambda path: target, path=SimpleNamespace(islink=lambda path: False))
@@ -128,3 +128,12 @@ def test_a_program_reached_through_a_folder_link_into_the_project_is_not_trusted
     folder_link(tmp_path / "tools", project / "bin")
     monkeypatch.setattr(admin, "user_can_change", lambda place: False)
     assert not admin.is_trusted_path(str(tmp_path / "tools" / "git.exe"), [project.resolve()])
+
+
+def test_a_file_without_a_number_is_not_taken_for_the_one_checked(no_link_flag, monkeypatch, secret):
+    real = os.lstat(secret)
+    unnumbered = SimpleNamespace(st_mode=real.st_mode, st_ino=0, st_dev=real.st_dev)
+    monkeypatch.setattr(link_safety.os, "lstat", lambda path: unnumbered)
+    monkeypatch.setattr(link_safety.os.path, "samestat", lambda one, other: True)
+    with pytest.raises(OSError, match="changed while it was opened"):
+        link_safety.opened_after_checking(secret)

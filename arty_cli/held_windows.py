@@ -140,7 +140,10 @@ class HeldFolders:
         if make:
             with contextlib.suppress(FileExistsError):
                 os.mkdir(inner)
-        self.place = self.hold(inner, OPEN_THE_LINK_ITSELF)
+        reached = self.hold(inner, OPEN_THE_LINK_ITSELF)
+        if not is_same_place(os.path.dirname(reached), self.place):
+            raise LinkedFolder(errno.ELOOP, LINKED, link_safety.without_long_lead(inner))
+        self.place = reached
 
     def inside(self, name: str) -> str:
         return os.path.join(self.place, name)
