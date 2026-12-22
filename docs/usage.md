@@ -450,12 +450,17 @@ rules, ArtyCode doesn't start in that folder until the link is replaced by a fil
 such a link either. A project `/command`, a review checklist or a hook can't attach a secret file with `@`, also not by
 completing a name with your words: it goes only when you type the whole `@name` yourself.
 
+The first question lists every one of these files, the ones in subfolders too, and says where a link leads. A long list
+counts the ordinary files it leaves out and always names the links. A name with anything unusual in it is shown in
+quotes, with unprintable characters written as codes such as `\x9d`.
+
 **What asks again after you trusted a folder.** Editing your own `ARTY.md`, `AGENTS.md` or `/commands` never asks. The
 next start lists these and asks once, and until you say yes only they are left out: a notes file or command that has
 become a link or leads somewhere else, a skill or helper that is new or changed (the model is told about those by
 itself), and any of these files that also has another name on the disk (a hard link), as ArtyCode can't tell where the
 other name is. Without a terminal they are left out with a line. A folder you trusted before this check existed keeps
-working: what is there at the first start counts as trusted, except hard links, which are asked about once.
+working: what is there at the first start counts as trusted, except hard links and links in subfolders, which are asked
+about once.
 
 A subfolder can have its own `ARTY.md` or `AGENTS.md` too. Its notes join the conversation once the work touches a file in that folder (a file read, changed, created or attached with `@`, or a folder listed or searched), together with the notes of the folders between it and the project, shallowest first. A sibling folder's notes stay out until you work there, and a file that is reached twice (a link to another note file, or the same path) is read once. A link that points outside the project or to a file that can hold secrets is left out, with a line saying so. These nested notes follow the same trust as the project's own notes, and a folder that only has nested notes is asked about too. They are only followed in a folder you said yes to, and only the ones that were there when the session started: a note that appears later (a clone, a pull, an unpacked archive) or changes is left out, with a line saying so, and the next time ArtyCode starts there it lists the new or changed files and asks whether to follow them. Each time one is followed, a line says which. Folders that start with a dot, `node_modules`, virtual environments and folders with their own `.git` are never searched for notes, and a folder tree too big to search is asked about instead of trusted. Only the names `ARTY.md` and `AGENTS.md` are read. `/clear` and a summary drop them again until you work in that folder next.
 Your own prompts go in `.arty/commands/<name>.md` (or `commands/` in the config folder) and run as `/<name> words`,

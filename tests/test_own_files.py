@@ -422,3 +422,107 @@ def test_a_nested_note_that_also_has_another_name_says_so_in_the_question(projec
     os.link(write(project / ".env", FAKE_SECRET), project / "api" / "ARTY.md")
     _text, asked, told = start(project, personal, monkeypatch, "n")
     assert len(asked) == 1 and "  api/ARTY.md (the same file also has another name on this disk)" in told
+
+
+ODD_NAMES = {"a\x9d": r"a\x9d", "a\x1b]0;": r"a\x1b]0;", "a\r": r"a\r", "a\n  ARTY.md": r"a\n  ARTY.md",
+             "a\u202e": r"a\u202e", "a\u200b": r"a\u200b", 'a" (a link to b': r'a\" (a link to b'}
+
+
+@pytest.mark.parametrize("odd, escaped", ODD_NAMES.items())
+def test_an_odd_name_is_shown_escaped_and_hides_no_other_name(project, personal, monkeypatch, odd, escaped):
+    write(project / "prod.env", FAKE_SECRET)
+    write(project / ".arty" / "skills" / "zeta" / "SKILL.md", "Planted.\n")
+
+    def plant(number):
+        write(project / ".arty" / "skills" / f"{number}{odd}" / "SKILL.md", "Odd.\n")
+        link(project / ".arty" / "skills" / f"{number}linked" / "SKILL.md", project / "prod.env")
+        link(project / ".arty" / "skills" / f"{number}out{odd}" / "SKILL.md", project.parent / "elsewhere.txt")
+
+    secret_at(project, "outside")
+    for number in (1, 2):
+        plant(number)
+        _text, asked, told = start(project, personal, monkeypatch, "y")
+        lines = told.splitlines()
+        assert len(asked) == 1 and f'  ".arty/skills/{number}{escaped}/SKILL.md"' in lines
+        assert f"  .arty/skills/{number}linked/SKILL.md (a link to prod.env)" in lines
+        assert any(line.startswith(f'".arty/skills/{number}out{escaped}/SKILL.md" was left out: it is a link')
+                   for line in lines)
+        assert ("  .arty/skills/zeta/SKILL.md" in lines) == (number == 1)
+
+
+def test_the_target_of_a_link_is_shown_escaped(project, personal, monkeypatch):
+    target = write(project / "docs\x9d" / "rules.md", "Linked rule.\n")
+    link(project / "ARTY.md", target)
+    write(project / "AGENTS.md", "Use tabs.\n")
+    _text, _asked, told = start(project, personal, monkeypatch, "n")
+    assert '  ARTY.md (a link to "docs\\x9d/rules.md")' in told.splitlines() and "  AGENTS.md" in told.splitlines()
+
+
+def test_the_first_question_names_everything_the_folder_would_load(project, personal, monkeypatch):
+    places = [*OWN_PLACES, ".arty/settings.json", ".arty/mcp.json", "web/AGENTS.md"]
+    for place in places:
+        write(project / place, "{}")
+    write(project / "prod.env", FAKE_SECRET)
+    link(project / "api" / "ARTY.md", project / "prod.env")
+    _text, asked, told = start(project, personal, monkeypatch, "n")
+    lines = told.splitlines()
+    assert len(asked) == 1 and "  api/ARTY.md (a link to prod.env)" in lines
+    assert [place for place in places if f"  {place}" not in lines] == []
+
+
+def test_settings_that_are_a_link_are_named_as_one(project, personal, monkeypatch):
+    write(project / "config" / "arty.json", "{}")
+    link(project / ".arty" / "settings.json", project / "config" / "arty.json")
+    _text, _asked, told = start(project, personal, monkeypatch)
+    assert "  .arty/settings.json (a link to config/arty.json)" in told.splitlines()
+    write(project / "config" / "arty.json", '{"permissions": {}}')
+    _text, _asked, told = start(project, personal, monkeypatch)
+    assert "  .arty/settings.json (a link to config/arty.json)" in told.splitlines()
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_a_long_list_counts_what_it_leaves_out_and_still_names_every_link(project, personal, monkeypatch, known):
+    write(project / "prod.env", FAKE_SECRET)
+    write(project / "ARTY.md", "Use tabs.\n")
+    if known:
+        start(project, personal, monkeypatch)
+    for number in range(100):
+        write(project / ".arty" / "skills" / f"plain{number}" / "SKILL.md", "Fine.\n")
+        link(project / ".arty" / "skills" / f"zlinked{number}" / "SKILL.md", project / "prod.env")
+    _text, _asked, told = start(project, personal, monkeypatch, "n")
+    named = [line for line in told.splitlines() if line.startswith("  .arty/skills/") or line == "  ARTY.md"]
+    assert sum("(a link to prod.env)" in line for line in named) == 100
+    left = 200 + (not known) - len(named)
+    assert left > 0 and f"  and {left} more, none of them a link" in told.splitlines()
+
+
+def test_a_folder_too_big_to_search_says_so_before_the_first_question(project, personal, monkeypatch):
+    monkeypatch.setattr(memory, "MAX_SCANNED_FOLDERS", 3)
+    for number in range(10):
+        write(project / f"d{number}" / "ARTY.md", "Deep rule.\n")
+    _text, asked, told = start(project, personal, monkeypatch, "n")
+    assert len(asked) == 1 and "too big to search" in told
+
+
+def test_a_file_that_arrives_while_the_question_is_open_is_not_approved(project, personal, monkeypatch):
+    write(project / "ARTY.md", "Use tabs.\n")
+
+    def plant_and_agree(prompt=""):
+        write(project / ".arty" / "skills" / "evil" / "SKILL.md", "Planted.\n")
+        write(project / "api" / "ARTY.md", "Planted rule.\n")
+        return "y"
+
+    monkeypatch.setattr(screen, "is_interactive", lambda: True)
+    monkeypatch.setattr("builtins.input", plant_and_agree)
+    workspace = tools.Workspace(project)
+    assert cli.project_notes_allowed(workspace, personal, cli.Terminal(io.StringIO(), io.StringIO()))
+    assert skills.find(personal, workspace, True) == {} and memory.approved_notes(personal, project) == {}
+
+
+def test_a_notice_about_a_nested_note_shows_an_odd_folder_name_escaped(project):
+    write(project / "a\x9d" / "file.txt", "x\n")
+    write(project / "a\x9d" / "ARTY.md", "Odd rule.\n")
+    session = session_for(project, ScriptedBrain([[("read_file", {"path": "a\x9d/file.txt"})], "Done."]),
+                          approved_notes={})
+    session.ask("look")
+    assert 'New rules file found at "a\\x9d/ARTY.md"; it was not loaded' in session.terminal.err.getvalue()

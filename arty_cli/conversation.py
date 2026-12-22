@@ -55,7 +55,7 @@ TOO_BIG_NOTICE = ("This folder is too big to search for rules files, so {path} w
                   "the first {limit:,} folders can be approved.")
 PLAN_FILE_GONE = "The plan file for this conversation ({id}) is gone or can't be read, so its checklist can't be kept."
 UNUSABLE_SAVED_PATH = "Ignored a saved rules file that can't be used: {path!r}."
-FOLLOWING_NOTE = "Following {path} for files under {folder}/"
+FOLLOWING_NOTE = "Following {path} for files under {folder}"
 TODO_MARKS = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}
 SUMMARY_LEADS = (COMPACTED_LEAD, SUMMARY_LEAD, SUMMARY_HEADING, NO_SUMMARY_LEAD)
 PROGRAM_LEADS = SUMMARY_LEADS + (SCOPED_LEAD, START_CONTEXT_LEAD, STEER_LEAD, EARLIER_STEER_LEAD, wake.WAKE_LEAD)
@@ -304,7 +304,7 @@ class Conversation:
         return bool(read.digest) and self.known_notes.get(Path(memory.note_key(read.path))) == read.digest
 
     def tell_unapproved(self, read: memory.NoteRead) -> None:
-        shown = self.workspace.shown(read.path)
+        shown = own_files.shown_name(self.workspace.shown(read.path))
         is_known = Path(memory.note_key(read.path)) in self.known_notes
         if self.search_was_cut and not is_known:
             self.terminal.note(TOO_BIG_NOTICE.format(path=shown, limit=memory.MAX_SCANNED_FOLDERS), "error")
@@ -334,8 +334,9 @@ class Conversation:
         self.scoped_loads.append(ScopedLoad(digest_of(content), read.loaded))
         self.messages.append({"role": "user", "content": content})
         for path in read.loaded:
-            folder = path.parent.relative_to(self.workspace.root).as_posix()
-            self.terminal.note(FOLLOWING_NOTE.format(path=self.workspace.shown(path), folder=folder))
+            folder = own_files.shown_name(f"{path.parent.relative_to(self.workspace.root).as_posix()}/")
+            shown = own_files.shown_name(self.workspace.shown(path))
+            self.terminal.note(FOLLOWING_NOTE.format(path=shown, folder=folder))
 
     def after_round(self) -> None:
         self.load_scoped_notes()

@@ -1,6 +1,7 @@
 import errno
 import hashlib
 import os
+import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +19,8 @@ NOT_APPROVED = ("{name} was left out: it is new or changed since you trusted thi
 LINKED_TO = "a link to {place}"
 SHARED_NAME = "the same file also has another name on this disk"
 SHARED_MARK = "//shared"
+PLAIN_NAME = re.compile(r"[\w./@+,=:~#%-]+", re.ASCII)
+QUOTE = '"'
 FOLDER_FLAGS = getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0)
 NO_LINK = getattr(os, "O_NOFOLLOW", 0)
 FILE_FLAGS = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -52,9 +55,22 @@ class OwnFile:
     def content_mark(self) -> str:
         return f"{self.digest}{self.link_mark()}"
 
+    def leads_elsewhere(self) -> bool:
+        return self.linked or self.shared
+
     def described(self) -> str:
-        said = ([LINKED_TO.format(place=self.place)] if self.linked else []) + ([SHARED_NAME] if self.shared else [])
-        return f"{self.name} ({'; '.join(said)})" if said else self.name
+        said = ([LINKED_TO.format(place=shown_name(self.place))] if self.linked else []) + ([SHARED_NAME] if self.shared else [])
+        return f"{shown_name(self.name)} ({'; '.join(said)})" if said else shown_name(self.name)
+
+
+def shown_character(character: str) -> str:
+    if character == QUOTE:
+        return f"\\{QUOTE}"
+    return character.encode("unicode_escape").decode() if character == "\\" or not character.isprintable() else character
+
+
+def shown_name(name: str) -> str:
+    return name if PLAIN_NAME.fullmatch(name) else f"{QUOTE}{''.join(map(shown_character, name))}{QUOTE}"
 
 
 def name_of(root: Path, path: Path) -> str:
@@ -64,15 +80,16 @@ def name_of(root: Path, path: Path) -> str:
 
 def checked_place(root: Path, path: Path) -> tuple[Path, bool]:
     name, real_root = name_of(root, path), Path(root).resolve()
+    shown = shown_name(name)
     try:
         real = Path(path).resolve()
     except RuntimeError:
-        raise Refused(LINK_LOOP.format(name=name)) from None
+        raise Refused(LINK_LOOP.format(name=shown)) from None
     if not real.is_relative_to(real_root):
-        raise Refused(OUTSIDE.format(name=name))
+        raise Refused(OUTSIDE.format(name=shown))
     linked = real != real_root / name
     if linked and secret_files.is_secret_place(real.relative_to(real_root)):
-        raise Refused(SECRET.format(name=name))
+        raise Refused(SECRET.format(name=shown))
     return real, linked
 
 
@@ -123,15 +140,16 @@ def opened(root: Path, real: Path, name: str) -> int:
 
 def read(root: Path, path: Path) -> OwnFile:
     name = name_of(root, path)
+    shown = shown_name(name)
     real, linked = checked_place(root, path)
-    with os.fdopen(opened(root, real, name), "rb") as handle:
+    with os.fdopen(opened(root, real, shown), "rb") as handle:
         details = os.fstat(handle.fileno())
         if not stat.S_ISREG(details.st_mode):
-            raise Refused(NOT_A_FILE.format(name=name))
+            raise Refused(NOT_A_FILE.format(name=shown))
         try:
             data = handle.read()
         except OSError as error:
-            raise Refused(UNREADABLE.format(name=name, reason=error.strerror or type(error).__name__)) from None
+            raise Refused(UNREADABLE.format(name=shown, reason=error.strerror or type(error).__name__)) from None
     return OwnFile(name, real.relative_to(Path(root).resolve()).as_posix(), linked, details.st_nlink > 1, data)
 
 
@@ -162,7 +180,7 @@ def text_for(workspace, path: Path, watch_contents: bool = False) -> str | None:
     mark = found.content_mark() if watch_contents else found.link_mark()
     approved = workspace.approved_setup
     if approved is not None and not is_approved(mark, approved.get(found.name, "")):
-        leave_out(workspace, NOT_APPROVED.format(name=found.name))
+        leave_out(workspace, NOT_APPROVED.format(name=shown_name(found.name)))
         return None
     return found.text
 

@@ -42,7 +42,12 @@ TRUST_QUESTION = ("This folder has its own Arty setup: notes Arty would follow (
 CHANGED_QUESTION = ("This folder's hooks, MCP servers or permission rules (.arty/settings.json, .arty/mcp.json) "
                     "changed since you trusted it, so they may run different programs now. Trust it again? [y/n]: ")
 NOTES_QUESTION = "Follow them? [y/n]: "
-LINKED_SETUP_LEAD = "These files lead somewhere else:"
+SETUP_LEAD = "Saying yes lets ArtyCode use these files, now or when the work reaches their folder:"
+SETTINGS_CHANGED = "This folder's hooks or MCP servers changed since you trusted it."
+MORE_FILES = "  and {count} more, none of them a link"
+MAX_LISTED_FILES = 40
+SEARCH_WAS_CUT = ("This folder is too big to search, so its subfolders can hold more ARTY.md and AGENTS.md files. Those "
+                  "won't be followed.")
 REPO_MAP_FOLDER = "repomap"
 FINGERPRINTED_FILES = (hooks.PROJECT_FOLDER / hooks.SETTINGS_FILE, mcp.PROJECT_FILE)
 SETUP_CHANGED_BEFORE_SAVE = ("This folder's settings or MCP servers changed since you trusted it, so you'll be "
@@ -160,18 +165,19 @@ def watched_files(workspace) -> list[tuple[Path, bool]]:
     return found
 
 
-def setup_marks(workspace) -> tuple[dict[str, str], dict[str, str]]:
-    marks, described = {}, {}
+def setup_marks(workspace) -> tuple[dict[str, str], dict[str, own_files.OwnFile]]:
+    marks, files = {}, {}
     for path, watch_contents in watched_files(workspace):
         try:
             found = own_files.read(workspace.root, path)
         except own_files.Refused as error:
             own_files.leave_out(workspace, str(error))
             continue
+        files[found.name] = found
         mark = found.content_mark() if watch_contents else found.link_mark()
         if mark:
-            marks[found.name], described[found.name] = mark, found.described()
-    return marks, described
+            marks[found.name] = mark
+    return marks, files
 
 
 def setup_to_review(marks: dict[str, str], recorded: dict[str, str] | None) -> set[str]:
@@ -184,22 +190,33 @@ def without(marks: dict[str, str], waiting: set[str]) -> dict[str, str]:
     return {name: mark for name, mark in marks.items() if name not in waiting}
 
 
-def tell_linked_setup(workspace, terminal: Terminal) -> None:
-    _marks, described = setup_marks(workspace)
-    linked = [f"  {text}" for name, text in described.items() if text != name]
-    if linked:
-        terminal.note("\n".join([LINKED_SETUP_LEAD, *linked]), "error")
+def settings_files(workspace) -> list[own_files.OwnFile]:
+    found = []
+    for path in (workspace.root / name for name in FINGERPRINTED_FILES):
+        with contextlib.suppress(own_files.Refused):
+            found += [own_files.read(workspace.root, path)] if path.is_file() else []
+    return found
 
 
-def nested_notes(workspace) -> dict[str, own_files.OwnFile]:
-    return memory.nested_notes(workspace.root, memory.scan_nested_notes(workspace.root).files)
+def listed_files(files) -> str:
+    ordered = sorted(files, key=lambda found: found.name)
+    linked = [found for found in ordered if found.leads_elsewhere()]
+    others = [found for found in ordered if not found.leads_elsewhere()]
+    lines = [f"  {found.described()}" for found in [*linked, *others[:MAX_LISTED_FILES]]]
+    left = len(others) - MAX_LISTED_FILES
+    return "\n".join([*lines, *([MORE_FILES.format(count=left)] if left > 0 else [])])
 
 
-def trust_with_notes(workspace, personal: Path, fingerprint: str) -> None:
-    marks, _described = setup_marks(workspace)
-    memory.trust(personal, workspace.root, fingerprint,
-                 memory.digests_of(nested_notes(workspace)), marks)
-    workspace.approved_setup = marks
+def shown_setup(workspace, terminal: Terminal) -> tuple[dict[str, str], dict[str, str]]:
+    scan = memory.scan_nested_notes(workspace.root)
+    nested = memory.nested_notes(workspace.root, scan.files)
+    marks, files = setup_marks(workspace)
+    listed = listed_files([*files.values(), *nested.values(), *settings_files(workspace)])
+    if listed:
+        terminal.note(f"{SETUP_LEAD}\n{listed}", "error")
+    if not scan.complete:
+        terminal.note(SEARCH_WAS_CUT, "error")
+    return memory.digests_of(nested), marks
 
 
 def trust_reviewed(workspace, personal: Path, fingerprint: str, notes: dict[str, str], setup: dict[str, str]) -> None:
@@ -208,19 +225,18 @@ def trust_reviewed(workspace, personal: Path, fingerprint: str, notes: dict[str,
 
 
 def review_nested_notes(workspace, personal: Path, terminal: Terminal, fingerprint: str) -> None:
-    nested = nested_notes(workspace)
+    nested = memory.nested_notes(workspace.root, memory.scan_nested_notes(workspace.root).files)
     recorded = memory.approved_notes(personal, workspace.root)
     current = memory.digests_of(nested)
     waiting = {path for path, digest in current.items() if recorded.get(path) != digest}
-    marks, described = setup_marks(workspace)
+    marks, files = setup_marks(workspace)
     setup_waiting = setup_to_review(marks, memory.approved_setup(personal, workspace.root))
     count = len(waiting) + len(setup_waiting)
     if not count:
         trust_reviewed(workspace, personal, fingerprint, current, marks)
         return
     unchanged = {path: digest for path, digest in current.items() if path not in waiting}
-    listed = "\n".join(f"  {name}" for name in [*sorted(described[name] for name in setup_waiting),
-                                               *(nested[path].described() for path in sorted(waiting))])
+    listed = listed_files([*(files[name] for name in setup_waiting), *(nested[path] for path in waiting)])
     if screen.is_interactive():
         terminal.note(f"{count} new or changed rules file{'' if count == 1 else 's'} since you trusted "
                       f"this folder:\n{listed}", "error")
@@ -253,9 +269,10 @@ def project_notes_allowed(workspace, personal: Path, terminal: Terminal) -> bool
                       "Start ArtyCode here in a terminal to trust it.", "error")
         return False
     if state == memory.CHANGED:
-        terminal.note("This folder's hooks or MCP servers changed since you trusted it.", "error")
+        listed = listed_files(settings_files(workspace))
+        terminal.note(f"{SETTINGS_CHANGED}\n{listed}" if listed else SETTINGS_CHANGED, "error")
     else:
-        tell_linked_setup(workspace, terminal)
+        notes, marks = shown_setup(workspace, terminal)
     try:
         answer = terminal.asked(CHANGED_QUESTION if state == memory.CHANGED else TRUST_QUESTION).strip().lower()
     except (EOFError, KeyboardInterrupt):
@@ -265,7 +282,7 @@ def project_notes_allowed(workspace, personal: Path, terminal: Terminal) -> bool
             memory.trust(personal, workspace.root, fingerprint)
             review_nested_notes(workspace, personal, terminal, fingerprint)
         else:
-            trust_with_notes(workspace, personal, fingerprint)
+            trust_reviewed(workspace, personal, fingerprint, notes, marks)
         return True
     terminal.note("Leaving this folder's notes, /commands, skills, helpers, hooks and MCP servers out.")
     return False
@@ -711,10 +728,10 @@ def carry_trust(real: Path, copy: Path) -> None:
 def carried_setup(personal: Path, real: Path, copy: Path, fingerprint: str) -> dict[str, str]:
     recorded = memory.approved_setup(personal, real)
     if recorded is None:
-        marks, _described = setup_marks(folder_setup(real))
+        marks, _files = setup_marks(folder_setup(real))
         recorded = without(marks, setup_to_review(marks, None))
         memory.trust(personal, real, fingerprint, setup=recorded)
-    marks, _described = setup_marks(folder_setup(copy))
+    marks, _files = setup_marks(folder_setup(copy))
     same = without(marks, setup_to_review(marks, recorded))
     return {**(memory.approved_setup(personal, copy) or {}), **same}
 
