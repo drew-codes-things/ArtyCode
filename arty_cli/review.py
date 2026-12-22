@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from arty_cli import admin, permissions, safe_git, screen, settings, switches, worktrees
-from arty_cli.conversation import NOTE_ACK
+from arty_cli.marks import NOTE_ACK
 
 SWITCH = "sandboxReview"
 DIFF, APPLY = "diff", "apply"
@@ -91,7 +91,6 @@ TOOL_CACHES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_c
 SUMMARY_MARKS = {"added": "A", "changed": "M", "deleted": "D"}
 MAX_SUMMARY_LINES = 40
 NO_DEVICE = "/dev/null"
-YES_NO = worktrees.YES_NO
 APPLY_CHOICES = (("y", "Yes, apply them"), ("n", "No, keep them in the copy (Enter)"))
 DISCARD_CHOICES = (("y", "Yes, throw them away"), ("n", "No, keep them (Enter)"))
 APPLY_LEAD = "(I brought the copy's changes into the project folder with /apply:)"
@@ -1077,7 +1076,7 @@ def asked(terminal, question: str, choices: tuple) -> str:
         terminal.note(NOT_ASKED.format(question=question), "error")
         return permissions.NO
     prompt = terminal.show_choices(question, choices)
-    return terminal.answer(prompt, YES_NO, question)[0]
+    return terminal.answer(prompt, worktrees.YES_NO, question)[0]
 
 
 def headless_end(workspace, wanted_result: str, answered: bool) -> tuple[str, bool]:
