@@ -231,7 +231,7 @@ def gh_run(root: Path, words: list[str], payload: dict | None = None) -> str:
     given = {"input": json.dumps(payload)} if payload is not None else {"stdin": subprocess.DEVNULL}
     try:
         finished = subprocess.run([program, *words], cwd=str(root), capture_output=True, text=True, errors="replace",
-                                  timeout=GH_SECONDS, env=gh_environment(), **given)
+                                  timeout=GH_SECONDS, env=gh_environment(), **safe_git.UTF8_ON_WINDOWS, **given)
     except subprocess.TimeoutExpired:
         raise PullRequestError(f"gh {words[0]} took longer than {GH_SECONDS} s and was stopped.") from None
     except OSError as error:

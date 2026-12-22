@@ -2,11 +2,15 @@ import os
 import re
 import shlex
 import subprocess
+import sys
+
+from arty_cli import link_safety
 
 LIST_SECONDS = 10
 SETTING_LISTING = ("config", "--list", "--show-origin", "--show-scope", "--includes", "--null")
 PLACE_LISTING = ("rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel")
 FILE_ORIGIN = "file:"
+UTF8_ON_WINDOWS = {"encoding": "utf-8"} if sys.platform == "win32" else {}
 PLANTED_SCOPE = "planted"
 OWN_HOME_CONFIG = ".gitconfig"
 PSEUDO_FOLDERS = ("/proc", "/dev")
@@ -118,14 +122,25 @@ def setting_entries(listed: str, is_planted=lambda origin: False) -> list[tuple[
             for scope, _, name, has_value, value in records if name]
 
 
+def comparable(path: str) -> str:
+    return os.path.normcase(link_safety.without_long_lead(path) if os.name == "nt" else path)
+
+
+def is_under(path: str, folder: str) -> bool:
+    found, place = comparable(path), comparable(folder)
+    try:
+        return os.path.commonpath([found, place]) == os.path.commonpath([place])
+    except ValueError:
+        return False
+
+
 def is_inside(path: str, folder: str) -> bool:
-    found, place = os.path.realpath(path), os.path.realpath(folder)
-    return os.path.commonpath([found, place]) == place
+    return is_under(os.path.realpath(path), os.path.realpath(folder))
 
 
 def is_pseudo_file(named: str) -> bool:
     written = os.path.normpath(named)
-    return os.path.isabs(written) and any(os.path.commonpath([written, folder]) == folder for folder in PSEUDO_FOLDERS)
+    return os.path.isabs(written) and any(is_under(written, folder) for folder in PSEUDO_FOLDERS)
 
 
 def own_home_config(environ) -> str:
@@ -147,7 +162,7 @@ def origin_is_planted(origin: str, places: list[str], environ) -> bool:
 
 def project_places(start: list[str], run, environ, options: dict) -> list[str] | None:
     found = run([*start, *PLACE_LISTING], cwd=options.get("cwd"), env=environ, capture_output=True, text=True,
-                errors="surrogateescape", timeout=LIST_SECONDS, stdin=subprocess.DEVNULL)
+                errors="surrogateescape", timeout=LIST_SECONDS, stdin=subprocess.DEVNULL, **UTF8_ON_WINDOWS)
     printed = [line for line in (found.stdout or "").splitlines() if line]
     found_nothing = found.returncode != 0 and not printed
     if found_nothing or not all(os.path.isabs(line) for line in printed):
@@ -266,7 +281,7 @@ def run(start: list[str], words, run=subprocess.run, environ=os.environ, **optio
         return subprocess.CompletedProcess([*start, *words], 1, "", refusal)
     quiet = environment(environ)
     listed = run([*start, *SETTING_LISTING], cwd=options.get("cwd"), env=quiet, capture_output=True, text=True,
-                 errors="surrogateescape", timeout=LIST_SECONDS, stdin=subprocess.DEVNULL)
+                 errors="surrogateescape", timeout=LIST_SECONDS, stdin=subprocess.DEVNULL, **UTF8_ON_WINDOWS)
     if listed.returncode != 0:
         return listed
     places = project_places(start, run, quiet, options)
@@ -278,5 +293,7 @@ def run(start: list[str], words, run=subprocess.run, environ=os.environ, **optio
     lazy = [NO_LAZY_FETCH] if is_partial_clone(entries) else []
     if "input" not in options:
         options.setdefault("stdin", subprocess.DEVNULL)
+    if options.get("text"):
+        options = {**UTF8_ON_WINDOWS, **options}
     safe = {**quiet, **settings_environment(overrides(entries, quiet))}
     return run([*start, *lazy, *without_programs(words)], env=safe, **options)
