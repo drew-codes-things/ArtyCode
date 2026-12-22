@@ -1,11 +1,12 @@
 import contextlib
 import io
 import os
+import sys
 from types import SimpleNamespace
 
 import pytest
 
-from arty_cli import (cli, codesearch, commands, hooks, lint, mcp, memory, mentions, own_files, permissions, repomap, sandbox, settings,
+from arty_cli import (cli, codesearch, commands, held_windows, hooks, lint, mcp, memory, mentions, own_files, permissions, repomap, sandbox, settings,
                       skills, tools, tui)
 from tests.test_cli import FakeBrain, ready
 
@@ -277,3 +278,48 @@ def test_search_code_of_a_locked_place_says_it_could_not_be_read(tmp_path, bits,
     with locked(tmp_path / "sub", bits):
         found = codesearch.search_code(tools.Workspace(tmp_path), "wanted", asked)
     assert "could not be read" in found
+
+
+def moved_away_after_opening(monkeypatch, project, elsewhere):
+    real_next = tools.next_held_folder
+
+    def moved(held, part, make, place):
+        opened = real_next(held, part, make, place)
+        if part == "d":
+            os.rename(project / "d", elsewhere / "d")
+        return opened
+
+    monkeypatch.setattr(tools, "next_held_folder", moved)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs the held folder's place")
+def test_a_write_refused_for_a_moved_parent_makes_no_folder(tmp_path, monkeypatch):
+    project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+    (project / "d").mkdir(parents=True)
+    elsewhere.mkdir()
+    moved_away_after_opening(monkeypatch, project, elsewhere)
+    with pytest.raises(tools.ToolError, match="changed while ArtyCode was writing"):
+        tools.write_text_beneath(project / "d" / "new" / "f.txt", "x", project)
+    assert list((elsewhere / "d").iterdir()) == []
+
+
+class PortableFolders(held_windows.HeldFolders):
+    def __init__(self):
+        self.handles, self.place = [], ""
+
+    def start(self, base):
+        self.place = str(base)
+
+    def enter(self, part, make):
+        os.mkdir(self.inside(part))
+        self.place = self.inside(part)
+
+    def refuse_unless_at(self, expected):
+        pass
+
+
+def test_a_windows_write_refused_for_its_name_makes_no_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(held_windows, "HeldFolders", PortableFolders)
+    with pytest.raises(OSError), held_windows.held_parent(tmp_path, ("new", "file:stream"), True):
+        pass
+    assert list(tmp_path.iterdir()) == []

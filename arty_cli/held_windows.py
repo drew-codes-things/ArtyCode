@@ -166,11 +166,12 @@ class HeldFolders:
 def held_parent(base: Path, parts: tuple[str, ...], make: bool):
     folders = HeldFolders()
     try:
+        for part in parts:
+            refuse_odd_name(part)
         folders.start(base)
         for part in parts[:-1]:
             folders.enter(part, make)
         folders.refuse_unless_at(Path(base, *parts[:-1]))
-        refuse_odd_name(parts[-1])
         yield folders, parts[-1]
     finally:
         folders.close()

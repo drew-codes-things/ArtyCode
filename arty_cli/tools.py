@@ -468,7 +468,8 @@ def next_held_folder(held: int, part: str, make: bool, place: Path) -> int:
 def held_parent(path: Path, root: Path | None, make: bool):
     base, parts = writing_root(written_place(Path(path), root), root)
     held = os.open(base, HELD_FOLDER_FLAGS)
-    for part in parts[:-1]:
+    for depth, part in enumerate(parts[:-1]):
+        close_if_moved(held, Path(base, *parts[:depth]), path)
         held = next_held_folder(held, part, make, path)
     try:
         refuse_moved_folder(held, Path(base, *parts[:-1]), path)
@@ -488,6 +489,14 @@ def refuse_moved_folder(held: int, expected: Path, place: Path) -> None:
     found = held_folder_place(held)
     if found is not None and found != Path(os.path.realpath(expected)):
         raise ToolError(LINKED_WHILE_WRITING.format(place=place))
+
+
+def close_if_moved(held: int, expected: Path, place: Path) -> None:
+    try:
+        refuse_moved_folder(held, expected, place)
+    except ToolError:
+        os.close(held)
+        raise
 
 
 def existing_mode(name: str, held: int, place: Path) -> int | None:
