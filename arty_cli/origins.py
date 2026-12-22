@@ -103,8 +103,12 @@ def is_plain_http(url: str) -> bool:
     return urlsplit(url).scheme.lower() == PLAIN_HTTP
 
 
+def is_reached_without_a_proxy(url: str) -> bool:
+    return is_on_this_computer(url) or (is_plain_http(url) and is_on_home_network(url))
+
+
 def same_origin_opener(*handlers, url: str = "") -> urllib.request.OpenerDirector:
-    direct = [urllib.request.ProxyHandler({})] if is_on_this_computer(url) else []
+    direct = [urllib.request.ProxyHandler({})] if is_reached_without_a_proxy(url) else []
     return urllib.request.build_opener(SameOriginRedirects, *direct, *handlers)
 
 

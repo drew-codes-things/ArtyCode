@@ -246,6 +246,19 @@ def test_a_saved_secret_is_not_sent_over_plain_http_to_the_internet(monkeypatch)
     assert OWN_KEY in secrets_in(seen) and SECRET not in secrets_in(seen)
 
 
+def test_a_saved_key_for_the_home_network_does_not_pass_through_a_proxy_from_the_environment(monkeypatch):
+    with listening() as (url, seen):
+        monkeypatch.setenv("http_proxy", url.removesuffix("/v1"))
+        monkeypatch.setattr(origins, "is_on_home_network", lambda url: True)
+        monkeypatch.setattr(brain, "is_reachable", lambda url: True)
+        settings.save(settings.Settings(api_key=KEY, remote_url="http://brain.invalid/v1"))
+        with pytest.raises(brain.BrainError):
+            chat(brain.Brain(settings.load()))
+        with pytest.raises(brain.BrainError):
+            brain.Brain(settings.load()).model_entries("/models")
+    assert seen == []
+
+
 def test_the_home_address_must_still_prove_itself_when_it_is_the_saved_one():
     with listening(knows_key="another key") as (url, seen):
         settings.save(settings.Settings(api_key=KEY, base_url=url))
