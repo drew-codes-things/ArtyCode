@@ -8,6 +8,8 @@ class AskedCall:
     workspace: object
     name: str
     arguments: dict
+    folder: object = None
+    folder_problem: str = ""
 
 
 CURRENT = contextvars.ContextVar("asked_call", default=None)

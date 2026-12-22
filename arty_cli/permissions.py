@@ -102,7 +102,7 @@ CARRIAGE_RETURN = "\r"
 READING_TOOLS = ("read_file", "list_files", "search", "search_code", "impact", eyes.VIEW_IMAGE)
 FREE_TOOLS = ("command_output", "stop_command", "todo_write", tools.TRANSCRIPT_TOOL, *docked.FREE_TOOLS)
 TYPING_TOOLS = (docked.START_TOOL, docked.SEND_TOOL)
-CONFINED_TOOLS = ("run_command", docked.START_TOOL)
+CONFINED_TOOLS = tools.COMMAND_TOOLS
 EDITS = "edits"
 WEB_SEARCH = "web_search"
 DEFAULT, AUTO_EDIT, AUTO, PLAN, ALLOW_ALL = "default", "auto-edit", "auto", "plan", "allow-all"
@@ -2349,6 +2349,9 @@ class Gate:
         cwd = str(arguments.get("cwd") or "")
         if not cwd:
             return self.workspace.root
+        call = tools.asked_command(self.workspace)
+        if call is not None and call.folder is not None:
+            return self.workspace.root / call.folder.name
         try:
             return self.workspace.resolve(cwd)
         except (tools.ToolError, OSError, ValueError):

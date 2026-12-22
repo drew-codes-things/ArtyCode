@@ -17,20 +17,20 @@ def kind_of(name: str) -> str:
     return EDIT if name in tools.CHANGING_TOOLS else TOOL
 
 
-def command_parts(workspace, name: str, arguments: dict) -> dict:
-    cwd = str(arguments.get("cwd") or "")
-    folder = workspace.resolve(cwd) if cwd else workspace.root
-    return {"command": str(arguments.get("command") or ""), "cwd": str(folder),
-            "background": name == docked.START_TOOL or bool(arguments.get("background"))}
+def command_parts(call: AskedCall) -> dict:
+    if call.folder is None:
+        raise tools.ToolError(call.folder_problem)
+    return {"command": str(call.arguments.get("command") or ""), "cwd": str(call.folder.place),
+            "background": call.name == docked.START_TOOL or bool(call.arguments.get("background"))}
 
 
-def edit_parts(workspace, name: str, arguments: dict) -> dict:
-    target, before, after = tools.planned_change(name, arguments, workspace)
+def edit_parts(call: AskedCall) -> dict:
+    target, before, after = tools.planned_change(call.name, call.arguments, call.workspace)
     return {"path": str(target), "oldText": before if target.exists() else None, "newText": after}
 
 
-def tool_parts(_workspace, _name: str, arguments: dict) -> dict:
-    return {"arguments": arguments}
+def tool_parts(call: AskedCall) -> dict:
+    return {"arguments": call.arguments}
 
 
 PARTS = {COMMAND: command_parts, EDIT: edit_parts, TOOL: tool_parts}
@@ -44,7 +44,7 @@ def exact_request(call: AskedCall) -> dict:
     kind = kind_of(call.name)
     lead = {"type": kind, "tool": call.name}
     try:
-        found = {**lead, **PARTS[kind](call.workspace, call.name, call.arguments)}
+        found = {**lead, **PARTS[kind](call)}
     except (tools.ToolError, OSError, ValueError, TypeError) as error:
         return inexact(lead, NOT_WORKED_OUT.format(error=error))
     size = len(json.dumps(found))

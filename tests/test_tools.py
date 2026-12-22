@@ -264,6 +264,13 @@ def test_background_output_keeps_only_the_tail(workspace, monkeypatch):
     assert "199" in output and "earlier lines dropped" in output
 
 
+def test_a_folder_is_entered_the_windows_way_on_windows(workspace, monkeypatch):
+    (workspace.root / "it's").mkdir()
+    monkeypatch.setattr(tools.sys, "platform", "win32")
+    assert tools.placed_command(workspace, "dir", "it's") == "Set-Location -LiteralPath 'it''s' -ErrorAction Stop; dir"
+    assert tools.placed_command(workspace, "dir", "") == "dir"
+
+
 def test_stopping_every_job_ends_background_commands(workspace):
     command = python_call("-c", "import time; time.sleep(30)")
     job = tools.run("run_command", {"command": command, "background": True}, workspace).split()[1]

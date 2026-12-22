@@ -692,6 +692,19 @@ def working(screen, line: str, on_main_thread: bool):
     return shown(active_line(line)) if shown is not None and on_main_thread else contextlib.nullcontext()
 
 
+@contextlib.contextmanager
+def asked_about(workspace, name: str, arguments: dict):
+    with contextlib.ExitStack() as holding:
+        folder, problem = None, ""
+        if name in tools.COMMAND_TOOLS:
+            try:
+                folder = holding.enter_context(tools.held_folder(workspace, str(arguments.get("cwd") or "")))
+            except (tools.ToolError, OSError, ValueError) as error:
+                problem = str(error)
+        with asked_call.about(asked_call.AskedCall(workspace, name, arguments, folder, problem)):
+            yield
+
+
 def result_of(call: dict, helpers: Helpers, can_explore: bool, done: list, extras, on_refused=None) -> str:
     name, arguments, problem = call_parts(call, helpers.offered)
     if arguments is None:
@@ -708,9 +721,8 @@ def result_of(call: dict, helpers: Helpers, can_explore: bool, done: list, extra
     if not is_known_tool(name, helpers.offered, extras):
         return f"{repair.UNKNOWN_TOOL_LEAD} {name}. {repair.unknown_tool_help(helpers.offered)}"
     on_main_thread = threading.current_thread() is helpers.asking_thread
-    asked = asked_call.AskedCall(helpers.workspace, name, arguments)
     with (working(helpers.screen, step_line(name, arguments), on_main_thread and name != codemode.TOOL),
-          asked_call.about(asked)):
+          asked_about(helpers.workspace, name, arguments)):
         result = tool_result(name, arguments, helpers, can_explore, done, extras, before, on_refused)
     tell(helpers.screen, "show_outcome", *outcome_line(name, result))
     if name == "todo_write" and not result.startswith(ERROR_LEAD):

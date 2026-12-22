@@ -13,9 +13,10 @@ from pathlib import Path
 import pytest
 
 from arty_cli import (acp_mcp, acp_request, acp_server, acp_sessions, acp_terminal, acp_wire, agent, asked_call, auto_watch,
-                       extras, mcp, permissions, remote, settings, tools, view)
+                       docked, extras, mcp, permissions, remote, settings, tools, view)
 from tests.acp_client import FakeClient, StreamingBrain, hang_forever
 from tests import fake_http_mcp
+from tests.portable import python_call
 from tests.scripted import OPEN_DESCRIPTORS, project, require_raw_byte_names
 
 __all__ = ["project"]
@@ -356,7 +357,8 @@ def test_questions_of_helpers_name_the_helpers_own_call(made, project, tmp_path)
 
 
 def exact_for(folder, name: str, arguments: dict) -> dict:
-    return acp_request.exact_request(asked_call.AskedCall(tools.Workspace(folder), name, arguments))
+    with agent.asked_about(tools.Workspace(folder), name, arguments):
+        return acp_request.exact_request(asked_call.current())
 
 
 def test_a_request_that_is_not_exact_says_why(project):
@@ -366,10 +368,120 @@ def test_a_request_that_is_not_exact_says_why(project):
     assert replaced["exact"] is False and "U+FFFD" in replaced["reason"] and replaced["command"] == "echo \ufffd"
 
 
+FOLDER_TOOLS = [("run_command", {}), ("run_command", {"background": True}),
+                pytest.param("terminal_start", {"wait_seconds": 10},
+                             marks=pytest.mark.skipif(not docked.SUPPORTED, reason="POSIX only"))]
+MARKED = "marked.txt"
+MARK_FOLDER = python_call("-c", f"open('{MARKED}', 'w')")
+
+
+@pytest.fixture
+def two_folders(project):
+    for name in ("shown", "other"):
+        (project / name).mkdir()
+    (project / "link").symlink_to("shown", target_is_directory=True)
+    return project
+
+
+def point_link_at_other(project) -> None:
+    (project / "link").unlink()
+    (project / "link").symlink_to("other", target_is_directory=True)
+
+
+def replace_with_a_link(project) -> None:
+    (project / "shown").rename(project / "moved")
+    (project / "shown").symlink_to("other", target_is_directory=True)
+
+
+def replace_with_a_folder(project) -> None:
+    (project / "shown").rename(project / "moved")
+    (project / "other").rename(project / "shown")
+
+
+def replace_the_project(project) -> None:
+    project.rename(project.with_name("moved-project"))
+    project.mkdir()
+
+
+def marked_folders(base) -> list[str]:
+    return sorted(str(path.parent.relative_to(base)) for path in base.rglob(MARKED))
+
+
+def ran_while_asked(made, project, name: str, arguments: dict, change) -> tuple[dict, str]:
+    def answer(params):
+        change(project)
+        return allow(params)
+
+    steps = [[(name, {"command": MARK_FOLDER, **arguments})]]
+    if arguments.get("background"):
+        steps.append([("command_output", {"job": "1", "wait_seconds": 10})])
+    client = made([*steps, "Done."], answers={"session/request_permission": answer})
+    client.initialize()
+    client.prompt(client.new_session(project), "go")
+    return exact_of(client.requests_seen[0]), "\n".join(client.brain.tool_results(-1))
+
+
+@pytest.mark.parametrize("name, arguments", FOLDER_TOOLS)
+def test_a_command_runs_in_the_folder_shown_when_a_link_is_pointed_elsewhere_before_the_answer(made, two_folders, name,
+                                                                                             arguments):
+    shown, _result = ran_while_asked(made, two_folders, name, {**arguments, "cwd": "link"}, point_link_at_other)
+    assert shown["cwd"] == str((two_folders / "shown").resolve()) and shown["exact"] is True
+    assert marked_folders(two_folders) == ["shown"]
+
+
+def test_the_rules_look_at_the_folder_shown_after_a_link_is_pointed_elsewhere(two_folders):
+    workspace = tools.Workspace(two_folders)
+    gate = permissions.Gate(workspace, reject)
+    with agent.asked_about(workspace, "run_command", {"command": "git status", "cwd": "link"}):
+        point_link_at_other(two_folders)
+        assert gate.command_folder({"cwd": "link"}) == workspace.root / "shown"
+    assert gate.command_folder({"cwd": "link"}) == workspace.root / "other"
+
+
+@pytest.mark.parametrize("change", [replace_with_a_link, replace_with_a_folder])
+@pytest.mark.parametrize("name, arguments", FOLDER_TOOLS)
+def test_a_command_is_refused_when_the_folder_shown_was_replaced_before_the_answer(made, two_folders, name, arguments,
+                                                                                   change):
+    _shown, result = ran_while_asked(made, two_folders, name, {**arguments, "cwd": "shown"}, change)
+    assert marked_folders(two_folders) == [] and "the command was not run" in result
+
+
+def test_a_command_is_refused_when_the_project_itself_was_replaced_before_the_answer(made, two_folders):
+    _shown, result = ran_while_asked(made, two_folders, "run_command", {}, replace_the_project)
+    assert marked_folders(two_folders.parent) == [] and "the command was not run" in result
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the shell checks its own folder on POSIX only")
+@pytest.mark.parametrize("name, arguments", FOLDER_TOOLS)
+def test_a_folder_replaced_between_the_check_and_the_start_runs_nothing(made, two_folders, monkeypatch, name, arguments):
+    checked = tools.refuse_changed_folder
+
+    def checked_then_replaced(held):
+        checked(held)
+        replace_with_a_link(two_folders)
+
+    monkeypatch.setattr(tools, "refuse_changed_folder", checked_then_replaced)
+    _shown, result = ran_while_asked(made, two_folders, name, {**arguments, "cwd": "shown"}, lambda _project: None)
+    assert marked_folders(two_folders) == [] and "the command was not run" in result
+
+
+def test_the_folder_shown_is_kept_where_folders_cannot_be_held_open(made, two_folders, monkeypatch):
+    monkeypatch.setattr(tools, "WRITES_BENEATH", False)
+    ran_while_asked(made, two_folders, "run_command", {"cwd": "link"}, point_link_at_other)
+    assert marked_folders(two_folders) == ["shown"]
+
+
+def test_a_folder_that_is_not_there_when_asked_is_not_exact_and_never_run_in_later(made, two_folders):
+    shown, result = ran_while_asked(made, two_folders, "run_command", {"cwd": "later"},
+                                    lambda project: (project / "later").symlink_to("other"))
+    assert shown["exact"] is False and "later" in shown["reason"]
+    assert marked_folders(two_folders) == [] and "not a folder in the project" in result
+
+
 def test_a_question_about_keeping_a_change_carries_no_call_to_run(project):
     asked = []
     terminal = acp_terminal.AcpTerminal("s", lambda *_: None, lambda _session, call, _options: asked.append(call))
-    with asked_call.about(asked_call.AskedCall(tools.Workspace(project), "run_command", {"command": "ls"})):
+    with agent.asked_about(tools.Workspace(project), "run_command", {"command": "ls"}):
         terminal.ask("Keep it?", "", permissions.KEEP_OR_PUT_BACK)
         terminal.ask("Run: ls")
     terminal.ask("Put back?")
