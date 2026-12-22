@@ -162,7 +162,8 @@ It is worked out when the question is asked, so an edit that follows another in 
 then is, and a question from a helper names the helper's own call. `exact` is true when everything is there, unchanged.
 When it is false, `reason` says why: the request would take more than 2 MiB (then the command, texts or arguments are left
 out, never cut), the edit can't be worked out, or it holds characters JSON can't carry. A client should then say that it
-can't show the whole request.
+can't show the whole request. A number JSON has no way to write (NaN or an infinity) is sent as text, and then `exact` is
+false.
 
 What was shown is what runs. The folder of a command is worked out once, before the question: if a link on the way to it
 is pointed elsewhere while the question is open, the command still runs in the folder shown, and if that folder itself was

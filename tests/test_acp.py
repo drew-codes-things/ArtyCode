@@ -501,6 +501,28 @@ def test_an_edit_is_refused_when_a_helper_changed_the_file_after_it_was_shown(ma
     assert (project / "a.txt").read_text() == "1\n2\n"
 
 
+@pytest.mark.parametrize("number, wording", [(float("nan"), "NaN"), (float("inf"), "Infinity"),
+                                             (float("-inf"), "-Infinity")])
+def test_a_number_json_cannot_carry_is_sent_as_text_and_not_marked_exact(project, number, wording):
+    found = exact_for(project, "mcp__s__t", {"deep": [{"n": number}], "fine": 1.5})
+    assert found["exact"] is False and "number" in found["reason"]
+    assert found["arguments"] == {"deep": [{"n": wording}], "fine": 1.5}
+
+
+def test_every_message_is_valid_json_whatever_numbers_it_holds():
+    read_end, write_end = os.pipe()
+    writer = acp_wire.FrameWriter(os.fdopen(write_end, "wb"))
+    writer.notify("session/update", {"rawInput": {"n": float("nan"), "m": float("inf"), "k": 2}})
+    writer.stream.close()
+    with os.fdopen(read_end, "rb") as sent:
+        text = sent.read().decode()
+
+    def refuse(constant):
+        raise AssertionError(constant)
+
+    assert json.loads(text, parse_constant=refuse)["params"]["rawInput"] == {"n": "NaN", "m": "Infinity", "k": 2}
+
+
 def test_a_question_about_keeping_a_change_carries_no_call_to_run(project):
     asked = []
     terminal = acp_terminal.AcpTerminal("s", lambda *_: None, lambda _session, call, _options: asked.append(call))

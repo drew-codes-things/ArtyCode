@@ -1,14 +1,14 @@
 import json
 
 from arty_cli import docked, permissions, tools
-from arty_cli.acp_wire import without_lone_surrogates
+from arty_cli.acp_wire import sendable
 from arty_cli.asked_call import AskedCall
 
 COMMAND, EDIT, TOOL = "command", "edit", "tool"
 MAX_EXACT_BYTES = 2 * 1024 * 1024
 TOO_BIG = "it takes {size} bytes to send, more than the {most} allowed here, so it was left out"
 NOT_WORKED_OUT = "it can't be worked out: {error}"
-UNSENDABLE = "it holds characters that can't be sent; each is shown as U+FFFD"
+UNSENDABLE = "it holds characters or numbers that can't be sent; each is shown as U+FFFD or as text"
 
 
 def kind_of(name: str) -> str:
@@ -51,5 +51,5 @@ def exact_request(call: AskedCall) -> dict:
     size = len(json.dumps(found))
     if size > MAX_EXACT_BYTES:
         return inexact(lead, TOO_BIG.format(size=size, most=MAX_EXACT_BYTES))
-    sendable = without_lone_surrogates(found)
-    return {**found, "exact": True} if sendable == found else inexact(sendable, UNSENDABLE)
+    sent = sendable(found)
+    return {**found, "exact": True} if sent == found else inexact(sent, UNSENDABLE)
