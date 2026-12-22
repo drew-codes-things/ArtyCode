@@ -84,7 +84,15 @@ DEFAULT_PORTS = {"http": 80, "https": 443}
 IDENTITY_PREFIX = "arty-identity:"
 NONCE_BYTES = 16
 MAX_IDENTITY_BYTES = 64_000
-PLAIN_HTTP = "http"
+SAVED_KEY = ("Your saved Arty key", "ARTY_API_KEY")
+SAVED_SECRET = ("Your saved Cloudflare Access secret", "ARTY_ACCESS_CLIENT_ID and ARTY_ACCESS_CLIENT_SECRET")
+NOT_SAVED_FOR = ("{what} wasn't saved for {url}, so it isn't sent there: run `arty-cli login` to log in to that address, "
+                 "or set {variables} for it yourself.")
+OPEN_TO_READERS = ("{what} isn't sent to {url}, because that is plain http outside your home network: use its https "
+                   "address.")
+UNPROVEN = ("Something answered at {urls} but couldn't prove it is your Arty brain, so the API key wasn't sent there. "
+            "Away from home, use the address from anywhere (arty-cli setup); at home, make sure the brain is up to date.")
+UNREACHED = "Can't reach Arty's brain (tried {urls}). Is the server on, and is this computer online?"
 SEARCH_TOOL = "research__web_search"
 DESKTOP_BROWSER_TOOL = "workspace__browser_open"
 DESKTOP_SEARCH_PAGE = "https://html.duckduckgo.com/html/?q={query}"
@@ -218,19 +226,40 @@ class Route:
     must_prove: bool = False
     outside: bool = False
     key: str = ""
+    withheld: str = ""
+
+
+def not_saved_problem(url: str, addresses: tuple[str, ...] | None, saved: tuple[str, str]) -> str:
+    if addresses is None or any(origins.is_same_address(url, address) for address in addresses):
+        return ""
+    what, variables = saved
+    return NOT_SAVED_FOR.format(what=what, url=origins.without_userinfo(url), variables=variables)
+
+
+def open_network_problem(url: str, addresses: tuple[str, ...] | None, saved: tuple[str, str]) -> str:
+    if addresses is None or not origins.is_plain_http(url) or origins.is_on_home_network(url):
+        return ""
+    return OPEN_TO_READERS.format(what=saved[0], url=origins.without_userinfo(url))
+
+
+def remote_route(settings) -> Route:
+    url, places = settings.remote_url.rstrip("/"), settings.secret_addresses
+    if not settings.access_client_id:
+        return Route(url, {})
+    withheld = not_saved_problem(url, places, SAVED_SECRET) or open_network_problem(url, places, SAVED_SECRET)
+    if withheld:
+        return Route(url, {}, withheld=withheld)
+    return Route(url, {"CF-Access-Client-Id": settings.access_client_id,
+                       "CF-Access-Client-Secret": settings.access_client_secret})
 
 
 def routes(settings) -> list[Route]:
     found = []
     if settings.base_url:
         home = settings.base_url.rstrip("/")
-        found.append(Route(home, {}, must_prove=urlparse(home).scheme == PLAIN_HTTP))
+        found.append(Route(home, {}, must_prove=origins.is_plain_http(home)))
     if settings.remote_url:
-        access = {}
-        if settings.access_client_id:
-            access = {"CF-Access-Client-Id": settings.access_client_id,
-                      "CF-Access-Client-Secret": settings.access_client_secret}
-        found.append(Route(settings.remote_url.rstrip("/"), access))
+        found.append(remote_route(settings))
     return found
 
 
@@ -779,6 +808,7 @@ class Brain:
         self.undetected: dict[tuple[str, str], tuple[BrainError, float, float]] = {}
         self.on_notice = None
         self.notices: list[str] = []
+        self.told: set[str] = set()
         self.model = settings.model
         self.route = None
         self.reached = ""
@@ -808,22 +838,38 @@ class Brain:
         candidates = routes(self.settings)
         if not candidates:
             raise BrainError("No brain address is set. Run `arty-cli login`.")
-        unproven = []
+        places = self.settings.key_addresses
+        refused, unproven, unreached = [], [], []
         for candidate in candidates:
+            unsaved = not_saved_problem(candidate.url, places, SAVED_KEY)
+            if unsaved:
+                refused.append(unsaved)
+                continue
             if not is_reachable(candidate.url):
+                unreached.append(candidate.url)
+                continue
+            readable = open_network_problem(candidate.url, places, SAVED_KEY)
+            if readable:
+                refused.append(readable)
                 continue
             if candidate.must_prove and not proves_identity(candidate.url, self.settings.api_key):
                 unproven.append(candidate.url)
                 continue
             self.route = candidate
             self.reached = candidate.url
+            self.tell_once([*refused, candidate.withheld])
             return candidate
         if unproven:
-            raise BrainError(f"Something answered at {', '.join(unproven)} but couldn't prove it is your Arty brain, "
-                             "so the API key wasn't sent there. Away from home, use the address from anywhere "
-                             "(arty-cli setup); at home, make sure the brain is up to date.")
-        tried = ", ".join(candidate.url for candidate in candidates)
-        raise BrainError(f"Can't reach Arty's brain (tried {tried}). Is the server on, and is this computer online?")
+            raise BrainError(" ".join([*refused, UNPROVEN.format(urls=", ".join(unproven))]))
+        if unreached:
+            raise BrainError(" ".join([*refused, UNREACHED.format(urls=", ".join(unreached))]))
+        raise SetupProblem(" ".join(refused))
+
+    def tell_once(self, notices: list[str]) -> None:
+        for notice in notices:
+            if notice and notice not in self.told:
+                self.told.add(notice)
+                self.tell(notice)
 
     def outside_route(self) -> Route:
         server = self.outside_target().server
@@ -1178,6 +1224,8 @@ class Brain:
             return self.outside_answer(body, on_text, on_thinking)
         try:
             route = self.pick_route()
+        except SetupProblem:
+            raise
         except BrainError:
             if self.reached:
                 raise Dropped(f"Lost the connection to Arty's brain at {self.reached} and couldn't reach it "

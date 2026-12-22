@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from arty_cli import own_files
-from arty_cli.origins import LOOPBACK_HOSTS
+from arty_cli.origins import LOOPBACK_HOSTS, is_same_address
 from arty_cli.remote_model import (TEXT_TOOL_FORMAT, THINKING_CHOICES, TOOL_FORMAT_CHOICES, ModelOverride,
                                    merged_profile)
 
@@ -32,7 +32,7 @@ OPTIONAL_SETTINGS = ("context_tokens", "max_command_seconds", "search_with", "fi
                      "plan_model", "build_model")
 PROJECT_SETTINGS = Path(".arty") / "settings.json"
 GLOB_CHARACTERS = "*?["
-NOT_STORED = ("project_model_overrides",)
+NOT_STORED = ("project_model_overrides", "key_addresses", "secret_addresses")
 MOST_TEMPERATURE = 2
 SWITCHED_ON = ("on", "true", "yes", "1")
 SWITCHED_OFF = ("off", "false", "no", "0")
@@ -107,6 +107,8 @@ class Settings:
     build_model: str = ""
     update_notice: str = ""
     skipped_update: str = ""
+    key_addresses: tuple[str, ...] | None = None
+    secret_addresses: tuple[str, ...] | None = None
 
     def is_ready(self) -> bool:
         return self.has_arty() or self.has_outside()
@@ -325,10 +327,6 @@ def model_was_chosen(path: Path | None = None, environ=os.environ) -> bool:
     return bool(environ.get(ENVIRONMENT_NAMES["model"]) or saved.get("model"))
 
 
-def is_same_address(one: str, other: str) -> bool:
-    return one.rstrip("/") == other.rstrip("/")
-
-
 def key_not_sent_elsewhere() -> SettingsError:
     return SettingsError(f"{ENVIRONMENT_NAMES['outside_url']} names another address than the saved server "
                          f"{LEGACY_SERVER_NAME!r}, and the saved key is not sent there. Set "
@@ -357,11 +355,23 @@ def with_environment_server(loaded: Settings, given: dict) -> Settings:
     return loaded.with_server(server)
 
 
+def addresses_among(*urls: str) -> tuple[str, ...]:
+    return tuple(url for url in urls if url)
+
+
+def with_places_for_saved_secrets(loaded: Settings, saved: Settings, given: dict) -> Settings:
+    key_places = addresses_among(saved.base_url, saved.remote_url)
+    secret_places = addresses_among(saved.remote_url)
+    return replace(loaded, key_addresses=None if "api_key" in given else key_places,
+                   secret_addresses=None if "access_client_secret" in given else secret_places)
+
+
 def load(path: Path | None = None, environ=os.environ) -> Settings:
     loaded = Settings(**without_retired_default(read_file(path or config_path(environ))))
     overrides = {name: environ[variable] for name, variable in ENVIRONMENT_NAMES.items() if environ.get(variable)}
     kept = without_key_for_another_address(loaded, overrides)
-    return with_environment_server(replace(kept, **overrides), overrides)
+    placed = with_places_for_saved_secrets(replace(kept, **overrides), loaded, overrides)
+    return with_environment_server(placed, overrides)
 
 
 def with_project_profiles(config: Settings, root: Path, trusted: bool) -> Settings:
@@ -413,8 +423,12 @@ def save(settings: Settings, path: Path | None = None) -> Path:
     return asked
 
 
+def stored_settings(path: Path | None = None) -> Settings:
+    return Settings(**read_file(path or config_path()))
+
+
 def stored_servers(path: Path | None = None) -> tuple[RemoteServer, ...]:
-    return Settings(**read_file(path or config_path())).servers()
+    return stored_settings(path).servers()
 
 
 def remember_servers(servers: tuple[RemoteServer, ...], path: Path | None = None, **changes) -> Path:

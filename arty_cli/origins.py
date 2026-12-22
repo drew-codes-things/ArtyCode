@@ -1,9 +1,15 @@
+import ipaddress
+import socket
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
+from arty_cli import webfetch
+
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 DEFAULT_PORTS = {"http": 80, "https": 443}
+PLAIN_HTTP = "http"
+UNCLEAR_IN_ADDRESS = "\\@?#"
 MOVED_ELSEWHERE = ("{old} sent the request on to {new}, a different address, so it was not followed and the key "
                    "was not sent there; if you trust that address, use it directly")
 
@@ -19,6 +25,35 @@ def origin_of(url: str) -> tuple[str, str, int | None]:
     parts = urlsplit(url)
     scheme = parts.scheme.lower()
     return scheme, ascii_host(parts.hostname or ""), parts.port or DEFAULT_PORTS.get(scheme)
+
+
+def plain_host(host: str) -> str:
+    try:
+        found = ipaddress.ip_address(host)
+    except ValueError:
+        return ascii_host(host).removesuffix(".")
+    return str(getattr(found, "ipv4_mapped", None) or found)
+
+
+def place_of(url: str) -> tuple[str, str, int | None, str] | None:
+    if any(character in UNCLEAR_IN_ADDRESS or character.isspace() or not character.isprintable() for character in url):
+        return None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if not parts.hostname:
+        return None
+    scheme = parts.scheme.lower()
+    return scheme, plain_host(parts.hostname), port or DEFAULT_PORTS.get(scheme), parts.path.rstrip("/")
+
+
+def is_same_address(one: str, other: str) -> bool:
+    if one.rstrip("/") == other.rstrip("/"):
+        return True
+    place = place_of(one)
+    return place is not None and place == place_of(other)
 
 
 def without_userinfo(url: str) -> str:
@@ -56,8 +91,24 @@ def is_on_this_computer(url: str) -> bool:
     return (urlsplit(url).hostname or "") in LOOPBACK_HOSTS
 
 
+def is_on_home_network(url: str) -> bool:
+    try:
+        found = {entry[4][0] for entry in socket.getaddrinfo(urlsplit(url).hostname or "", None)}
+    except (OSError, UnicodeError):
+        return False
+    return bool(found) and not any(webfetch.is_public(address) for address in found)
+
+
+def is_plain_http(url: str) -> bool:
+    return urlsplit(url).scheme.lower() == PLAIN_HTTP
+
+
+def is_reached_without_a_proxy(url: str) -> bool:
+    return is_on_this_computer(url) or (is_plain_http(url) and is_on_home_network(url))
+
+
 def same_origin_opener(*handlers, url: str = "") -> urllib.request.OpenerDirector:
-    direct = [urllib.request.ProxyHandler({})] if is_on_this_computer(url) else []
+    direct = [urllib.request.ProxyHandler({})] if is_reached_without_a_proxy(url) else []
     return urllib.request.build_opener(SameOriginRedirects, *direct, *handlers)
 
 

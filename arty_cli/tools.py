@@ -93,8 +93,12 @@ LINKED_WHILE_WRITING = ("a folder on the way to {place} is a link or changed whi
                         "written")
 CHANGED_SINCE_SHOWN = ("{path} changed after this edit was shown, so nothing was written. Read the file, then send the edit "
                        "again")
+NOT_SHOWN = ("{path} could not be changed this way when the user was asked ({reason}), so the edit was not shown and "
+             "nothing was written. Read the file, then send the edit again")
 FOLDER_CHANGED = ("the folder {place} was moved or replaced after this command was shown, so the command was not run. "
                   "Look at the folder, then send the command again")
+FOLDER_CLOSED = "ArtyCode has no permission to enter the folder {place}, so the command was not run"
+NAME_END = "."
 HELD_FOLDER_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
 COMMAND_FOLDER_FLAGS = HELD_FOLDER_FLAGS | getattr(os, "O_PATH", 0)
 MAC_PATH_BYTES = 1024
@@ -1030,9 +1034,11 @@ def planned_text(name: str, arguments: dict, workspace) -> tuple[Path, str, str]
 
 def refuse_unshown_change(workspace, name: str, change: tuple[Path, str, str]) -> None:
     call = asked_call.current()
-    if call is None or call.workspace is not workspace or call.name != name or call.shown_change is None:
+    if call is None or not call.is_about(workspace, name):
         return
-    if call.shown_change != change:
+    if call.shown_change is None and call.unshown_reason:
+        raise ToolError(NOT_SHOWN.format(path=workspace.shown(change[0]), reason=call.unshown_reason))
+    if call.shown_change not in (None, change):
         raise ToolError(CHANGED_SINCE_SHOWN.format(path=workspace.shown(change[0])))
 
 
@@ -1503,10 +1509,14 @@ def held_folder(workspace, cwd: str):
 def refuse_changed_folder(held: HeldFolder) -> None:
     try:
         is_same = os.path.samestat(os.stat(held.place), held.identity) and held.place.resolve() == held.place
+    except PermissionError:
+        raise ToolError(FOLDER_CLOSED.format(place=held.place)) from None
     except OSError:
         is_same = False
     if not is_same:
         raise ToolError(FOLDER_CHANGED.format(place=held.place))
+    if not os.access(held.place, os.X_OK):
+        raise ToolError(FOLDER_CLOSED.format(place=held.place))
 
 
 def in_folder(command: str, held: HeldFolder) -> str:
@@ -1515,7 +1525,9 @@ def in_folder(command: str, held: HeldFolder) -> str:
         return command if held.name == "." else f"Set-Location -LiteralPath '{quoted}' -ErrorAction Stop; {command}"
     place = shlex.quote(str(held.place))
     refusal = shlex.quote(f"Error: {FOLDER_CHANGED.format(place=held.place)}")
-    return f'cd -- {place} && [ "$(env pwd -P)" = {place} ] || {{ echo {refusal}; exit 1; }}; {command}'
+    printed = shlex.quote(f"{held.place}\n{NAME_END}")
+    return (f'cd -- {place} && [ "$(env pwd -P; echo {NAME_END})" = {printed} ] || {{ echo {refusal}; exit 1; }}; '
+            f"{command}")
 
 
 def asked_command(workspace) -> asked_call.AskedCall | None:

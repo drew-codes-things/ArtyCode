@@ -446,6 +446,132 @@ def test_a_command_is_refused_when_the_folder_shown_was_replaced_before_the_answ
     assert marked_folders(two_folders) == [] and "the command was not run" in result
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows folder names can't end in a line break")
+@pytest.mark.parametrize("name, arguments", FOLDER_TOOLS)
+@pytest.mark.parametrize("folder", ["ends in a break\n", "two\n\n", "it's $HOME\n"])
+def test_a_command_runs_in_a_folder_whose_name_ends_in_a_line_break(made, two_folders, name, arguments, folder):
+    (two_folders / folder).mkdir()
+    shown, _result = ran_while_asked(made, two_folders, name, {**arguments, "cwd": folder}, lambda _project: None)
+    assert shown["cwd"] == str(two_folders.resolve() / folder)
+    assert marked_folders(two_folders) == [folder]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the shell checks its own folder on POSIX only")
+def test_a_folder_named_like_the_shown_one_without_its_line_break_is_not_run_in(made, two_folders, monkeypatch):
+    (two_folders / "shown\n").mkdir()
+    checked = tools.refuse_changed_folder
+
+    def checked_then_swapped(held):
+        checked(held)
+        (two_folders / "shown\n").rmdir()
+        (two_folders / "shown\n").symlink_to("shown", target_is_directory=True)
+
+    monkeypatch.setattr(tools, "refuse_changed_folder", checked_then_swapped)
+    _shown, result = ran_while_asked(made, two_folders, "run_command", {"cwd": "shown\n"}, lambda _project: None)
+    assert marked_folders(two_folders) == [] and "moved or replaced" in result
+
+
+def is_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+@pytest.fixture
+def closing(two_folders):
+    closed = two_folders / "shown"
+    yield lambda _project=None: closed.chmod(0)
+    if closed.exists():
+        closed.chmod(0o700)
+
+
+@pytest.mark.skipif(sys.platform == "win32" or is_root(), reason="needs a folder this user can't enter")
+@pytest.mark.parametrize("name, arguments", FOLDER_TOOLS)
+def test_a_folder_closed_to_this_user_before_the_answer_is_refused_with_that_reason(made, two_folders, closing, name,
+                                                                                    arguments):
+    _shown, result = ran_while_asked(made, two_folders, name, {**arguments, "cwd": "shown"}, closing)
+    assert marked_folders(two_folders) == []
+    assert "no permission to enter" in result and "shown" in result and "moved or replaced" not in result
+
+
+@pytest.mark.skipif(sys.platform == "win32" or is_root(), reason="needs a folder this user can't enter")
+@pytest.mark.parametrize("cwd", ["shown", "shown/inner"])
+def test_a_folder_already_closed_to_this_user_is_refused_with_that_reason(two_folders, closing, cwd):
+    (two_folders / "shown" / "inner").mkdir()
+    workspace = tools.Workspace(two_folders)
+    closing()
+    result = tools.run("run_command", {"command": MARK_FOLDER, "cwd": cwd}, workspace)
+    assert result.startswith("Error") and "ermission" in result and "moved or replaced" not in result
+
+
+def open_places() -> list[str]:
+    found = []
+    for number in os.listdir("/proc/self/fd"):
+        with contextlib.suppress(OSError):
+            found.append(os.readlink(f"/proc/self/fd/{number}"))
+    return found
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_the_folder_shown_is_held_open_until_the_command_started_and_closed_after_it(two_folders, monkeypatch):
+    shown = str((two_folders / "shown").resolve())
+    workspace, started, held = tools.Workspace(two_folders), tools.start_process, []
+
+    def noting_start(*given):
+        held.append(open_places().count(shown))
+        return started(*given)
+
+    monkeypatch.setattr(tools, "start_process", noting_start)
+    call = {"command": MARK_FOLDER, "cwd": "shown"}
+    with agent.asked_about(workspace, "run_command", call):
+        held.append(open_places().count(shown))
+        tools.run("run_command", call, workspace)
+    assert held == [1, 1] and marked_folders(two_folders) == ["shown"]
+    assert open_places().count(shown) == 0
+
+
+@pytest.mark.skipif(not docked.SUPPORTED, reason="POSIX only")
+def test_a_shell_in_a_terminal_starts_in_the_folder_asked_for(two_folders):
+    workspace = tools.Workspace(two_folders)
+    try:
+        tools.run("terminal_start", {"command": "bash", "cwd": "shown", "wait_seconds": 5}, workspace)
+        tools.run("terminal_send", {"terminal": "1", "text": f"touch {MARKED}; echo do''ne", "until": "done",
+                                    "wait_seconds": 10}, workspace)
+    finally:
+        workspace.stop_jobs()
+    assert marked_folders(two_folders) == ["shown"]
+
+
+def test_a_command_in_another_workspace_does_not_take_the_folder_shown_for_this_one(two_folders):
+    first, second = tools.Workspace(two_folders / "shown"), tools.Workspace(two_folders / "other")
+    with agent.asked_about(first, "run_command", {"command": MARK_FOLDER}):
+        tools.run("run_command", {"command": MARK_FOLDER}, second)
+    assert marked_folders(two_folders) == ["other"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links need rights on Windows")
+def test_a_folder_reached_through_a_new_link_is_refused_even_when_it_is_the_same_folder(two_folders):
+    with tools.held_folder(tools.Workspace(two_folders), "shown") as held:
+        tools.refuse_changed_folder(held)
+        (two_folders / "shown").rename(two_folders / "moved")
+        (two_folders / "shown").symlink_to("moved", target_is_directory=True)
+        with pytest.raises(tools.ToolError, match="moved or replaced"):
+            tools.refuse_changed_folder(held)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_a_folder_replaced_while_it_is_being_opened_is_refused(two_folders, monkeypatch):
+    found = tools.command_folder
+
+    def found_then_replaced(*given):
+        folder = found(*given)
+        replace_with_a_link(two_folders)
+        return folder
+
+    monkeypatch.setattr(tools, "command_folder", found_then_replaced)
+    with pytest.raises(tools.ToolError, match="moved or replaced"):
+        with tools.held_folder(tools.Workspace(two_folders), "shown"):
+            pass
+
+
 def test_a_command_is_refused_when_the_project_itself_was_replaced_before_the_answer(made, two_folders):
     _shown, result = ran_while_asked(made, two_folders, "run_command", {}, replace_the_project)
     assert marked_folders(two_folders.parent) == [] and "the command was not run" in result
@@ -476,6 +602,65 @@ def test_a_folder_that_is_not_there_when_asked_is_not_exact_and_never_run_in_lat
                                     lambda project: (project / "later").symlink_to("other"))
     assert shown["exact"] is False and "later" in shown["reason"]
     assert marked_folders(two_folders) == [] and "not a folder in the project" in result
+
+
+def test_an_edit_that_could_not_be_shown_is_not_written_when_the_file_comes_to_fit(made, project, tmp_path):
+    target = tmp_path / "outside.txt"
+    target.write_text("one\n")
+    fitting = {"path": str(target), "old_text": "one", "new_text": "two"}
+
+    def answer(params):
+        if exact_of({"params": params})["type"] == acp_request.EDIT and target.read_text() == "one\n":
+            (opened,) = client.server.open.values()
+            tools.run("read_file", {"path": str(target)}, opened.session.workspace)
+            assert tools.run("edit_file", fitting, opened.session.workspace).startswith("Edited")
+        return allow(params)
+
+    edit = ("edit_file", {"path": str(target), "old_text": "two", "new_text": "2"})
+    client = made([[edit], [edit], "Done."], answers={"session/request_permission": answer})
+    client.initialize()
+    client.prompt(client.new_session(project), "go")
+    first, second = [request for request in client.requests_seen if exact_of(request)["type"] == acp_request.EDIT]
+    assert exact_of(first)["exact"] is False and "newText" not in exact_of(first)
+    refused = client.brain.tool_results(-2)[0]
+    assert refused.startswith("Error") and "was not shown" in refused and "nothing was written" in refused
+    assert exact_of(second)["newText"] == "2\n" and target.read_text() == "2\n"
+
+
+@pytest.mark.parametrize("path", ["elsewhere/a.txt", "project/.arty/a.txt"])
+def test_an_edit_approved_in_the_terminal_without_a_diff_is_not_written_when_the_file_comes_to_fit(project, tmp_path, path):
+    target = tmp_path / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("one\n")
+    workspace, previews = tools.Workspace(project), []
+
+    def approve_after_a_change(_question, preview, _scope=""):
+        previews.append(preview)
+        target.write_text("two\n")
+        tools.run("read_file", {"path": str(target)}, workspace)
+        return permissions.YES
+
+    gate = permissions.Gate(workspace, approve_after_a_change)
+    edit = {"path": str(target), "old_text": "two", "new_text": "2"}
+    with agent.asked_about(workspace, "edit_file", edit):
+        assert gate.check("edit_file", edit) is None
+        assert "was not shown" in tools.run("edit_file", edit, workspace)
+    assert previews == [""] and target.read_text() == "two\n"
+    with agent.asked_about(workspace, "edit_file", edit):
+        assert gate.check("edit_file", edit) is None and "+2" in previews[-1]
+        assert tools.run("edit_file", edit, workspace).startswith("Edited")
+
+
+def test_an_edit_that_nobody_was_asked_about_is_still_written_after_the_file_comes_to_fit(project):
+    (project / "a.txt").write_text("one\n")
+    workspace = tools.Workspace(project)
+    gate = permissions.Gate(workspace, reject, mode=permissions.AUTO_EDIT)
+    edit = {"path": "a.txt", "old_text": "two", "new_text": "2"}
+    with agent.asked_about(workspace, "edit_file", edit):
+        assert gate.check("edit_file", edit) is None
+        (project / "a.txt").write_text("two\n")
+        tools.run("read_file", {"path": "a.txt"}, workspace)
+        assert tools.run("edit_file", edit, workspace).startswith("Edited")
 
 
 def test_an_edit_is_refused_when_a_helper_changed_the_file_after_it_was_shown(made, project):

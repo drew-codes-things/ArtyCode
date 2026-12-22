@@ -209,6 +209,14 @@ def test_a_key_saved_the_old_way_still_goes_to_its_own_address(home, monkeypatch
     assert settings.load().servers()[0].protocol == "messages"
 
 
+def test_a_named_server_at_the_environments_address_is_used_beside_an_older_saved_key(home, monkeypatch):
+    named = settings.RemoteServer("outside", "https://named.example/v1", "named-key", "")
+    settings.remember(remote_servers=(named,), outside_url="https://older.example/v1", outside_key="older-key")
+    monkeypatch.setenv("ARTY_OUTSIDE_URL", named.url)
+    found = settings.load()
+    assert found.servers() == (named,) and found.outside_key == ""
+
+
 def test_a_key_saved_without_an_address_is_not_sent_to_one_from_the_environment(home, monkeypatch):
     settings.remember(outside_key="saved-key")
     monkeypatch.setenv("ARTY_OUTSIDE_URL", "https://given.example/v1")
