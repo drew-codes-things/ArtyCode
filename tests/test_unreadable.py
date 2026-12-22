@@ -162,3 +162,27 @@ def test_unreadable_switches_fall_back_to_the_strict_side(ready, which):
         assert not lint.wanted(personal, ready, True)
         assert not repomap.wanted(personal, ready, True)
         assert sandbox.chosen(personal, ready, True, False).mode == sandbox.REQUIRED
+
+
+@pytest.mark.parametrize("target", [".arty", ".arty/settings.json", ".arty/mcp.json"])
+@pytest.mark.parametrize("was_trusted", [True, False])
+def test_a_locked_project_setup_does_not_stop_the_start(ready, capsys, target, was_trusted):
+    made(ready / ".arty" / "settings.json", "{}")
+    made(ready / ".arty" / "mcp.json", "{}")
+    if was_trusted:
+        trusted(ready)
+    with locked(ready / target):
+        assert started(capsys)[0] == 0
+
+
+def test_a_locked_setup_folder_counts_as_setup_to_ask_about(ready):
+    made(ready / ".arty" / "commands" / "go.md")
+    with locked(ready / ".arty"):
+        assert cli.has_project_setup(tools.Workspace(ready))
+
+
+def test_locking_a_trusted_settings_file_counts_as_a_change(ready):
+    path = made(ready / ".arty" / "settings.json", "{}")
+    before = cli.setup_fingerprint(tools.Workspace(ready))
+    with locked(path):
+        assert cli.setup_fingerprint(tools.Workspace(ready)) != before

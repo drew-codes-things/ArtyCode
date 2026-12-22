@@ -55,6 +55,8 @@ SEARCH_WAS_CUT = ("This folder is too big to search, so its subfolders can hold 
                   "won't be followed.")
 REPO_MAP_FOLDER = "repomap"
 FINGERPRINTED_FILES = (hooks.PROJECT_FOLDER / hooks.SETTINGS_FILE, mcp.PROJECT_FILE)
+SETUP_PLACES = (commands.PROJECT_COMMANDS, skills.PROJECT_SKILLS, helpers.PROJECT_HELPERS, *FINGERPRINTED_FILES)
+LOCKED_CONTENT = b"\0locked\0"
 SETUP_CHANGED_BEFORE_SAVE = ("This folder's settings or MCP servers changed since you trusted it, so you'll be "
                              "asked about them again next time.")
 BRANCH_CHECK_SECONDS = 5.0
@@ -136,6 +138,8 @@ def with_named_worktree(argv: list[str]) -> list[str]:
 
 def has_project_setup(workspace) -> bool:
     root = workspace.root
+    if any(own_files.is_locked(root / place) for place in SETUP_PLACES):
+        return True
     return (bool(memory.project_note_files(root)) or memory.scan_nested_notes(root).needs_asking
             or (root / commands.PROJECT_COMMANDS).is_dir()
             or (root / skills.PROJECT_SKILLS).is_dir() or (root / helpers.PROJECT_HELPERS).is_dir()
@@ -148,7 +152,10 @@ def setup_fingerprint(workspace) -> str:
     for name in FINGERPRINTED_FILES:
         path = workspace.root / name
         digest.update(f"{name.as_posix()}\0".encode())
-        digest.update(path.read_bytes() if path.is_file() else b"\0absent\0")
+        if own_files.is_locked(path):
+            digest.update(LOCKED_CONTENT)
+        else:
+            digest.update(path.read_bytes() if path.is_file() else b"\0absent\0")
     return digest.hexdigest()
 
 
@@ -199,7 +206,7 @@ def settings_files(workspace) -> list[own_files.OwnFile]:
     found = []
     for path in (workspace.root / name for name in FINGERPRINTED_FILES):
         with contextlib.suppress(own_files.Refused):
-            found += [own_files.read(workspace.root, path)] if path.is_file() else []
+            found += [own_files.read(workspace.root, path)] if own_files.is_there_file(path) else []
     return found
 
 
@@ -275,7 +282,7 @@ def project_notes_allowed(workspace, personal: Path, terminal: Terminal) -> bool
 
 def setup_allowed(workspace, personal: Path, terminal: Terminal, fingerprint: str) -> bool:
     lacks_record = memory.lacks_fingerprint(personal, workspace.root)
-    if lacks_record and not any((workspace.root / name).is_file() for name in FINGERPRINTED_FILES):
+    if lacks_record and not any(own_files.is_there_file(workspace.root / name) for name in FINGERPRINTED_FILES):
         memory.trust(personal, workspace.root, fingerprint)
     state = memory.trust_state(personal, workspace.root, fingerprint)
     if state == memory.TRUSTED:
