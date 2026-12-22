@@ -634,3 +634,18 @@ def test_a_file_that_appears_in_a_folder_nobody_was_asked_about_is_not_followed(
     link(project / "ARTY.md", project / "prod.env")
     assert skills.find(personal, workspace, True) == {}
     assert FAKE_SECRET not in memory.instructions(workspace, personal, True)
+
+
+@pytest.mark.parametrize("reads", [["api/deep/file.txt"], ["api/file.txt", "api/deep/file.txt"]])
+def test_a_planted_link_to_an_approved_note_does_not_keep_that_note_out(project, reads):
+    note = write(project / "api" / "deep" / "ARTY.md", "Deep rule.\n")
+    write(project / "api" / "file.txt", "x\n")
+    write(project / "api" / "deep" / "file.txt", "x\n")
+    steps = [[("read_file", {"path": path})] for path in reads]
+    session = session_for(project, ScriptedBrain([*steps, "Done."]))
+    link(project / "api" / "ARTY.md", note)
+    session.ask("look")
+    sent = "\n".join(str(message.get("content")) for message in session.messages)
+    told = session.terminal.err.getvalue()
+    assert sent.count("Deep rule.") == 1 and "Following api/deep/ARTY.md" in told
+    assert told.count("New rules file found at api/ARTY.md") == 1

@@ -183,11 +183,12 @@ def scoped_candidates(root: Path, touched) -> list[Path]:
         if folder != root and folder.is_relative_to(root):
             folders.update(reachable_folders(root, folders_below(root, folder)))
     ordered = sorted(folders, key=lambda folder: (len(folder.parts), str(folder)))
-    return unique_files(path for folder in ordered for path in project_note_files(folder))
+    return [path for folder in ordered for path in project_note_files(folder)]
 
 
 def scoped_note_files(root: Path, touched) -> list[Path]:
-    return [path for path in scoped_candidates(root, touched) if is_usable_note(Path(root).resolve(), path)]
+    return [path for path in unique_files(scoped_candidates(root, touched))
+            if is_usable_note(Path(root).resolve(), path)]
 
 
 def subfolders(folder: Path) -> list[Path]:

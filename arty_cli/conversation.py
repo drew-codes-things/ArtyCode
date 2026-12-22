@@ -296,8 +296,8 @@ class Conversation:
         self.touched |= self.paths_in_steps()
         already = {path.resolve() for path in memory.memory_files(self.workspace, self.personal)} | self.scoped_seen
         wanted = memory.scoped_candidates(self.workspace.root, self.touched)
-        fresh = [path for path in wanted if path.resolve() not in already]
-        self.scoped_seen |= {path.resolve() for path in fresh}
+        fresh = [path for path in wanted if already.isdisjoint((path.resolve(), Path(memory.note_key(path))))]
+        self.scoped_seen |= {Path(memory.note_key(path)) for path in fresh}
         return fresh
 
     def is_approved_note(self, read: memory.NoteRead) -> bool:
@@ -313,15 +313,16 @@ class Conversation:
         self.terminal.note(lead.format(path=shown), "error")
 
     def approved_reads(self, found: list[Path]) -> list[memory.NoteRead]:
-        approved = []
+        approved = {}
         for read in (memory.read_note(path, self.workspace.root) for path in found):
             if read.problem:
                 self.terminal.note(read.problem, "error")
             elif self.is_approved_note(read):
-                approved.append(read)
+                approved.setdefault(read.path.resolve(), read)
             else:
                 self.tell_unapproved(read)
-        return approved
+        self.scoped_seen |= set(approved)
+        return list(approved.values())
 
     def load_scoped_notes(self) -> None:
         if not self.project_trusted:
