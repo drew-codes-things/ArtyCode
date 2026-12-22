@@ -153,6 +153,10 @@ EVERYTHING_INSIDE = "*"
 EMPTY_PATH = "the path names nothing once ~, ./ and .. are worked out (write the folder or file it should cover)"
 RULE_ASK_MARK = "\0rule-ask:"
 RULE_ASK_QUESTION = "A permission rule in the settings asks before this: {call}. Allow it?"
+UNREAD_RULES = ("Couldn't read {path}, so its permission rules and hooks are unknown: ArtyCode asks before every "
+                "action")
+UNREAD_IN_AUTO = ("Refused: a settings file can't be read, so every action has to be asked about, and auto mode "
+                  "never asks")
 RULE_ASKED_IN_AUTO = ("A permission rule in the settings says to ask before this, and auto mode never asks, so it "
                       "wasn't done. Don't try another way round it; tell the user, who can do it themselves or switch "
                       "to another mode.")
@@ -1851,6 +1855,7 @@ class Rules:
         self.deny = list(deny)
         self.said = [SaidRule(ALLOW_WORD, rule) for rule in allow] + [SaidRule(ASK_WORD, rule) for rule in ask]
         self.sources = {}
+        self.unread = False
 
     @classmethod
     def from_lists(cls, allow: list[str], deny: list[str]) -> "Rules":
@@ -1901,6 +1906,8 @@ class Rules:
         return self.last_said(name, target, [target, *program_runs(target)]) == ALLOW_WORD
 
     def asks(self, name: str, target: str) -> bool:
+        if self.unread:
+            return True
         if not self.ask:
             return False
         if name != "run_command":
@@ -2091,9 +2098,13 @@ def rules_in(path: Path, root: Path, linked_within: Path | None = None) -> tuple
 
 def load_rules(personal_folder: Path, workspace, include_project: bool) -> tuple[Rules, list[str]]:
     personal = Path(personal_folder) / SETTINGS_FILE
-    places = ([(workspace.root / PROJECT_SETTINGS, workspace.root)] if include_project else []) + [(personal, None)]
+    project = workspace.root / PROJECT_SETTINGS
+    places = ([(project, workspace.root)] if include_project else []) + [(personal, None)]
     rules, skipped, stopping = Rules(), [], []
-    for path, linked_within in places:
+    for path in filter(own_files.is_locked, (project, personal)):
+        rules.unread = True
+        skipped.append(UNREAD_RULES.format(path=path))
+    for path, linked_within in ((path, within) for path, within in places if not own_files.is_locked(path)):
         found, problems = rules_in(path, workspace.root, linked_within)
         for word, rule in found:
             rules.add(word, rule, str(path))
@@ -2269,6 +2280,8 @@ class Gate:
             return UNCHECKABLE_COMMAND
         if not self.runs_like_auto():
             return None
+        if self.rules.unread:
+            return UNREAD_IN_AUTO
         if self.rules.cannot_check_asks(name, target, folder):
             return UNCHECKABLE_ASKED
         return RULE_ASKED_IN_AUTO if self.rules.asks(name, target) else None
@@ -2280,7 +2293,7 @@ class Gate:
 
     def confirm_rule_ask(self, name: str, arguments: dict) -> str | None:
         target = call_target(self.workspace, name, arguments)
-        remembered = f"{RULE_ASK_MARK}{name}:{target}"
+        remembered = "" if self.rules.unread else f"{RULE_ASK_MARK}{name}:{target}"
         if remembered in self.always:
             return None
         changes = name in tools.CHANGING_TOOLS

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from arty_cli import cli, commands, memory, own_files, settings, skills, tools
+from arty_cli import cli, commands, hooks, lint, mcp, memory, own_files, permissions, repomap, sandbox, settings, skills, tools
 from tests.test_cli import FakeBrain, ready
 
 pytestmark = pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
@@ -94,3 +94,71 @@ def test_a_locked_folder_inside_a_skill_does_not_stop_loading_it(tmp_path):
     found = {"one": skills.Skill("one", "", tmp_path / "one", "body", "yours")}
     with locked(tmp_path / "one" / "extra", LIST_ONLY):
         assert skills.loaded(found, "one").startswith("body")
+
+
+DENY_READS = '{"permissions": {"deny": ["read_file"]}}'
+
+
+def answering(answer, asked):
+    def ask(question, *_rest):
+        asked.append(question)
+        return answer
+    return ask
+
+
+def gate_over(project, answer, asked, mode=permissions.DEFAULT, include_project=True):
+    workspace = tools.Workspace(project)
+    gate = permissions.Gate(workspace, answering(answer, asked), mode=mode)
+    gate.rules, notes = permissions.load_rules(settings.config_dir(), workspace, include_project)
+    return gate, notes
+
+
+def rules_file(ready, which):
+    base = ready / ".arty" if which != "personal" else settings.config_dir()
+    return made(base / "settings.json", DENY_READS)
+
+
+@pytest.mark.parametrize("which, blocked", [("personal", "file"), ("project", "file"), ("project", "folder")])
+def test_unreadable_rules_make_every_action_ask(ready, which, blocked):
+    path = rules_file(ready, which)
+    made(ready / "a.txt")
+    asked = []
+    with locked(path if blocked == "file" else path.parent):
+        gate, notes = gate_over(ready, permissions.ALWAYS, asked, mode=permissions.ALLOW_ALL,
+                                include_project=which != "personal")
+        assert gate.check("read_file", {"path": "a.txt"}) is None
+        assert gate.check("read_file", {"path": "a.txt"}) is None
+    assert len(asked) == 2
+    assert len(notes) == 1 and "settings.json" in notes[0] and "every action" in notes[0]
+
+
+def test_unreadable_rules_refuse_everything_in_auto_mode(ready):
+    asked = []
+    with locked(rules_file(ready, "personal")):
+        gate, _notes = gate_over(ready, permissions.YES, asked, mode=permissions.AUTO)
+        assert gate.check("read_file", {"path": "a.txt"}) or gate.rule_refusal("read_file", {"path": "a.txt"})
+    assert asked == []
+
+
+def test_an_unreadable_settings_file_is_not_reported_again_for_hooks_or_servers(ready):
+    workspace = tools.Workspace(ready)
+    with locked(rules_file(ready, "project")):
+        assert hooks.load(settings.config_dir(), workspace, True)[1] == []
+        assert mcp.configs(settings.config_dir(), workspace, True) == ([], [])
+        config = settings.Settings()
+        assert settings.with_project_profiles(config, ready, True) == config
+
+
+def test_an_unreadable_server_file_starts_no_server_and_says_so(ready):
+    with locked(made(ready / ".arty" / "mcp.json", "{}")):
+        found, problems = mcp.configs(settings.config_dir(), tools.Workspace(ready), True)
+    assert found == [] and len(problems) == 1
+
+
+@pytest.mark.parametrize("which", ["personal", "project"])
+def test_unreadable_switches_fall_back_to_the_strict_side(ready, which):
+    with locked(rules_file(ready, which)):
+        personal = settings.config_dir()
+        assert not lint.wanted(personal, ready, True)
+        assert not repomap.wanted(personal, ready, True)
+        assert sandbox.chosen(personal, ready, True, False).mode == sandbox.REQUIRED

@@ -107,6 +107,8 @@ def exposed_name(server: str, tool: str) -> str:
 
 
 def read_table(path: Path, root: Path | None = None) -> tuple[dict, list[str]]:
+    if own_files.is_locked(path):
+        return {}, [] if path.name == SETTINGS_FILE else [f"Couldn't read {path}, so none of its servers are started"]
     if not path.is_file():
         return {}, []
     try:

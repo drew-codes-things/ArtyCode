@@ -19,7 +19,14 @@ def project_value(project_root: Path, name: str):
     return value_in(Path(project_root) / PROJECT_SETTINGS, name, project_root)
 
 
+def consulted(personal_folder: Path, project_root: Path, include_project: bool) -> list[Path]:
+    project = [Path(project_root) / PROJECT_SETTINGS] if include_project else []
+    return [Path(personal_folder) / SETTINGS_FILE, *project]
+
+
 def is_on(personal_folder: Path, project_root: Path, include_project: bool, name: str) -> bool:
+    if any(map(own_files.is_locked, consulted(personal_folder, project_root, include_project))):
+        return False
     values = [value_in(Path(personal_folder) / SETTINGS_FILE, name)]
     if include_project:
         values.append(project_value(project_root, name))

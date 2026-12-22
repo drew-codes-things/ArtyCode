@@ -376,7 +376,7 @@ def load(path: Path | None = None, environ=os.environ) -> Settings:
 
 def with_project_profiles(config: Settings, root: Path, trusted: bool) -> Settings:
     path = Path(root) / PROJECT_SETTINGS
-    if not trusted or not path.exists():
+    if not trusted or own_files.is_locked(path) or not path.exists():
         return config
     return replace(config, project_model_overrides=stored_overrides_in(
         stored_object(path, root).get("model_overrides", []), path))

@@ -8,7 +8,7 @@ import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from arty_cli import admin, sandbox_windows, secret_files, settings, switches, tools
+from arty_cli import admin, own_files, sandbox_windows, secret_files, settings, switches, tools
 
 SWITCH = "sandbox"
 NETWORK_SWITCH = "sandboxNetwork"
@@ -134,6 +134,8 @@ def chosen(personal_folder: Path, project_root: Path, include_project: bool, ask
     modes = [mode_of(switches.value_in(personal_file, SWITCH)), ON if asked else OFF]
     if include_project:
         modes.append(mode_of(switches.project_value(project_root, SWITCH)))
+    if any(map(own_files.is_locked, switches.consulted(personal_folder, project_root, include_project))):
+        modes.append(REQUIRED)
     network = switches.value_in(personal_file, NETWORK_SWITCH) is True
     return Choice(max(modes, key=STRENGTH.get), network)
 
