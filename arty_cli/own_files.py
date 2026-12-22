@@ -79,8 +79,10 @@ def shown_name(name: str) -> str:
 
 
 def name_of(root: Path, path: Path) -> str:
-    path = Path(path)
-    return path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path)
+    try:
+        return Path(path).relative_to(root).as_posix()
+    except ValueError:
+        return str(path)
 
 
 def checked_place(root: Path, path: Path) -> tuple[Path, bool]:
@@ -90,10 +92,12 @@ def checked_place(root: Path, path: Path) -> tuple[Path, bool]:
         real = Path(path).resolve()
     except RuntimeError:
         raise Refused(LINK_LOOP.format(name=shown)) from None
-    if not real.is_relative_to(real_root):
-        raise Refused(OUTSIDE.format(name=shown))
+    try:
+        inside = real.relative_to(real_root)
+    except ValueError:
+        raise Refused(OUTSIDE.format(name=shown)) from None
     linked = real != real_root / name
-    if linked and secret_files.is_secret_place(real.relative_to(real_root)):
+    if linked and secret_files.is_secret_place(inside):
         raise Refused(SECRET.format(name=shown))
     return real, linked
 
