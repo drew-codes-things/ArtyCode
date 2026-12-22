@@ -34,6 +34,22 @@ def ignore_each(root, paths):
         ignores.is_ignored(path)
 
 
+SEGMENT_MATCHES = 300_000
+PLAIN_LOOKUPS = 40_000
+PLAIN_RULES_OF_EACH_KIND = 600
+
+
+def bare_match(name, expression):
+    return expression.match(name) is not None
+
+
+def bare_lookup(names, suffixes, paths, inside, name):
+    best = max(names.get(name, -1), paths.get(inside, -1))
+    for start in range(len(name) + 1):
+        best = max(best, suffixes.get(name[start:], -1))
+    return best
+
+
 def files_and_folders_under(root):
     return sum(1 for _ in root.rglob("*"))
 
@@ -67,6 +83,35 @@ def test_the_tools_still_list_what_a_deeply_nested_file_defines(tmp_path, source
     workspace = workspace_for(tmp_path)
     assert f"table.py:" in ask(workspace, "impact", target=name)
     assert f"{name}" in ask(workspace, "search_code", query=name)
+
+
+def test_one_segment_match_costs_about_one_regex_match():
+    expression = codesearch.compiled_segment("*a*b*c")
+
+    def match_repeatedly(match):
+        for _ in range(SEGMENT_MATCHES):
+            match("abc", expression)
+
+    assert_costs_like(lambda: match_repeatedly(codesearch.segment_matches), lambda: match_repeatedly(bare_match))
+
+
+def test_a_plain_rule_lookup_costs_about_a_few_dictionary_reads(tmp_path):
+    numbers = range(PLAIN_RULES_OF_EACH_KIND)
+    names = {f"name{number}": number for number in numbers}
+    suffixes = {f".end{number}": number for number in numbers}
+    paths = {f"folder/path{number}": number for number in numbers}
+    lines = [*names, *(f"*{suffix}" for suffix in suffixes), *paths]
+    matcher = codesearch.PlainMatcher(list(enumerate(map(codesearch.ignore_rule, lines))))
+    ignores = codesearch.Ignores(tmp_path)
+    inside, name = "src/app/module.py", "module.py"
+
+    def look_up_repeatedly(lookup):
+        for _ in range(PLAIN_LOOKUPS):
+            lookup()
+
+    assert matcher.lookup("folder/path7", "path7", ignores) == lines.index("folder/path7")
+    assert_costs_like(lambda: look_up_repeatedly(lambda: matcher.lookup(inside, name, ignores)),
+                      lambda: look_up_repeatedly(lambda: bare_lookup(names, suffixes, paths, inside, name)))
 
 
 def test_a_gitignore_with_a_slow_looking_pattern_is_answered_at_once(tmp_path):
