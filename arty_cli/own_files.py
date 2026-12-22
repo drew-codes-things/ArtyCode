@@ -1,8 +1,11 @@
+import ctypes
 import errno
 import hashlib
 import os
 import re
 import stat
+import sys
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,6 +24,8 @@ SHARED_NAME = "the same file also has another name on this disk"
 SHARED_MARK = "//shared"
 PLAIN_NAME = re.compile(r"[\w./@+,=:~#%-]+", re.ASCII)
 QUOTE = '"'
+LONG_START, LONG_SHARE_START, SHARE_START = "\\\\?\\", "\\\\?\\UNC\\", "\\\\"
+LONGEST_WINDOWS_PATH = 32_768
 FOLDER_FLAGS = getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0)
 NO_LINK = getattr(os, "O_NOFOLLOW", 0)
 FILE_FLAGS = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -105,7 +110,28 @@ def opened_beneath(root: Path, inside: Path) -> int:
         os.close(held)
 
 
+def without_long_start(place: str) -> str:
+    if place.startswith(LONG_SHARE_START):
+        return SHARE_START + place.removeprefix(LONG_SHARE_START)
+    return place.removeprefix(LONG_START)
+
+
+def opened_place(descriptor: int) -> Path | None:
+    if sys.platform != "win32":
+        return None
+    import msvcrt
+    final_path = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+    final_path.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    final_path.restype = wintypes.DWORD
+    place = ctypes.create_unicode_buffer(LONGEST_WINDOWS_PATH)
+    length = final_path(msvcrt.get_osfhandle(descriptor), place, LONGEST_WINDOWS_PATH, 0)
+    return Path(without_long_start(place.value)) if 0 < length < LONGEST_WINDOWS_PATH else None
+
+
 def is_same_open_file(descriptor: int, real: Path) -> bool:
+    place = opened_place(descriptor)
+    if place is not None:
+        return place == Path(without_long_start(str(real)))
     again = os.open(real, FILE_FLAGS)
     try:
         return os.path.sameopenfile(descriptor, again) and real.resolve() == real

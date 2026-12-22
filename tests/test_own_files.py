@@ -228,6 +228,67 @@ def test_a_swap_between_the_check_and_the_read_does_not_win(project, monkeypatch
         assert own_files.read(project, project / "ARTY.md").text == "Fine.\n"
 
 
+def swapped_note(project, monkeypatch):
+    from arty_cli import own_files
+    secret = secret_at(project, ".env")
+    note = write(project / "docs" / "ARTY.md", "Fine.\n")
+    checked = own_files.checked_place
+
+    def swap_back():
+        if note.is_symlink():
+            note.unlink()
+            write(note, "Fine.\n")
+
+    def swapped_after_the_check(root, path):
+        found = checked(root, path)
+        note.unlink()
+        link(note, secret)
+        return found
+
+    monkeypatch.setattr(own_files, "OPENS_BENEATH", False)
+    monkeypatch.setattr(own_files, "checked_place", swapped_after_the_check)
+    return own_files, note, swap_back
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/fd"), reason="the place of an open file is read from /proc")
+def test_a_swap_undone_after_the_second_open_does_not_win(project, monkeypatch):
+    own_files, note, swap_back = swapped_note(project, monkeypatch)
+    compared = os.path.sameopenfile
+
+    def undone_after_comparing(one, other):
+        same = compared(one, other)
+        swap_back()
+        return same
+
+    monkeypatch.setattr(os.path, "sameopenfile", undone_after_comparing)
+    monkeypatch.setattr(own_files, "opened_place", lambda held: type(note)(os.readlink(f"/proc/self/fd/{held}")),
+                        raising=False)
+    with pytest.raises(own_files.Refused):
+        own_files.read(project, note)
+
+
+def test_a_swap_undone_after_the_first_open_does_not_win(project, monkeypatch):
+    own_files, note, swap_back = swapped_note(project, monkeypatch)
+    opened = os.open
+
+    def undone_after_opening(*given, **options):
+        held = opened(*given, **options)
+        monkeypatch.setattr(os, "open", opened)
+        swap_back()
+        return held
+
+    monkeypatch.setattr(os, "open", undone_after_opening)
+    with pytest.raises(own_files.Refused):
+        own_files.read(project, note)
+
+
+@pytest.mark.parametrize("place, plain", [("\\\\?\\C:\\work\\a.md", "C:\\work\\a.md"), ("C:\\work\\a.md", "C:\\work\\a.md"),
+                                          ("\\\\?\\UNC\\host\\share\\a.md", "\\\\host\\share\\a.md")])
+def test_the_long_form_of_a_windows_path_is_the_same_place(place, plain):
+    from arty_cli import own_files
+    assert own_files.without_long_start(place) == plain
+
+
 def test_a_folder_swapped_for_a_link_after_the_check_does_not_win(project, monkeypatch):
     from arty_cli import own_files
     outside = write(project.parent / "other" / "ARTY.md", FAKE_SECRET).parent

@@ -1,3 +1,4 @@
+import os
 import sys
 from pathlib import Path
 
@@ -34,3 +35,17 @@ def test_letter_case_does_not_make_a_plain_file_look_like_a_link(tmp_path):
     (root / "arty.md").write_text("Fine.\n")
     assert own_files.read(root, root / "ARTY.md").linked is False
     assert own_files.read(Path(str(root).upper()), Path(str(root).upper()) / "ARTY.md").linked is False
+
+
+def test_the_place_of_an_open_file_is_its_real_path_also_through_a_junction_and_a_second_name(tmp_path):
+    root = (tmp_path / "Project").resolve()
+    (root / "docs").mkdir(parents=True)
+    note = root / "docs" / "ARTY.md"
+    note.write_text("Fine.\n")
+    os.link(note, root / "docs" / "AGENTS.md")
+    junction(root / "docs", root / "inside")
+    for asked, real in ((note, note), (root / "docs" / "AGENTS.md", root / "docs" / "AGENTS.md"),
+                        (root / "inside" / "ARTY.md", note)):
+        with open(asked, "rb") as held:
+            assert own_files.opened_place(held.fileno()) == real
+        assert own_files.read(root, asked).text.strip() == "Fine."
