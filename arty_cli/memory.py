@@ -86,7 +86,11 @@ def trust_state(personal_folder: Path, project: Path, fingerprint: str = NOT_REC
     if folder not in folders:
         return UNKNOWN
     recorded = folders[folder]
-    return TRUSTED if NOT_RECORDED in (recorded, fingerprint) or recorded == fingerprint else CHANGED
+    return TRUSTED if fingerprint in (NOT_RECORDED, recorded) else CHANGED
+
+
+def lacks_fingerprint(personal_folder: Path, project: Path) -> bool:
+    return trusted_folders(personal_folder).get(str(Path(project).resolve())) == NOT_RECORDED
 
 
 def is_trusted(personal_folder: Path, project: Path, fingerprint: str = NOT_RECORDED) -> bool:

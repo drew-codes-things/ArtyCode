@@ -740,3 +740,34 @@ def test_settings_planted_while_a_question_is_open_are_asked_about(project, pers
     assert len(asked) == 2 and trusted is (last_answer == "y")
     assert "  .arty/settings.json" in terminal.err.getvalue().splitlines()
     assert len(hooks.load(personal, workspace, trusted)[0].listed()) == trusted
+
+
+def trusted_in_the_oldest_format(project, personal):
+    write(personal / memory.TRUST_FILE, json.dumps([str(project.resolve())]))
+
+
+def test_a_folder_trusted_without_a_settings_record_asks_once_about_its_settings(project, personal, monkeypatch):
+    write(project / ".arty" / "settings.json", PLANTED_HOOKS)
+    trusted_in_the_oldest_format(project, personal)
+    _text, asked, told = start(project, personal, monkeypatch, "n")
+    assert len(asked) == 1 and "  .arty/settings.json" in told.splitlines() and "no record" in told
+    assert start(project, personal, monkeypatch, "y")[1] != []
+    assert start(project, personal, monkeypatch, "n")[1] == []
+
+
+def test_a_folder_trusted_without_a_settings_record_loads_no_hooks_without_a_terminal(project, personal, monkeypatch):
+    write(project / ".arty" / "settings.json", PLANTED_HOOKS)
+    trusted_in_the_oldest_format(project, personal)
+    monkeypatch.setattr(screen, "is_interactive", lambda: False)
+    terminal = cli.Terminal(io.StringIO(), io.StringIO())
+    assert cli.project_notes_allowed(tools.Workspace(project), personal, terminal) is False
+
+
+def test_a_folder_trusted_without_a_settings_record_and_with_no_settings_notices_later_ones(project, personal,
+                                                                                         monkeypatch):
+    write(project / "ARTY.md", "Use tabs.\n")
+    trusted_in_the_oldest_format(project, personal)
+    text, asked, _told = start(project, personal, monkeypatch, "n")
+    assert "Use tabs." in text and asked == []
+    write(project / ".arty" / "settings.json", PLANTED_HOOKS)
+    assert len(start(project, personal, monkeypatch, "n")[1]) == 1

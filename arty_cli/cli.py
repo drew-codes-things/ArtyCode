@@ -43,6 +43,9 @@ CHANGED_QUESTION = ("This folder's hooks, MCP servers or permission rules (.arty
                     "changed since you trusted it, so they may run different programs now. Trust it again? [y/n]: ")
 NOTES_QUESTION = "Follow them? [y/n]: "
 SETUP_LEAD = "Saying yes lets ArtyCode use these files, now or when the work reaches their folder:"
+SETTINGS_NOT_RECORDED = ("You trusted this folder with an older version that kept no record of its hooks, MCP servers and "
+                         "permission rules:")
+NOT_RECORDED_QUESTION = "They may run programs on this computer. Do you still trust this folder? [y/n]: "
 SETTINGS_CHANGED = "This folder's hooks or MCP servers changed since you trusted it."
 MORE_FILES = "and {count} more notes, commands, skills or helpers, none of them a link"
 LINK_COUNT = "Files that lead somewhere else, listed last: {count}"
@@ -268,6 +271,9 @@ def project_notes_allowed(workspace, personal: Path, terminal: Terminal) -> bool
 
 
 def setup_allowed(workspace, personal: Path, terminal: Terminal, fingerprint: str) -> bool:
+    lacks_record = memory.lacks_fingerprint(personal, workspace.root)
+    if lacks_record and not any((workspace.root / name).is_file() for name in FINGERPRINTED_FILES):
+        memory.trust(personal, workspace.root, fingerprint)
     state = memory.trust_state(personal, workspace.root, fingerprint)
     if state == memory.TRUSTED:
         review_nested_notes(workspace, personal, terminal, fingerprint)
@@ -281,11 +287,12 @@ def setup_allowed(workspace, personal: Path, terminal: Terminal, fingerprint: st
                       "Start ArtyCode here in a terminal to trust it.", "error")
         return False
     if state == memory.CHANGED:
-        tell_files(terminal, SETTINGS_CHANGED, [], settings_files(workspace))
+        tell_files(terminal, SETTINGS_NOT_RECORDED if lacks_record else SETTINGS_CHANGED, [], settings_files(workspace))
     else:
         notes, marks = shown_setup(workspace, terminal)
+    changed_question = NOT_RECORDED_QUESTION if lacks_record else CHANGED_QUESTION
     try:
-        answer = terminal.asked(CHANGED_QUESTION if state == memory.CHANGED else TRUST_QUESTION).strip().lower()
+        answer = terminal.asked(changed_question if state == memory.CHANGED else TRUST_QUESTION).strip().lower()
     except (EOFError, KeyboardInterrupt):
         answer = ""
     if answer in ("y", "yes"):
