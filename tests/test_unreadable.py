@@ -323,3 +323,20 @@ def test_a_windows_write_refused_for_its_name_makes_no_folder(tmp_path, monkeypa
     with pytest.raises(OSError), held_windows.held_parent(tmp_path, ("new", "file:stream"), True):
         pass
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("blocked, bits", [("secret.txt", NO_ACCESS), ("sub", NO_ACCESS), ("sub", LIST_ONLY)])
+def test_search_skips_what_it_cannot_read_and_says_so(tmp_path, blocked, bits):
+    for name in ("open.txt", "secret.txt", "sub/inner.txt"):
+        made(tmp_path / name, "wanted\n")
+    with locked(tmp_path / blocked, bits):
+        found = tools.search(tools.Workspace(tmp_path), "wanted")
+    assert "open.txt:1" in found and "1 file or folder could not be read" in found
+
+
+@pytest.mark.parametrize("asked", ["sub", "sub/inner.txt"])
+def test_search_of_a_locked_place_says_it_could_not_be_read(tmp_path, asked):
+    made(tmp_path / "sub" / "inner.txt", "wanted\n")
+    with locked(tmp_path / "sub"):
+        found = tools.search(tools.Workspace(tmp_path), "wanted", asked)
+    assert "No matches" in found and "could not be read" in found

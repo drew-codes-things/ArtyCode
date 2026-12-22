@@ -941,11 +941,6 @@ def searched_files(workspace, folder: Path, glob: str, ignores: Ignores, unreada
     return found
 
 
-def unreadable_notes(count: int) -> list[str]:
-    what = "file or folder could not be read and was" if count == 1 else "files or folders could not be read and were"
-    return [f"{count} {what} not searched."] if count else []
-
-
 def exact_pattern(query: str) -> str:
     try:
         re.compile(query)
@@ -1007,7 +1002,7 @@ def search_code(workspace, query, path=".", glob="*"):
     meaning = [found for _, found in ranked_by_meaning(index, asked, in_scope)
                if (found.file, found.line) not in shown_places][:MAX_MEANING_MATCHES]
     if not (texts or named or meaning):
-        return "\n".join([f"No matches for {query} (exact or by meaning).", *unreadable_notes(len(unreadable))])
+        return "\n".join([f"No matches for {query} (exact or by meaning).", *tools.unreadable_notes(len(unreadable))])
     out = [f"search_code {asked!r}. Meaning method: {MEANING_METHOD}."]
     if named:
         out += ["Definitions named exactly that:", *[f"  {definition_line(found)}" for found in named]]
@@ -1020,7 +1015,7 @@ def search_code(workspace, query, path=".", glob="*"):
     if meaning:
         out += ["Related by meaning (names, paths, docstrings):", *[f"  {definition_line(found)}" for found in meaning]]
     out.extend(note for note in index_notes(index))
-    out.extend(unreadable_notes(len(unreadable)))
+    out.extend(tools.unreadable_notes(len(unreadable)))
     if ignores.limited and IGNORE_BUDGET_NOTE not in out:
         out.append(IGNORE_BUDGET_NOTE)
     return tools.clipped("\n".join(out), workspace.result_chars)

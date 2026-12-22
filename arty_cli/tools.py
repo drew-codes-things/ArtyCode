@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import admin, asked_call, docked, held_windows, link_safety, settings, wake, webfetch
+from arty_cli import admin, asked_call, docked, held_windows, link_safety, own_files, settings, wake, webfetch
 
 DEFAULT_RESULT_CHARS = 16_000
 TRANSCRIPT_TOOL = "search_transcripts"
@@ -1125,10 +1125,10 @@ def is_linked_out(workspace, folder: Path, candidate: Path) -> bool:
     return folder.is_relative_to(workspace.root) and not candidate.resolve().is_relative_to(workspace.root)
 
 
-def project_files(workspace, folder: Path, pattern: list[str]) -> list[Path]:
+def project_files(workspace, folder: Path, pattern: list[str], on_error=None) -> list[Path]:
     deepest = None if ANY_FOLDERS in pattern else len(pattern) - 1
     found = []
-    for current, folders, files in os.walk(folder):
+    for current, folders, files in os.walk(folder, onerror=on_error):
         depth = len(Path(current).relative_to(folder).parts)
         folders[:] = [] if deepest is not None and depth >= deepest else [
             name for name in folders if name not in SKIPPED_FOLDERS]
@@ -1161,8 +1161,16 @@ def matches_glob(name: str, relative: str, glob: str) -> bool:
     return any(fnmatch.fnmatch(name, spelling) or fnmatch.fnmatch(relative, spelling) for spelling in glob_spellings(glob))
 
 
-def searched_files(workspace, target: Path) -> list[Path]:
-    return [target] if target.is_file() else project_files(workspace, target, [ANY_FOLDERS, "*"])
+def searched_files(workspace, target: Path, unreadable: list) -> list[Path]:
+    if own_files.is_locked(target):
+        unreadable.append(target)
+        return []
+    return [target] if target.is_file() else project_files(workspace, target, [ANY_FOLDERS, "*"], unreadable.append)
+
+
+def unreadable_notes(count: int) -> list[str]:
+    what = "file or folder could not be read and was" if count == 1 else "files or folders could not be read and were"
+    return [f"{count} {what} not searched."] if count else []
 
 
 SEARCH_SECONDS = 10
@@ -1258,9 +1266,18 @@ def search(workspace, pattern, path=".", glob="*"):
         re.compile(pattern)
     except re.error as error:
         raise ToolError(f"bad pattern: {error}") from None
-    files = [candidate for candidate in searched_files(workspace, workspace.resolve(path))
-             if matches_glob(candidate.name, workspace.shown(candidate), glob)
-             and candidate.stat().st_size <= MAX_SEARCHED_FILE_BYTES]
+    unreadable, files = [], []
+    for candidate in searched_files(workspace, workspace.resolve(path), unreadable):
+        if not matches_glob(candidate.name, workspace.shown(candidate), glob):
+            continue
+        if own_files.is_locked(candidate):
+            unreadable.append(candidate)
+        elif candidate.stat().st_size <= MAX_SEARCHED_FILE_BYTES:
+            files.append(candidate)
+    return "\n".join([matched_text(workspace, pattern, files), *unreadable_notes(len(unreadable))])
+
+
+def matched_text(workspace, pattern: str, files: list[Path]) -> str:
     if not files:
         return f"No matches for {pattern}"
     matches, used = [], 0
