@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import admin, docked, settings, wake, webfetch
+from arty_cli import admin, docked, held_windows, link_safety, settings, wake, webfetch
 
 DEFAULT_RESULT_CHARS = 16_000
 TRANSCRIPT_TOOL = "search_transcripts"
@@ -77,7 +77,7 @@ NEW_FILE_MODE = 0o666
 POWERSHELL_EXIT_CODE = "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }"
 OWN_HIDDEN_CONSOLE = 0x08000000
 POWERSHELL_UTF8_OUTPUT = "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }; "
-TEMPORARY_FILE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+TEMPORARY_FILE_FLAGS = link_safety.flags("O_WRONLY", "O_CREAT", "O_EXCL", "O_NOFOLLOW")
 TRUE_WORDS = ("true", "yes", "1")
 JSON_TYPES = {"array": list, "object": dict}
 CLOSEST_CONTEXT_LINES = 2
@@ -90,8 +90,8 @@ BARE_MISS = f"{NOT_FOUND}; read the file again and copy the text exactly"
 LINKED_PLACE = "{place} is a link (to {target}), so ArtyCode doesn't write through it"
 LINKED_WHILE_WRITING = ("a folder on the way to {place} is a link or changed while ArtyCode was writing, so nothing was "
                         "written")
-HELD_FOLDER_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-NO_LINK_FOLDER_FLAGS = HELD_FOLDER_FLAGS | getattr(os, "O_NOFOLLOW", 0)
+HELD_FOLDER_FLAGS = link_safety.flags("O_RDONLY", "O_DIRECTORY")
+NO_LINK_FOLDER_FLAGS = link_safety.flags("O_RDONLY", "O_DIRECTORY", "O_NOFOLLOW")
 LINK_ERRORS = (errno.ELOOP, errno.ENOTDIR)
 WRITES_BENEATH = sys.platform != "win32" and os.open in os.supports_dir_fd
 MAX_LINK_HOPS = 40
@@ -348,12 +348,6 @@ def read_text(path: Path) -> str:
         raise ToolError(f"{path} is not a text file") from None
 
 
-def created_beside(path: Path) -> Path:
-    temporary = path.parent / f".{path.name}.{uuid.uuid4().hex}.arty-tmp"
-    os.close(os.open(temporary, TEMPORARY_FILE_FLAGS, NEW_FILE_MODE))
-    return temporary
-
-
 def is_unlinked_place(root: Path, place: Path) -> bool:
     root = Path(root)
     return Path(place).resolve() == root.resolve() / Path(place).relative_to(root)
@@ -407,7 +401,7 @@ def is_writable_for_jobs(place: Path, binds: list[tuple[Path, bool]]) -> bool:
 
 
 def is_changeable_by_jobs(folder: Path, root: Path | None) -> bool:
-    named = [settings.auto_caches_dir(), settings.runtime_dir()]
+    named = [settings.auto_caches_dir(), *([] if sys.platform == "win32" else [settings.runtime_dir()])]
     binds = by_depth(home_binds(root, Path.home()) + [(Path(os.path.realpath(place)), True) for place in named])
     return is_writable_for_jobs(Path(os.path.realpath(folder)), binds)
 
@@ -419,13 +413,13 @@ def written_place(path: Path, root: Path | None) -> Path:
         if part in ("", "."):
             continue
         step = current.parent if part == ".." else current / part
-        if part == ".." or not step.is_symlink():
+        if part == ".." or not (step.is_symlink() or link_safety.is_folder_junction(step)):
             current = step
             continue
         hops += 1
         if hops > MAX_LINK_HOPS or is_changeable_by_jobs(current, root):
             raise ToolError(LINK_IN_REACH.format(place=path, real=os.path.realpath(path)))
-        target = Path(os.readlink(step))
+        target = Path(link_safety.link_target(step))
         current = Path(target.anchor) if target.is_absolute() else current
         waiting = [*target.parts[1:], *waiting] if target.is_absolute() else [*target.parts, *waiting]
     return current
@@ -491,15 +485,28 @@ def existing_mode(name: str, held: int, place: Path) -> int | None:
     return found.st_mode & 0o7777
 
 
+@contextlib.contextmanager
+def links_refused(place: Path):
+    try:
+        yield
+    except held_windows.LinkedFolder:
+        raise ToolError(LINKED_WHILE_WRITING.format(place=place)) from None
+
+
+def temporary_name(name: str) -> str:
+    return f".{name}.{uuid.uuid4().hex}.arty-tmp"
+
+
 def write_bytes_beneath(path: Path, data: bytes, root: Path | None = None) -> None:
     if not WRITES_BENEATH:
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        write_plain_bytes(Path(path), data)
+        base, parts = writing_root(written_place(Path(path), root), root)
+        with links_refused(path):
+            held_windows.write_beneath(base, parts, data, temporary_name(parts[-1]))
         return
     with held_parent(Path(path), root, True) as (held, name):
         mode = existing_mode(name, held, path)
-        temporary = f".{name}.{uuid.uuid4().hex}.arty-tmp"
-        handle = os.open(temporary, TEMPORARY_FILE_FLAGS | getattr(os, "O_NOFOLLOW", 0), NEW_FILE_MODE, dir_fd=held)
+        temporary = temporary_name(name)
+        handle = os.open(temporary, TEMPORARY_FILE_FLAGS, NEW_FILE_MODE, dir_fd=held)
         try:
             with os.fdopen(handle, "wb") as written:
                 written.write(data)
@@ -518,28 +525,12 @@ def write_text_beneath(path: Path, text: str, root: Path | None = None) -> None:
 
 def remove_beneath(path: Path, root: Path | None = None) -> None:
     if not WRITES_BENEATH:
-        Path(path).unlink()
+        base, parts = writing_root(written_place(Path(path), root), root)
+        with links_refused(path):
+            held_windows.remove_beneath(base, parts)
         return
     with held_parent(Path(path), root, False) as (held, name):
         os.unlink(name, dir_fd=held)
-
-
-def write_plain_bytes(path: Path, data: bytes) -> None:
-    mode = path.stat().st_mode & 0o7777 if path.exists() else None
-    temporary = created_beside(path)
-    try:
-        with open(temporary, "wb") as handle:
-            handle.write(data)
-        if mode is not None:
-            os.chmod(temporary, mode)
-        os.replace(temporary, path)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
-def write_text(path: Path, text: str) -> None:
-    write_plain_bytes(Path(path), text.encode("utf-8"))
 
 
 def uses_windows_line_ends(text: str) -> bool:
