@@ -17,6 +17,7 @@ SWAPPED = "{name} was left out: it changed while it was being read"
 NOT_A_FILE = "{name} was left out: it is not an ordinary file"
 LINK_LOOP = "{name} was left out: its links go round in a circle"
 UNREADABLE = "Couldn't read {name}: {reason}, so it was left out"
+LOCKED = "{name} can't be read, so it was left out"
 NOT_APPROVED = ("{name} was left out: it is new or changed since you trusted this folder. Start ArtyCode here again to "
                 "be asked about it")
 LINKED_TO = "a link to {place}"
@@ -66,6 +67,25 @@ class OwnFile:
     def described(self) -> str:
         said = ([LINKED_TO.format(place=shown_name(self.place))] if self.linked else []) + ([SHARED_NAME] if self.shared else [])
         return f"{shown_name(self.name)} ({'; '.join(said)})" if said else shown_name(self.name)
+
+
+def is_locked(path: Path) -> bool:
+    try:
+        kind = os.stat(path).st_mode
+        if stat.S_ISDIR(kind):
+            with os.scandir(path):
+                pass
+        elif stat.S_ISREG(kind):
+            os.close(os.open(path, FILE_FLAGS))
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def is_there_file(path: Path) -> bool:
+    return is_locked(path) or Path(path).is_file()
 
 
 def shown_character(character: str) -> str:

@@ -115,7 +115,7 @@ def trust(personal_folder: Path, project: Path, fingerprint: str = NOT_RECORDED,
 
 
 def project_note_files(root: Path) -> list[Path]:
-    return [Path(root) / name for name in PROJECT_NOTE_FILES if (Path(root) / name).is_file()]
+    return [Path(root) / name for name in PROJECT_NOTE_FILES if own_files.is_there_file(Path(root) / name)]
 
 
 def unique_files(paths) -> list[Path]:
@@ -127,7 +127,11 @@ def unique_files(paths) -> list[Path]:
 
 def note_texts(workspace, personal_folder: Path, include_project: bool = True) -> dict[Path, str]:
     personal = Path(personal_folder) / MEMORY_FILE
-    texts = {personal: personal.read_text(encoding="utf-8", errors="replace")} if personal.is_file() else {}
+    texts = {}
+    if own_files.is_locked(personal):
+        own_files.leave_out(workspace, own_files.LOCKED.format(name=own_files.shown_name(str(personal))))
+    elif personal.is_file():
+        texts[personal] = personal.read_text(encoding="utf-8", errors="replace")
     for path in project_note_files(workspace.root) if include_project else []:
         text = None if path in texts else own_files.text_for(workspace, path)
         if text is not None:
@@ -268,6 +272,8 @@ def scoped_instructions(workspace, reads: list[NoteRead]) -> ScopedNotes:
 def add_note(workspace, note: str) -> Path:
     path = workspace.root / MEMORY_FILE
     own_files.checked_place(workspace.root, path)
+    if own_files.is_locked(path):
+        raise own_files.Refused(own_files.LOCKED.format(name=path.name))
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
     separator = "" if not existing or existing.endswith("\n") else "\n"
     path.write_text(f"{existing}{separator}{NOTE_PREFIX}{note.strip()}\n", encoding="utf-8")
