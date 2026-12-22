@@ -237,7 +237,7 @@ def start_flow(project, tmp_path, answer=None, interactive=True, monkeypatch=Non
 def test_the_trust_record_keeps_each_approved_nested_note_with_its_hash(project, tmp_path, monkeypatch):
     folder = make_folder(project, "api")
     _workspace, personal, _terminal, trusted, approved = start_flow(project, tmp_path, "y", monkeypatch=monkeypatch)
-    assert trusted and approved == {str((folder / "AGENTS.md").resolve()): hashlib.sha256(b"NOTE rule.\n").hexdigest()}
+    assert trusted and approved == {str((folder / "AGENTS.md").resolve()): hashlib.sha256((folder / "AGENTS.md").read_bytes()).hexdigest()}
     assert memory.approved_notes(personal, project) == approved
 
 
