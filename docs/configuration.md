@@ -66,7 +66,9 @@ all of them as `outside/<name>/<model>`; a server that can't be reached shows as
 
 A file written before servers had names, with `outside_url` and `outside_key` (and `ARTY_OUTSIDE_URL`,
 `ARTY_OUTSIDE_KEY`, `ARTY_OUTSIDE_PROTOCOL`), keeps working as one server named `outside` whose models are listed as
-`outside/<model>`. It is rewritten in the new form only when you add, update or remove a server.
+`outside/<model>`. It is rewritten in the new form only when you add, update or remove a server. Its saved key and
+protocol are used only for its saved address: an `ARTY_OUTSIDE_URL` with another address needs `ARTY_OUTSIDE_KEY` too,
+unless that server is on this computer.
 
 When a saved server in `remote_servers` is itself named `outside`, the `ARTY_OUTSIDE_*` variables win over it for that
 process only: the settings file is not changed, and the other saved servers stay as they are. Each variable replaces its

@@ -189,6 +189,33 @@ def test_a_saved_key_and_protocol_never_go_to_another_address_from_the_environme
     assert found[0] == settings.RemoteServer("outside", "http://127.0.0.1:9/v1", "", "")
 
 
+def test_a_key_saved_the_old_way_never_goes_to_another_address_from_the_environment(home, monkeypatch):
+    settings.remember(outside_url="https://saved.example/v1", outside_key="saved-key", outside_protocol="messages")
+    monkeypatch.setenv("ARTY_OUTSIDE_URL", "https://given.example/v1")
+    with pytest.raises(settings.SettingsError, match="ARTY_OUTSIDE_KEY") as caught:
+        settings.load()
+    assert "saved-key" not in str(caught.value)
+    monkeypatch.setenv("ARTY_OUTSIDE_KEY", "given-key")
+    assert settings.load().servers() == (settings.RemoteServer("outside", "https://given.example/v1", "given-key", ""),)
+    monkeypatch.delenv("ARTY_OUTSIDE_KEY")
+    monkeypatch.setenv("ARTY_OUTSIDE_URL", "http://127.0.0.1:9/v1")
+    assert settings.load().servers() == (settings.RemoteServer("outside", "http://127.0.0.1:9/v1", "", ""),)
+
+
+def test_a_key_saved_the_old_way_still_goes_to_its_own_address(home, monkeypatch):
+    settings.remember(outside_url="https://saved.example/v1", outside_key="saved-key", outside_protocol="messages")
+    monkeypatch.setenv("ARTY_OUTSIDE_URL", "https://saved.example/v1/")
+    assert settings.load().servers()[0].key == "saved-key"
+    assert settings.load().servers()[0].protocol == "messages"
+
+
+def test_a_key_saved_without_an_address_is_not_sent_to_one_from_the_environment(home, monkeypatch):
+    settings.remember(outside_key="saved-key")
+    monkeypatch.setenv("ARTY_OUTSIDE_URL", "https://given.example/v1")
+    with pytest.raises(settings.SettingsError, match="ARTY_OUTSIDE_KEY"):
+        settings.load()
+
+
 def test_a_request_goes_to_the_environments_server_and_its_kind_is_not_saved(home, monkeypatch):
     with outside_server() as (saved_url, saved), outside_server() as (given_url, given):
         settings.remember(remote_servers=(settings.RemoteServer("outside", saved_url, "saved-key", ""),),
