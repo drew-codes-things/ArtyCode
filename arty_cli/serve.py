@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from arty_cli import permissions, settings, view
+from arty_cli import link_safety, permissions, private_windows, settings, view
 
 SERVE = "serve"
 MODE_ORDER = (permissions.PLAN, permissions.DEFAULT, permissions.AUTO_EDIT, permissions.AUTO, permissions.ALLOW_ALL)
@@ -103,35 +103,45 @@ def read_command(path: Path) -> str:
     return f'type "{path}"' if sys.platform == "win32" else f"cat '{quoted}'"
 
 
+def created_key_file(path: Path) -> int:
+    if sys.platform == "win32":
+        return private_windows.created(path)
+    return os.open(path, link_safety.flags("O_WRONLY", "O_CREAT", "O_EXCL", "O_NOFOLLOW"), PRIVATE_FILE_MODE)
+
+
 def made_key(path: Path) -> bool:
     if path.exists() or path.is_symlink():
         return False
     path.parent.mkdir(parents=True, exist_ok=True, mode=PRIVATE_FOLDER_MODE)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(path, flags, PRIVATE_FILE_MODE)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+    with os.fdopen(created_key_file(path), "w", encoding="utf-8") as handle:
         if hasattr(os, "fchmod"):
             os.fchmod(handle.fileno(), PRIVATE_FILE_MODE)
         handle.write(secrets.token_urlsafe(KEY_BYTES) + "\n")
     return True
 
 
-def is_private(details: os.stat_result) -> bool:
-    if not hasattr(os, "getuid"):
-        return True
+def is_private(descriptor: int) -> bool:
+    if sys.platform == "win32":
+        return private_windows.is_private(descriptor)
+    details = os.fstat(descriptor)
     return details.st_mode & OTHERS_BITS == 0 and details.st_uid == os.getuid()
 
 
+def privacy_help(path: Path) -> str:
+    if sys.platform == "win32":
+        return f'icacls "{path}" shows who can read it'
+    return f"chmod 600 '{path}'"
+
+
 def read_key(path: Path) -> str:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        descriptor = os.open(path, flags)
+        descriptor = link_safety.opened_to_read(path, waits=True)
     except OSError as error:
         raise ServeError(f"Couldn't open the API key file {path}: {error.strerror or error}") from None
     with os.fdopen(descriptor, "r", encoding="utf-8", errors="replace") as handle:
-        if not is_private(os.fstat(handle.fileno())):
+        if not is_private(handle.fileno()):
             raise ServeError(f"The API key file {path} can be read by others or isn't yours. Make it private "
-                             f"(chmod 600 '{path}') or remove it to get a new key.")
+                             f"({privacy_help(path)}) or remove it to get a new key.")
         key = handle.read().strip()
     if len(key) < MIN_KEY_CHARS or not KEY_CHARACTERS.fullmatch(key):
         raise ServeError(f"The API key in {path} is too short or has odd characters. Remove the file to get a new "

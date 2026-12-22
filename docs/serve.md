@@ -17,7 +17,7 @@ arty-cli serve key                   # where the key is and how to read it
 ## The key
 
 The first `serve` makes a random key and keeps it in `serve.key` in ArtyCode's settings folder
-(`~/.config/arty-cli/serve.key`, `%APPDATA%\arty-cli\serve.key` on Windows), readable only by you (mode `600` on Linux and macOS). The key
+(`~/.config/arty-cli/serve.key`, `%APPDATA%\arty-cli\serve.key` on Windows), readable only by you (mode `600` on Linux and macOS, an access list of your own on Windows). The key
 itself is never printed or logged; ArtyCode says where it is and how to read it:
 
 ```bash
