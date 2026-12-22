@@ -11,11 +11,13 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from arty_cli import __version__, safe_git, settings, update
 from arty_cli.update import read_release as real_read_release
+from tests.ticking_clock import TickingClock
 
 OLD, NEW = "a" * 40, "b" * 40
 SAFETY_WORDS = {word for words in safe_git.ADDED_WORDS.values() for word in words}
@@ -387,6 +389,7 @@ MOST_VERSION_CHARACTERS = 32
 DRIP_BYTES = 300
 DRIP_STEP_SECONDS = 0.1
 DEADLINE_SECONDS = 1
+CLOCK_STEP_SECONDS = 0.125
 
 
 def test_a_deeply_nested_release_answer_shows_nothing_and_is_logged(tmp_path, caplog):
@@ -518,11 +521,20 @@ def test_a_slow_drip_is_stopped_at_the_total_deadline(monkeypatch):
 
     server = serving(Drip)
     monkeypatch.setattr(update, "NOTICE_SECONDS", DEADLINE_SECONDS)
+    clock = TickingClock(CLOCK_STEP_SECONDS)
+    monkeypatch.setattr(update, "time", SimpleNamespace(monotonic=clock.monotonic))
     local = f"http://127.0.0.1:{server.server_address[1]}/"
+    socket_timeouts = []
+
+    def opened(request, timeout):
+        socket_timeouts.append(timeout)
+        return urllib.request.urlopen(local, timeout=timeout)
+
     try:
         with pytest.raises(OSError):
-            real_read_release("https://example.test/releases/latest",
-                              opener=lambda request, timeout: urllib.request.urlopen(local, timeout=timeout))
+            real_read_release("https://example.test/releases/latest", opener=opened)
     finally:
         server.shutdown()
+    assert socket_timeouts == [DEADLINE_SECONDS]
+    assert clock.read_up_to(threading.current_thread()) == CLOCK_STEP_SECONDS + DEADLINE_SECONDS
     assert not sent_everything.is_set()
