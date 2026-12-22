@@ -36,6 +36,7 @@ MOST_TEMPERATURE = 2
 SWITCHED_ON = ("on", "true", "yes", "1")
 SWITCHED_OFF = ("off", "false", "no", "0")
 LEGACY_SERVER_NAME = "outside"
+OUTSIDE_FIELDS = ("outside_url", "outside_key", "outside_protocol")
 SERVER_NAME = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 TEMPORARY_NAME_BYTES = 8
 REPLACE_ATTEMPTS = 20
@@ -141,7 +142,8 @@ class Settings:
         return not self.remote_servers and self.has_legacy_server()
 
     def is_legacy(self, server: RemoteServer) -> bool:
-        return server.name == LEGACY_SERVER_NAME and not any(each.name == server.name for each in self.remote_servers)
+        named = any(each.name == server.name for each in self.remote_servers)
+        return server.name == LEGACY_SERVER_NAME and (not named or server.url == self.outside_url)
 
     def with_server(self, server: RemoteServer) -> "Settings":
         if any(each.name == server.name for each in self.remote_servers):
@@ -322,10 +324,25 @@ def model_was_chosen(path: Path | None = None, environ=os.environ) -> bool:
     return bool(environ.get(ENVIRONMENT_NAMES["model"]) or saved.get("model"))
 
 
+def with_environment_server(loaded: Settings, given: dict) -> Settings:
+    saved = next((server for server in loaded.remote_servers if server.name == LEGACY_SERVER_NAME), None)
+    if saved is None or not any(name in given for name in OUTSIDE_FIELDS):
+        return loaded
+    url = given.get("outside_url", saved.url)
+    kept = saved if url.rstrip("/") == saved.url.rstrip("/") else RemoteServer(LEGACY_SERVER_NAME, url, "")
+    server = replace(kept, url=url, key=given.get("outside_key", kept.key),
+                     protocol=given.get("outside_protocol", kept.protocol))
+    if not server.is_valid():
+        raise SettingsError(f"{ENVIRONMENT_NAMES['outside_url']} names another address than the saved server "
+                            f"{LEGACY_SERVER_NAME!r}, and the saved key is not sent there. Set "
+                            f"{ENVIRONMENT_NAMES['outside_key']} too, or unset {ENVIRONMENT_NAMES['outside_url']}.")
+    return loaded.with_server(server)
+
+
 def load(path: Path | None = None, environ=os.environ) -> Settings:
     loaded = Settings(**without_retired_default(read_file(path or config_path(environ))))
     overrides = {name: environ[variable] for name, variable in ENVIRONMENT_NAMES.items() if environ.get(variable)}
-    return replace(loaded, **overrides)
+    return with_environment_server(replace(loaded, **overrides), overrides)
 
 
 def with_project_profiles(config: Settings, root: Path, trusted: bool) -> Settings:

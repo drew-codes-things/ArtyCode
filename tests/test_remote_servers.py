@@ -148,3 +148,61 @@ def test_a_stored_server_list_that_is_malformed_is_reported_with_its_file(home):
     settings.config_path().write_text(json.dumps({"remote_servers": [{"name": "bad name", "url": "u", "key": "k"}]}))
     with pytest.raises(settings.SettingsError, match="bad name"):
         settings.load()
+
+
+SAVED_OUTSIDE = settings.RemoteServer("outside", "https://saved.example/v1", "saved-key", "messages")
+SAVED_WEST = settings.RemoteServer("west", "https://w.example", "secret-west", "messages")
+
+
+def loaded_over_saved(monkeypatch, **variables) -> tuple[settings.RemoteServer, ...]:
+    settings.remember(remote_servers=(SAVED_OUTSIDE, SAVED_WEST), model="outside/outside/m")
+    before = settings.config_path().read_bytes()
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    try:
+        return settings.load().servers()
+    finally:
+        assert settings.config_path().read_bytes() == before
+
+
+def test_the_environment_wins_over_a_saved_server_named_outside(home, monkeypatch):
+    found = loaded_over_saved(monkeypatch, ARTY_OUTSIDE_URL="https://given.example/v1", ARTY_OUTSIDE_KEY="given-key",
+                              ARTY_OUTSIDE_PROTOCOL="openai")
+    assert found == (settings.RemoteServer("outside", "https://given.example/v1", "given-key", "openai"), SAVED_WEST)
+    assert settings.stored_servers() == (SAVED_OUTSIDE, SAVED_WEST)
+    monkeypatch.delenv("ARTY_OUTSIDE_URL")
+    monkeypatch.delenv("ARTY_OUTSIDE_KEY")
+    monkeypatch.delenv("ARTY_OUTSIDE_PROTOCOL")
+    assert settings.load().servers() == (SAVED_OUTSIDE, SAVED_WEST)
+
+
+def test_a_key_from_the_environment_goes_to_the_saved_address(home, monkeypatch):
+    found = loaded_over_saved(monkeypatch, ARTY_OUTSIDE_KEY="given-key")
+    assert found[0] == settings.RemoteServer("outside", "https://saved.example/v1", "given-key", "messages")
+
+
+def test_a_saved_key_and_protocol_never_go_to_another_address_from_the_environment(home, monkeypatch):
+    with pytest.raises(settings.SettingsError, match="ARTY_OUTSIDE_KEY") as caught:
+        loaded_over_saved(monkeypatch, ARTY_OUTSIDE_URL="https://given.example/v1")
+    assert "saved-key" not in str(caught.value)
+    found = loaded_over_saved(monkeypatch, ARTY_OUTSIDE_URL="http://127.0.0.1:9/v1")
+    assert found[0] == settings.RemoteServer("outside", "http://127.0.0.1:9/v1", "", "")
+
+
+def test_a_request_goes_to_the_environments_server_and_its_kind_is_not_saved(home, monkeypatch):
+    with outside_server() as (saved_url, saved), outside_server() as (given_url, given):
+        settings.remember(remote_servers=(settings.RemoteServer("outside", saved_url, "saved-key", ""),),
+                          model=f"outside/outside/{OPENAI_MODEL}")
+        before = settings.config_path().read_bytes()
+        monkeypatch.setenv("ARTY_OUTSIDE_URL", given_url)
+        monkeypatch.setenv("ARTY_OUTSIDE_KEY", OPENAI_KEY)
+        client = brain.Brain(settings.load())
+        assert client.reply([{"role": "user", "content": "hi"}], [], lambda t: None)["content"] == "from outside"
+    assert saved.requests == [] and given.requests
+    assert settings.config_path().read_bytes() == before
+
+
+def test_an_environment_server_whose_kind_is_unknown_says_which_variable_sets_it(home, monkeypatch):
+    loaded_over_saved(monkeypatch, ARTY_OUTSIDE_URL=DEAD_URL, ARTY_OUTSIDE_KEY="given-key")
+    with pytest.raises(brain.BrainError, match="ARTY_OUTSIDE_PROTOCOL"):
+        brain.Brain(settings.load()).reply([{"role": "user", "content": "hi"}], [], lambda t: None)
