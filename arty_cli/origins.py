@@ -4,7 +4,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
-LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 DEFAULT_PORTS = {"http": 80, "https": 443}
 PLAIN_HTTP = "http"
 HOME_PREFIX_BITS = 64

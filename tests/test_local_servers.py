@@ -1,5 +1,6 @@
 import io
 import json
+import sys
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -310,14 +311,16 @@ def exercise_every_call(client):
         pass
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1", pytest.param("0.0.0.0", marks=pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows cannot connect to 0.0.0.0"))])
 @pytest.mark.parametrize("key", ["", "keyed-secret"])
-def test_no_messages_api_call_to_this_computer_goes_through_a_proxy(monkeypatch, key):
+def test_no_messages_api_call_to_this_computer_goes_through_a_proxy(monkeypatch, key, host):
     from arty_cli import messages_api
     with serving() as (proxy_port, proxied):
         with serving() as (port, direct):
             for name in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
                 monkeypatch.setenv(name, f"http://127.0.0.1:{proxy_port}")
-            exercise_every_call(messages_api.make_client(f"http://127.0.0.1:{port}/v1", key, 2))
+            exercise_every_call(messages_api.make_client(f"http://{host}:{port}/v1", key, 2))
     assert proxied == [] and len(direct) >= 4
 
 
