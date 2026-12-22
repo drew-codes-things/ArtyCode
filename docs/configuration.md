@@ -37,10 +37,12 @@ key in `ARTY_API_KEY` is your own choice and is always used. The saved Cloudflar
 replace it. A project's `.arty/settings.json` can't set an address.
 
 Over plain `http` a saved key is sent only to this computer or an address on your home network; login refuses any other
-`http` address. Requests to such an address skip any proxy settings. The address on your network (`base_url`) must also prove it knows the key first, as before.
+`http` address. An IPv6 address counts as home when it is private or in the same network (/64) as this computer. A name
+that also leads to an address elsewhere is refused: use `https`, or the number of the server on your home network. Requests to such an address skip any proxy settings. The address on your network (`base_url`) must also prove it knows the key first, as before.
 
 If you logged in before addresses were saved and yours is only in `ARTY_URL` or `ARTY_REMOTE_URL`, run `arty-cli login`
-once more. With the address in the settings file nothing changes.
+once more. With the address in the settings file nothing changes,
+unless it is an `http` address that also leads outside your home network.
 
 ## A model server on this computer
 

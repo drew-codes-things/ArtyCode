@@ -227,6 +227,71 @@ def test_a_home_address_is_one_that_only_leads_to_this_network(addresses, is_hom
     assert origins.is_on_home_network("http://brain.lan:8081/v1") is is_home
 
 
+@pytest.mark.parametrize("ours, theirs, is_home", [
+    ("2a00:23c7:1:2:aaaa::1", ("2a00:23c7:1:2:bbbb::9",), True),
+    ("2a00:23c7:1:2:aaaa::1", (PRIVATE, "2a00:23c7:1:2:bbbb::9"), True),
+    ("2a00:23c7:1:2:aaaa::1", (PRIVATE, "2a00:23c7:1:3:bbbb::9"), False),
+    ("2a00:23c7:1:2:aaaa::1", ("2a00:23c7:1:2:bbbb::9", "2606:4700::1"), False),
+    ("fe80::1%wlan0", (PRIVATE, "2606:4700::1"), False),
+    (None, (PRIVATE, "2606:4700::1"), False)])
+def test_a_public_looking_address_in_our_own_network_is_home(ours, theirs, is_home, monkeypatch):
+    def towards(address: str) -> str:
+        if ours is None:
+            raise OSError("no way there")
+        return ours
+
+    resolving_to(monkeypatch, *theirs)
+    monkeypatch.setattr(origins, "own_address_towards", towards)
+    assert origins.is_on_home_network("http://brain.lan:8081/v1") is is_home
+    assert login_flow.reaches_the_internet("http://brain.lan:8081/v1") is not is_home
+
+
+def test_no_public_ipv4_address_counts_as_our_own_network(monkeypatch):
+    monkeypatch.setattr(origins, "own_address_towards", lambda address: address)
+    assert origins.leaves_home(PUBLIC)
+
+
+def test_a_name_that_starts_to_lead_outside_during_a_chat_gets_no_key(monkeypatch):
+    with listening() as (url, seen):
+        settings.save(settings.Settings(api_key=KEY, base_url=url))
+        client = brain.Brain(settings.load())
+        chat(client)
+        before = len(seen)
+        monkeypatch.setattr(origins, "is_on_home_network", lambda url: False)
+        with pytest.raises(brain.SetupProblem, match="plain http"):
+            chat(client)
+    assert before and len(seen) == before
+
+
+def test_a_name_that_leads_nowhere_is_not_home(monkeypatch):
+    def lost(*given, **options):
+        raise socket.gaierror("unknown name")
+
+    monkeypatch.setattr(origins.socket, "getaddrinfo", lost)
+    assert not origins.is_on_home_network("http://brain.lan:8081/v1")
+
+
+@pytest.mark.parametrize("other", ["http://saved.example/v1", "https://saved.example:444/v1", "https://saved.example/v2"])
+def test_another_scheme_port_or_path_is_another_address(other):
+    assert not origins.is_same_address(SAVED, other)
+
+
+def test_the_saved_secret_does_not_go_to_the_home_address():
+    with listening() as (url, seen):
+        settings.save(settings.Settings(api_key=KEY, base_url=url, remote_url=SAVED, access_client_id="id",
+                                        access_client_secret=SECRET))
+        chat(brain.Brain(settings.load()))
+    assert KEY in secrets_in(seen) and SECRET not in secrets_in(seen)
+
+
+def test_login_checks_both_addresses(monkeypatch, capsys):
+    monkeypatch.setenv("ARTY_URL", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("ARTY_REMOTE_URL", f"http://{PUBLIC}/v1")
+    found, asked = logged_in(monkeypatch)
+    assert found == cli.FAILED and "Arty API key: " not in asked
+    assert "home network" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("field", ["base_url", "remote_url"])
 def test_a_saved_key_is_not_sent_over_plain_http_to_the_internet(field, monkeypatch):
     with listening() as (url, seen):

@@ -9,6 +9,8 @@ from arty_cli import webfetch
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 DEFAULT_PORTS = {"http": 80, "https": 443}
 PLAIN_HTTP = "http"
+HOME_PREFIX_BITS = 64
+DISCARD_PORT = 9
 UNCLEAR_IN_ADDRESS = "\\@?#"
 MOVED_ELSEWHERE = ("{old} sent the request on to {new}, a different address, so it was not followed and the key "
                    "was not sent there; if you trust that address, use it directly")
@@ -91,12 +93,32 @@ def is_on_this_computer(url: str) -> bool:
     return (urlsplit(url).hostname or "") in LOOPBACK_HOSTS
 
 
+def own_address_towards(address: str) -> str:
+    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as unsent:
+        unsent.connect((address, DISCARD_PORT))
+        return unsent.getsockname()[0]
+
+
+def shares_our_ipv6_network(address: str) -> bool:
+    try:
+        if ipaddress.ip_address(address).version != 6:
+            return False
+        ours = own_address_towards(address).split("%", 1)[0]
+        return ipaddress.ip_address(address) in ipaddress.ip_network(f"{ours}/{HOME_PREFIX_BITS}", strict=False)
+    except (OSError, ValueError):
+        return False
+
+
+def leaves_home(address: str) -> bool:
+    return webfetch.is_public(address) and not shares_our_ipv6_network(address)
+
+
 def is_on_home_network(url: str) -> bool:
     try:
         found = {entry[4][0] for entry in socket.getaddrinfo(urlsplit(url).hostname or "", None)}
     except (OSError, UnicodeError):
         return False
-    return bool(found) and not any(webfetch.is_public(address) for address in found)
+    return bool(found) and not any(leaves_home(address) for address in found)
 
 
 def is_plain_http(url: str) -> bool:

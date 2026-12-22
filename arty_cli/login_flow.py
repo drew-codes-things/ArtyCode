@@ -5,7 +5,7 @@ import webbrowser
 from dataclasses import replace
 from urllib.parse import urlparse
 
-from arty_cli import authorise, brain, local_servers, origins, settings, webfetch
+from arty_cli import authorise, brain, local_servers, origins, settings
 from arty_cli.screen import Terminal
 
 FAILED = 1
@@ -58,7 +58,7 @@ def reaches_the_internet(url: str) -> bool:
         found = {entry[4][0] for entry in socket.getaddrinfo(host, None)}
     except (socket.gaierror, UnicodeError):
         return False
-    return any(webfetch.is_public(address) for address in found)
+    return any(origins.leaves_home(address) for address in found)
 
 
 def arty_by_authorising(terminal: Terminal, current: settings.Settings) -> str:
@@ -82,7 +82,8 @@ def outside_address_problem(address: str) -> str:
     if parsed.username or parsed.password or parsed.query:
         return "Give the plain address, with no user, password or query in it."
     if parsed.scheme == "http" and reaches_the_internet(address):
-        return f"{address} is a public address over plain http, so the key could be read on the way. Use https."
+        return (f"{address} is a public address over plain http, so the key could be read on the way. Use https, "
+                "or its number on your home network (such as http://192.168.1.10:8081).")
     return ""
 
 

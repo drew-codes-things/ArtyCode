@@ -89,7 +89,7 @@ SAVED_SECRET = ("Your saved Cloudflare Access secret", "ARTY_ACCESS_CLIENT_ID an
 NOT_SAVED_FOR = ("{what} wasn't saved for {url}, so it isn't sent there: run `arty-cli login` to log in to that address, "
                  "or set {variables} for it yourself.")
 OPEN_TO_READERS = ("{what} isn't sent to {url}, because that is plain http outside your home network: use its https "
-                   "address.")
+                   "address, or its number on your home network (such as http://192.168.1.10:8081).")
 UNPROVEN = ("Something answered at {urls} but couldn't prove it is your Arty brain, so the API key wasn't sent there. "
             "Away from home, use the address from anywhere (arty-cli setup); at home, make sure the brain is up to date.")
 UNREACHED = "Can't reach Arty's brain (tried {urls}). Is the server on, and is this computer online?"
@@ -832,9 +832,10 @@ class Brain:
         self.settings = settings_module.with_project_profiles(self.settings, root, trusted)
 
     def pick_route(self) -> Route:
-        if self.route:
+        if self.route and not open_network_problem(self.route.url, self.settings.key_addresses, SAVED_KEY):
             self.reached = self.route.url
             return self.route
+        self.route = None
         candidates = routes(self.settings)
         if not candidates:
             raise BrainError("No brain address is set. Run `arty-cli login`.")
