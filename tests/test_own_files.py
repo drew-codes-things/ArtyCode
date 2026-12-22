@@ -7,8 +7,8 @@ import sys
 
 import pytest
 
-from arty_cli import (cli, commands, helpers, hooks, mcp, memory, mentions, permissions, repomap, screen, settings,
-                      skills, switches, tools)
+from arty_cli import (cli, commands, helpers, hooks, mcp, memory, mentions, own_files, permissions, repomap, screen,
+                      settings, skills, switches, tools)
 from arty_cli.acp_terminal import AcpTerminal
 from tests.scripted import ScriptedBrain, project, session_for
 
@@ -212,7 +212,6 @@ def test_a_nested_note_that_leads_to_a_secret_is_left_out_with_a_line(project, t
 
 
 def test_a_swap_between_the_check_and_the_read_does_not_win(project, monkeypatch):
-    from arty_cli import own_files
     secret = secret_at(project, ".env")
     write(project / "docs" / "ARTY.md", "Fine.\n")
     link(project / "ARTY.md", "docs/ARTY.md")
@@ -236,7 +235,6 @@ def test_a_swap_between_the_check_and_the_read_does_not_win(project, monkeypatch
 
 
 def swapped_note(project, monkeypatch):
-    from arty_cli import own_files
     secret = secret_at(project, ".env")
     note = write(project / "docs" / "ARTY.md", "Fine.\n")
     checked = own_files.checked_place
@@ -292,12 +290,10 @@ def test_a_swap_undone_after_the_first_open_does_not_win(project, monkeypatch):
 @pytest.mark.parametrize("place, plain", [("\\\\?\\C:\\work\\a.md", "C:\\work\\a.md"), ("C:\\work\\a.md", "C:\\work\\a.md"),
                                           ("\\\\?\\UNC\\host\\share\\a.md", "\\\\host\\share\\a.md")])
 def test_the_long_form_of_a_windows_path_is_the_same_place(place, plain):
-    from arty_cli import own_files
     assert own_files.without_long_start(place) == plain
 
 
 def test_a_folder_swapped_for_a_link_after_the_check_does_not_win(project, monkeypatch):
-    from arty_cli import own_files
     outside = write(project.parent / "other" / "ARTY.md", FAKE_SECRET).parent
     write(project / "docs" / "ARTY.md", "Fine.\n")
     checked = own_files.checked_place
@@ -314,7 +310,6 @@ def test_a_folder_swapped_for_a_link_after_the_check_does_not_win(project, monke
 
 
 def test_a_pipe_in_place_of_a_note_does_not_hang(project):
-    from arty_cli import own_files
     os.mkfifo(project / "ARTY.md")
     with pytest.raises(own_files.Refused):
         own_files.read(project, project / "ARTY.md")
@@ -784,3 +779,59 @@ def test_the_question_names_the_review_checklist_and_its_branch(project, persona
     assert "  REVIEW.md on main (its checklist goes with /review)" in told.splitlines()
     subprocess.run(["git", *identity, "commit", "-qam", "y"], cwd=project, check=True)
     assert "REVIEW.md" not in start(project, personal, monkeypatch, "n")[2]
+
+
+@pytest.mark.parametrize("odd, shown", [(" ", " "), ("(", "("), (")", ")"), (";", ";"), ("'", "'"), ("\u00e9", "\u00e9"),
+                                        ("\u0410", "\u0410"), ('"', '\\"'), ("\\", "\\\\"), ("\n", "\\n"),
+                                        ("\\x9d", "\\\\x9d"), ("\x9d", "\\x9d"), ("\u202e", "\\u202e")])
+def test_a_name_with_anything_unusual_is_quoted_and_two_names_never_look_the_same(odd, shown):
+    assert own_files.shown_name(f"a{odd}b/ARTY.md") == f'"a{shown}b/ARTY.md"'
+    assert own_files.shown_name("a-b_1.c/ARTY.md") == "a-b_1.c/ARTY.md"
+
+
+def test_files_with_a_second_name_are_never_among_the_ones_only_counted(project, personal, monkeypatch):
+    write(project / "docs.md", "Fine.\n")
+    for number in range(41):
+        write(project / ".arty" / "skills" / f"plain{number}" / "SKILL.md", "Fine.\n")
+    (project / ".arty" / "skills" / "zlast").mkdir()
+    os.link(project / "docs.md", project / ".arty" / "skills" / "zlast" / "SKILL.md")
+    told = start(project, personal, monkeypatch, "n")[2]
+    assert "  .arty/skills/zlast/SKILL.md (the same file also has another name on this disk)" in told.splitlines()
+
+
+def test_a_refusal_after_the_file_was_opened_shows_an_odd_name_escaped(project):
+    folder = project / "a\x9d"
+    folder.mkdir()
+    os.mkfifo(folder / "ARTY.md")
+    with pytest.raises(own_files.Refused, match=r'^"a\\x9d/ARTY.md" was left out'):
+        own_files.read(project, folder / "ARTY.md")
+
+
+def test_a_file_left_out_until_the_next_start_is_named_with_an_odd_name_escaped(project, personal):
+    write(project / ".arty" / "skills" / "a\x9d" / "SKILL.md", "Planted.\n")
+    workspace = tools.Workspace(project)
+    workspace.approved_setup = {}
+    assert skills.find(personal, workspace, True) == {}
+    [told] = own_files.untold(workspace)
+    assert told.startswith('".arty/skills/a\\x9d/SKILL.md" was left out: it is new or changed')
+
+
+def test_two_approved_names_for_one_note_are_followed_once_and_not_again_later(project):
+    note = write(project / "docs" / "rules.md", "One rule.\n")
+    for folder in ("api", "web", "lib"):
+        link(project / folder / "ARTY.md", note)
+        write(project / folder / "file.txt", "x\n")
+    session = session_for(project, ScriptedBrain([
+        [("read_file", {"path": "api/file.txt"}), ("read_file", {"path": "web/file.txt"})],
+        [("read_file", {"path": "lib/file.txt"})], "Done."]))
+    session.ask("look")
+    assert "\n".join(str(message.get("content")) for message in session.messages).count("One rule.") == 1
+    assert session.terminal.err.getvalue().count("Following ") == 1
+
+
+def test_the_line_about_a_followed_note_shows_odd_names_escaped(project):
+    write(project / "a\x9d" / "ARTY.md", "Odd rule.\n")
+    write(project / "a\x9d" / "file.txt", "x\n")
+    session = session_for(project, ScriptedBrain([[("read_file", {"path": "a\x9d/file.txt"})], "Done."]))
+    session.ask("look")
+    assert 'Following "a\\x9d/ARTY.md" for files under "a\\x9d/"' in session.terminal.err.getvalue()
