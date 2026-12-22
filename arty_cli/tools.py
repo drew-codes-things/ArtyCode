@@ -1463,13 +1463,22 @@ class HeldFolder:
     identity: os.stat_result
 
 
+def is_a_folder(place: Path) -> bool:
+    try:
+        return stat.S_ISDIR(os.stat(place).st_mode)
+    except PermissionError:
+        raise
+    except (OSError, ValueError):
+        return False
+
+
 def command_folder(workspace, cwd: str) -> Path:
     if not cwd:
         return workspace.root
     folder = workspace.resolve(str(cwd))
     if not folder.is_relative_to(workspace.root):
         raise ToolError(f"cwd must be a folder inside the project, not {cwd}")
-    if not folder.is_dir():
+    if not is_a_folder(folder):
         raise ToolError(f"cwd {cwd} is not a folder in the project")
     return folder
 

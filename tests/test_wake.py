@@ -12,6 +12,9 @@ from tests.scripted import ScriptedBrain, project, session_for
 
 EXIT_JOB = python_call("-u", "-c", "print('tests done')")
 SLOW_JOB = python_call("-u", "-c", "import time; print('booting'); time.sleep(60)")
+JOB_MAY_END = "job-may-end"
+HELD_JOB = python_call("-u", "-c", f"import pathlib, time; [time.sleep(0.05) for _ in "
+                       f"iter(pathlib.Path({JOB_MAY_END!r}).exists, True)]; print('tests done')")
 WAIT_SECONDS = 15
 
 
@@ -439,8 +442,12 @@ def test_the_chat_interface_is_not_given_a_wake_check_when_nothing_is_watched(pr
 
 
 def test_print_mode_waits_for_a_watched_job_and_answers_again_when_it_wakes(project):
-    brain = ScriptedBrain([[("run_command", {"command": EXIT_JOB, "background": True, "wake_on_exit": True})],
-                           "Started it.", "The tests passed."])
+    def answer_and_let_the_job_end(_messages):
+        (project / JOB_MAY_END).touch()
+        return "Started it."
+
+    brain = ScriptedBrain([[("run_command", {"command": HELD_JOB, "background": True, "wake_on_exit": True})],
+                           answer_and_let_the_job_end, "The tests passed."])
     session = session_for(project, brain)
     assert cli.handle_once(session, "run the tests") is True
     assert session.messages[-1]["content"] == "The tests passed."

@@ -401,7 +401,8 @@ def test_a_list_that_arrives_while_a_question_is_open_leaves_it_alone(started):
     interface.open_question("Run it?", [("y", "yes"), ("n", "no")])
     arrived.append(True)
     interface.refresh_menu()
-    assert not until(lambda: interface.buffer.complete_state is not None, 0.5)
+    assert until(lambda: interface.buffer.complete_state is None)
+    assert not until(interface.menu_is_open, 0.5)
     assert interface.question is not None
 
 
