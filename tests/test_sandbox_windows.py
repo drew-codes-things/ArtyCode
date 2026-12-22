@@ -37,6 +37,12 @@ def test_the_command_starts_in_a_project_drive_because_the_folders_above_it_are_
     assert script.endswith("Set-Location Project:\\; Get-ChildItem")
 
 
+@pytest.mark.parametrize("quote", ["'", "\u2018", "\u2019", "\u201a", "\u201b"])
+def test_no_kind_of_quote_in_a_folder_name_ends_the_name_early(quote):
+    script = sandbox_windows.in_project_drive(Path(f"C:/code/a{quote}; calc; {quote}b"), "Get-ChildItem")
+    assert f"a{quote * 2}; calc; {quote * 2}b" in script
+
+
 def test_the_sandbox_is_never_given_your_whole_user_folder(tmp_path):
     home = tmp_path / "Users" / "me"
     assert "whole user folder" in sandbox_windows.too_broad(home, home)

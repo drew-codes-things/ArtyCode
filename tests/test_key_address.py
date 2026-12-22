@@ -248,14 +248,14 @@ def test_a_public_looking_address_in_our_own_network_is_home(ours, theirs, is_ho
 
 @pytest.mark.parametrize("address", [PUBLIC, "::ffff:8.8.8.8", "64:ff9b::808:808", "64:ff9b:1::808:808", "2002:808:808::1",
                                      "2001:0:808:808::1", "::808:808", "198.18.0.1",
-                                     "0.0.0.0", "224.0.0.1", "ff02::1"])
+                                     "0.0.0.1", "0.1.2.3", "224.0.0.1", "ff02::1"])
 def test_no_other_way_to_write_an_outside_address_counts_as_home(address, monkeypatch):
     monkeypatch.setattr(origins, "own_address_towards", lambda address: address)
     assert origins.leaves_home(address)
 
 
 @pytest.mark.parametrize("address", [PRIVATE, f"::ffff:{PRIVATE}", "10.0.0.2", "100.64.0.9", "127.0.0.1", "::1", "169.254.3.4",
-                                     "fe80::1%wlan0", "fd00::5"])
+                                     "fe80::1%wlan0", "fd00::5", "0.0.0.0"])
 def test_the_addresses_of_a_home_network_are_home(address, monkeypatch):
     monkeypatch.setattr(origins, "own_address_towards", lambda address: "2a00:23c7:1:2::1")
     assert not origins.leaves_home(address)

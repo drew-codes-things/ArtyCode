@@ -9,8 +9,8 @@ DEFAULT_PORTS = {"http": 80, "https": 443}
 PLAIN_HTTP = "http"
 HOME_PREFIX_BITS = 64
 HOME_NETWORKS = tuple(ipaddress.ip_network(network) for network in (
-    "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "::1/128",
-    "fc00::/7", "fe80::/10", "fec0::/10"))
+    "0.0.0.0/32", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+    "::1/128", "fc00::/7", "fe80::/10", "fec0::/10"))
 ORDINARY_IPV6 = ipaddress.ip_network("2000::/3")
 TUNNELLED_IPV6 = tuple(ipaddress.ip_network(network) for network in ("2001::/32", "2002::/16"))
 DISCARD_PORT = 9
