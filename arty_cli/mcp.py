@@ -315,8 +315,9 @@ class WebServer:
 
     def opened(self, request, seconds: float):
         if self.credentials is None and self.follows_redirects:
-            return origins.open_at_origin(request, timeout=seconds)
-        return SIGNED_IN_OPENER.open(request, timeout=seconds)
+            return origins.open_near_home(request, timeout=seconds)
+        opener = origins.opener_near_home(request.full_url, SIGNED_IN_OPENER, NoRedirects)
+        return opener.open(request, timeout=seconds)
 
     def seconds_left(self, seconds: float) -> float:
         if self.deadline is None:

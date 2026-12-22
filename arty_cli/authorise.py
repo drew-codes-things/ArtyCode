@@ -37,8 +37,7 @@ def post(url: str, body: dict, headers: dict) -> tuple[int, dict]:
     request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST", headers={
         "Content-Type": "application/json", "User-Agent": f"arty-cli/{__version__}", **headers})
     try:
-        opener = origins.same_origin_opener(*origins.near_home_handlers(url), url=url)
-        with opener.open(request, timeout=REQUEST_SECONDS) as response:
+        with origins.open_near_home(request, timeout=REQUEST_SECONDS) as response:
             return response.status, read_json(response.read())
     except urllib.error.HTTPError as error:
         return error.code, read_json(error.read())

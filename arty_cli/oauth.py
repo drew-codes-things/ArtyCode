@@ -277,8 +277,7 @@ def capped(answer, url: str) -> bytes:
 
 
 def answer_to(request: urllib.request.Request) -> tuple[int, dict, bytes]:
-    direct = origins.near_home_handlers(request.full_url)
-    opener = urllib.request.build_opener(NoRedirects, *direct) if direct else NO_REDIRECTS
+    opener = origins.opener_near_home(request.full_url, NO_REDIRECTS, NoRedirects)
     try:
         with opener.open(request, timeout=seconds_allowed(REQUEST_SECONDS)) as response:
             return response.status, dict(response.headers.items()), capped(response, request.full_url)

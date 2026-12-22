@@ -139,6 +139,11 @@ def near_home_handlers(url: str) -> list[urllib.request.BaseHandler]:
     return [urllib.request.ProxyHandler({})] if is_near else []
 
 
+def opener_near_home(url: str, default: urllib.request.OpenerDirector, *handlers) -> urllib.request.OpenerDirector:
+    direct = near_home_handlers(url)
+    return urllib.request.build_opener(*handlers, *direct) if direct else default
+
+
 def same_origin_opener(*handlers, url: str = "") -> urllib.request.OpenerDirector:
     direct = [urllib.request.ProxyHandler({})] if is_reached_without_a_proxy(url) else []
     return urllib.request.build_opener(SameOriginRedirects, *direct, *handlers)
@@ -146,6 +151,11 @@ def same_origin_opener(*handlers, url: str = "") -> urllib.request.OpenerDirecto
 
 def open_at_origin(request: urllib.request.Request, timeout: float):
     return same_origin_opener(url=request.full_url).open(request, timeout=timeout)
+
+
+def open_near_home(request: urllib.request.Request, timeout: float):
+    url = request.full_url
+    return same_origin_opener(*near_home_handlers(url), url=url).open(request, timeout=timeout)
 
 
 def origin_guard(base_url: str):
