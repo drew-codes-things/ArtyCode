@@ -1,5 +1,3 @@
-import fnmatch
-import functools
 import math
 import os
 import re
@@ -8,7 +6,8 @@ from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import admin, repomap, tools
+from arty_cli import repomap, tools
+from arty_cli.secret_files import SECRET_HOME_FOLDERS, is_secret_name
 
 DEFAULT_DEPTH = 2
 MAX_DEPTH = 4
@@ -45,12 +44,7 @@ FILE_AND_LINE = re.compile(r"^(.+):(\d+)$")
 IDENTIFIER_WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 STOP_WORDS = {"the", "a", "an", "of", "by", "to", "in", "for", "and", "or", "is", "are", "with", "from", "that", "this",
               "it", "on", "at", "as", "be", "how", "what", "where", "which", "do", "does", "when", "my", "me", "all"}
-UNSEARCHED_FOLDERS = {".arty", *(name for name in admin.SECRET_HOME_FOLDERS if "/" not in name)}
-OWN_SECRET_NAMES = (".env", ".env.*", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "credentials*", "*.secret",
-                    "*.secrets", "secrets.*", "*.secret.*")
-SECRET_NAMES = tuple(dict.fromkeys(
-    OWN_SECRET_NAMES + tuple(name for name in admin.SECRET_HOME_FILES if "/" not in name)
-    + tuple(pattern for pattern in admin.SECRET_HOME_PATTERNS if "/" not in pattern)))
+UNSEARCHED_FOLDERS = {".arty", *(name for name in SECRET_HOME_FOLDERS if "/" not in name)}
 EXACT = "exact"
 LIKELY = "likely"
 AMBIGUOUS = "ambiguous"
@@ -107,11 +101,6 @@ class Caller:
     site: Site
     sure: str
     candidates: int
-
-
-@functools.lru_cache(maxsize=8192)
-def is_secret_name(name: str) -> bool:
-    return any(fnmatch.fnmatch(name.lower(), pattern) for pattern in SECRET_NAMES)
 
 
 @dataclass(frozen=True)
