@@ -1,3 +1,4 @@
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -52,9 +53,9 @@ def skill_in(folder: Path, source: str, text: str) -> Skill:
 
 
 def skill_files(folder: Path) -> list[Path]:
-    if not folder.is_dir():
+    if own_files.is_locked(folder) or not folder.is_dir():
         return []
-    return [child / SKILL_FILE for child in sorted(folder.iterdir()) if (child / SKILL_FILE).is_file()]
+    return [child / SKILL_FILE for child in sorted(folder.iterdir()) if own_files.is_there_file(child / SKILL_FILE)]
 
 
 def by_name(texts: dict[Path, str], source: str) -> dict[str, Skill]:
@@ -71,7 +72,7 @@ def project_texts(workspace) -> dict[Path, str]:
 
 
 def find(personal_folder: Path, workspace, include_project: bool) -> dict[str, Skill]:
-    mine = skill_files(Path(personal_folder) / SKILLS_FOLDER)
+    mine = own_files.readable(workspace, Path(personal_folder) / SKILLS_FOLDER, skill_files)
     found = by_name({path: path.read_text(encoding="utf-8", errors="replace") for path in mine}, "yours")
     if include_project:
         found.update(by_name(project_texts(workspace), "this project"))
@@ -87,7 +88,7 @@ def listing(found: dict[str, Skill]) -> str:
 
 def files_of(skill: Skill) -> list[str]:
     found = sorted(path.relative_to(skill.folder).as_posix() for path in skill.folder.rglob("*")
-                   if path.is_file() and path.name != SKILL_FILE)
+                   if os.path.isfile(path) and path.name != SKILL_FILE)
     return found[:MAX_LISTED_FILES]
 
 

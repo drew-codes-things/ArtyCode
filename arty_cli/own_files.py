@@ -235,7 +235,18 @@ def text_for(workspace, path: Path, watch_contents: bool = False) -> str | None:
     return found.text
 
 
+def readable(workspace, folder: Path, listed) -> list[Path]:
+    places = [folder] if is_locked(folder) else listed(folder)
+    for place in filter(is_locked, places):
+        leave_out(workspace, LOCKED.format(name=shown_name(str(place))))
+    return [place for place in places if not is_locked(place)]
+
+
 def may_look_in(workspace, folder: Path) -> bool:
+    if is_locked(folder):
+        place = folder.parent if is_locked(folder.parent) else folder
+        leave_out(workspace, LOCKED.format(name=shown_name(name_of(workspace.root, place))))
+        return False
     if not folder.is_dir():
         return False
     try:
