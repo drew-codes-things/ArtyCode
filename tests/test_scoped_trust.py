@@ -91,10 +91,11 @@ def test_a_small_tree_with_no_notes_is_complete_and_asks_nothing(project):
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a folder this account cannot open")
-def test_a_locked_subfolder_does_not_stop_the_start_and_the_rest_is_still_checked(project):
+@pytest.mark.parametrize("bits", [0, 0o444, 0o600])
+def test_a_locked_subfolder_does_not_stop_the_start_and_the_rest_is_still_checked(project, pathlib_checks, bits):
     make_folder(project, "web")
     locked = make_folder(project, "locked", "LOCKED rule.\n")
-    locked.chmod(0)
+    locked.chmod(bits)
     try:
         assert cli.has_project_setup(tools.Workspace(project)) is True
         assert [path.parent.name for path in memory.scan_nested_notes(project).files] == ["web"]

@@ -226,9 +226,9 @@ def profiles_matching(profiles: tuple[ModelOverride, ...], model: str) -> list[M
 
 
 def stored_object(path: Path, root: Path | None = None) -> dict:
-    if not path.exists():
-        return {}
     try:
+        if not own_files.is_there(path):
+            return {}
         stored = json.loads(own_files.settings_text(path, root))
     except (OSError, ValueError) as error:
         raise SettingsError(f"Can't read the settings in {path}: {error}") from None

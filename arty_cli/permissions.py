@@ -2179,7 +2179,7 @@ def site_rule(url: str, tool: str = "web_fetch") -> str:
 
 
 def saved_settings(path: Path) -> dict:
-    if not path.is_file():
+    if not own_files.is_file(path):
         return {}
     table = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(table, dict) or not isinstance(table.get("permissions", {}), dict):

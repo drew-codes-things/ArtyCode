@@ -93,6 +93,30 @@ def is_there_file(path: Path) -> bool:
     return is_locked(path) or Path(path).is_file()
 
 
+def mode_at(path: Path) -> int:
+    try:
+        return os.stat(path).st_mode
+    except PermissionError:
+        raise
+    except (OSError, ValueError):
+        return 0
+
+
+def is_file(path: Path) -> bool:
+    return stat.S_ISREG(mode_at(path))
+
+
+def is_there(path: Path) -> bool:
+    return bool(mode_at(path))
+
+
+def may_be_there(path: Path) -> bool:
+    try:
+        return is_there(path)
+    except PermissionError:
+        return True
+
+
 def shown_character(character: str) -> str:
     if character == QUOTE:
         return f"\\{QUOTE}"

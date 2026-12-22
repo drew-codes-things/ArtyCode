@@ -83,3 +83,25 @@ def interrupts_reach_python_when_started_in_the_background():
     signal.signal(signal.SIGINT, signal.default_int_handler)
     yield
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+PATHLIB_CHECKS = ("exists", "is_dir", "is_file", "is_symlink", "is_socket", "is_fifo", "is_block_device",
+                  "is_char_device", "is_mount")
+
+
+def answering_no_when_refused(check):
+    def checked(self, *arguments, **options):
+        try:
+            return check(self, *arguments, **options)
+        except OSError:
+            return False
+
+    return checked
+
+
+@pytest.fixture(params=["pathlib_as_installed", "pathlib_from_3_14"])
+def pathlib_checks(request, monkeypatch):
+    if request.param == "pathlib_from_3_14":
+        for name in PATHLIB_CHECKS:
+            monkeypatch.setattr(Path, name, answering_no_when_refused(getattr(Path, name)))
+    return request.param

@@ -6,13 +6,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from arty_cli import (api_session, cli, codesearch, commands, held_windows, hooks, lint, mcp, memory, mentions, own_files, permissions, repomap, sandbox, settings,
-                      screen, skills, tools, tui)
+from arty_cli import (api_session, cli, codesearch, commands, held_windows, hooks, lint, mcp, memory, mcp_sign_in, mentions, own_files, permissions, repomap, sandbox,
+                      settings, screen, sign_ins, skills, tools, tui)
 from tests.test_cli import FakeBrain, ready
 
-pytestmark = pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
-                                reason="needs files this account cannot open")
-NO_ACCESS, LIST_ONLY = 0, 0o444
+pytestmark = [pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                                 reason="needs files this account cannot open"),
+              pytest.mark.usefixtures("pathlib_checks")]
+NO_ACCESS, LIST_ONLY, NO_ENTRY = 0, 0o444, 0o600
+SHUT_FOLDERS = (NO_ACCESS, LIST_ONLY, NO_ENTRY)
 
 
 @contextlib.contextmanager
@@ -384,3 +386,82 @@ def test_questions_offer_only_this_one_time_while_settings_are_unreadable(ready,
 def test_a_one_time_question_is_not_sent_to_api_clients_as_keep_or_put_back():
     assert api_session.kind_of(screen.EACH_TIME_ANSWERS) == api_session.PERMISSION_KIND
     assert api_session.kind_of(screen.KEEP_ANSWERS) == api_session.KEEP_KIND
+
+
+@pytest.mark.parametrize("bits", SHUT_FOLDERS)
+def test_a_place_behind_a_shut_folder_is_locked_and_not_missing(tmp_path, bits):
+    made(tmp_path / "shut" / "inside")
+    with locked(tmp_path / "shut", bits):
+        if bits & 0o100 == 0:
+            for check in (own_files.is_file, own_files.is_there):
+                with pytest.raises(PermissionError):
+                    check(tmp_path / "shut" / "inside")
+            assert own_files.may_be_there(tmp_path / "shut" / "inside")
+    assert not own_files.is_there(tmp_path / "absent") and not own_files.may_be_there(tmp_path / "absent")
+    assert not own_files.is_file(tmp_path / "shut") and own_files.is_there(tmp_path / "shut")
+    assert not own_files.is_file(tmp_path / "shut" / "inside" / "below")
+
+
+@pytest.mark.parametrize("bits", SHUT_FOLDERS)
+def test_a_subfolder_that_cannot_be_entered_is_skipped(tmp_path, bits):
+    made(tmp_path / "shut" / "AGENTS.md")
+    with locked(tmp_path / "shut", bits):
+        assert memory.is_skipped_folder(tmp_path, tmp_path / "shut")
+
+
+def linked_into_a_shut_folder(tmp_path, path, text="{}"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(made(tmp_path / "shut" / path.name, text))
+    return tmp_path / "shut"
+
+
+@pytest.mark.parametrize("bits", [NO_ACCESS, NO_ENTRY])
+def test_settings_behind_a_shut_folder_are_not_read_as_empty(tmp_path, bits):
+    path = tmp_path / "personal" / "config.json"
+    with locked(linked_into_a_shut_folder(tmp_path, path), bits):
+        with pytest.raises(settings.SettingsError, match="Can't read"):
+            settings.stored_object(path)
+
+
+def test_saving_a_rule_does_not_replace_settings_it_cannot_see(tmp_path):
+    path = tmp_path / "personal" / "settings.json"
+    folder = linked_into_a_shut_folder(tmp_path, path, '{"permissions": {"deny": ["bash(rm *)"]}}')
+    said = []
+    with locked(folder, NO_ENTRY):
+        assert not permissions.RuleFile(path, said.append).add_allow("bash(ls)")
+    assert path.is_symlink() and "Couldn't save" in said[0]
+
+
+def test_a_sign_in_file_that_cannot_be_seen_is_not_read_as_empty(tmp_path):
+    path = tmp_path / "personal" / sign_ins.SIGN_INS_FILE
+    store = sign_ins.Store(path.parent)
+    with locked(linked_into_a_shut_folder(tmp_path, path), NO_ENTRY):
+        for ask in (lambda: store.get("one"), lambda: store.remove("one"), store.table):
+            with pytest.raises(sign_ins.SignInError):
+                ask()
+
+
+def test_server_settings_that_cannot_be_seen_are_not_read_as_empty(tmp_path):
+    path = mcp_sign_in.personal_settings_path(tmp_path / "personal")
+    with locked(linked_into_a_shut_folder(tmp_path, path), NO_ENTRY):
+        with pytest.raises(mcp_sign_in.SignInStopped):
+            mcp_sign_in.personal_table(tmp_path / "personal")
+
+
+@pytest.mark.parametrize("bits", [NO_ACCESS, LIST_ONLY, NO_ENTRY])
+def test_git_hooks_that_cannot_be_seen_are_not_left_unprotected(tmp_path, bits):
+    made(tmp_path / ".git" / "hooks" / "pre-commit")
+    with locked(tmp_path / ".git", bits), pytest.raises(PermissionError):
+        sandbox.protected_places(tmp_path)
+
+
+def test_a_place_that_cannot_be_seen_stays_among_the_places_to_protect(tmp_path):
+    made(tmp_path / "shut" / "start.sh")
+    with locked(tmp_path / "shut", NO_ENTRY):
+        assert tmp_path / "shut" / "start.sh" in sandbox.unique_places([tmp_path / "shut" / "start.sh"])
+
+
+def test_a_secret_that_cannot_be_seen_is_not_dropped_from_the_hidden_ones(tmp_path):
+    made(tmp_path / "shut" / "key")
+    with locked(tmp_path / "shut", NO_ENTRY), pytest.raises(PermissionError):
+        sandbox.hidden_paths(tmp_path, (tmp_path / "shut" / "key",))

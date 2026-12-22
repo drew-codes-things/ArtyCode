@@ -184,7 +184,7 @@ def is_skipped_folder(root: Path, folder: Path) -> bool:
     if folder.name in SKIPPED_FOLDERS or folder.name.startswith("."):
         return True
     try:
-        return (folder / VIRTUALENV_MARKER).is_file() or (folder / OWN_REPOSITORY_MARKER).exists()
+        return own_files.is_file(folder / VIRTUALENV_MARKER) or own_files.is_there(folder / OWN_REPOSITORY_MARKER)
     except PermissionError:
         return True
 

@@ -154,7 +154,7 @@ def hidden_paths(home: Path, extra: tuple = ()) -> list[Path]:
     home = Path(home)
     patterned = sorted(path for pattern in SECRET_PATTERNS for path in home.glob(pattern))
     candidates = [home / name for name in SECRET_FOLDERS + SECRET_FILES] + patterned + [Path(path) for path in extra]
-    return list(dict.fromkeys(path for path in candidates if path.exists()))
+    return list(dict.fromkeys(path for path in candidates if own_files.is_there(path)))
 
 
 def is_secret_name(name: str) -> bool:
@@ -190,7 +190,7 @@ def protected_places(root: Path) -> list[Path]:
     candidates = [git] if git.is_file() else [folder / part for folder in git_folders_held(git)
                                                for part in PROTECTED_GIT_PARTS]
     candidates.append(Path(root) / ARTY_FOLDER)
-    return [path for path in dict.fromkeys(candidates) if path.exists() and not path.is_symlink()]
+    return [path for path in dict.fromkeys(candidates) if own_files.is_there(path) and not path.is_symlink()]
 
 
 def plain_mounts(root: Path) -> list[tuple[Path, str]]:
@@ -265,7 +265,7 @@ def worktree_git_mounts(linked: LinkedGit | None) -> list[tuple[Path, str]]:
         return []
     mounts = [(common, READ_ONLY_BIND), (linked.top / GIT_FOLDER, READ_ONLY_BIND),
               *((place, WRITABLE_BIND) for place in (*writable, own) if place.is_dir()),
-              *((place, READ_ONLY_BIND) for place in guarded if place.exists())]
+              *((place, READ_ONLY_BIND) for place in guarded if own_files.is_there(place))]
     return sorted(mounts, key=lambda mount: len(mount[0].parts))
 
 
@@ -286,7 +286,7 @@ def linux_arguments(bwrap: str, root: Path, command: str, network: bool, hidden:
 
 
 def unique_places(paths) -> list[Path]:
-    found = [Path(os.path.realpath(path)) for path in paths if Path(path).exists()]
+    found = [Path(os.path.realpath(path)) for path in paths if own_files.may_be_there(path)]
     return sorted(dict.fromkeys(found), key=lambda place: len(place.parts))
 
 
@@ -350,7 +350,8 @@ def later_running_places(root: Path, home: Path, environ, repositories=None) -> 
     git_folders = [hook.parent / name for hook in hooks for name in (admin.GIT_INFO, GIT_WORKTREES)]
     found = [*named_private_folders(home, environ), *hooks, *git_folders, *git_files, *git_markers(repositories),
              *reading.files, *reading.folders, *admin.path_link_holders(environ)]
-    return [place for place in found if place.exists() and place != home and not holds_project(place, root)]
+    return [place for place in found
+            if own_files.may_be_there(place) and place != home and not holds_project(place, root)]
 
 
 def prepared_places(root: Path, home: Path, environ) -> list[Path]:
