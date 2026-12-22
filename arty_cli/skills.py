@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import tools
+from arty_cli import own_files, tools
 
 SKILL_FILE = "SKILL.md"
 SKILLS_FOLDER = "skills"
@@ -45,26 +45,36 @@ def first_line(text: str) -> str:
     return next((line.strip() for line in text.splitlines() if line.strip()), "")
 
 
-def skill_in(folder: Path, source: str) -> Skill | None:
-    path = folder / SKILL_FILE
-    if not path.is_file():
-        return None
-    fields, body = front_matter(path.read_text(encoding="utf-8", errors="replace"))
+def skill_in(folder: Path, source: str, text: str) -> Skill:
+    fields, body = front_matter(text)
     description = (fields.get("description") or first_line(body))[:MAX_DESCRIPTION_CHARS]
     return Skill(fields.get("name") or folder.name, description, folder, body.strip(), source)
 
 
-def from_folder(folder: Path, source: str) -> dict[str, Skill]:
+def skill_files(folder: Path) -> list[Path]:
     if not folder.is_dir():
+        return []
+    return [child / SKILL_FILE for child in sorted(folder.iterdir()) if (child / SKILL_FILE).is_file()]
+
+
+def by_name(texts: dict[Path, str], source: str) -> dict[str, Skill]:
+    found = [skill_in(path.parent, source, text) for path, text in texts.items()]
+    return {skill.name: skill for skill in found}
+
+
+def project_texts(workspace) -> dict[Path, str]:
+    folder = workspace.root / PROJECT_SKILLS
+    if not own_files.may_look_in(workspace, folder):
         return {}
-    found = [skill_in(child, source) for child in sorted(folder.iterdir()) if child.is_dir()]
-    return {skill.name: skill for skill in found if skill}
+    texts = {path: own_files.text_for(workspace, path, watch_contents=True) for path in skill_files(folder)}
+    return {path: text for path, text in texts.items() if text is not None}
 
 
 def find(personal_folder: Path, workspace, include_project: bool) -> dict[str, Skill]:
-    found = from_folder(Path(personal_folder) / SKILLS_FOLDER, "yours")
+    mine = skill_files(Path(personal_folder) / SKILLS_FOLDER)
+    found = by_name({path: path.read_text(encoding="utf-8", errors="replace") for path in mine}, "yours")
     if include_project:
-        found.update(from_folder(workspace.root / PROJECT_SKILLS, "this project"))
+        found.update(by_name(project_texts(workspace), "this project"))
     return found
 
 

@@ -62,7 +62,7 @@ Programs that want a session to keep going, send it more requests and answer its
 
 | In the chat | What it does |
 |---|---|
-| `@path` | Attach a file with numbered lines, as if Arty had read it (so it can edit it at once); pictures go to the model's vision |
+| `@path` | Attach a file with numbered lines, as if Arty had read it (so it can edit it at once); pictures go to the model's vision. A link that leads to a secret file is not attached |
 | `@path:10-40` | Attach only those lines (`@path:10` for one; write a name with spaces or colons in quotes, `@"my file.py":10-40`), shown as a note before the request goes out. Secret files, files the project ignores and files outside it are refused. A change to them goes through the usual edit question |
 | `# note` | Add a line to this project's `ARTY.md`; the model is told at once |
 | `!command` | Run a command yourself; the model sees the output |
@@ -441,7 +441,22 @@ first time you start ArtyCode in a folder that has its own `ARTY.md` or `AGENTS.
 `.arty/settings.json` (hooks and permission rules) or `.arty/mcp.json`, it asks whether you trust that folder (a cloned
 repo could put instructions or programs there); until you say yes, they are left out. If `.arty/settings.json` or
 `.arty/mcp.json` change later (a pull, a branch switch), it asks again. Adding a `# note` never trusts a folder.
-A subfolder can have its own `ARTY.md` or `AGENTS.md` too. Its notes join the conversation once the work touches a file in that folder (a file read, changed, created or attached with `@`, or a folder listed or searched), together with the notes of the folders between it and the project, shallowest first. A sibling folder's notes stay out until you work there, and a file that is reached twice (a link to another note file, or the same path) is read once. A link that points outside the project is ignored. These nested notes follow the same trust as the project's own notes, and a folder that only has nested notes is asked about too. They are only followed in a folder you said yes to, and only the ones that were there when the session started: a note that appears later (a clone, a pull, an unpacked archive) or changes is left out, with a line saying so, and the next time ArtyCode starts there it lists the new or changed files and asks whether to follow them. Each time one is followed, a line says which. Folders that start with a dot, `node_modules`, virtual environments and folders with their own `.git` are never searched for notes, and a folder tree too big to search is asked about instead of trusted. Only the names `ARTY.md` and `AGENTS.md` are read. `/clear` and a summary drop them again until you work in that folder next.
+
+**Links.** `ARTY.md`, `AGENTS.md`, skills, helpers and `/commands` may be links to another file inside the project. A
+link that leaves the project, or that leads to a file that can hold secrets (`.env`, keys, `.git`, `.ssh` and the like),
+is never followed, not even in a folder you trust: a line names the file and it is left out, without showing what is in
+it. The same goes for the project's `.arty/settings.json` and `.arty/mcp.json`; since `settings.json` can hold deny
+rules, ArtyCode doesn't start in that folder until the link is replaced by a file. A `# note` isn't written through
+such a link either, and a project `/command` can't attach a secret file with `@`.
+
+**What asks again after you trusted a folder.** Editing your own `ARTY.md`, `AGENTS.md` or `/commands` never asks. The
+next start lists these and asks once, and until you say yes only they are left out: a notes file or command that has
+become a link or leads somewhere else, a skill or helper that is new or changed (the model is told about those by
+itself), and any of these files that also has another name on the disk (a hard link), as ArtyCode can't tell where the
+other name is. Without a terminal they are left out with a line. A folder you trusted before this check existed keeps
+working: what is there at the first start counts as trusted, except hard links, which are asked about once.
+
+A subfolder can have its own `ARTY.md` or `AGENTS.md` too. Its notes join the conversation once the work touches a file in that folder (a file read, changed, created or attached with `@`, or a folder listed or searched), together with the notes of the folders between it and the project, shallowest first. A sibling folder's notes stay out until you work there, and a file that is reached twice (a link to another note file, or the same path) is read once. A link that points outside the project or to a file that can hold secrets is left out, with a line saying so. These nested notes follow the same trust as the project's own notes, and a folder that only has nested notes is asked about too. They are only followed in a folder you said yes to, and only the ones that were there when the session started: a note that appears later (a clone, a pull, an unpacked archive) or changes is left out, with a line saying so, and the next time ArtyCode starts there it lists the new or changed files and asks whether to follow them. Each time one is followed, a line says which. Folders that start with a dot, `node_modules`, virtual environments and folders with their own `.git` are never searched for notes, and a folder tree too big to search is asked about instead of trusted. Only the names `ARTY.md` and `AGENTS.md` are read. `/clear` and a summary drop them again until you work in that folder next.
 Your own prompts go in `.arty/commands/<name>.md` (or `commands/` in the config folder) and run as `/<name> words`,
 with `$ARGUMENTS` replaced by the words. Conversations are saved per project in the config folder's `sessions/`, after every step (so a crash or a closed terminal loses at most the step in progress), with the checklist and the last 20 `/undo` steps. `/resume` picks one from a list in the interface (or `/resume <id>` at the plain prompt) and carries on with it in place; a resumed conversation gets today's system prompt, notes and rules. Steps that change something also leave a receipt, so a conversation that was cut off mid-step says on resume which changes may or may not have happened (see [Long jobs](long-jobs.md)).
 While it works, a dim status line says what it is doing, for how long the request has been going, how many tokens the

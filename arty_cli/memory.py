@@ -5,6 +5,8 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
+from arty_cli import own_files
+
 MEMORY_FILE = "ARTY.md"
 SHARED_AGENT_FILE = "AGENTS.md"
 PROJECT_NOTE_FILES = (MEMORY_FILE, SHARED_AGENT_FILE)
@@ -20,6 +22,7 @@ OWN_REPOSITORY_MARKER = ".git"
 NOT_READ = ""
 FINGERPRINT_KEY = "fingerprint"
 NOTES_KEY = "notes"
+SETUP_KEY = "setup"
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,11 @@ def approved_notes(personal_folder: Path, project: Path) -> dict[str, str]:
     return {str(path): str(digest) for path, digest in notes.items() if digest}
 
 
+def approved_setup(personal_folder: Path, project: Path) -> dict[str, str] | None:
+    setup = stored_records(personal_folder).get(str(Path(project).resolve()), {}).get(SETUP_KEY)
+    return {str(name): str(mark) for name, mark in setup.items()} if isinstance(setup, dict) else None
+
+
 def trust_state(personal_folder: Path, project: Path, fingerprint: str = NOT_RECORDED) -> str:
     folders = trusted_folders(personal_folder)
     folder = str(Path(project).resolve())
@@ -85,11 +93,14 @@ def is_trusted(personal_folder: Path, project: Path, fingerprint: str = NOT_RECO
     return trust_state(personal_folder, project, fingerprint) == TRUSTED
 
 
-def trust(personal_folder: Path, project: Path, fingerprint: str = NOT_RECORDED, notes: dict | None = None) -> None:
+def trust(personal_folder: Path, project: Path, fingerprint: str = NOT_RECORDED, notes: dict | None = None,
+          setup: dict | None = None) -> None:
     records = stored_records(personal_folder)
     folder = str(Path(project).resolve())
     kept = approved_notes(personal_folder, project) if notes is None else dict(notes)
-    record = {FINGERPRINT_KEY: fingerprint, **({NOTES_KEY: kept} if kept else {})}
+    known = approved_setup(personal_folder, project) if setup is None else dict(setup)
+    record = {FINGERPRINT_KEY: fingerprint, **({NOTES_KEY: kept} if kept else {}),
+              **({} if known is None else {SETUP_KEY: known})}
     if records.get(folder) == record:
         return
     target = Path(personal_folder) / TRUST_FILE
@@ -110,10 +121,18 @@ def unique_files(paths) -> list[Path]:
     return list(found.values())
 
 
+def note_texts(workspace, personal_folder: Path, include_project: bool = True) -> dict[Path, str]:
+    personal = Path(personal_folder) / MEMORY_FILE
+    texts = {personal: personal.read_text(encoding="utf-8", errors="replace")} if personal.is_file() else {}
+    for path in project_note_files(workspace.root) if include_project else []:
+        text = None if path in texts else own_files.text_for(workspace, path)
+        if text is not None:
+            texts[path] = text
+    return {path: texts[path].strip() for path in unique_files(texts)}
+
+
 def memory_files(workspace, personal_folder: Path, include_project: bool = True) -> list[Path]:
-    personal = [Path(personal_folder) / MEMORY_FILE]
-    project = project_note_files(workspace.root) if include_project else []
-    return unique_files(path for path in personal + project if path.is_file())
+    return list(note_texts(workspace, personal_folder, include_project))
 
 
 def folders_below(root: Path, folder: Path) -> list[Path]:
@@ -129,6 +148,14 @@ def is_inside(root: Path, path: Path) -> bool:
         return Path(path).resolve().is_relative_to(Path(root).resolve())
     except (OSError, ValueError):
         return False
+
+
+def is_usable_note(root: Path, path: Path) -> bool:
+    try:
+        own_files.checked_place(root, path)
+    except own_files.Refused:
+        return False
+    return True
 
 
 def is_skipped_folder(root: Path, folder: Path) -> bool:
@@ -148,7 +175,7 @@ def reachable_folders(root: Path, folders: list[Path]) -> list[Path]:
     return reachable
 
 
-def scoped_note_files(root: Path, touched) -> list[Path]:
+def scoped_candidates(root: Path, touched) -> list[Path]:
     root = Path(root).resolve()
     folders = set()
     for place in touched:
@@ -156,8 +183,11 @@ def scoped_note_files(root: Path, touched) -> list[Path]:
         if folder != root and folder.is_relative_to(root):
             folders.update(reachable_folders(root, folders_below(root, folder)))
     ordered = sorted(folders, key=lambda folder: (len(folder.parts), str(folder)))
-    found = [path for folder in ordered for path in project_note_files(folder) if is_inside(root, path)]
-    return unique_files(found)
+    return unique_files(path for folder in ordered for path in project_note_files(folder))
+
+
+def scoped_note_files(root: Path, touched) -> list[Path]:
+    return [path for path in scoped_candidates(root, touched) if is_usable_note(Path(root).resolve(), path)]
 
 
 def subfolders(folder: Path) -> list[Path]:
@@ -177,7 +207,7 @@ def scan_nested_notes(root: Path) -> NestedScan:
         if scanned > MAX_SCANNED_FOLDERS:
             return NestedScan(tuple(found), False)
         if folder != root:
-            found.extend(project_note_files(folder))
+            found.extend(path for path in project_note_files(folder) if is_usable_note(root, path))
         waiting.extend(child for child in subfolders(folder) if not is_skipped_folder(root, child))
     return NestedScan(tuple(found), True)
 
@@ -194,26 +224,20 @@ def digests_of(files) -> dict[str, str]:
     return {path: digest for path, digest in found.items() if digest}
 
 
-def note_text(path: Path) -> str:
-    return path.read_text(encoding="utf-8", errors="replace").strip()
-
-
 def instructions(workspace, personal_folder: Path, include_project: bool = True) -> str:
     parts = []
-    for path in memory_files(workspace, personal_folder, include_project):
-        text = note_text(path)
+    for path, text in note_texts(workspace, personal_folder, include_project).items():
         if text:
             parts.append(f"Notes from {path} (follow them):\n{text}")
     return "\n\n".join(parts)
 
 
-def read_note(path: Path) -> NoteRead:
+def read_note(path: Path, root: Path) -> NoteRead:
     try:
-        data = Path(path).read_bytes()
-    except OSError as error:
-        reason = error.strerror or type(error).__name__
-        return NoteRead(path, "", NOT_READ, f"Couldn't read {path}: {reason}. Its rules were left out.")
-    return NoteRead(path, data.decode("utf-8", errors="replace").strip(), hashlib.sha256(data).hexdigest(), "")
+        found = own_files.read(root, path)
+    except own_files.Refused as error:
+        return NoteRead(path, "", NOT_READ, str(error))
+    return NoteRead(path, found.text.strip(), hashlib.sha256(found.data).hexdigest(), "")
 
 
 def scoped_instructions(workspace, reads: list[NoteRead]) -> ScopedNotes:
@@ -227,6 +251,7 @@ def scoped_instructions(workspace, reads: list[NoteRead]) -> ScopedNotes:
 
 def add_note(workspace, note: str) -> Path:
     path = workspace.root / MEMORY_FILE
+    own_files.checked_place(workspace.root, path)
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
     separator = "" if not existing or existing.endswith("\n") else "\n"
     path.write_text(f"{existing}{separator}{NOTE_PREFIX}{note.strip()}\n", encoding="utf-8")

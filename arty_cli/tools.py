@@ -227,6 +227,8 @@ class Workspace:
         self.transcripts = None
         self.review = None
         self.plan = None
+        self.approved_setup = None
+        self.left_out = {}
 
     def lint_note(self, path: Path, text: str) -> str:
         if self.lint is None:

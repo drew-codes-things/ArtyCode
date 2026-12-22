@@ -9,7 +9,7 @@ from arty_cli import extras as extras_module
 from arty_cli import rules
 
 from arty_cli import (agent, brain, checks, claims, context, contract, handoff, learned, memory, mentions, models, offering,
-                      permissions, plan_build, plans, prompts, providers, prune, receipts, remote, sandbox, sessions, settings, skills, speed,
+                      own_files, permissions, plan_build, plans, prompts, providers, prune, receipts, remote, sandbox, sessions, settings, skills, speed,
                       tools, turn_revert, wake)
 from arty_cli.screen import ERROR_MARK
 
@@ -295,7 +295,7 @@ class Conversation:
     def new_scoped_notes(self) -> list[Path]:
         self.touched |= self.paths_in_steps()
         already = {path.resolve() for path in memory.memory_files(self.workspace, self.personal)} | self.scoped_seen
-        wanted = memory.scoped_note_files(self.workspace.root, self.touched)
+        wanted = memory.scoped_candidates(self.workspace.root, self.touched)
         fresh = [path for path in wanted if path.resolve() not in already]
         self.scoped_seen |= {path.resolve() for path in fresh}
         return fresh
@@ -313,7 +313,7 @@ class Conversation:
 
     def approved_reads(self, found: list[Path]) -> list[memory.NoteRead]:
         approved = []
-        for read in (memory.read_note(path) for path in found):
+        for read in (memory.read_note(path, self.workspace.root) for path in found):
             if read.problem:
                 self.terminal.note(read.problem, "error")
             elif self.is_approved_note(read):
@@ -340,8 +340,13 @@ class Conversation:
         self.load_scoped_notes()
         self.remember()
 
+    def tell_left_out(self) -> None:
+        for problem in own_files.untold(self.workspace):
+            self.terminal.note(problem, "error")
+
     def fresh(self) -> list[dict]:
         notes = memory.instructions(self.workspace, self.personal, self.project_trusted)
+        self.tell_left_out()
         listed = skills.listing(self.extras.skills)
         mapped = self.workspace.repo_map.render() if self.workspace.repo_map else ""
         built_in = rules.instructions(self.workspace)
@@ -443,7 +448,7 @@ class Conversation:
         finally:
             self.terminal.stopped_listening()
 
-    def ask(self, text: str, program: bool = False, label: str = "", picks=()) -> bool:
+    def ask(self, text: str, program: bool = False, label: str = "", picks=(), template: str = "") -> bool:
         self.gate.build_plan = None
         plan_build.settle_plan_phase(self)
         if not program:
@@ -461,7 +466,8 @@ class Conversation:
         self.refresh_budget()
         content = allowed
         if not program:
-            content, notes, ranged = mentions.expand_noting(allowed, self.workspace, self.refuses_reading, picks)
+            content, notes, ranged = mentions.expand_noting(allowed, self.workspace, self.refuses_reading, picks,
+                                                            template)
             self.touched |= ranged | {path for _name, path in mentions.mentioned_files(allowed, self.workspace)}
             for note in notes:
                 self.terminal.note(note, "dim")

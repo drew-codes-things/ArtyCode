@@ -1685,3 +1685,18 @@ def test_an_interactive_chat_takes_the_interrupt_back_so_esc_works():
     finally:
         os.close(keyboard)
         os.close(terminal_end)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="making links needs extra rights on Windows")
+def test_a_note_swapped_for_a_link_to_a_secret_is_not_sent_in_a_trusted_folder(ready, monkeypatch, capsys):
+    (ready / "AGENTS.md").write_text("Always use tabs.\n")
+    (ready / ".env").write_text("MADE_UP_KEY=not-a-real-secret-123\n")
+    cli.memory.trust(cli.settings.config_dir(), ready, cli.setup_fingerprint(cli.tools.Workspace(ready)))
+    (ready / "ARTY.md").symlink_to(".env")
+    brains = []
+    monkeypatch.setattr(cli.brain, "Brain", lambda *a, **k: brains.append(FakeBrain(*a, **k)) or brains[-1])
+    assert cli.main(["-p", "hello"]) == 0
+    sent = json.dumps(brains[-1].calls)
+    assert "Always use tabs." in sent and "MADE_UP_KEY" not in sent
+    told = capsys.readouterr().err
+    assert told.count("ARTY.md was left out") == 1 and "MADE_UP_KEY" not in told

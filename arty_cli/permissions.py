@@ -20,8 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import (admin, docked, elevation, eyes, finish, plans, pullrequests, rules, safe_git, sandbox, settings,
-                      tools)
+from arty_cli import (admin, docked, elevation, eyes, finish, own_files, plans, pullrequests, rules, safe_git, sandbox,
+                      settings, tools)
 
 YES, NO, ALWAYS, SAVE = "y", "n", "a", "s"
 AUTO_ANSWER = "u"
@@ -2046,9 +2046,9 @@ def read_rule_list(kind: str, listed: object, problems: RuleProblems, root: Path
     return found
 
 
-def permission_table(path: Path, problems: RuleProblems) -> dict:
+def permission_table(path: Path, problems: RuleProblems, linked_within: Path | None) -> dict:
     try:
-        whole = json.loads(path.read_text(encoding="utf-8"))
+        whole = json.loads(own_files.settings_text(path, linked_within))
     except (OSError, ValueError) as error:
         problems.note(None, f"couldn't read the file ({error})")
         return {}
@@ -2068,11 +2068,11 @@ def permission_table(path: Path, problems: RuleProblems) -> dict:
     return table
 
 
-def rules_in(path: Path, root: Path) -> tuple[list[tuple[str, str]], RuleProblems]:
+def rules_in(path: Path, root: Path, linked_within: Path | None = None) -> tuple[list[tuple[str, str]], RuleProblems]:
     problems = RuleProblems(path)
     if not path.is_file():
         return [], problems
-    table = permission_table(path, problems)
+    table = permission_table(path, problems, linked_within)
     found = []
     for kind in RULE_LIST_KEYS:
         if kind in table:
@@ -2084,10 +2084,10 @@ def rules_in(path: Path, root: Path) -> tuple[list[tuple[str, str]], RuleProblem
 
 def load_rules(personal_folder: Path, workspace, include_project: bool) -> tuple[Rules, list[str]]:
     personal = Path(personal_folder) / SETTINGS_FILE
-    places = ([workspace.root / PROJECT_SETTINGS] if include_project else []) + [personal]
+    places = ([(workspace.root / PROJECT_SETTINGS, workspace.root)] if include_project else []) + [(personal, None)]
     rules, skipped, stopping = Rules(), [], []
-    for path in places:
-        found, problems = rules_in(path, workspace.root)
+    for path, linked_within in places:
+        found, problems = rules_in(path, workspace.root, linked_within)
         for word, rule in found:
             rules.add(word, rule, str(path))
         skipped += problems.skipped

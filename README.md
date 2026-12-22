@@ -212,7 +212,8 @@ Every command is in [Use](docs/usage.md#in-the-chat), and every key in
   only) and `allow-all` (only for a folder you can throw away).
 - Saved rules in `settings.json` or a trusted project's `.arty/settings.json` allow, ask about or forbid tools and
   commands. Deny wins over everything; otherwise the last rule that matches decides. `/permissions` lists them.
-- A folder's own `ARTY.md`, `AGENTS.md` (also the ones in subfolders) and `.arty` files are left out until you say you trust that folder.
+- A folder's own `ARTY.md`, `AGENTS.md` (also the ones in subfolders) and `.arty` files are left out until you say you trust that folder. Links
+  among them that leave the project or lead to a secret file are never followed.
 - `--sandbox` also runs every command in a sandbox (bubblewrap on Linux, an AppContainer on Windows) where secrets in
   your home folder are hidden and there is no network unless you allow it. On Linux commands and edits then work in a
   copy of the project: `/diff` shows the changes, `/apply` brings in what the diff shows (never git settings, hooks,

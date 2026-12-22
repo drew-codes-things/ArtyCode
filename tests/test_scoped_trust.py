@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from arty_cli import cli, conversation, memory, permissions, screen, sessions, tools
+from arty_cli import cli, conversation, memory, own_files, permissions, screen, sessions, tools
 from tests.scripted import ScriptedBrain, project, session_for
 
 
@@ -318,8 +318,8 @@ def test_a_note_unreadable_at_the_start_is_never_approved_and_is_read_once(proje
         session = session_for(project, ScriptedBrain(reads("api/file.txt")))
         assert session.known_notes.get(target, "") == ""
         opened = []
-        original = type(target).open
-        monkeypatch.setattr(type(target), "open", lambda self, *a, **k: opened.append(self) or original(self, *a, **k))
+        original = own_files.read
+        monkeypatch.setattr(own_files, "read", lambda root, path: opened.append(path) or original(root, path))
         session.ask("look")
         assert "API rule." not in conversation_text(session)
         assert opened.count(target) == 1

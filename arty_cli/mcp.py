@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import __version__, oauth, origins, sign_ins
+from arty_cli import __version__, oauth, origins, own_files, sign_ins
 
 PROTOCOL_VERSION = "2025-06-18"
 SETTINGS_FILE = "settings.json"
@@ -106,11 +106,11 @@ def exposed_name(server: str, tool: str) -> str:
     return f"{PREFIX}{safe_part(server)}__{safe_part(tool)}"[:MAX_TOOL_NAME]
 
 
-def read_table(path: Path) -> tuple[dict, list[str]]:
+def read_table(path: Path, root: Path | None = None) -> tuple[dict, list[str]]:
     if not path.is_file():
         return {}, []
     try:
-        found = json.loads(path.read_text(encoding="utf-8"))
+        found = json.loads(own_files.settings_text(path, root))
     except (OSError, ValueError) as error:
         return {}, [f"Couldn't read {path}: {error}"]
     servers = found.get(SERVERS_KEY, {}) if isinstance(found, dict) else None
@@ -157,12 +157,12 @@ def config_from(name: str, entry, source: str, path: Path) -> tuple[ServerConfig
 
 
 def configs(personal_folder: Path, workspace, include_project: bool) -> tuple[list[ServerConfig], list[str]]:
-    places = [(Path(personal_folder) / SETTINGS_FILE, "yours")]
+    places = [(Path(personal_folder) / SETTINGS_FILE, "yours", None)]
     if include_project:
-        places.append((workspace.root / PROJECT_FILE, "this project"))
+        places.append((workspace.root / PROJECT_FILE, "this project", workspace.root))
     found, problems = {}, []
-    for path, source in places:
-        servers, trouble = read_table(path)
+    for path, source, root in places:
+        servers, trouble = read_table(path, root)
         problems += trouble
         for name, entry in servers.items():
             config, problem = config_from(str(name), entry, source, path)

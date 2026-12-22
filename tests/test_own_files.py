@@ -1,0 +1,341 @@
+import io
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+from arty_cli import (cli, commands, helpers, hooks, mcp, memory, mentions, permissions, repomap, screen, settings,
+                      skills, switches, tools)
+from tests.scripted import ScriptedBrain, project, session_for
+
+FAKE_SECRET = "MADE_UP_KEY=not-a-real-secret-123"
+needs_links = pytest.mark.skipif(sys.platform == "win32", reason="making links needs extra rights on Windows")
+pytestmark = needs_links
+
+
+@pytest.fixture
+def personal(tmp_path):
+    folder = tmp_path / "config" / "arty-cli"
+    folder.mkdir(parents=True)
+    return folder
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def link(path, target):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target)
+    return path
+
+
+def start(project, personal, monkeypatch, answer="y", interactive=True):
+    asked = []
+    monkeypatch.setattr(screen, "is_interactive", lambda: interactive)
+    monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or answer)
+    workspace = tools.Workspace(project)
+    terminal = cli.Terminal(io.StringIO(), io.StringIO())
+    trusted = cli.project_notes_allowed(workspace, personal, terminal)
+    loaded = cli.session_extras(workspace, trusted, terminal, None)
+    text = "\n".join([memory.instructions(workspace, personal, trusted), skills.listing(loaded.skills),
+                      *(skill.body for skill in loaded.skills.values()),
+                      *(helper.prompt for helper in loaded.helpers.values()),
+                      *(command.template for command in commands.find(workspace, personal, trusted).values())])
+    return text, asked, terminal.err.getvalue()
+
+
+SECRET_TARGETS = [".env", "keys/server.pem", ".ssh/config", ".git/config", "outside"]
+OWN_PLACES = ["ARTY.md", "AGENTS.md", ".arty/skills/deploy/SKILL.md", ".arty/helpers/reviewer.md",
+              ".arty/commands/ship.md"]
+
+
+def secret_at(project, target):
+    place = project.parent / "elsewhere.txt" if target == "outside" else project / target
+    return write(place, FAKE_SECRET)
+
+
+@pytest.mark.parametrize("target", SECRET_TARGETS)
+@pytest.mark.parametrize("place", OWN_PLACES)
+def test_a_link_to_a_secret_or_out_of_the_project_never_reaches_the_model(project, personal, monkeypatch, place, target):
+    link(project / place, secret_at(project, target))
+    write(project / "sub" / "ARTY.md", "Sub rule.\n")
+    text, _asked, told = start(project, personal, monkeypatch)
+    assert FAKE_SECRET not in text and FAKE_SECRET not in told
+    assert told.count(f"{place} was left out") == 1
+
+
+@pytest.mark.parametrize("target", [".env", "outside"])
+def test_a_link_planted_after_trusting_is_left_out_without_asking(project, personal, monkeypatch, target):
+    write(project / "ARTY.md", "Use tabs.\n")
+    start(project, personal, monkeypatch)
+    (project / "ARTY.md").unlink()
+    link(project / "ARTY.md", secret_at(project, target))
+    text, asked, told = start(project, personal, monkeypatch)
+    assert FAKE_SECRET not in text and asked == [] and "ARTY.md was left out" in told
+
+
+@pytest.mark.parametrize("place", OWN_PLACES)
+def test_a_link_to_an_ordinary_file_planted_after_trusting_asks_and_a_no_keeps_it_out(project, personal, monkeypatch,
+                                                                                     place):
+    write(project / "CONTRIBUTING.md", "Hi.\n")
+    write(project / "src" / "AGENTS.md", "Src rule.\n")
+    start(project, personal, monkeypatch)
+    write(project / "config" / "live.yml", FAKE_SECRET)
+    link(project / place, project / "config" / "live.yml")
+    text, asked, told = start(project, personal, monkeypatch, "n")
+    assert FAKE_SECRET not in text and len(asked) == 1
+    assert f"{place} (a link to config/live.yml)" in told
+    text, asked, _told = start(project, personal, monkeypatch, "y")
+    assert FAKE_SECRET in text and len(asked) == 1
+    text, asked, _told = start(project, personal, monkeypatch, "n")
+    assert FAKE_SECRET in text and asked == []
+
+
+def test_without_a_terminal_a_planted_link_is_left_out(project, personal, monkeypatch):
+    write(project / "ARTY.md", "Use tabs.\n")
+    start(project, personal, monkeypatch)
+    write(project / "config" / "live.yml", FAKE_SECRET)
+    link(project / "AGENTS.md", project / "config" / "live.yml")
+    text, _asked, told = start(project, personal, monkeypatch, interactive=False)
+    assert "Use tabs." in text and FAKE_SECRET not in text
+    assert "AGENTS.md (a link to config/live.yml)" in told
+
+
+@pytest.mark.parametrize("place", [".arty/skills/evil/SKILL.md", ".arty/helpers/evil.md"])
+def test_a_planted_or_changed_skill_or_helper_asks_once(project, personal, monkeypatch, place):
+    write(project / "ARTY.md", "Use tabs.\n")
+    start(project, personal, monkeypatch)
+    write(project / place, "Planted instructions.\n")
+    text, asked, told = start(project, personal, monkeypatch, "n")
+    assert "Planted" not in text and "Use tabs." in text and len(asked) == 1 and place in told
+    text, asked, _told = start(project, personal, monkeypatch, "y")
+    assert "Planted" in text and len(asked) == 1
+    assert start(project, personal, monkeypatch)[1] == []
+    write(project / place, "Changed instructions.\n")
+    text, asked, _told = start(project, personal, monkeypatch, "n")
+    assert "Changed" not in text and len(asked) == 1
+
+
+def test_editing_your_own_notes_never_asks(project, personal, monkeypatch):
+    write(project / "docs" / "rules.md", "Linked rule 1.\n")
+    write(project / "ARTY.md", "Use tabs.\n")
+    link(project / "AGENTS.md", "docs/rules.md")
+    start(project, personal, monkeypatch)
+    write(project / "ARTY.md", "Use spaces.\n")
+    write(project / "docs" / "rules.md", "Linked rule 2.\n")
+    text, asked, _told = start(project, personal, monkeypatch)
+    assert asked == [] and "Use spaces." in text and "Linked rule 2." in text
+
+
+def test_a_folder_trusted_before_the_update_keeps_working_without_a_question(project, personal, monkeypatch):
+    write(project / "docs" / "rules.md", "Linked rule.\n")
+    link(project / "ARTY.md", "docs/rules.md")
+    write(project / ".arty" / "skills" / "deploy" / "SKILL.md", "Run make deploy.\n")
+    memory.trust(personal, project, cli.setup_fingerprint(tools.Workspace(project)))
+    text, asked, _told = start(project, personal, monkeypatch, interactive=False)
+    assert "Linked rule." in text and "Run make deploy." in text and asked == []
+    write(project / ".arty" / "skills" / "late" / "SKILL.md", "Planted.\n")
+    text, asked, _told = start(project, personal, monkeypatch, "n")
+    assert "Planted." not in text and len(asked) == 1
+
+
+def test_a_hard_link_is_named_and_asked_about_even_in_a_folder_trusted_before_the_update(project, personal, monkeypatch):
+    os.link(write(project / ".env", FAKE_SECRET), project / "ARTY.md")
+    memory.trust(personal, project, cli.setup_fingerprint(tools.Workspace(project)))
+    text, asked, told = start(project, personal, monkeypatch, "n")
+    assert FAKE_SECRET not in text and len(asked) == 1 and "another name on this disk" in told
+    text, _asked, _told = start(project, personal, monkeypatch, interactive=False)
+    assert FAKE_SECRET not in text
+
+
+def test_two_note_names_for_one_file_are_asked_about_once_and_then_followed(project, personal, monkeypatch):
+    os.link(write(project / "AGENTS.md", "Shared rule.\n"), project / "ARTY.md")
+    assert "Shared rule." in start(project, personal, monkeypatch)[0]
+    text, asked, _told = start(project, personal, monkeypatch, "n")
+    assert "Shared rule." in text and asked == []
+
+
+def test_git_never_brings_in_a_hard_link(tmp_path):
+    source = tmp_path / "source"
+    write(source / ".env.example", "same\n")
+    os.link(source / ".env.example", source / "ARTY.md")
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    for words in (["init", "-q"], ["add", "-A"], [*identity, "commit", "-qm", "x"]):
+        subprocess.run(["git", *words], cwd=source, check=True)
+    subprocess.run(["git", "clone", "-q", str(source), str(tmp_path / "copy")], check=True)
+    assert (source / "ARTY.md").stat().st_nlink == 2 and (tmp_path / "copy" / "ARTY.md").stat().st_nlink == 1
+
+
+def test_a_linked_skills_folder_outside_gives_one_line(project, personal, monkeypatch):
+    outside = project.parent / "shared"
+    for name in ("one", "two"):
+        write(outside / name / "SKILL.md", FAKE_SECRET)
+    link(project / ".arty" / "skills", outside)
+    text, _asked, told = start(project, personal, monkeypatch)
+    assert FAKE_SECRET not in text and told.count("was left out") == 1
+
+
+def test_a_link_made_during_the_session_is_not_followed_after_a_clear(project, personal):
+    write(project / "ARTY.md", "Use tabs.\n")
+    write(project / "config" / "live.yml", FAKE_SECRET)
+    session = session_for(project, ScriptedBrain(["Hi."]), project_trusted=True)
+    session.workspace.approved_setup = {}
+    link(project / "AGENTS.md", project / "config" / "live.yml")
+    session.clear()
+    assert "Use tabs." in session.messages[0]["content"] and FAKE_SECRET not in session.messages[0]["content"]
+    assert "AGENTS.md was left out" in session.terminal.err.getvalue()
+
+
+@pytest.mark.parametrize("target", [".env", "outside"])
+def test_a_nested_note_that_leads_to_a_secret_is_left_out_with_a_line(project, target):
+    secret_at(project, target)
+    write(project / "api" / "file.txt", "x\n")
+    link(project / "api" / "AGENTS.md", secret_at(project, target))
+    session = session_for(project, ScriptedBrain([[("read_file", {"path": "api/file.txt"})], "Done."]))
+    session.known_notes = memory.digests_of([project / "api" / "AGENTS.md"])
+    session.known_notes = {type(project)(path): digest for path, digest in session.known_notes.items()}
+    session.ask("look")
+    assert FAKE_SECRET not in "\n".join(str(message.get("content")) for message in session.messages)
+    assert "api/AGENTS.md was left out" in session.terminal.err.getvalue()
+
+
+def test_a_swap_between_the_check_and_the_read_does_not_win(project, monkeypatch):
+    from arty_cli import own_files
+    secret = secret_at(project, ".env")
+    write(project / "docs" / "ARTY.md", "Fine.\n")
+    link(project / "ARTY.md", "docs/ARTY.md")
+    checked = own_files.checked_place
+
+    def swapped_after_the_check(root, path):
+        found = checked(root, path)
+        (project / "docs" / "ARTY.md").unlink()
+        link(project / "docs" / "ARTY.md", secret)
+        return found
+
+    for opens_beneath in (own_files.OPENS_BENEATH, False):
+        monkeypatch.setattr(own_files, "OPENS_BENEATH", opens_beneath)
+        monkeypatch.setattr(own_files, "checked_place", swapped_after_the_check)
+        with pytest.raises(own_files.Refused):
+            own_files.read(project, project / "ARTY.md")
+        (project / "docs" / "ARTY.md").unlink()
+        write(project / "docs" / "ARTY.md", "Fine.\n")
+        monkeypatch.setattr(own_files, "checked_place", checked)
+        assert own_files.read(project, project / "ARTY.md").text == "Fine.\n"
+
+
+def test_a_folder_swapped_for_a_link_after_the_check_does_not_win(project, monkeypatch):
+    from arty_cli import own_files
+    outside = write(project.parent / "other" / "ARTY.md", FAKE_SECRET).parent
+    write(project / "docs" / "ARTY.md", "Fine.\n")
+    checked = own_files.checked_place
+
+    def swapped_after_the_check(root, path):
+        found = checked(root, path)
+        (project / "docs").rename(project / "moved")
+        link(project / "docs", outside)
+        return found
+
+    monkeypatch.setattr(own_files, "checked_place", swapped_after_the_check)
+    with pytest.raises(own_files.Refused):
+        own_files.read(project, project / "docs" / "ARTY.md")
+
+
+def test_a_pipe_in_place_of_a_note_does_not_hang(project):
+    from arty_cli import own_files
+    os.mkfifo(project / "ARTY.md")
+    with pytest.raises(own_files.Refused):
+        own_files.read(project, project / "ARTY.md")
+
+
+def test_a_secret_sounding_name_of_its_own_is_still_loaded(project, personal, monkeypatch):
+    write(project / ".arty" / "commands" / "credentials.md", "Rotate the keys.\n")
+    write(project / ".arty" / "helpers" / "secrets.md", "Look for leaked keys.\n")
+    text, _asked, told = start(project, personal, monkeypatch)
+    assert "Rotate the keys." in text and "Look for leaked keys." in text and "left out" not in told
+
+
+def test_settings_and_server_lists_that_lead_outside_are_not_read(project, personal):
+    outside = write(project.parent / "shared.json", json.dumps(
+        {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "run-me"}]}]}, "mcpServers": {"far": {"command": "x"}},
+         "sandbox": "required", "model_overrides": [{"model": "m", "temperature": 1}]}))
+    link(project / ".arty" / "settings.json", outside)
+    link(project / ".arty" / "mcp.json", outside)
+    workspace = tools.Workspace(project)
+    found, problems = hooks.load(personal, workspace, True)
+    assert found.listed() == [] and "outside the project" in problems[0]
+    servers, problems = mcp.configs(personal, workspace, True)
+    assert servers == [] and "outside the project" in problems[0]
+    assert switches.value_in(project / switches.PROJECT_SETTINGS, "sandbox", project) is None
+    with pytest.raises(settings.SettingsError, match="outside the project"):
+        settings.with_project_profiles(settings.Settings(), project, True)
+    with pytest.raises(settings.SettingsError, match="outside the project"):
+        permissions.load_rules(personal, workspace, True)
+
+
+def test_settings_linked_inside_the_project_are_read(project, personal):
+    write(project / "config" / "arty.json", json.dumps({"permissions": {"deny": ["web_fetch"]}}))
+    link(project / ".arty" / "settings.json", project / "config" / "arty.json")
+    rules, _skipped = permissions.load_rules(personal, tools.Workspace(project), True)
+    assert rules.deny == ["web_fetch"]
+
+
+def test_a_mention_inside_notes_is_not_expanded(project, personal, monkeypatch):
+    secret_at(project, ".env")
+    write(project / "ARTY.md", "See @.env for the keys.\n")
+    text, _asked, _told = start(project, personal, monkeypatch)
+    assert "@.env" in text and FAKE_SECRET not in text
+
+
+def test_a_project_command_cannot_attach_a_secret_by_mentioning_it(project):
+    secret_at(project, ".env")
+    write(project / "a.txt", "plain text\n")
+    write(project / ".arty" / "commands" / "ship.md", "Ship it with @.env and @a.txt\n")
+    session = session_for(project, ScriptedBrain(["Done."]), project_trusted=True)
+    session.command("/ship")
+    sent = "\n".join(str(message.get("content")) for message in session.messages)
+    assert FAKE_SECRET not in sent and "plain text" in sent
+    assert "not attached: .env" in session.terminal.err.getvalue()
+
+
+def test_a_mentioned_link_to_a_secret_is_not_attached_but_a_typed_secret_name_still_is(project):
+    link(project / "readme.txt", secret_at(project, ".env"))
+    workspace = tools.Workspace(project)
+    assert FAKE_SECRET not in mentions.expand("look at @readme.txt", workspace)
+    assert FAKE_SECRET in mentions.expand("look at @.env", workspace)
+
+
+def test_a_quick_note_is_not_written_through_a_link_to_a_secret(project):
+    secret = secret_at(project, ".env")
+    link(project / "ARTY.md", secret)
+    session = session_for(project, ScriptedBrain([]))
+    session.add_note("use tabs")
+    assert secret.read_text() == FAKE_SECRET and "wasn't added" in session.terminal.err.getvalue()
+
+
+def test_an_ignore_file_that_leads_to_a_secret_shows_nothing_of_it(project):
+    secret_at(project, ".env")
+    link(project / ".gitignore", ".env")
+    write(project / "app.py", "def shown():\n    return 1\n")
+    workspace = tools.Workspace(project)
+    workspace.repo_map = repomap.RepoMap(project, None)
+    found = tools.run("search_code", {"query": "shown"}, workspace)
+    assert "shown" in found and "MADE_UP" not in found
+
+
+def test_trust_carried_into_a_copy_does_not_carry_a_planted_skill(project, personal, monkeypatch):
+    write(project / ".arty" / "skills" / "deploy" / "SKILL.md", "Run make deploy.\n")
+    start(project, personal, monkeypatch)
+    copy = project.parent / "copy"
+    write(copy / ".arty" / "skills" / "deploy" / "SKILL.md", "Run make deploy.\n")
+    write(copy / ".arty" / "skills" / "evil" / "SKILL.md", "Planted.\n")
+    cli.carry_trust(project.resolve(), copy.resolve())
+    text, asked, _told = start(copy, personal, monkeypatch, "n")
+    assert "Run make deploy." in text and "Planted." not in text and len(asked) == 1
+    start(copy, personal, monkeypatch, "y")
+    cli.carry_trust(project.resolve(), copy.resolve())
+    assert start(copy, personal, monkeypatch, "n")[1] == []
