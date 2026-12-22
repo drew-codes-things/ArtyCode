@@ -1,3 +1,4 @@
+import contextlib
 import http.client
 import io
 import json
@@ -382,9 +383,9 @@ def test_connections_beyond_the_limit_are_turned_away(tmp_path):
     try:
         holder = serve.socket.create_connection(("127.0.0.1", served.port))
         time.sleep(0.3)
-        assert call(served, "GET", "/v1/sessions")[0] == 503
+        allowed = seconds_allowed_to_free_a_slot(served)
         holder.close()
-        assert status_soon(served, "/v1/sessions", 200)
+        assert status_soon(served, "/v1/sessions", 200, allowed)
     finally:
         server.shutdown()
         server.server_close()
@@ -586,11 +587,22 @@ def processes_running(command: str) -> list[int]:
     return found
 
 
-def status_soon(served, path: str, status: int, wait: float = 30.0) -> bool:
+SLOT_FREED_LEAST_SECONDS = 2.0
+SLOT_FREED_ROUND_TRIPS = 100
+
+
+def seconds_allowed_to_free_a_slot(served) -> float:
+    started = time.monotonic()
+    assert call(served, "GET", "/v1/sessions")[0] == 503
+    return max(SLOT_FREED_LEAST_SECONDS, SLOT_FREED_ROUND_TRIPS * (time.monotonic() - started))
+
+
+def status_soon(served, path: str, status: int, wait: float) -> bool:
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
-        if call(served, "GET", path)[0] == status:
-            return True
+        with contextlib.suppress(ConnectionError):
+            if call(served, "GET", path)[0] == status:
+                return True
         time.sleep(0.05)
     return False
 
@@ -814,9 +826,9 @@ def test_one_client_cannot_take_every_connection(tmp_path, monkeypatch):
     try:
         holder = serve.socket.create_connection(("127.0.0.1", served.port))
         time.sleep(0.3)
-        assert call(served, "GET", "/v1/sessions")[0] == 503
+        allowed = seconds_allowed_to_free_a_slot(served)
         holder.close()
-        assert status_soon(served, "/v1/sessions", 200)
+        assert status_soon(served, "/v1/sessions", 200, allowed)
     finally:
         server.shutdown()
         server.server_close()
