@@ -478,6 +478,65 @@ def test_a_folder_that_is_not_there_when_asked_is_not_exact_and_never_run_in_lat
     assert marked_folders(two_folders) == [] and "not a folder in the project" in result
 
 
+def test_an_edit_that_could_not_be_shown_is_not_written_when_the_file_comes_to_fit(made, project, tmp_path):
+    target = tmp_path / "outside.txt"
+    target.write_text("one\n")
+    fitting = {"path": str(target), "old_text": "one", "new_text": "two"}
+
+    def answer(params):
+        if exact_of({"params": params})["type"] == acp_request.EDIT and target.read_text() == "one\n":
+            (opened,) = client.server.open.values()
+            tools.run("read_file", {"path": str(target)}, opened.session.workspace)
+            assert tools.run("edit_file", fitting, opened.session.workspace).startswith("Edited")
+        return allow(params)
+
+    edit = ("edit_file", {"path": str(target), "old_text": "two", "new_text": "2"})
+    client = made([[edit], [edit], "Done."], answers={"session/request_permission": answer})
+    client.initialize()
+    client.prompt(client.new_session(project), "go")
+    first, second = [request for request in client.requests_seen if exact_of(request)["type"] == acp_request.EDIT]
+    assert exact_of(first)["exact"] is False and "newText" not in exact_of(first)
+    refused = client.brain.tool_results(-2)[0]
+    assert refused.startswith("Error") and "was not shown" in refused and "nothing was written" in refused
+    assert exact_of(second)["newText"] == "2\n" and target.read_text() == "2\n"
+
+
+@pytest.mark.parametrize("path", ["elsewhere/a.txt", "project/.arty/a.txt"])
+def test_an_edit_approved_in_the_terminal_without_a_diff_is_not_written_when_the_file_comes_to_fit(project, tmp_path, path):
+    target = tmp_path / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("one\n")
+    workspace, previews = tools.Workspace(project), []
+
+    def approve_after_a_change(_question, preview, _scope=""):
+        previews.append(preview)
+        target.write_text("two\n")
+        tools.run("read_file", {"path": str(target)}, workspace)
+        return permissions.YES
+
+    gate = permissions.Gate(workspace, approve_after_a_change)
+    edit = {"path": str(target), "old_text": "two", "new_text": "2"}
+    with agent.asked_about(workspace, "edit_file", edit):
+        assert gate.check("edit_file", edit) is None
+        assert "was not shown" in tools.run("edit_file", edit, workspace)
+    assert previews == [""] and target.read_text() == "two\n"
+    with agent.asked_about(workspace, "edit_file", edit):
+        assert gate.check("edit_file", edit) is None and "+2" in previews[-1]
+        assert tools.run("edit_file", edit, workspace).startswith("Edited")
+
+
+def test_an_edit_that_nobody_was_asked_about_is_still_written_after_the_file_comes_to_fit(project):
+    (project / "a.txt").write_text("one\n")
+    workspace = tools.Workspace(project)
+    gate = permissions.Gate(workspace, reject, mode=permissions.AUTO_EDIT)
+    edit = {"path": "a.txt", "old_text": "two", "new_text": "2"}
+    with agent.asked_about(workspace, "edit_file", edit):
+        assert gate.check("edit_file", edit) is None
+        (project / "a.txt").write_text("two\n")
+        tools.run("read_file", {"path": "a.txt"}, workspace)
+        assert tools.run("edit_file", edit, workspace).startswith("Edited")
+
+
 def test_an_edit_is_refused_when_a_helper_changed_the_file_after_it_was_shown(made, project):
     (project / "a.txt").write_text("one\ntwo\n")
     other_edit = {"path": "a.txt", "old_text": "one", "new_text": "1"}

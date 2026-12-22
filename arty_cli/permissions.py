@@ -20,8 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import (admin, docked, elevation, eyes, finish, plans, pullrequests, rules, safe_git, sandbox, settings,
-                      tools)
+from arty_cli import (admin, asked_call, docked, elevation, eyes, finish, plans, pullrequests, rules, safe_git, sandbox,
+                      settings, tools)
 
 YES, NO, ALWAYS, SAVE = "y", "n", "a", "s"
 AUTO_ANSWER = "u"
@@ -2211,9 +2211,23 @@ def is_protected_place(path: Path, root: Path) -> bool:
 
 def diff_preview(workspace, name: str, arguments: dict) -> str:
     try:
-        path, before, after = tools.planned_change(name, arguments, workspace)
+        return change_preview(workspace, name, arguments)
     except (tools.ToolError, OSError):
         return ""
+
+
+def asked_diff(workspace, name: str, arguments: dict) -> str:
+    call = asked_call.current()
+    try:
+        return change_preview(workspace, name, arguments)
+    except (tools.ToolError, OSError) as error:
+        if call is not None and call.is_about(workspace, name):
+            call.could_not_show(error)
+        return ""
+
+
+def change_preview(workspace, name: str, arguments: dict) -> str:
+    path, before, after = tools.planned_change(name, arguments, workspace)
     shown = workspace.shown(path)
     lines = difflib.unified_diff(before.splitlines(), after.splitlines(), fromfile=shown, tofile=shown, lineterm="")
     preview = "\n".join(lines)
@@ -2268,7 +2282,7 @@ class Gate:
         if remembered in self.always:
             return None
         changes = name in tools.CHANGING_TOOLS
-        preview = diff_preview(self.workspace, name, arguments) if changes else ""
+        preview = asked_diff(self.workspace, name, arguments) if changes else ""
         protected = f" ({PROTECTED_NOTE})" if changes and self.protects(arguments) else ""
         call = f"{name}({target})" if target else name
         return self.confirm(RULE_ASK_QUESTION.format(call=call) + protected, preview, remember=remembered)
@@ -2332,7 +2346,7 @@ class Gate:
     def confirm_protected_change(self, name: str, arguments: dict) -> str | None:
         verb = change_verb(name, arguments)
         question = f"{verb} {arguments.get('path')}? ({PROTECTED_NOTE})"
-        return None if self.ask(question, diff_preview(self.workspace, name, arguments)) in AGREEING else self.refused()
+        return None if self.ask(question, asked_diff(self.workspace, name, arguments)) in AGREEING else self.refused()
 
     def reaches_outside(self, path: str, folder: Path) -> bool:
         if is_directory_stack_form(path) or WINDOWS_ABSOLUTE.match(path) or names_a_provider_drive(path):
@@ -2685,11 +2699,12 @@ class Gate:
         return self.confirm(f"Search the web for: {query}?", remember=WEB_SEARCH, rule=WEB_SEARCH)
 
     def check_change(self, name: str, arguments: dict) -> str | None:
-        preview = diff_preview(self.workspace, name, arguments)
         if self.outside(arguments):
-            return self.confirm(f"Change a file outside the project: {arguments.get('path')}?", preview)
+            return self.confirm(f"Change a file outside the project: {arguments.get('path')}?",
+                                asked_diff(self.workspace, name, arguments))
         if self.mode == AUTO_EDIT or EDITS in self.always:
             return None
+        preview = asked_diff(self.workspace, name, arguments)
         verb = change_verb(name, arguments)
         return self.confirm(f"{verb} {arguments.get('path')}?", preview, remember=EDITS,
                             rule=self.rule_for(name, arguments))

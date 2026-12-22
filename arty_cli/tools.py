@@ -93,6 +93,8 @@ LINKED_WHILE_WRITING = ("a folder on the way to {place} is a link or changed whi
                         "written")
 CHANGED_SINCE_SHOWN = ("{path} changed after this edit was shown, so nothing was written. Read the file, then send the edit "
                        "again")
+NOT_SHOWN = ("{path} could not be changed this way when the user was asked ({reason}), so the edit was not shown and "
+             "nothing was written. Read the file, then send the edit again")
 FOLDER_CHANGED = ("the folder {place} was moved or replaced after this command was shown, so the command was not run. "
                   "Look at the folder, then send the command again")
 HELD_FOLDER_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
@@ -1028,9 +1030,11 @@ def planned_text(name: str, arguments: dict, workspace) -> tuple[Path, str, str]
 
 def refuse_unshown_change(workspace, name: str, change: tuple[Path, str, str]) -> None:
     call = asked_call.current()
-    if call is None or call.workspace is not workspace or call.name != name or call.shown_change is None:
+    if call is None or not call.is_about(workspace, name):
         return
-    if call.shown_change != change:
+    if call.shown_change is None and call.unshown_reason:
+        raise ToolError(NOT_SHOWN.format(path=workspace.shown(change[0]), reason=call.unshown_reason))
+    if call.shown_change not in (None, change):
         raise ToolError(CHANGED_SINCE_SHOWN.format(path=workspace.shown(change[0])))
 
 

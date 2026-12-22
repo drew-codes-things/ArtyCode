@@ -167,7 +167,7 @@ false.
 
 What was shown is what runs. The folder of a command is worked out once, before the question: if a link on the way to it
 is pointed elsewhere while the question is open, the command still runs in the folder shown, and if that folder itself was
-moved or replaced, the command is refused. An edit is refused when its file changed after the question was asked. Unlike the title and `rawInput`, these fields are raw: secrets in a command are not hidden,
+moved or replaced, the command is refused. An edit is refused when its file changed after the question was asked. So is an edit that could not be worked out when the question was asked, also when it would fit by then. Unlike the title and `rawInput`, these fields are raw: secrets in a command are not hidden,
 and control and direction-changing characters are not marked. Mark them before showing the text, and don't log it. A
 question that is not about a call (keep or put back a change, approve a plan) has no `request`.
 
