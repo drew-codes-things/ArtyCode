@@ -48,6 +48,7 @@ SETTINGS_NOT_RECORDED = ("You trusted this folder with an older version that kep
 NOT_RECORDED_QUESTION = "They may run programs on this computer. Do you still trust this folder? [y/n]: "
 SETTINGS_CHANGED = "This folder's hooks or MCP servers changed since you trusted it."
 MORE_FILES = "and {count} more notes, commands, skills or helpers, none of them a link"
+CHECKLIST_ROW = "{place} (its checklist goes with /review)"
 LINK_COUNT = "Files that lead somewhere else, listed last: {count}"
 MAX_LISTED_FILES = 40
 SEARCH_WAS_CUT = ("This folder is too big to search, so its subfolders can hold more ARTY.md and AGENTS.md files. Those "
@@ -202,10 +203,11 @@ def settings_files(workspace) -> list[own_files.OwnFile]:
     return found
 
 
-def tell_files(terminal: Terminal, lead: str, files, own_settings=()) -> None:
+def tell_files(terminal: Terminal, lead: str, files, own_settings=(), checklist: str = "") -> None:
     ordered = sorted(files, key=lambda found: found.name)
     others = [found.described() for found in ordered if not found.leads_elsewhere()]
     always = [found.described() for found in own_settings if not found.leads_elsewhere()]
+    always += [CHECKLIST_ROW.format(place=checklist)] if checklist else []
     linked = [found.described() for found in [*own_settings, *ordered] if found.leads_elsewhere()]
     left = len(others) - MAX_LISTED_FILES
     more = [MORE_FILES.format(count=left)] if left > 0 else []
@@ -222,8 +224,9 @@ def shown_setup(workspace, terminal: Terminal) -> tuple[dict[str, str], dict[str
     if not scan.complete:
         terminal.note(SEARCH_WAS_CUT, "error")
     listed, own_settings = [*files.values(), *nested.values()], settings_files(workspace)
-    if listed or own_settings:
-        tell_files(terminal, SETUP_LEAD, listed, own_settings)
+    checklist = commands.review_place(workspace.root)
+    if listed or own_settings or checklist:
+        tell_files(terminal, SETUP_LEAD, listed, own_settings, checklist)
     return memory.digests_of(nested), marks
 
 

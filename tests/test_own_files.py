@@ -771,3 +771,16 @@ def test_a_folder_trusted_without_a_settings_record_and_with_no_settings_notices
     assert "Use tabs." in text and asked == []
     write(project / ".arty" / "settings.json", PLANTED_HOOKS)
     assert len(start(project, personal, monkeypatch, "n")[1]) == 1
+
+
+def test_the_question_names_the_review_checklist_and_its_branch(project, personal, monkeypatch):
+    write(project / "ARTY.md", "Use tabs.\n")
+    write(project / "REVIEW.md", "Check the tests.\n")
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    for words in (["init", "-q", "-b", "main"], ["add", "REVIEW.md"], [*identity, "commit", "-qm", "x"]):
+        subprocess.run(["git", *words], cwd=project, check=True)
+    (project / "REVIEW.md").unlink()
+    _text, _asked, told = start(project, personal, monkeypatch, "n")
+    assert "  REVIEW.md on main (its checklist goes with /review)" in told.splitlines()
+    subprocess.run(["git", *identity, "commit", "-qam", "y"], cwd=project, check=True)
+    assert "REVIEW.md" not in start(project, personal, monkeypatch, "n")[2]

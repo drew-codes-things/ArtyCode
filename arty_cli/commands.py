@@ -100,6 +100,13 @@ def default_branch(root: Path) -> str | None:
                  if git_output(root, "rev-parse", "--verify", "--quiet", f"{LOCAL_REFS}{name}")), None)
 
 
+def review_place(root: Path) -> str:
+    branch = default_branch(root)
+    if not branch or git_output(root, "cat-file", "-e", f"{branch}:{REVIEW_FILE}") is None:
+        return ""
+    return f"{REVIEW_FILE} on {own_files.shown_name(short_branch(branch))}"
+
+
 def review_checklist(root: Path) -> str:
     branch = default_branch(root)
     text = git_output(root, "show", f"{branch}:{REVIEW_FILE}") if branch else None
