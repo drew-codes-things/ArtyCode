@@ -18,3 +18,9 @@ def assert_grows_linearly(work_for_size, size: int) -> None:
     small = fastest_run(lambda: work_for_size(size))
     large = fastest_run(lambda: work_for_size(size * 4))
     assert large < ALLOWED_GROWTH * max(small, SMALLEST_MEASURABLE_SECONDS)
+
+
+def assert_costs_like(work, reference) -> None:
+    expected = fastest_run(reference)
+    actual = fastest_run(work)
+    assert actual < ALLOWED_GROWTH * max(expected, SMALLEST_MEASURABLE_SECONDS)
