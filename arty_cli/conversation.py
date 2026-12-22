@@ -171,6 +171,7 @@ class Conversation:
         self.put_backs = []
         client.on_thinking = terminal.count_thinking
         client.on_notice = lambda text: terminal.note(text, "error")
+        self.show_waiting_notices()
         self.remote = None
         self.remote_name = ""
         self.situational = set()
@@ -187,6 +188,11 @@ class Conversation:
             self.situational.add(handoff.TRANSCRIPT_TOOL)
         self.messages = self.restored(saved)
         self.settle_unfinished_actions()
+
+    def show_waiting_notices(self) -> None:
+        waiting = getattr(self.client, "notices", [])
+        while waiting:
+            self.terminal.note(waiting.pop(0), "error")
 
     def settle_unfinished_actions(self) -> None:
         self.workspace.receipts = receipts.Journal.beside(self.saved, self.terminal.note)

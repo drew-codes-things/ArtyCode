@@ -27,6 +27,21 @@ a minute. `/model` marks a model the server lists as `"available": false` with "
 Arty's brain says one is offline), and a chat with a model the server answers with 503 `model_unavailable` says the model
 is offline right now instead of waiting and retrying.
 
+## Which address gets the saved key
+
+`arty-cli login` saves the address of your Arty brain (`base_url`, `remote_url`) with the key, and the saved key is sent
+only to an address in the settings file. When `ARTY_URL` or `ARTY_REMOTE_URL` names another one, the saved key is not
+sent there and ArtyCode says so: run `arty-cli login` to log in to that address, or set `ARTY_API_KEY` for it yourself. A
+key in `ARTY_API_KEY` is your own choice and is always used. The saved Cloudflare Access secret goes only to the saved
+`remote_url`; login asks before it is sent to a new one, and `ARTY_ACCESS_CLIENT_ID` with `ARTY_ACCESS_CLIENT_SECRET`
+replace it. A project's `.arty/settings.json` can't set an address.
+
+Over plain `http` a saved key is sent only to this computer or an address on your home network; login refuses any other
+`http` address. The address on your network (`base_url`) must also prove it knows the key first, as before.
+
+If you logged in before addresses were saved and yours is only in `ARTY_URL` or `ARTY_REMOTE_URL`, run `arty-cli login`
+once more. With the address in the settings file nothing changes.
+
 ## A model server on this computer
 
 `arty-cli login local` asks ports 1234, 1337, 5001, 8000, 8080 and 11434 on 127.0.0.1 for `/v1/models` (1.5 s each, at
