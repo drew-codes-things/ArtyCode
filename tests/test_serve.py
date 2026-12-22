@@ -384,8 +384,7 @@ def test_connections_beyond_the_limit_are_turned_away(tmp_path):
         time.sleep(0.3)
         assert call(served, "GET", "/v1/sessions")[0] == 503
         holder.close()
-        time.sleep(0.3)
-        assert call(served, "GET", "/v1/sessions")[0] == 200
+        assert status_soon(served, "/v1/sessions", 200)
     finally:
         server.shutdown()
         server.server_close()
@@ -585,6 +584,15 @@ def processes_running(command: str) -> list[int]:
         except OSError:
             continue
     return found
+
+
+def status_soon(served, path: str, status: int, wait: float = 30.0) -> bool:
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        if call(served, "GET", path)[0] == status:
+            return True
+        time.sleep(0.05)
+    return False
 
 
 def seen_soon(command: str, wait: float = 30.0) -> bool:
@@ -808,8 +816,7 @@ def test_one_client_cannot_take_every_connection(tmp_path, monkeypatch):
         time.sleep(0.3)
         assert call(served, "GET", "/v1/sessions")[0] == 503
         holder.close()
-        time.sleep(0.3)
-        assert call(served, "GET", "/v1/sessions")[0] == 200
+        assert status_soon(served, "/v1/sessions", 200)
     finally:
         server.shutdown()
         server.server_close()

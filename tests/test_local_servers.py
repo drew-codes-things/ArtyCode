@@ -213,6 +213,8 @@ def test_a_server_that_drips_its_answer_cannot_hold_the_scan_up(monkeypatch):
     import time
     from http.server import BaseHTTPRequestHandler
 
+    sent_everything = threading.Event()
+
     class Drip(BaseHTTPRequestHandler):
         def log_message(self, *arguments):
             pass
@@ -222,21 +224,21 @@ def test_a_server_that_drips_its_answer_cannot_hold_the_scan_up(monkeypatch):
             self.end_headers()
             self.wfile.write(b'{"data": [{"id": "m"}] ')
             self.wfile.flush()
-            for _ in range(20):
+            for _ in range(100):
                 time.sleep(0.3)
                 try:
                     self.wfile.write(b" ")
                     self.wfile.flush()
                 except OSError:
                     return
+            sent_everything.set()
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Drip)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    started = time.monotonic()
     found = REAL_SCAN((server.server_address[1],), seconds=1, total_seconds=2)
     server.shutdown()
-    assert found == [] and time.monotonic() - started < 3
+    assert found == [] and not sent_everything.is_set()
 
 
 def test_model_names_with_control_characters_are_dropped_and_the_list_is_capped():

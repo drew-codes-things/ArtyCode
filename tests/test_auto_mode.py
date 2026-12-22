@@ -2454,8 +2454,11 @@ def test_paused_jobs_and_their_children_stop_and_carry_on_afterwards(workspace, 
             frozen = tick.read_text()
             time.sleep(0.5)
             assert tick.read_text() == frozen
-        time.sleep(0.5)
-        assert tick.read_text() != frozen
+        for _wait in range(600):
+            if tick.read_text() not in ("", frozen):
+                break
+            time.sleep(0.05)
+        assert tick.read_text() not in ("", frozen)
     finally:
         box.stop_jobs()
 

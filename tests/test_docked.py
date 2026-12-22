@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from arty_cli import acp_terminal, cli, docked, look, offering, permissions, sandbox, screen, tools
+from tests.scaling import assert_grows_linearly
 from tests.scripted import ScriptedBrain, project, session_for
 
 pytestmark = pytest.mark.skipif(not docked.SUPPORTED, reason="the docked terminal needs a POSIX pseudo-terminal")
@@ -938,10 +939,7 @@ def test_the_handover_screen_drops_eight_bit_controls_even_when_split():
 
 
 def test_many_unfinished_strings_render_in_linear_time():
-    screen = docked.PlainScreen(10)
-    began = time.monotonic()
-    screen.feed("\x1b]" * 500_000)
-    assert time.monotonic() - began < 1.0
+    assert_grows_linearly(lambda count: docked.PlainScreen(10).feed("\x1b]" * count), 12_500)
 
 
 def test_text_typed_into_a_raw_mode_reader_with_echo_off_is_never_masked(workspace):
@@ -960,12 +958,13 @@ def test_text_typed_into_a_raw_mode_reader_with_echo_off_is_never_masked(workspa
 
 @pytest.mark.parametrize("byte", [b"\xc2", b"\x1b"])
 def test_a_flood_of_lead_bytes_is_shown_quickly_and_holds_at_most_one_back(byte):
-    shown = docked.ShownStream()
-    began = time.monotonic()
-    for _round in range(10):
-        shown.safe(byte * 4096)
-    assert time.monotonic() - began < 0.5
-    assert len(shown.pending) <= 1
+    def flood(rounds):
+        shown = docked.ShownStream()
+        for _round in range(rounds):
+            shown.safe(byte * 4096)
+            assert len(shown.pending) <= 1
+
+    assert_grows_linearly(flood, 500)
 
 
 @pytest.mark.parametrize("chunk", [b"\xc2", b"\x1b"])
@@ -1111,11 +1110,12 @@ def test_the_handover_screen_drops_strings_however_they_end():
 
 
 def test_a_two_megabyte_flood_is_still_linear():
-    shown = docked.ShownStream()
-    began = time.monotonic()
-    for chunk in (b"\xc2", b"\x1b", b"\x1b]", b"\xc2\x9b"):
-        shown.safe(chunk * (2_000_000 // len(chunk)))
-    assert time.monotonic() - began < 1.0
+    def flood(size):
+        shown = docked.ShownStream()
+        for chunk in (b"\xc2", b"\x1b", b"\x1b]", b"\xc2\x9b"):
+            shown.safe(chunk * (size // len(chunk)))
+
+    assert_grows_linearly(flood, 500_000)
 
 
 @pytest.mark.parametrize("shell", SHELLS)
@@ -1281,5 +1281,4 @@ def test_input_case_folding_stops_all_typing(workspace, shell):
 def test_other_input_mode_changes_count_as_changed(workspace, change):
     gate, _asked = plain_shell(workspace)
     sent(gate, workspace, f"stty {change}")
-    time.sleep(0.3)
-    assert workspace.terminals.get("1").line_state()[0] is True
+    assert until(lambda: workspace.terminals.get("1").line_state()[0] is True)

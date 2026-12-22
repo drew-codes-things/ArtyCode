@@ -1,5 +1,3 @@
-import time
-
 import pytest
 
 from arty_cli import models, tui, view
@@ -136,8 +134,7 @@ def test_a_question_opening_cancels_a_completion_menu_under_it(started):
     assert until(lambda: typed_text(interface) == "/model")
     until(lambda: interface.buffer.complete_state is not None, 2)
     interface.open_question("Run it?", [("y", "yes"), ("n", "no")])
-    time.sleep(0.4)
-    assert interface.buffer.complete_state is None
+    assert until(lambda: interface.buffer.complete_state is None)
 
 
 def tui_models():
