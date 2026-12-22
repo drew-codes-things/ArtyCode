@@ -336,7 +336,7 @@ class RepoMap:
         for current, folders, files in os.walk(self.root):
             folders[:] = sorted(name for name in folders if name not in tools.SKIPPED_FOLDERS and not name.startswith("."))
             for name in sorted(files):
-                if Path(name).suffix.lower() in MAPPED_SUFFIXES and not (Path(current) / name).is_symlink():
+                if Path(name).suffix.lower() in MAPPED_SUFFIXES and not os.path.islink(Path(current) / name):
                     found.append(Path(current) / name)
                     if len(found) >= MAX_FILES:
                         self.truncated = True
@@ -408,6 +408,8 @@ class RepoMap:
                         raise BuildTimedOut()
                     current[relative] = self.fresh_entry(path, stamp, deadline)
                     changed = True
+                except PermissionError:
+                    continue
                 except BuildTimedOut:
                     self.unread += 1
                     if isinstance(kept, dict) and "defs" in kept:
