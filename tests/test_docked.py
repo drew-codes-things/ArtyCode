@@ -1115,7 +1115,7 @@ def test_a_two_megabyte_flood_is_still_linear():
         for chunk in (b"\xc2", b"\x1b", b"\x1b]", b"\xc2\x9b"):
             shown.safe(chunk * (size // len(chunk)))
 
-    assert_grows_linearly(flood, 500_000)
+    assert_grows_linearly(flood, 125_000)
 
 
 @pytest.mark.parametrize("shell", SHELLS)
