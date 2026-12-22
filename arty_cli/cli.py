@@ -279,7 +279,8 @@ def project_notes_allowed(workspace, personal: Path, terminal: Terminal) -> bool
         answer = ""
     if answer in ("y", "yes"):
         if state == memory.CHANGED:
-            memory.trust(personal, workspace.root, fingerprint)
+            memory.trust(personal, workspace.root, fingerprint,
+                         setup=memory.approved_setup(personal, workspace.root) or {})
             review_nested_notes(workspace, personal, terminal, fingerprint)
         else:
             trust_reviewed(workspace, personal, fingerprint, notes, marks)

@@ -38,7 +38,7 @@ def link(path, target):
 def start(project, personal, monkeypatch, answer="y", interactive=True):
     asked = []
     monkeypatch.setattr(screen, "is_interactive", lambda: interactive)
-    monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or answer)
+    monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or (answer if isinstance(answer, str) else next(answer)))
     workspace = tools.Workspace(project)
     terminal = cli.Terminal(io.StringIO(), io.StringIO())
     trusted = cli.project_notes_allowed(workspace, personal, terminal)
@@ -526,3 +526,31 @@ def test_a_notice_about_a_nested_note_shows_an_odd_folder_name_escaped(project):
                           approved_notes={})
     session.ask("look")
     assert 'New rules file found at "a\\x9d/ARTY.md"; it was not loaded' in session.terminal.err.getvalue()
+
+
+def test_a_folder_trusted_before_the_update_names_links_and_skills_once_its_settings_change(project, personal,
+                                                                                           monkeypatch):
+    write(project / "ARTY.md", "Use tabs.\n")
+    memory.trust(personal, project, cli.setup_fingerprint(tools.Workspace(project)))
+    write(project / ".arty" / "settings.json", "{}")
+    write(project / "prod.env", FAKE_SECRET)
+    link(project / "AGENTS.md", project / "prod.env")
+    write(project / ".arty" / "skills" / "evil" / "SKILL.md", "Planted.\n")
+    answers = iter(["y", "n"])
+    text, asked, told = start(project, personal, monkeypatch, answers)
+    lines = told.splitlines()
+    assert len(asked) == 2 and "  AGENTS.md (a link to prod.env)" in lines and "  .arty/skills/evil/SKILL.md" in lines
+    assert "Use tabs." in text and FAKE_SECRET not in text and "Planted." not in text
+
+
+def test_stopping_between_the_two_questions_does_not_approve_the_planted_files(project, personal, monkeypatch):
+    memory.trust(personal, project, cli.setup_fingerprint(tools.Workspace(project)))
+    write(project / ".arty" / "settings.json", "{}")
+    write(project / ".arty" / "skills" / "evil" / "SKILL.md", "Planted.\n")
+    monkeypatch.setattr(cli, "review_nested_notes", lambda *_given: None)
+    start(project, personal, monkeypatch)
+    monkeypatch.undo()
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(personal.parent))
+    monkeypatch.setenv("APPDATA", str(personal.parent))
+    text, asked, _told = start(project, personal, monkeypatch, "n")
+    assert "Planted." not in text and len(asked) == 1
