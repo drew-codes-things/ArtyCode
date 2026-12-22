@@ -1,5 +1,7 @@
 import contextlib
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -512,12 +514,37 @@ def test_a_line_that_looks_like_a_lead_or_a_block_end_stays_quoted(workspace):
     assert all(line.startswith(wake.QUOTE) for line in lines if "do it" in line)
 
 
+CHECK_ROUNDS = 20
+LONGEST_CHECK_SECONDS = 0.05
+
+
 def recorded_waits(job, monkeypatch) -> list:
     waits = []
-    for owner, name in ((job.collector, "join"), (job.process, "wait")):
-        monkeypatch.setattr(owner, name, lambda *arguments, **options: waits.append(arguments))
-    monkeypatch.setattr(wake.time, "sleep", waits.append)
+    checking = threading.current_thread()
+
+    def recording(original):
+        def called(*arguments, **options):
+            if threading.current_thread() is not checking:
+                return original(*arguments, **options)
+            waits.append(arguments)
+
+        return called
+
+    for owner, name in ((job.collector, "join"), (job.process, "wait"), (threading.Condition, "wait")):
+        monkeypatch.setattr(owner, name, recording(getattr(owner, name)))
+    for module in (wake, tools):
+        monkeypatch.setattr(module, "time", SimpleNamespace(**{**vars(time), "sleep": recording(time.sleep)}))
     return waits
+
+
+def quickest_check_seconds(workspace) -> float:
+    quickest = float("inf")
+    for _ in range(CHECK_ROUNDS):
+        started = time.perf_counter()
+        wake.ready(workspace)
+        wake.take_note(workspace)
+        quickest = min(quickest, time.perf_counter() - started)
+    return quickest
 
 
 def test_a_job_that_hides_its_output_behind_a_daemon_never_slows_the_wake_checks(workspace, monkeypatch):
@@ -531,6 +558,7 @@ def test_a_job_that_hides_its_output_behind_a_daemon_never_slows_the_wake_checks
             wake.ready(workspace)
             wake.take_note(workspace)
     assert waits == [] and job.collector.is_alive()
+    assert quickest_check_seconds(workspace) < LONGEST_CHECK_SECONDS
 
 
 def test_the_exit_of_a_job_with_a_daemon_child_still_wakes_after_a_short_grace(workspace, monkeypatch):
@@ -544,6 +572,7 @@ def test_the_exit_of_a_job_with_a_daemon_child_still_wakes_after_a_short_grace(w
         wake.ready(workspace)
         wake.take_note(workspace)
     assert waits == [] and job.collector.is_alive()
+    assert quickest_check_seconds(workspace) < LONGEST_CHECK_SECONDS
 
 
 def test_checks_stay_fast_after_the_wake_was_cleared(workspace, monkeypatch):
@@ -557,6 +586,7 @@ def test_checks_stay_fast_after_the_wake_was_cleared(workspace, monkeypatch):
             wake.ready(workspace)
             wake.take_note(workspace)
     assert waits == [] and job.collector.is_alive()
+    assert quickest_check_seconds(workspace) < LONGEST_CHECK_SECONDS
 
 
 def test_resuming_a_conversation_stops_watching_and_drops_held_notes(project, tmp_path):
