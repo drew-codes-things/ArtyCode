@@ -295,6 +295,86 @@ def test_auto_edit_writes_without_asking(made, project):
     assert (project / "made.txt").read_text() == "hello\n"
 
 
+def ruled(*entries) -> list[str]:
+    return [json.dumps([{"tool": tool, "do": do, **pattern} for tool, do, pattern in entries])]
+
+
+def save_rules(*entries) -> Path:
+    path = settings.config_dir() / permissions.SETTINGS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"permissions": {"rules": [
+        {"tool": tool, "do": do, **pattern} for tool, do, pattern in entries]}}))
+    return path
+
+
+def test_a_session_deny_rule_beats_a_saved_allow_and_the_widest_mode(made, project):
+    saved = save_rules(("write_file", "allow", {}))
+    before = saved.read_bytes()
+    client = made([[WRITE], "Done."], mode="allow-all", answers={"session/request_permission": allow},
+                  session_rules=ruled(("write_file", "deny", {"path": "./made.txt"})))
+    client.initialize()
+    client.prompt(client.new_session(project), "make the file")
+    assert client.requests_seen == [] and not (project / "made.txt").exists()
+    assert client.brain.tool_results(-1) == [permissions.RULE_DENIED]
+    assert saved.read_bytes() == before
+
+
+def test_a_session_ask_rule_beats_a_saved_allow(made, project):
+    save_rules(("write_file", "allow", {}))
+    client = made([[WRITE], "Done."], mode="allow-all", answers={"session/request_permission": reject},
+                  session_rules=ruled(("write_*", "ask", {})))
+    client.initialize()
+    client.prompt(client.new_session(project), "make the file")
+    assert len(client.requests_seen) == 1 and not (project / "made.txt").exists()
+
+
+def test_a_session_ask_rule_never_lifts_a_saved_deny(made, project):
+    save_rules(("write_file", "deny", {}))
+    client = made([[WRITE], "Done."], answers={"session/request_permission": allow},
+                  session_rules=ruled(("write_file", "ask", {})))
+    client.initialize()
+    client.prompt(client.new_session(project), "make the file")
+    assert client.requests_seen == [] and not (project / "made.txt").exists()
+
+
+def test_session_rules_hold_in_a_loaded_session(made, project):
+    client = made(["Hello."])
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "hello")
+    again = made([[WRITE], "Done."], mode="allow-all", session_rules=ruled(("write_file", "deny", {})))
+    again.initialize()
+    assert "result" in again.call("session/load", {"sessionId": session_id, "cwd": str(project), "mcpServers": []})
+    again.prompt(session_id, "make the file")
+    assert not (project / "made.txt").exists()
+
+
+@pytest.mark.parametrize("given, wording", [
+    ("not json", "not valid JSON"),
+    ("", "not valid JSON"),
+    ('{"tool": "run_command", "do": "deny"}', "JSON list"),
+    ('["run_command(rm *)"]', "entry 1"),
+    ('[{"tool": "run_command", "do": "allow"}]', "ask or deny"),
+    ('[{"tool": "run_command"}]', "ask or deny"),
+    ('[{"tool": "read_file", "do": "deny"}, {"tool": "run command", "do": "deny"}]', "entry 2"),
+    ('[{"tool": "run_command", "do": "deny", "pattern": "rm *"}]', "pattern"),
+    ('[{"tool": "run_command", "do": "deny", "match": ""}]', "match"),
+    ('[{"tool": "write_file", "do": "deny", "path": "."}]', "names nothing"),
+])
+def test_a_session_rule_that_cannot_be_used_opens_no_session(made, project, given, wording):
+    client = made([], session_rules=[*ruled(("read_file", "ask", {})), given])
+    client.initialize()
+    answer = client.call("session/new", {"cwd": str(project), "mcpServers": []})
+    assert answer["error"]["code"] == acp_wire.INVALID_PARAMS
+    assert "--session-rules" in answer["error"]["message"] and wording in answer["error"]["message"]
+    assert client.server.open == {}
+
+
+def test_session_rules_given_more_than_once_all_count():
+    given = acp_server.parsed_options(["--session-rules", "[1]", "--session-rules", "[2]"])
+    assert given.session_rules == ["[1]", "[2]"] and acp_server.parsed_options([]).session_rules == []
+
+
 def test_a_plan_cannot_be_approved_from_a_session_started_in_plan_mode(made, project):
     client = made([[("present_plan", {"plan": "Do things."})], "Waiting."], mode="plan",
                   answers={"session/request_permission": allow})

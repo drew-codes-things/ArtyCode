@@ -16,6 +16,7 @@ arty-cli acp                                   # asks before every change and co
 arty-cli acp --auto-edit                       # file edits without asking, commands still ask
 arty-cli acp --permission-mode plan            # look and plan only
 arty-cli acp --model arty/qwen3:14b --sandbox  # a model, and commands in the sandbox
+arty-cli acp --session-rules '[{"tool": "web_fetch", "do": "ask"}]'  # extra ask and deny rules, see below
 ```
 
 You never type these yourself: you put the command and arguments in the editor's settings, as below. Nothing but
@@ -110,6 +111,35 @@ The editor can never widen what the session allows:
   mode, and approving it only returns to the default mode, which still asks.
 - A thread started in `auto` or `allow-all` behaves as those modes do in a terminal; start them only where you would
   start them there.
+
+### Extra rules for one session
+
+The program that starts `arty-cli acp` can add ask and deny rules for the sessions of that process with
+`--session-rules`. Its value is a JSON list of rules written exactly like `permissions.rules` in `settings.json` (see
+[Permission rules](permissions.md#permission-rules)):
+
+```json
+[
+  {"tool": "run_command", "match": "git push:*", "do": "deny"},
+  {"tool": "write_file", "path": "secrets/", "do": "deny"},
+  {"tool": "run_command", "do": "ask"}
+]
+```
+
+These rules only tighten what the saved settings allow:
+
+- A deny rule, saved or given here, always wins, in every mode.
+- An ask rule given here is read after every saved rule, so it beats a saved allow. It never lifts a saved deny. In a
+  session started in `auto`, which never asks, it refuses, as a saved ask rule does.
+- An allow rule is refused, and nothing given here is written to any file.
+
+Every new and loaded thread of the process gets them. The option can be given more than once and all the lists count.
+When a rule can't be read (JSON that isn't valid, an unknown key, an empty pattern, `allow`), no thread opens: `session/new`
+and `session/load` answer with an invalid params error that names the entry and what is wrong with it. As with saved
+rules, a tool name that no tool has is not an error. Pass the value as one argument, without a shell. On Windows start
+`arty-cli.exe` itself, since a `.cmd` file changes quotes.
+
+### What the editor is sent
 
 Titles, text and tool output sent to the editor have terminal control codes removed and secrets hidden, as in the
 terminal. Diffs are your own files, so they are sent in full, except that control characters, zero-width and

@@ -162,6 +162,11 @@ UNCHECKABLE_ASKED = ("A permission rule in the settings asks before some command
                      "round the rule.")
 RULES_STOP = ("{problem}. ArtyCode doesn't start while a permission rule it can't read might forbid or ask about "
               "something; fix it in that file.")
+SESSION_RULES = "--session-rules"
+SESSION_WORDS = (ASK_WORD, DENY_WORD)
+SESSION_RULES_STOP = ("The rules given with {option} can't be used, so no session is opened: {problem}. Fix them where "
+                      "ArtyCode is started.")
+SESSION_WORD_PROBLEM = "do should be ask or deny, because these rules can only tighten the saved ones, not {given!r}"
 RULE_LINES_LEAD = ("Deny rules win in every mode; otherwise the last allow or ask rule that matches decides "
                    "(project rules first, then your own).")
 RULE_LINES_AUTO = "In auto mode an ask rule refuses the call and tells Arty why, instead of asking."
@@ -2095,6 +2100,36 @@ def load_rules(personal_folder: Path, workspace, include_project: bool) -> tuple
     if stopping:
         raise settings.SettingsError("\n".join(stopping))
     return rules, skipped
+
+
+def session_rule_problem(entry: object) -> str:
+    if isinstance(entry, dict) and entry.get("do") not in SESSION_WORDS:
+        return SESSION_WORD_PROBLEM.format(given=entry.get("do"))
+    return entry_problem(entry)
+
+
+def session_rules_in(text: str, root: Path) -> list[tuple[str, str]]:
+    try:
+        listed = json.loads(text)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"they are not valid JSON ({error})") from None
+    if not isinstance(listed, list):
+        raise ValueError(f"they should be a JSON list of rules, not {type(listed).__name__}")
+    found = []
+    for number, entry in enumerate(listed, start=1):
+        problem = session_rule_problem(entry)
+        rule = "" if problem else rule_of_entry(entry, root)
+        if not rule:
+            raise ValueError(f"entry {number} ({json.dumps(entry)}): {problem or EMPTY_PATH}")
+        found.append((entry["do"], rule))
+    return found
+
+
+def session_rules(given: list[str], root: Path) -> list[tuple[str, str]]:
+    try:
+        return [rule for text in given for rule in session_rules_in(text, root)]
+    except ValueError as error:
+        raise settings.SettingsError(SESSION_RULES_STOP.format(option=SESSION_RULES, problem=error)) from None
 
 
 def rule_lines(rules: Rules, mode: str) -> list[str]:
