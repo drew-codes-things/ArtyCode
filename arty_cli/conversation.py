@@ -301,14 +301,15 @@ class Conversation:
         return fresh
 
     def is_approved_note(self, read: memory.NoteRead) -> bool:
-        return bool(read.digest) and self.known_notes.get(read.path.resolve()) == read.digest
+        return bool(read.digest) and self.known_notes.get(Path(memory.note_key(read.path))) == read.digest
 
     def tell_unapproved(self, read: memory.NoteRead) -> None:
         shown = self.workspace.shown(read.path)
-        if self.search_was_cut and read.path.resolve() not in self.known_notes:
+        is_known = Path(memory.note_key(read.path)) in self.known_notes
+        if self.search_was_cut and not is_known:
             self.terminal.note(TOO_BIG_NOTICE.format(path=shown, limit=memory.MAX_SCANNED_FOLDERS), "error")
             return
-        lead = CHANGED_NOTE_NOTICE if read.path.resolve() in self.known_notes else NEW_NOTE_NOTICE
+        lead = CHANGED_NOTE_NOTICE if is_known else NEW_NOTE_NOTICE
         self.terminal.note(lead.format(path=shown), "error")
 
     def approved_reads(self, found: list[Path]) -> list[memory.NoteRead]:

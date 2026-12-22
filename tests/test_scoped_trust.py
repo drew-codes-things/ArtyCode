@@ -1,3 +1,4 @@
+import hashlib
 import io
 import os
 
@@ -236,7 +237,7 @@ def start_flow(project, tmp_path, answer=None, interactive=True, monkeypatch=Non
 def test_the_trust_record_keeps_each_approved_nested_note_with_its_hash(project, tmp_path, monkeypatch):
     folder = make_folder(project, "api")
     _workspace, personal, _terminal, trusted, approved = start_flow(project, tmp_path, "y", monkeypatch=monkeypatch)
-    assert trusted and approved == {str((folder / "AGENTS.md").resolve()): memory.note_digest(folder / "AGENTS.md")}
+    assert trusted and approved == {str((folder / "AGENTS.md").resolve()): hashlib.sha256(b"NOTE rule.\n").hexdigest()}
     assert memory.approved_notes(personal, project) == approved
 
 
@@ -250,7 +251,7 @@ def test_a_new_nested_note_in_a_trusted_folder_is_asked_about_at_the_next_start(
     workspace = tools.Workspace(project)
     terminal = cli.Terminal(io.StringIO(), io.StringIO())
     assert cli.project_notes_allowed(workspace, tmp_path / "personal", terminal)
-    assert len(asked) == 1 and str((arrived / "AGENTS.md").resolve()) in terminal.err.getvalue()
+    assert len(asked) == 1 and "  vendor/AGENTS.md\n" in terminal.err.getvalue()
     assert str((arrived / "AGENTS.md").resolve()) in cli.approved_nested_notes(workspace, tmp_path / "personal")
 
 
@@ -378,4 +379,4 @@ def test_a_yes_to_the_hooks_question_does_not_approve_new_nested_notes(project, 
     approved = cli.approved_nested_notes(workspace, tmp_path / "personal")
     assert len(asked) == 2 and "Follow them?" in asked[1]
     assert str((arrived / "AGENTS.md").resolve()) not in approved and len(approved) == 1
-    assert str((arrived / "AGENTS.md").resolve()) in terminal.err.getvalue()
+    assert "  vendor/AGENTS.md\n" in terminal.err.getvalue()

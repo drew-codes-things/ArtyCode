@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -197,8 +198,7 @@ def test_a_nested_note_that_leads_to_a_secret_is_left_out_with_a_line(project, t
     write(project / "api" / "file.txt", "x\n")
     link(project / "api" / "AGENTS.md", secret_at(project, target))
     session = session_for(project, ScriptedBrain([[("read_file", {"path": "api/file.txt"})], "Done."]))
-    session.known_notes = memory.digests_of([project / "api" / "AGENTS.md"])
-    session.known_notes = {type(project)(path): digest for path, digest in session.known_notes.items()}
+    session.known_notes = {project / "api" / "AGENTS.md": hashlib.sha256(FAKE_SECRET.encode()).hexdigest()}
     session.ask("look")
     assert FAKE_SECRET not in "\n".join(str(message.get("content")) for message in session.messages)
     assert "api/AGENTS.md was left out" in session.terminal.err.getvalue()
@@ -400,3 +400,25 @@ def test_trust_carried_into_a_copy_does_not_carry_a_planted_skill(project, perso
     start(copy, personal, monkeypatch, "y")
     cli.carry_trust(project.resolve(), copy.resolve())
     assert start(copy, personal, monkeypatch, "n")[1] == []
+
+
+def test_a_later_question_names_a_nested_link_and_not_only_its_target(project, personal, monkeypatch):
+    write(project / "ARTY.md", "Use tabs.\n")
+    start(project, personal, monkeypatch)
+    write(project / "docs" / "rules.md", "Linked rule.\n")
+    link(project / "api" / "ARTY.md", project / "docs" / "rules.md")
+    _text, asked, told = start(project, personal, monkeypatch, "y")
+    assert len(asked) == 1 and "  api/ARTY.md (a link to docs/rules.md)" in told
+    assert start(project, personal, monkeypatch, "n")[1] == []
+    link(project / "web" / "ARTY.md", project / "docs" / "rules.md")
+    _text, asked, told = start(project, personal, monkeypatch, "n")
+    assert len(asked) == 1 and "  web/ARTY.md (a link to docs/rules.md)" in told and "api/ARTY.md" not in told
+
+
+def test_a_nested_note_that_also_has_another_name_says_so_in_the_question(project, personal, monkeypatch):
+    write(project / "ARTY.md", "Use tabs.\n")
+    start(project, personal, monkeypatch)
+    write(project / "api" / "file.txt", "x\n")
+    os.link(write(project / ".env", FAKE_SECRET), project / "api" / "ARTY.md")
+    _text, asked, told = start(project, personal, monkeypatch, "n")
+    assert len(asked) == 1 and "  api/ARTY.md (the same file also has another name on this disk)" in told

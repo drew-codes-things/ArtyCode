@@ -42,11 +42,15 @@ class OwnFile:
     def text(self) -> str:
         return self.data.decode("utf-8", errors="replace")
 
+    @property
+    def digest(self) -> str:
+        return hashlib.sha256(self.data).hexdigest()
+
     def link_mark(self) -> str:
         return (f"link:{self.place}" if self.linked else "") + (SHARED_MARK if self.shared else "")
 
     def content_mark(self) -> str:
-        return f"{hashlib.sha256(self.data).hexdigest()}{self.link_mark()}"
+        return f"{self.digest}{self.link_mark()}"
 
     def described(self) -> str:
         said = ([LINKED_TO.format(place=self.place)] if self.linked else []) + ([SHARED_NAME] if self.shared else [])

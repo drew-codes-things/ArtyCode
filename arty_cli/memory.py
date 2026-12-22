@@ -1,4 +1,4 @@
-import hashlib
+import contextlib
 import json
 import os
 from collections import deque
@@ -212,16 +212,20 @@ def scan_nested_notes(root: Path) -> NestedScan:
     return NestedScan(tuple(found), True)
 
 
-def note_digest(path: Path) -> str:
-    try:
-        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-    except OSError:
-        return NOT_READ
+def note_key(path: Path) -> str:
+    return str(Path(path).parent.resolve() / Path(path).name)
 
 
-def digests_of(files) -> dict[str, str]:
-    found = {str(Path(path).resolve()): note_digest(path) for path in files}
-    return {path: digest for path, digest in found.items() if digest}
+def nested_notes(root: Path, files) -> dict[str, own_files.OwnFile]:
+    found = {}
+    for path in files:
+        with contextlib.suppress(own_files.Refused):
+            found[note_key(path)] = own_files.read(root, path)
+    return found
+
+
+def digests_of(notes: dict[str, own_files.OwnFile]) -> dict[str, str]:
+    return {key: note.digest for key, note in notes.items()}
 
 
 def instructions(workspace, personal_folder: Path, include_project: bool = True) -> str:
@@ -237,7 +241,7 @@ def read_note(path: Path, root: Path) -> NoteRead:
         found = own_files.read(root, path)
     except own_files.Refused as error:
         return NoteRead(path, "", NOT_READ, str(error))
-    return NoteRead(path, found.text.strip(), hashlib.sha256(found.data).hexdigest(), "")
+    return NoteRead(path, found.text.strip(), found.digest, "")
 
 
 def scoped_instructions(workspace, reads: list[NoteRead]) -> ScopedNotes:

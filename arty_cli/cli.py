@@ -191,19 +191,14 @@ def tell_linked_setup(workspace, terminal: Terminal) -> None:
         terminal.note("\n".join([LINKED_SETUP_LEAD, *linked]), "error")
 
 
-def notes_to_review(scan: memory.NestedScan, recorded: dict[str, str]) -> dict[str, str]:
-    current = memory.digests_of(scan.files)
-    return {path: digest for path, digest in current.items() if recorded.get(path) != digest}
-
-
-def described_note(path: str) -> str:
-    return f"{path} ({own_files.SHARED_NAME})" if permissions.has_other_names(Path(path)) else path
+def nested_notes(workspace) -> dict[str, own_files.OwnFile]:
+    return memory.nested_notes(workspace.root, memory.scan_nested_notes(workspace.root).files)
 
 
 def trust_with_notes(workspace, personal: Path, fingerprint: str) -> None:
     marks, _described = setup_marks(workspace)
     memory.trust(personal, workspace.root, fingerprint,
-                 memory.digests_of(memory.scan_nested_notes(workspace.root).files), marks)
+                 memory.digests_of(nested_notes(workspace)), marks)
     workspace.approved_setup = marks
 
 
@@ -213,10 +208,10 @@ def trust_reviewed(workspace, personal: Path, fingerprint: str, notes: dict[str,
 
 
 def review_nested_notes(workspace, personal: Path, terminal: Terminal, fingerprint: str) -> None:
-    scan = memory.scan_nested_notes(workspace.root)
+    nested = nested_notes(workspace)
     recorded = memory.approved_notes(personal, workspace.root)
-    waiting = notes_to_review(scan, recorded)
-    current = memory.digests_of(scan.files)
+    current = memory.digests_of(nested)
+    waiting = {path for path, digest in current.items() if recorded.get(path) != digest}
     marks, described = setup_marks(workspace)
     setup_waiting = setup_to_review(marks, memory.approved_setup(personal, workspace.root))
     count = len(waiting) + len(setup_waiting)
@@ -225,7 +220,7 @@ def review_nested_notes(workspace, personal: Path, terminal: Terminal, fingerpri
         return
     unchanged = {path: digest for path, digest in current.items() if path not in waiting}
     listed = "\n".join(f"  {name}" for name in [*sorted(described[name] for name in setup_waiting),
-                                               *map(described_note, sorted(waiting))])
+                                               *(nested[path].described() for path in sorted(waiting))])
     if screen.is_interactive():
         terminal.note(f"{count} new or changed rules file{'' if count == 1 else 's'} since you trusted "
                       f"this folder:\n{listed}", "error")
