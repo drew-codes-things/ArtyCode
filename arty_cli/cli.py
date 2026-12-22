@@ -253,8 +253,13 @@ def shown_setup(workspace, terminal: Terminal) -> tuple[dict[str, str], dict[str
     return memory.digests_of(nested), marks
 
 
+def report_unsaved(workspace, problem: str) -> None:
+    if problem:
+        own_files.leave_out(workspace, problem)
+
+
 def trust_reviewed(workspace, personal: Path, fingerprint: str, notes: dict[str, str], setup: dict[str, str]) -> None:
-    memory.trust(personal, workspace.root, fingerprint, notes, setup)
+    report_unsaved(workspace, memory.trust(personal, workspace.root, fingerprint, notes, setup))
     workspace.approved_setup = setup
 
 
@@ -300,7 +305,7 @@ def project_notes_allowed(workspace, personal: Path, terminal: Terminal) -> bool
 def setup_allowed(workspace, personal: Path, terminal: Terminal, fingerprint: str) -> bool:
     lacks_record = memory.lacks_fingerprint(personal, workspace.root)
     if lacks_record and not any(own_files.is_there_file(workspace.root / name) for name in FINGERPRINTED_FILES):
-        memory.trust(personal, workspace.root, fingerprint)
+        report_unsaved(workspace, memory.trust(personal, workspace.root, fingerprint))
     state = memory.trust_state(personal, workspace.root, fingerprint)
     if state == memory.TRUSTED:
         review_nested_notes(workspace, personal, terminal, fingerprint)
@@ -324,8 +329,8 @@ def setup_allowed(workspace, personal: Path, terminal: Terminal, fingerprint: st
         answer = ""
     if answer in ("y", "yes"):
         if state == memory.CHANGED:
-            memory.trust(personal, workspace.root, fingerprint,
-                         setup=memory.approved_setup(personal, workspace.root) or {})
+            kept = memory.approved_setup(personal, workspace.root) or {}
+            report_unsaved(workspace, memory.trust(personal, workspace.root, fingerprint, setup=kept))
             review_nested_notes(workspace, personal, terminal, fingerprint)
         else:
             trust_reviewed(workspace, personal, fingerprint, notes, marks)
@@ -954,10 +959,10 @@ class TrustKeepingRuleFile:
         trusted_before = self.setup_still_trusted()
         if not self.rules.add_allow(rule):
             return False
-        if trusted_before:
-            memory.trust(settings.config_dir(), self.folder.root, setup_fingerprint(self.folder))
-        else:
+        if not trusted_before:
             self.tell(SETUP_CHANGED_BEFORE_SAVE)
+        elif problem := memory.trust(settings.config_dir(), self.folder.root, setup_fingerprint(self.folder)):
+            self.tell(problem, "error")
         if self.job is not None:
             self.mirrored_into_copy()
         return True

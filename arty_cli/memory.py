@@ -12,6 +12,8 @@ SHARED_AGENT_FILE = "AGENTS.md"
 PROJECT_NOTE_FILES = (MEMORY_FILE, SHARED_AGENT_FILE)
 NOTE_PREFIX = "- "
 TRUST_FILE = "trusted-folders.json"
+TRUST_NOT_SAVED = ("Couldn't save your trust answer in {path} ({reason}), so you'll be asked again, and new notes in "
+                   "subfolders may not be followed")
 PRIVATE_FILE_MODE = 0o600
 TRUSTED, CHANGED, UNKNOWN = "trusted", "changed", "unknown"
 NOT_RECORDED = ""
@@ -98,7 +100,7 @@ def is_trusted(personal_folder: Path, project: Path, fingerprint: str = NOT_RECO
 
 
 def trust(personal_folder: Path, project: Path, fingerprint: str = NOT_RECORDED, notes: dict | None = None,
-          setup: dict | None = None) -> None:
+          setup: dict | None = None) -> str:
     records = stored_records(personal_folder)
     folder = str(Path(project).resolve())
     kept = approved_notes(personal_folder, project) if notes is None else dict(notes)
@@ -106,12 +108,18 @@ def trust(personal_folder: Path, project: Path, fingerprint: str = NOT_RECORDED,
     record = {FINGERPRINT_KEY: fingerprint, **({NOTES_KEY: kept} if kept else {}),
               **({} if known is None else {SETUP_KEY: known})}
     if records.get(folder) == record:
-        return
+        return ""
     target = Path(personal_folder) / TRUST_FILE
-    target.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE_MODE)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        json.dump({**records, folder: record}, handle, indent=2)
+    if own_files.is_locked(target):
+        return TRUST_NOT_SAVED.format(path=target, reason="it can't be opened")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE_MODE)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump({**records, folder: record}, handle, indent=2)
+    except OSError as error:
+        return TRUST_NOT_SAVED.format(path=target, reason=error.strerror or type(error).__name__)
+    return ""
 
 
 def project_note_files(root: Path) -> list[Path]:

@@ -340,3 +340,26 @@ def test_search_of_a_locked_place_says_it_could_not_be_read(tmp_path, asked):
     with locked(tmp_path / "sub"):
         found = tools.search(tools.Workspace(tmp_path), "wanted", asked)
     assert "No matches" in found and "could not be read" in found
+
+
+def test_a_trust_file_that_cannot_be_opened_means_ask_and_says_it_was_not_saved(ready, monkeypatch):
+    made(ready / "ARTY.md")
+    trusted(ready)
+    record = settings.config_dir() / memory.TRUST_FILE
+    before = record.read_text()
+    with locked(record):
+        assert memory.trust_state(settings.config_dir(), ready) == memory.UNKNOWN
+        workspace, shown = answered(ready, monkeypatch, "y")
+        assert "ARTY.md" in shown
+        assert any("Couldn't save" in problem for problem in workspace.left_out)
+    assert record.read_text() == before
+
+
+def test_the_start_goes_on_when_the_trust_file_cannot_be_opened(ready, capsys, monkeypatch):
+    made(ready / "ARTY.md")
+    trusted(ready)
+    monkeypatch.setattr(cli.screen, "is_interactive", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda *_prompt: "y")
+    with locked(settings.config_dir() / memory.TRUST_FILE):
+        code, shown = started(capsys)
+    assert code == 0 and "Couldn't save" in shown
