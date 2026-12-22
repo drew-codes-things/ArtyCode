@@ -24,6 +24,27 @@ from tests.test_oauth import cut_short_server, no_redirect
 SIGN_IN_PAGE = re.compile(r"Sign-in page: (\S+)")
 
 
+SECONDS_A_TEST_MAY_TAKE = 120
+
+
+@pytest.fixture(autouse=True)
+def no_test_waits_for_ever():
+    if not hasattr(signal, "SIGALRM"):
+        yield
+        return
+
+    def give_up(number, frame):
+        pytest.fail(f"still waiting after {SECONDS_A_TEST_MAY_TAKE} seconds")
+
+    previous = signal.signal(signal.SIGALRM, give_up)
+    signal.alarm(SECONDS_A_TEST_MAY_TAKE)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
