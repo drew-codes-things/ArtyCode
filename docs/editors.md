@@ -134,7 +134,7 @@ These rules only tighten what the saved settings allow:
 - An allow rule is refused, and nothing given here is written to any file.
 
 Every new and loaded thread of the process gets them. The option can be given more than once and all the lists count.
-When a rule can't be read (JSON that isn't valid, an unknown key, an empty pattern, `allow`), no thread opens: `session/new`
+When a rule can't be read (JSON that isn't valid, an unknown key, a key given twice, an empty pattern, `allow`), no thread opens: `session/new`
 and `session/load` answer with an invalid params error that names the entry and what is wrong with it. As with saved
 rules, a tool name that no tool has is not an error. Pass the value as one argument, without a shell. On Windows start
 `arty-cli.exe` itself, since a `.cmd` file changes quotes.

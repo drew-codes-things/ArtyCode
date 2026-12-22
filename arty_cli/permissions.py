@@ -2108,9 +2108,24 @@ def session_rule_problem(entry: object) -> str:
     return entry_problem(entry)
 
 
+class RepeatedKey(ValueError):
+    pass
+
+
+def without_repeated_keys(pairs: list[tuple[str, object]]) -> dict:
+    found = {}
+    for key, value in pairs:
+        if key in found:
+            raise RepeatedKey(f"a rule has {key!r} twice, so it isn't clear which one counts")
+        found[key] = value
+    return found
+
+
 def session_rules_in(text: str, root: Path) -> list[tuple[str, str]]:
     try:
-        listed = json.loads(text)
+        listed = json.loads(text, object_pairs_hook=without_repeated_keys)
+    except RepeatedKey:
+        raise
     except (ValueError, RecursionError) as error:
         raise ValueError(f"they are not valid JSON ({error})") from None
     if not isinstance(listed, list):

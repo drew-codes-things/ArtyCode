@@ -441,6 +441,8 @@ def test_session_rules_hold_in_a_loaded_session(made, project):
     ('[{"tool": "run_command", "do": "deny", "pattern": "rm *"}]', "pattern"),
     ('[{"tool": "run_command", "do": "deny", "match": ""}]', "match"),
     ('[{"tool": "run_command\\n", "do": "deny", "match": "rm *"}]', "tool should be a tool name"),
+    ('[{"tool": "run_command", "do": "deny", "match": "rm *", "match": "ls"}]', "'match' twice"),
+    ('[{"tool": "run_command", "tool": "read_file", "do": "deny"}]', "'tool' twice"),
     ('[{"tool": "write_file", "do": "deny", "path": "."}]', "names nothing"),
 ])
 def test_a_session_rule_that_cannot_be_used_opens_no_session(made, project, given, wording):
