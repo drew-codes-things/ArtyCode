@@ -13,7 +13,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from arty_cli import safe_git, settings
+from arty_cli import link_safety, safe_git, settings
 
 ESCALATING_PROGRAMS = {"sudo", "su", "doas", "pkexec", "run0", "sudoedit", "gksudo", "gksu", "kdesu", "kdesudo",
                        "gsudo", "runas", "runuser", "sg", "newgrp", "calife"}
@@ -1254,10 +1254,10 @@ def is_trusted_path(path: str, writable: list[Path], hops: int = 0) -> bool:
     current = Path(parts[0])
     for index, part in enumerate(parts[1:], start=1):
         step = current / part
-        if os.path.islink(step):
+        if link_safety.is_link(step):
             if not is_trusted_folder(real_place(str(current)), writable):
                 return False
-            target = Path(os.path.normpath(current / os.readlink(step)))
+            target = Path(os.path.normpath(current / link_safety.link_target(step)))
             return is_trusted_path(str(target.joinpath(*parts[index + 1:])), writable, hops + 1)
         current = step
     return is_trusted_folder(current.parent, writable)
@@ -1270,8 +1270,8 @@ def link_holders(path: str, hops: int = 0) -> list[Path]:
     current = Path(parts[0])
     for index, part in enumerate(parts[1:], start=1):
         step = current / part
-        if os.path.islink(step):
-            target = Path(os.path.normpath(current / os.readlink(step)))
+        if link_safety.is_link(step):
+            target = Path(os.path.normpath(current / link_safety.link_target(step)))
             return [real_place(str(current)), *link_holders(str(target.joinpath(*parts[index + 1:])), hops + 1)]
         current = step
     return []
@@ -1426,7 +1426,7 @@ def git_marker_folder(entry: os.DirEntry) -> Path | None:
 
 
 def small_file_start(path: Path, limit: int) -> bytes | None:
-    handle = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    handle = link_safety.opened_to_read(path)
     try:
         return os.read(handle, limit) if stat.S_ISREG(os.fstat(handle).st_mode) else None
     finally:
