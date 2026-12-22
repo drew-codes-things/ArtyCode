@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
-from arty_cli import admin, receipts, safe_git, tools
+from arty_cli import admin, receipts, safe_git, secret_files, tools
 
 TOOL = "pull_request"
 GH_PROGRAM = "gh"
@@ -73,13 +73,13 @@ SECRET_FILE_PATTERNS = (".env*", "*.env", "id_rsa*", "id_dsa*", "id_ecdsa*", "id
                         "secret.*", "secrets", "secrets.*", "*.secret", "passwords", "passwd", "*key.json",
                         "*-key.json", "auth.json", "cookie.txt", ".htpasswd", "kubeconfig", "*.ovpn",
                         "service-account.json", "*.tfstate", ".pgpass", ".dockercfg",
-                        *(pattern for pattern in admin.SECRET_HOME_PATTERNS if "/" not in pattern))
+                        *(pattern for pattern in secret_files.SECRET_HOME_PATTERNS if "/" not in pattern))
 BROAD_STEMS = ("*_key", "api_key", "apikey*", "private_key*", "signing_key*", "encryption_key*", "tokens", "password",
                "credentials", "*_secret*", "*-secret*", "*-secrets*", "client_secret*")
 SOURCE_EXTENSIONS = frozenset(f".{name}" for name in (
     "py js mjs cjs ts tsx jsx go rs java kt rb php c h cc cpp hpp cs swift m scala sh bash ps1 css scss html md rst "
     "sql lua dart ex exs vue svelte").split())
-SECRET_FILE_NAMES = frozenset(PurePosixPath(name).name for name in admin.SECRET_HOME_FILES)
+SECRET_FILE_NAMES = frozenset(PurePosixPath(name).name for name in secret_files.SECRET_HOME_FILES)
 SHOWN_ESCAPES = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 LEFT_OUT_SECRET, LEFT_OUT_FOREIGN = "secret-looking", "not made in this session"
 LEFT_OUT_PARTLY_STAGED = "you staged it and it changed since: only your staged version is committed"

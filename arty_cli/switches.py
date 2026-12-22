@@ -1,20 +1,26 @@
 import json
 from pathlib import Path
 
+from arty_cli import own_files
+
 SETTINGS_FILE = "settings.json"
 PROJECT_SETTINGS = Path(".arty") / SETTINGS_FILE
 
 
-def value_in(path: Path, name: str):
+def value_in(path: Path, name: str, root: Path | None = None):
     try:
-        table = json.loads(path.read_text(encoding="utf-8"))
+        table = json.loads(own_files.settings_text(path, root))
     except (OSError, ValueError):
         return None
     return table.get(name) if isinstance(table, dict) else None
 
 
+def project_value(project_root: Path, name: str):
+    return value_in(Path(project_root) / PROJECT_SETTINGS, name, project_root)
+
+
 def is_on(personal_folder: Path, project_root: Path, include_project: bool, name: str) -> bool:
-    places = [Path(personal_folder) / SETTINGS_FILE]
+    values = [value_in(Path(personal_folder) / SETTINGS_FILE, name)]
     if include_project:
-        places.append(Path(project_root) / PROJECT_SETTINGS)
-    return all(value_in(path, name) is not False for path in places)
+        values.append(project_value(project_root, name))
+    return all(value is not False for value in values)

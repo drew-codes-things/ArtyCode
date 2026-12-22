@@ -69,10 +69,10 @@ def level_of(value) -> str:
 def chosen(personal_folder: Path, project_root: Path, include_project: bool, asked: str | None) -> str:
     if asked:
         return asked
-    places = [Path(personal_folder) / switches.SETTINGS_FILE]
+    values = [switches.value_in(Path(personal_folder) / switches.SETTINGS_FILE, SWITCH)]
     if include_project:
-        places.append(Path(project_root) / switches.PROJECT_SETTINGS)
-    return min((level_of(switches.value_in(path, SWITCH)) for path in places), key=STRENGTH.get)
+        values.append(switches.project_value(project_root, SWITCH))
+    return min((level_of(value) for value in values), key=STRENGTH.get)
 
 
 def rules_of(workspace) -> Rules | None:

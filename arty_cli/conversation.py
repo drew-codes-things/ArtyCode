@@ -9,7 +9,7 @@ from arty_cli import extras as extras_module
 from arty_cli import rules
 
 from arty_cli import (agent, brain, checks, claims, context, contract, handoff, learned, memory, mentions, models, offering,
-                      permissions, plan_build, plans, prompts, providers, prune, receipts, remote, sandbox, sessions, settings, skills, speed,
+                      own_files, permissions, plan_build, plans, prompts, providers, prune, receipts, remote, sandbox, sessions, settings, skills, speed,
                       tools, turn_revert, wake)
 from arty_cli.screen import ERROR_MARK
 
@@ -55,7 +55,7 @@ TOO_BIG_NOTICE = ("This folder is too big to search for rules files, so {path} w
                   "the first {limit:,} folders can be approved.")
 PLAN_FILE_GONE = "The plan file for this conversation ({id}) is gone or can't be read, so its checklist can't be kept."
 UNUSABLE_SAVED_PATH = "Ignored a saved rules file that can't be used: {path!r}."
-FOLLOWING_NOTE = "Following {path} for files under {folder}/"
+FOLLOWING_NOTE = "Following {path} for files under {folder}"
 TODO_MARKS = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}
 SUMMARY_LEADS = (COMPACTED_LEAD, SUMMARY_LEAD, SUMMARY_HEADING, NO_SUMMARY_LEAD)
 PROGRAM_LEADS = SUMMARY_LEADS + (SCOPED_LEAD, START_CONTEXT_LEAD, STEER_LEAD, EARLIER_STEER_LEAD, wake.WAKE_LEAD)
@@ -295,32 +295,34 @@ class Conversation:
     def new_scoped_notes(self) -> list[Path]:
         self.touched |= self.paths_in_steps()
         already = {path.resolve() for path in memory.memory_files(self.workspace, self.personal)} | self.scoped_seen
-        wanted = memory.scoped_note_files(self.workspace.root, self.touched)
-        fresh = [path for path in wanted if path.resolve() not in already]
-        self.scoped_seen |= {path.resolve() for path in fresh}
+        wanted = memory.scoped_candidates(self.workspace.root, self.touched)
+        fresh = [path for path in wanted if already.isdisjoint((path.resolve(), Path(memory.note_key(path))))]
+        self.scoped_seen |= {Path(memory.note_key(path)) for path in fresh}
         return fresh
 
     def is_approved_note(self, read: memory.NoteRead) -> bool:
-        return bool(read.digest) and self.known_notes.get(read.path.resolve()) == read.digest
+        return bool(read.digest) and self.known_notes.get(Path(memory.note_key(read.path))) == read.digest
 
     def tell_unapproved(self, read: memory.NoteRead) -> None:
-        shown = self.workspace.shown(read.path)
-        if self.search_was_cut and read.path.resolve() not in self.known_notes:
+        shown = own_files.shown_name(self.workspace.shown(read.path))
+        is_known = Path(memory.note_key(read.path)) in self.known_notes
+        if self.search_was_cut and not is_known:
             self.terminal.note(TOO_BIG_NOTICE.format(path=shown, limit=memory.MAX_SCANNED_FOLDERS), "error")
             return
-        lead = CHANGED_NOTE_NOTICE if read.path.resolve() in self.known_notes else NEW_NOTE_NOTICE
+        lead = CHANGED_NOTE_NOTICE if is_known else NEW_NOTE_NOTICE
         self.terminal.note(lead.format(path=shown), "error")
 
     def approved_reads(self, found: list[Path]) -> list[memory.NoteRead]:
-        approved = []
-        for read in (memory.read_note(path) for path in found):
+        approved = {}
+        for read in (memory.read_note(path, self.workspace.root) for path in found):
             if read.problem:
                 self.terminal.note(read.problem, "error")
             elif self.is_approved_note(read):
-                approved.append(read)
+                approved.setdefault(read.path.resolve(), read)
             else:
                 self.tell_unapproved(read)
-        return approved
+        self.scoped_seen |= set(approved)
+        return list(approved.values())
 
     def load_scoped_notes(self) -> None:
         if not self.project_trusted:
@@ -333,15 +335,21 @@ class Conversation:
         self.scoped_loads.append(ScopedLoad(digest_of(content), read.loaded))
         self.messages.append({"role": "user", "content": content})
         for path in read.loaded:
-            folder = path.parent.relative_to(self.workspace.root).as_posix()
-            self.terminal.note(FOLLOWING_NOTE.format(path=self.workspace.shown(path), folder=folder))
+            folder = own_files.shown_name(f"{path.parent.relative_to(self.workspace.root).as_posix()}/")
+            shown = own_files.shown_name(self.workspace.shown(path))
+            self.terminal.note(FOLLOWING_NOTE.format(path=shown, folder=folder))
 
     def after_round(self) -> None:
         self.load_scoped_notes()
         self.remember()
 
+    def tell_left_out(self) -> None:
+        for problem in own_files.untold(self.workspace):
+            self.terminal.note(problem, "error")
+
     def fresh(self) -> list[dict]:
         notes = memory.instructions(self.workspace, self.personal, self.project_trusted)
+        self.tell_left_out()
         listed = skills.listing(self.extras.skills)
         mapped = self.workspace.repo_map.render() if self.workspace.repo_map else ""
         built_in = rules.instructions(self.workspace)
@@ -443,7 +451,7 @@ class Conversation:
         finally:
             self.terminal.stopped_listening()
 
-    def ask(self, text: str, program: bool = False, label: str = "", picks=()) -> bool:
+    def ask(self, text: str, program: bool = False, label: str = "", picks=(), own_words: str | None = None) -> bool:
         self.gate.build_plan = None
         plan_build.settle_plan_phase(self)
         if not program:
@@ -461,7 +469,8 @@ class Conversation:
         self.refresh_budget()
         content = allowed
         if not program:
-            content, notes, ranged = mentions.expand_noting(allowed, self.workspace, self.refuses_reading, picks)
+            content, notes, ranged = mentions.expand_noting(allowed, self.workspace, self.refuses_reading, picks,
+                                                            text if own_words is None else own_words)
             self.touched |= ranged | {path for _name, path in mentions.mentioned_files(allowed, self.workspace)}
             for note in notes:
                 self.terminal.note(note, "dim")

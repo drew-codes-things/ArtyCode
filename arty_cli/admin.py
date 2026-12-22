@@ -356,16 +356,6 @@ UNKNOWN_DIRECTORY_WORDS = {"-"}
 POPD, PUSHD, HOME_MARK = "popd", "pushd", "~"
 CHANGING_FOLDER_FIRST = {ENV_PROGRAM: INTO_FOLDER_OPTIONS[ENV_PROGRAM], "sudo": ("-D", "--chdir")}
 OWN_PROJECT_FOLDER = ".arty"
-SECRET_HOME_FOLDERS = (".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config/arty-cli", ".config/Arty",
-                       ".config/gh", ".password-store", ".local/share/keyrings", ".config/gcloud", ".config/rclone",
-                       ".mozilla", ".config/chromium", ".config/BraveSoftware")
-SECRET_HOME_FILES = (".netrc", ".git-credentials", ".npmrc", ".pypirc", ".arty-android.properties",
-                     ".config/git/credentials", ".cargo/credentials", ".cargo/credentials.toml",
-                     ".gradle/gradle.properties", ".m2/settings.xml", ".gem/credentials",
-                     ".terraform.d/credentials.tfrc.json", ".vault-token", ".android/adbkey", ".bash_history",
-                     ".zsh_history", ".python_history", ".psql_history", ".mysql_history", ".node_repl_history",
-                     ".local/share/fish/fish_history", "token.txt", "service-account.json")
-SECRET_HOME_PATTERNS = (".config/*chrome*", "*.jks", "*.keystore", "*.p12", "*.pfx", "*.pem", "*.key")
 ANSI_C_STRING = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.DOTALL)
 ESCAPE = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}|c.|.)", re.DOTALL)
 SIMPLE_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f",

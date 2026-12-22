@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
+from arty_cli import own_files
 from arty_cli.origins import LOOPBACK_HOSTS
 from arty_cli.remote_model import (TEXT_TOOL_FORMAT, THINKING_CHOICES, TOOL_FORMAT_CHOICES, ModelOverride,
                                    merged_profile)
@@ -222,11 +223,11 @@ def profiles_matching(profiles: tuple[ModelOverride, ...], model: str) -> list[M
     return exact + patterns
 
 
-def stored_object(path: Path) -> dict:
+def stored_object(path: Path, root: Path | None = None) -> dict:
     if not path.exists():
         return {}
     try:
-        stored = json.loads(path.read_text(encoding="utf-8"))
+        stored = json.loads(own_files.settings_text(path, root))
     except (OSError, ValueError) as error:
         raise SettingsError(f"Can't read the settings in {path}: {error}") from None
     if not isinstance(stored, dict):
@@ -367,8 +368,8 @@ def with_project_profiles(config: Settings, root: Path, trusted: bool) -> Settin
     path = Path(root) / PROJECT_SETTINGS
     if not trusted or not path.exists():
         return config
-    return replace(config, project_model_overrides=stored_overrides_in(stored_object(path).get("model_overrides", []),
-                                                                       path))
+    return replace(config, project_model_overrides=stored_overrides_in(
+        stored_object(path, root).get("model_overrides", []), path))
 
 
 def replaced(source: Path, target: Path, platform: str = sys.platform) -> None:

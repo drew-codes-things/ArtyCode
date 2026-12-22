@@ -2,12 +2,13 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import admin, safe_git
+from arty_cli import admin, own_files, safe_git
 
 PLACEHOLDER = "$ARGUMENTS"
 COMMAND_FOLDER = "commands"
 PROJECT_COMMANDS = Path(".arty") / COMMAND_FOLDER
 BUILT_IN_SOURCE = "built in"
+PROJECT_SOURCE = "this project"
 REVIEW_COMMAND = "/review"
 REVIEW_FILE = "REVIEW.md"
 GIT_SECONDS = 10
@@ -46,19 +47,33 @@ class Command:
         return f"{text}\n\n{arguments.strip()}" if arguments.strip() else text
 
 
-def from_folder(folder: Path, source: str) -> dict[str, Command]:
-    if not folder.is_dir():
+def command_files(folder: Path) -> list[Path]:
+    return sorted(folder.glob("*.md")) if folder.is_dir() else []
+
+
+def by_name(texts: dict[Path, str], source: str) -> dict[str, Command]:
+    return {f"/{path.stem}": Command(f"/{path.stem}", text, source) for path, text in texts.items()}
+
+
+def project_texts(workspace) -> dict[Path, str]:
+    folder = workspace.root / PROJECT_COMMANDS
+    if not own_files.may_look_in(workspace, folder):
         return {}
-    return {f"/{path.stem}": Command(f"/{path.stem}", path.read_text(encoding="utf-8", errors="replace"), source)
-            for path in sorted(folder.glob("*.md"))}
+    texts = {path: own_files.text_for(workspace, path) for path in command_files(folder)}
+    return {path: text for path, text in texts.items() if text is not None}
 
 
 def find(workspace, personal_folder: Path, include_project: bool = True) -> dict[str, Command]:
     found = {name: Command(name, template, BUILT_IN_SOURCE) for name, template in BUILT_IN.items()}
-    found.update(from_folder(Path(personal_folder) / COMMAND_FOLDER, "yours"))
+    mine = command_files(Path(personal_folder) / COMMAND_FOLDER)
+    found.update(by_name({path: path.read_text(encoding="utf-8", errors="replace") for path in mine}, "yours"))
     if include_project:
-        found.update(from_folder(workspace.root / PROJECT_COMMANDS, "this project"))
+        found.update(by_name(project_texts(workspace), PROJECT_SOURCE))
     return found
+
+
+def own_words(command: Command, arguments: str) -> str:
+    return arguments if command.source == PROJECT_SOURCE else command.prompt(arguments)
 
 
 def git_output(root: Path, *words: str) -> str | None:
@@ -83,6 +98,13 @@ def default_branch(root: Path) -> str | None:
         return remote_default
     return next((f"{LOCAL_REFS}{name}" for name in LOCAL_DEFAULT_BRANCHES
                  if git_output(root, "rev-parse", "--verify", "--quiet", f"{LOCAL_REFS}{name}")), None)
+
+
+def review_place(root: Path) -> str:
+    branch = default_branch(root)
+    if not branch or git_output(root, "cat-file", "-e", f"{branch}:{REVIEW_FILE}") is None:
+        return ""
+    return f"{REVIEW_FILE} on {own_files.shown_name(short_branch(branch))}"
 
 
 def review_checklist(root: Path) -> str:

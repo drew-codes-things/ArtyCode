@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 from arty_cli import (checks, commands, context, context_slider, context_view, handoff, helpers, hooks, learned, mcp, mcp_sign_in, memory,
-                      models, oauth, permissions, plan_build, providers, pullrequests, remote, replay, review, rules, sandbox, screen, sessions,
+                      models, oauth, own_files, permissions, plan_build, providers, pullrequests, remote, replay, review, rules, sandbox, screen, sessions,
                       settings, sign_ins, skills, slider_prompt, suggest, tools, view, worktrees)
 from arty_cli.conversation import NOTE_ACK, RESUME, SUMMARY_ACK, SUMMARY_LEADS, TODO_MARKS, Conversation
 
@@ -103,7 +103,11 @@ class Session(Conversation):
         self.remember()
 
     def add_note(self, note: str) -> None:
-        path = memory.add_note(self.workspace, note)
+        try:
+            path = memory.add_note(self.workspace, note)
+        except own_files.Refused as error:
+            self.terminal.note(f"The note wasn't added. {error}", "error")
+            return
         self.messages.append({"role": "user", "content": f"{NOTE_LEAD}\n{note.strip()}"})
         self.messages.append({"role": "assistant", "content": NOTE_ACK})
         self.remember()
@@ -617,6 +621,7 @@ class Session(Conversation):
     def command(self, line: str) -> bool:
         name, _, rest = line.partition(" ")
         custom = commands.find(self.workspace, self.personal, self.project_trusted)
+        self.tell_left_out()
         actions = {
             "/clear": self.clear,
             "/model": lambda: self.change_model(rest.strip()),
@@ -659,7 +664,8 @@ class Session(Conversation):
             except providers.ERRORS as error:
                 self.terminal.note(str(error), "error")
         elif name in custom:
-            self.ask(commands.prompt_for(custom[name], self.workspace, self.project_trusted, rest))
+            self.ask(commands.prompt_for(custom[name], self.workspace, self.project_trusted, rest),
+                     own_words=commands.own_words(custom[name], rest))
         else:
             self.terminal.note(unknown_command_note(name, self.slash_choices()), "error")
         return True

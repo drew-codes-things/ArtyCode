@@ -1,9 +1,10 @@
+import hashlib
 import io
 import os
 
 import pytest
 
-from arty_cli import cli, conversation, memory, permissions, screen, sessions, tools
+from arty_cli import cli, conversation, memory, own_files, permissions, screen, sessions, tools
 from tests.scripted import ScriptedBrain, project, session_for
 
 
@@ -236,7 +237,7 @@ def start_flow(project, tmp_path, answer=None, interactive=True, monkeypatch=Non
 def test_the_trust_record_keeps_each_approved_nested_note_with_its_hash(project, tmp_path, monkeypatch):
     folder = make_folder(project, "api")
     _workspace, personal, _terminal, trusted, approved = start_flow(project, tmp_path, "y", monkeypatch=monkeypatch)
-    assert trusted and approved == {str((folder / "AGENTS.md").resolve()): memory.note_digest(folder / "AGENTS.md")}
+    assert trusted and approved == {str((folder / "AGENTS.md").resolve()): hashlib.sha256(b"NOTE rule.\n").hexdigest()}
     assert memory.approved_notes(personal, project) == approved
 
 
@@ -250,7 +251,7 @@ def test_a_new_nested_note_in_a_trusted_folder_is_asked_about_at_the_next_start(
     workspace = tools.Workspace(project)
     terminal = cli.Terminal(io.StringIO(), io.StringIO())
     assert cli.project_notes_allowed(workspace, tmp_path / "personal", terminal)
-    assert len(asked) == 1 and str((arrived / "AGENTS.md").resolve()) in terminal.err.getvalue()
+    assert len(asked) == 1 and "  vendor/AGENTS.md\n" in terminal.err.getvalue()
     assert str((arrived / "AGENTS.md").resolve()) in cli.approved_nested_notes(workspace, tmp_path / "personal")
 
 
@@ -318,8 +319,8 @@ def test_a_note_unreadable_at_the_start_is_never_approved_and_is_read_once(proje
         session = session_for(project, ScriptedBrain(reads("api/file.txt")))
         assert session.known_notes.get(target, "") == ""
         opened = []
-        original = type(target).open
-        monkeypatch.setattr(type(target), "open", lambda self, *a, **k: opened.append(self) or original(self, *a, **k))
+        original = own_files.read
+        monkeypatch.setattr(own_files, "read", lambda root, path: opened.append(path) or original(root, path))
         session.ask("look")
         assert "API rule." not in conversation_text(session)
         assert opened.count(target) == 1
@@ -378,4 +379,4 @@ def test_a_yes_to_the_hooks_question_does_not_approve_new_nested_notes(project, 
     approved = cli.approved_nested_notes(workspace, tmp_path / "personal")
     assert len(asked) == 2 and "Follow them?" in asked[1]
     assert str((arrived / "AGENTS.md").resolve()) not in approved and len(approved) == 1
-    assert str((arrived / "AGENTS.md").resolve()) in terminal.err.getvalue()
+    assert "  vendor/AGENTS.md\n" in terminal.err.getvalue()

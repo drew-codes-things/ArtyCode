@@ -8,7 +8,7 @@ import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from arty_cli import admin, sandbox_windows, settings, switches, tools
+from arty_cli import admin, sandbox_windows, secret_files, settings, switches, tools
 
 SWITCH = "sandbox"
 NETWORK_SWITCH = "sandboxNetwork"
@@ -16,9 +16,9 @@ OFF, ON, REQUIRED = "off", "on", "required"
 STRENGTH = {OFF: 0, ON: 1, REQUIRED: 2}
 PROBE_SECONDS = 10
 LINUX_SHELL = "/bin/bash"
-SECRET_FOLDERS = admin.SECRET_HOME_FOLDERS
-SECRET_FILES = admin.SECRET_HOME_FILES
-SECRET_PATTERNS = admin.SECRET_HOME_PATTERNS
+SECRET_FOLDERS = secret_files.SECRET_HOME_FOLDERS
+SECRET_FILES = secret_files.SECRET_HOME_FILES
+SECRET_PATTERNS = secret_files.SECRET_HOME_PATTERNS
 GIT_FOLDER = admin.GIT_FOLDER
 PROTECTED_GIT_PARTS = ("config", "config.worktree", "hooks", "info", "commondir", "gitdir", "objects/info/alternates")
 ARTY_FOLDER = ".arty"
@@ -133,7 +133,7 @@ def chosen(personal_folder: Path, project_root: Path, include_project: bool, ask
     personal_file = Path(personal_folder) / switches.SETTINGS_FILE
     modes = [mode_of(switches.value_in(personal_file, SWITCH)), ON if asked else OFF]
     if include_project:
-        modes.append(mode_of(switches.value_in(Path(project_root) / switches.PROJECT_SETTINGS, SWITCH)))
+        modes.append(mode_of(switches.project_value(project_root, SWITCH)))
     network = switches.value_in(personal_file, NETWORK_SWITCH) is True
     return Choice(max(modes, key=STRENGTH.get), network)
 

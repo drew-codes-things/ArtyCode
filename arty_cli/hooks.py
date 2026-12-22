@@ -5,7 +5,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from arty_cli import tools
+from arty_cli import own_files, tools
 
 SETTINGS_FILE = "settings.json"
 PROJECT_FOLDER = Path(".arty")
@@ -86,11 +86,11 @@ def apply_json(found: dict, event: str, outcome: Outcome) -> None:
     outcome.add_context(specific.get("additionalContext") or "")
 
 
-def read_settings(path: Path) -> tuple[dict, list[str]]:
+def read_settings(path: Path, root: Path | None = None) -> tuple[dict, list[str]]:
     if not path.is_file():
         return {}, []
     try:
-        found = json.loads(path.read_text(encoding="utf-8"))
+        found = json.loads(own_files.settings_text(path, root))
     except (OSError, ValueError) as error:
         return {}, [f"Couldn't read {path}: {error}"]
     if not isinstance(found, dict):
@@ -176,12 +176,12 @@ def finished_hook(hook: Hook, payload: dict, folder: Path) -> subprocess.Complet
 
 
 def load(personal_folder: Path, workspace, include_project: bool) -> tuple[Hooks, list[str]]:
-    places = [(Path(personal_folder) / SETTINGS_FILE, "yours")]
+    places = [(Path(personal_folder) / SETTINGS_FILE, "yours", None)]
     if include_project:
-        places.append((workspace.root / PROJECT_FOLDER / SETTINGS_FILE, "this project"))
+        places.append((workspace.root / PROJECT_FOLDER / SETTINGS_FILE, "this project", workspace.root))
     found, problems = [], []
-    for path, source in places:
-        settings, trouble = read_settings(path)
+    for path, source, root in places:
+        settings, trouble = read_settings(path, root)
         problems += trouble
         if "hooks" in settings:
             listed, trouble = hooks_from(settings["hooks"], source, path)

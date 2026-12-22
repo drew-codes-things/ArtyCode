@@ -2,7 +2,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import permissions, skills, tools
+from arty_cli import own_files, permissions, skills, tools
 
 HELPERS_FOLDER = "helpers"
 PROJECT_HELPERS = Path(".arty") / HELPERS_FOLDER
@@ -29,8 +29,8 @@ def listed_tools(text: str) -> tuple:
     return tuple(name.strip() for name in text.split(",") if name.strip())
 
 
-def helper_in(path: Path, source: str) -> tuple[Helper | None, str]:
-    fields, body = skills.front_matter(path.read_text(encoding="utf-8", errors="replace"))
+def helper_in(path: Path, source: str, text: str) -> tuple[Helper | None, str]:
+    fields, body = skills.front_matter(text)
     name = fields.get("name") or path.stem
     if not SAFE_NAME.match(name):
         return None, f"Skipped the helper {path}: its name should be letters, digits, - or _ (up to 40)"
@@ -46,12 +46,22 @@ def helper_in(path: Path, source: str) -> tuple[Helper | None, str]:
     return Helper(name, description, prompt, wanted, source), ""
 
 
-def from_folder(folder: Path, source: str) -> tuple[dict[str, Helper], list[str]]:
-    if not folder.is_dir():
-        return {}, []
+def helper_files(folder: Path) -> list[Path]:
+    return sorted(folder.glob(f"*{HELPER_FILE_SUFFIX}")) if folder.is_dir() else []
+
+
+def project_texts(workspace) -> dict[Path, str]:
+    folder = workspace.root / PROJECT_HELPERS
+    if not own_files.may_look_in(workspace, folder):
+        return {}
+    texts = {path: own_files.text_for(workspace, path, watch_contents=True) for path in helper_files(folder)}
+    return {path: text for path, text in texts.items() if text is not None}
+
+
+def by_name(texts: dict[Path, str], source: str) -> tuple[dict[str, Helper], list[str]]:
     found, problems = {}, []
-    for path in sorted(folder.glob(f"*{HELPER_FILE_SUFFIX}")):
-        helper, problem = helper_in(path, source)
+    for path, text in texts.items():
+        helper, problem = helper_in(path, source, text)
         if helper:
             found[helper.name] = helper
         else:
@@ -60,9 +70,10 @@ def from_folder(folder: Path, source: str) -> tuple[dict[str, Helper], list[str]
 
 
 def find(personal_folder: Path, workspace, include_project: bool) -> tuple[dict[str, Helper], list[str]]:
-    found, problems = from_folder(Path(personal_folder) / HELPERS_FOLDER, "yours")
+    mine = helper_files(Path(personal_folder) / HELPERS_FOLDER)
+    found, problems = by_name({path: path.read_text(encoding="utf-8", errors="replace") for path in mine}, "yours")
     if include_project:
-        project, trouble = from_folder(workspace.root / PROJECT_HELPERS, "this project")
+        project, trouble = by_name(project_texts(workspace), "this project")
         found.update(project)
         problems += trouble
     return found, problems
