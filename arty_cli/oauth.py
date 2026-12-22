@@ -17,7 +17,7 @@ import urllib.request
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from arty_cli import __version__
+from arty_cli import __version__, origins
 
 REQUEST_SECONDS = 20
 CLIENT_NAME = "ArtyCode"
@@ -277,8 +277,10 @@ def capped(answer, url: str) -> bytes:
 
 
 def answer_to(request: urllib.request.Request) -> tuple[int, dict, bytes]:
+    direct = origins.near_home_handlers(request.full_url)
+    opener = urllib.request.build_opener(NoRedirects, *direct) if direct else NO_REDIRECTS
     try:
-        with NO_REDIRECTS.open(request, timeout=seconds_allowed(REQUEST_SECONDS)) as response:
+        with opener.open(request, timeout=seconds_allowed(REQUEST_SECONDS)) as response:
             return response.status, dict(response.headers.items()), capped(response, request.full_url)
     except urllib.error.HTTPError as error:
         return error.code, dict(error.headers.items()) if error.headers else {}, capped(error, request.full_url)
