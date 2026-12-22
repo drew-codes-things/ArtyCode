@@ -144,7 +144,10 @@ def folders_below(root: Path, folder: Path) -> list[Path]:
 
 
 def working_folder(place: Path) -> Path:
-    return place if place.is_dir() else place.parent
+    try:
+        return place if place.is_dir() else place.parent
+    except PermissionError:
+        return place.parent
 
 
 def is_inside(root: Path, path: Path) -> bool:
@@ -166,8 +169,12 @@ def is_skipped_folder(root: Path, folder: Path) -> bool:
     folder = Path(folder)
     if folder == Path(root):
         return False
-    return (folder.name in SKIPPED_FOLDERS or folder.name.startswith(".")
-            or (folder / VIRTUALENV_MARKER).is_file() or (folder / OWN_REPOSITORY_MARKER).exists())
+    if folder.name in SKIPPED_FOLDERS or folder.name.startswith("."):
+        return True
+    try:
+        return (folder / VIRTUALENV_MARKER).is_file() or (folder / OWN_REPOSITORY_MARKER).exists()
+    except PermissionError:
+        return True
 
 
 def reachable_folders(root: Path, folders: list[Path]) -> list[Path]:
