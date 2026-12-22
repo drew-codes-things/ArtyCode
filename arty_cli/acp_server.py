@@ -14,7 +14,7 @@ from urllib.parse import unquote, urlparse
 
 from arty_cli import __version__, attachments, cli, permissions, remote, rules
 from arty_cli.acp_mcp import editor_servers
-from arty_cli.acp_sessions import Factory, SetupFailed, mode_state, modes_up_to
+from arty_cli.acp_sessions import Factory, RulesRefused, SetupFailed, mode_state, modes_up_to
 from arty_cli.acp_terminal import AcpTerminal
 from arty_cli.acp_wire import (AUTH_REQUIRED, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, MAX_FRAME_BYTES,
                                METHOD_NOT_FOUND, SESSION_NOT_FOUND, ClientGone, FrameReader, FrameTooLarge,
@@ -138,6 +138,9 @@ def parsed_options(argv: list[str]) -> argparse.Namespace:
                         help="built-in working rules: on (told and checked), tell-only or off")
     parser.add_argument("--sandbox", action="store_true",
                         help="run commands in a sandbox: only the project folder is writable, no network")
+    parser.add_argument(permissions.SESSION_RULES, action="append", default=[], metavar="JSON",
+                        help="extra ask and deny rules for these sessions, a JSON list written like permissions.rules in "
+                             "settings.json: they only tighten the saved rules and are never saved")
     return parser.parse_args(argv)
 
 
@@ -538,6 +541,8 @@ class Server:
             session, closer = self.factory.assemble(folder, saved, terminal, servers)
         except SetupFailed as error:
             raise RpcError(AUTH_REQUIRED, str(error)) from None
+        except RulesRefused as error:
+            raise RpcError(INVALID_PARAMS, str(error)) from None
         flags = Flags()
         terminal.turn_gate = TurnGate(self, flags)
         found = Open(session, terminal, closer, flags)

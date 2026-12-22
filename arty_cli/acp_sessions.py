@@ -22,6 +22,10 @@ class SetupFailed(Exception):
     pass
 
 
+class RulesRefused(Exception):
+    pass
+
+
 def modes_up_to(ceiling: str) -> list[str]:
     return [mode for mode in permissions.MODES if MODE_RANK[mode] <= MODE_RANK[ceiling]]
 
@@ -56,6 +60,12 @@ class Factory:
             config = replace(config, model=self.options.model)
         return config
 
+    def session_rules(self, workspace) -> list[tuple[str, str]]:
+        try:
+            return permissions.session_rules(self.options.session_rules, workspace.root)
+        except settings.SettingsError as error:
+            raise RulesRefused(str(error)) from None
+
     def chosen_model(self, client, saved) -> None:
         if saved.model and not self.options.model and brain.is_known_model(saved.model):
             client.model = saved.model
@@ -63,9 +73,10 @@ class Factory:
             client.model = cli.brains_coding_model(client) or client.model
 
     def assemble(self, folder: Path, saved, terminal, editor_servers=()) -> tuple[Session, "Closer"]:
+        workspace = tools.Workspace(folder)
+        session_rules = self.session_rules(workspace)
         config = self.configured()
         personal = settings.config_dir()
-        workspace = tools.Workspace(folder)
         terminal.workspace = workspace
         workspace.max_command_seconds = settings.positive_number(config, "max_command_seconds") or tools.MAX_COMMAND_SECONDS
         workspace.finish_check = finish.FinishCheck(enabled=settings.is_on(config, "finish_check"))
@@ -82,6 +93,8 @@ class Factory:
         approved = cli.approved_nested_notes(workspace, personal) if nested_trusted else {}
         loaded = cli.equipped(workspace, gate, client, config, terminal, trusted, self.options,
                               {server.name for server in editor_servers})
+        for word, rule in session_rules:
+            gate.rules.add(word, rule, permissions.SESSION_RULES)
         closer = Closer(workspace, gate, loaded, terminal)
         try:
             start_editor_servers(loaded.hub, editor_servers, terminal)

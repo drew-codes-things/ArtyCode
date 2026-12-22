@@ -378,6 +378,14 @@ def test_a_line_typed_into_another_program_asks_and_always_lasts_for_that_termin
     assert len(asked.questions) == 1 and "print(1)" in asked.questions[0]
 
 
+def test_a_yes_to_an_ask_rule_still_leaves_the_checks_of_what_is_typed(tmp_path):
+    gate, asked = gate_with(tmp_path, mode=permissions.ALLOW_ALL, terminal=Docked("bash"), answer=permissions.YES,
+                            keyboard=False)
+    gate.rules.add(permissions.ASK_WORD, "terminal_send", "test")
+    assert gate.check("terminal_send", {"terminal": "1", "text": "ls"}) == permissions.SHELL_TYPING_REFUSAL
+    assert len(asked.questions) == 1 and "permission rule" in asked.questions[0]
+
+
 def test_keys_alone_are_not_asked_about(tmp_path):
     gate, asked = gate_with(tmp_path, terminal=Docked("python3 -i"))
     assert gate.check("terminal_send", {"terminal": "1", "text": "", "key": "ctrl-c"}) is None

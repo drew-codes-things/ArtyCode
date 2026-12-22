@@ -470,6 +470,10 @@ rules in `rules`, and keys meant for other programs such as `defaultMode`), `den
 a missing or unknown key, an empty pattern, both `match` and `path`, or `path` on a tool that isn't a file tool. A
 project's file is read only once the project is trusted.
 
+**Rules for one editor session.** A program that starts `arty-cli acp` can add ask and deny rules for that process with
+`--session-rules`; they can only tighten the saved ones (see [Using it from an
+editor](editors.md#extra-rules-for-one-session)).
+
 **Seeing the rules.** `/permissions` lists the rules in use: the deny rules first, then the allow and ask rules in the
 order they apply, each with the file it came from (or `saved this session`), and in auto, when there are ask rules, a
 reminder that they refuse there.

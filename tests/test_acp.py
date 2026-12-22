@@ -12,10 +12,11 @@ from pathlib import Path
 
 import pytest
 
-from arty_cli import (acp_mcp, acp_server, acp_sessions, acp_wire, agent, auto_watch, extras, mcp, permissions, remote,
-                       settings, view)
+from arty_cli import (acp_mcp, acp_request, acp_server, acp_sessions, acp_terminal, acp_wire, agent, asked_call, auto_watch,
+                       docked, extras, mcp, permissions, remote, settings, tools, view)
 from tests.acp_client import FakeClient, StreamingBrain, hang_forever
 from tests import fake_http_mcp
+from tests.portable import python_call
 from tests.scripted import OPEN_DESCRIPTORS, project, require_raw_byte_names
 
 __all__ = ["project"]
@@ -293,6 +294,326 @@ def test_auto_edit_writes_without_asking(made, project):
     client.prompt(session_id, "make the file")
     assert client.requests_seen == []
     assert (project / "made.txt").read_text() == "hello\n"
+
+
+def exact_of(request: dict) -> dict:
+    return request["params"]["toolCall"]["_meta"]["arty"]["request"]
+
+
+def asked_with(made, project, *steps) -> list[dict]:
+    client = made([*steps, "Done."], answers={"session/request_permission": allow})
+    client.initialize()
+    client.prompt(client.new_session(project), "go")
+    return client.requests_seen
+
+
+def test_a_command_question_carries_the_exact_command_the_title_cannot_show(made, project):
+    (project / "sub").mkdir()
+    command = "echo password=hunter2hunter2 \u202e\x1b[31m " + "x" * 30_000 + " && echo the end"
+    client = made([[("run_command", {"command": command, "cwd": "sub", "background": True})], "Done."],
+                  answers={"session/request_permission": reject})
+    client.initialize()
+    client.prompt(client.new_session(project), "go")
+    asked = client.requests_seen[0]
+    assert exact_of(asked) == {"type": "command", "tool": "run_command", "command": command,
+                               "cwd": str((project / "sub").resolve()), "background": True, "exact": True}
+    assert command not in asked["params"]["toolCall"]["title"]
+
+
+def test_an_edit_question_carries_the_change_as_it_stands_when_asked(made, project):
+    (project / "a.txt").write_bytes(b"one\r\ntwo\x1b\r\n")
+    first, second = asked_with(made, project, [("read_file", {"path": "a.txt"})],
+                               [("edit_file", {"path": "a.txt", "old_text": "one", "new_text": "1"}),
+                                ("edit_file", {"path": "a.txt", "old_text": "two", "new_text": "2"})])
+    target = str((project / "a.txt").resolve())
+    assert exact_of(first) == {"type": "edit", "tool": "edit_file", "path": target, "exact": True,
+                               "oldText": "one\r\ntwo\x1b\r\n", "newText": "1\r\ntwo\x1b\r\n"}
+    assert exact_of(second) == {"type": "edit", "tool": "edit_file", "path": target, "exact": True,
+                                "oldText": "1\r\ntwo\x1b\r\n", "newText": "1\r\n2\x1b\r\n"}
+    assert second["params"]["toolCall"]["content"][0]["oldText"].startswith("1\n")
+
+
+def test_a_new_file_has_no_old_text_and_a_change_too_big_to_send_says_so(made, project):
+    small, big = asked_with(made, project, [WRITE], [
+        ("write_file", {"path": "big.txt", "content": "x" * acp_request.MAX_EXACT_BYTES})])
+    assert exact_of(small)["oldText"] is None and exact_of(small)["newText"] == "hello\n"
+    assert exact_of(big)["exact"] is False and "left out" in exact_of(big)["reason"]
+    assert "newText" not in exact_of(big)
+
+
+def test_questions_of_helpers_name_the_helpers_own_call(made, project, tmp_path):
+    for name in ("left.txt", "right.txt"):
+        (tmp_path / name).write_text(name)
+
+    def helper(messages):
+        if messages[-1]["role"] == "tool":
+            return "Found it."
+        return [("read_file", {"path": messages[-1]["content"]})]
+
+    wanted = {str(tmp_path / "left.txt"), str(tmp_path / "right.txt")}
+    asked = asked_with(made, project, [("explore", {"task": path}) for path in sorted(wanted)], *[helper] * 4)
+    assert {exact_of(request)["arguments"]["path"] for request in asked} == wanted
+    assert {exact_of(request)["tool"] for request in asked} == {"read_file"}
+
+
+def exact_for(folder, name: str, arguments: dict) -> dict:
+    with agent.asked_about(tools.Workspace(folder), name, arguments):
+        return acp_request.exact_request(asked_call.current())
+
+
+def test_a_request_that_is_not_exact_says_why(project):
+    missing = exact_for(project, "edit_file", {"path": "gone.txt", "old_text": "a", "new_text": "b"})
+    assert missing["exact"] is False and "gone.txt" in missing["reason"]
+    replaced = exact_for(project, "run_command", {"command": "echo \ud800"})
+    assert replaced["exact"] is False and "U+FFFD" in replaced["reason"] and replaced["command"] == "echo \ufffd"
+
+
+FOLDER_TOOLS = [("run_command", {}), ("run_command", {"background": True}),
+                pytest.param("terminal_start", {"wait_seconds": 10},
+                             marks=pytest.mark.skipif(not docked.SUPPORTED, reason="POSIX only"))]
+MARKED = "marked.txt"
+MARK_FOLDER = python_call("-c", f"open('{MARKED}', 'w')")
+
+
+@pytest.fixture
+def two_folders(project):
+    for name in ("shown", "other"):
+        (project / name).mkdir()
+    (project / "link").symlink_to("shown", target_is_directory=True)
+    return project
+
+
+def point_link_at_other(project) -> None:
+    (project / "link").unlink()
+    (project / "link").symlink_to("other", target_is_directory=True)
+
+
+def replace_with_a_link(project) -> None:
+    (project / "shown").rename(project / "moved")
+    (project / "shown").symlink_to("other", target_is_directory=True)
+
+
+def replace_with_a_folder(project) -> None:
+    (project / "shown").rename(project / "moved")
+    (project / "other").rename(project / "shown")
+
+
+def replace_the_project(project) -> None:
+    project.rename(project.with_name("moved-project"))
+    project.mkdir()
+
+
+def marked_folders(base) -> list[str]:
+    return sorted(str(path.parent.relative_to(base)) for path in base.rglob(MARKED))
+
+
+def ran_while_asked(made, project, name: str, arguments: dict, change) -> tuple[dict, str]:
+    def answer(params):
+        change(project)
+        return allow(params)
+
+    steps = [[(name, {"command": MARK_FOLDER, **arguments})]]
+    if arguments.get("background"):
+        steps.append([("command_output", {"job": "1", "wait_seconds": 10})])
+    client = made([*steps, "Done."], answers={"session/request_permission": answer})
+    client.initialize()
+    client.prompt(client.new_session(project), "go")
+    return exact_of(client.requests_seen[0]), "\n".join(client.brain.tool_results(-1))
+
+
+@pytest.mark.parametrize("name, arguments", FOLDER_TOOLS)
+def test_a_command_runs_in_the_folder_shown_when_a_link_is_pointed_elsewhere_before_the_answer(made, two_folders, name,
+                                                                                             arguments):
+    shown, _result = ran_while_asked(made, two_folders, name, {**arguments, "cwd": "link"}, point_link_at_other)
+    assert shown["cwd"] == str((two_folders / "shown").resolve()) and shown["exact"] is True
+    assert marked_folders(two_folders) == ["shown"]
+
+
+def test_the_rules_look_at_the_folder_shown_after_a_link_is_pointed_elsewhere(two_folders):
+    workspace = tools.Workspace(two_folders)
+    gate = permissions.Gate(workspace, reject)
+    with agent.asked_about(workspace, "run_command", {"command": "git status", "cwd": "link"}):
+        point_link_at_other(two_folders)
+        assert gate.command_folder({"cwd": "link"}) == workspace.root / "shown"
+    assert gate.command_folder({"cwd": "link"}) == workspace.root / "other"
+
+
+@pytest.mark.parametrize("change", [replace_with_a_link, replace_with_a_folder])
+@pytest.mark.parametrize("name, arguments", FOLDER_TOOLS)
+def test_a_command_is_refused_when_the_folder_shown_was_replaced_before_the_answer(made, two_folders, name, arguments,
+                                                                                   change):
+    _shown, result = ran_while_asked(made, two_folders, name, {**arguments, "cwd": "shown"}, change)
+    assert marked_folders(two_folders) == [] and "the command was not run" in result
+
+
+def test_a_command_is_refused_when_the_project_itself_was_replaced_before_the_answer(made, two_folders):
+    _shown, result = ran_while_asked(made, two_folders, "run_command", {}, replace_the_project)
+    assert marked_folders(two_folders.parent) == [] and "the command was not run" in result
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the shell checks its own folder on POSIX only")
+@pytest.mark.parametrize("name, arguments", FOLDER_TOOLS)
+def test_a_folder_replaced_between_the_check_and_the_start_runs_nothing(made, two_folders, monkeypatch, name, arguments):
+    checked = tools.refuse_changed_folder
+
+    def checked_then_replaced(held):
+        checked(held)
+        replace_with_a_link(two_folders)
+
+    monkeypatch.setattr(tools, "refuse_changed_folder", checked_then_replaced)
+    _shown, result = ran_while_asked(made, two_folders, name, {**arguments, "cwd": "shown"}, lambda _project: None)
+    assert marked_folders(two_folders) == [] and "the command was not run" in result
+
+
+def test_the_folder_shown_is_kept_where_folders_cannot_be_held_open(made, two_folders, monkeypatch):
+    monkeypatch.setattr(tools, "WRITES_BENEATH", False)
+    ran_while_asked(made, two_folders, "run_command", {"cwd": "link"}, point_link_at_other)
+    assert marked_folders(two_folders) == ["shown"]
+
+
+def test_a_folder_that_is_not_there_when_asked_is_not_exact_and_never_run_in_later(made, two_folders):
+    shown, result = ran_while_asked(made, two_folders, "run_command", {"cwd": "later"},
+                                    lambda project: (project / "later").symlink_to("other"))
+    assert shown["exact"] is False and "later" in shown["reason"]
+    assert marked_folders(two_folders) == [] and "not a folder in the project" in result
+
+
+def test_an_edit_is_refused_when_a_helper_changed_the_file_after_it_was_shown(made, project):
+    (project / "a.txt").write_text("one\ntwo\n")
+    other_edit = {"path": "a.txt", "old_text": "one", "new_text": "1"}
+
+    def answer(params):
+        if len(client.requests_seen) == 1:
+            (opened,) = client.server.open.values()
+            assert tools.run("edit_file", other_edit, opened.session.workspace).startswith("Edited")
+        return allow(params)
+
+    edit = ("edit_file", {"path": "a.txt", "old_text": "two", "new_text": "2"})
+    client = made([[("read_file", {"path": "a.txt"})], [edit], [edit], "Done."],
+                  answers={"session/request_permission": answer})
+    client.initialize()
+    client.prompt(client.new_session(project), "go")
+    first, second = client.requests_seen
+    assert exact_of(first)["newText"] == "one\n2\n"
+    refused = client.brain.tool_results(-2)[-1]
+    assert refused.startswith("Error") and "after this edit was shown" in refused
+    assert exact_of(second)["oldText"] == "1\ntwo\n" and exact_of(second)["newText"] == "1\n2\n"
+    assert (project / "a.txt").read_text() == "1\n2\n"
+
+
+@pytest.mark.parametrize("number, wording", [(float("nan"), "NaN"), (float("inf"), "Infinity"),
+                                             (float("-inf"), "-Infinity")])
+def test_a_number_json_cannot_carry_is_sent_as_text_and_not_marked_exact(project, number, wording):
+    found = exact_for(project, "mcp__s__t", {"deep": [{"n": number}], "fine": 1.5})
+    assert found["exact"] is False and "number" in found["reason"]
+    assert found["arguments"] == {"deep": [{"n": wording}], "fine": 1.5}
+
+
+def test_every_message_is_valid_json_whatever_numbers_it_holds():
+    read_end, write_end = os.pipe()
+    writer = acp_wire.FrameWriter(os.fdopen(write_end, "wb"))
+    writer.notify("session/update", {"rawInput": {"n": float("nan"), "m": float("inf"), "k": 2}})
+    writer.stream.close()
+    with os.fdopen(read_end, "rb") as sent:
+        text = sent.read().decode()
+
+    def refuse(constant):
+        raise AssertionError(constant)
+
+    assert json.loads(text, parse_constant=refuse)["params"]["rawInput"] == {"n": "NaN", "m": "Infinity", "k": 2}
+
+
+def test_a_question_about_keeping_a_change_carries_no_call_to_run(project):
+    asked = []
+    terminal = acp_terminal.AcpTerminal("s", lambda *_: None, lambda _session, call, _options: asked.append(call))
+    with agent.asked_about(tools.Workspace(project), "run_command", {"command": "ls"}):
+        terminal.ask("Keep it?", "", permissions.KEEP_OR_PUT_BACK)
+        terminal.ask("Run: ls")
+    terminal.ask("Put back?")
+    assert ["_meta" in call for call in asked] == [False, True, False]
+
+
+def ruled(*entries) -> list[str]:
+    return [json.dumps([{"tool": tool, "do": do, **pattern} for tool, do, pattern in entries])]
+
+
+def save_rules(*entries) -> Path:
+    path = settings.config_dir() / permissions.SETTINGS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"permissions": {"rules": [
+        {"tool": tool, "do": do, **pattern} for tool, do, pattern in entries]}}))
+    return path
+
+
+def test_a_session_deny_rule_beats_a_saved_allow_and_the_widest_mode(made, project):
+    saved = save_rules(("write_file", "allow", {}))
+    before = saved.read_bytes()
+    client = made([[WRITE], "Done."], mode="allow-all", answers={"session/request_permission": allow},
+                  session_rules=ruled(("write_file", "deny", {"path": "./made.txt"})))
+    client.initialize()
+    client.prompt(client.new_session(project), "make the file")
+    assert client.requests_seen == [] and not (project / "made.txt").exists()
+    assert client.brain.tool_results(-1) == [permissions.RULE_DENIED]
+    assert saved.read_bytes() == before
+
+
+def test_a_session_ask_rule_beats_a_saved_allow(made, project):
+    save_rules(("write_file", "allow", {}))
+    client = made([[WRITE], "Done."], mode="allow-all", answers={"session/request_permission": reject},
+                  session_rules=ruled(("write_*", "ask", {})))
+    client.initialize()
+    client.prompt(client.new_session(project), "make the file")
+    assert len(client.requests_seen) == 1 and not (project / "made.txt").exists()
+
+
+def test_a_session_ask_rule_never_lifts_a_saved_deny(made, project):
+    save_rules(("write_file", "deny", {}))
+    client = made([[WRITE], "Done."], answers={"session/request_permission": allow},
+                  session_rules=ruled(("write_file", "ask", {})))
+    client.initialize()
+    client.prompt(client.new_session(project), "make the file")
+    assert client.requests_seen == [] and not (project / "made.txt").exists()
+
+
+def test_session_rules_hold_in_a_loaded_session(made, project):
+    client = made(["Hello."])
+    client.initialize()
+    session_id = client.new_session(project)
+    client.prompt(session_id, "hello")
+    again = made([[WRITE], "Done."], mode="allow-all", session_rules=ruled(("write_file", "deny", {})))
+    again.initialize()
+    assert "result" in again.call("session/load", {"sessionId": session_id, "cwd": str(project), "mcpServers": []})
+    again.prompt(session_id, "make the file")
+    assert not (project / "made.txt").exists()
+
+
+@pytest.mark.parametrize("given, wording", [
+    ("not json", "not valid JSON"),
+    ("", "not valid JSON"),
+    ('{"tool": "run_command", "do": "deny"}', "JSON list"),
+    ('["run_command(rm *)"]', "entry 1"),
+    ('[{"tool": "run_command", "do": "allow"}]', "ask or deny"),
+    ('[{"tool": "run_command"}]', "ask or deny"),
+    ('[{"tool": "read_file", "do": "deny"}, {"tool": "run command", "do": "deny"}]', "entry 2"),
+    ('[{"tool": "run_command", "do": "deny", "pattern": "rm *"}]', "pattern"),
+    ('[{"tool": "run_command", "do": "deny", "match": ""}]', "match"),
+    ('[{"tool": "run_command\\n", "do": "deny", "match": "rm *"}]', "tool should be a tool name"),
+    ('[{"tool": "run_command", "do": "deny", "match": "rm *", "match": "ls"}]', "'match' twice"),
+    ('[{"tool": "run_command", "tool": "read_file", "do": "deny"}]', "'tool' twice"),
+    ('[{"tool": "write_file", "do": "deny", "path": "."}]', "names nothing"),
+])
+def test_a_session_rule_that_cannot_be_used_opens_no_session(made, project, given, wording):
+    client = made([], session_rules=[*ruled(("read_file", "ask", {})), given])
+    client.initialize()
+    answer = client.call("session/new", {"cwd": str(project), "mcpServers": []})
+    assert answer["error"]["code"] == acp_wire.INVALID_PARAMS
+    assert "--session-rules" in answer["error"]["message"] and wording in answer["error"]["message"]
+    assert client.server.open == {}
+
+
+def test_session_rules_given_more_than_once_all_count():
+    given = acp_server.parsed_options(["--session-rules", "[1]", "--session-rules", "[2]"])
+    assert given.session_rules == ["[1]", "[2]"] and acp_server.parsed_options([]).session_rules == []
 
 
 def test_a_plan_cannot_be_approved_from_a_session_started_in_plan_mode(made, project):

@@ -1,5 +1,6 @@
 import contextlib
 import json
+import math
 import re
 import signal
 import threading
@@ -97,13 +98,15 @@ def interrupts_held():
             signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
-def without_lone_surrogates(value):
+def sendable(value):
     if isinstance(value, str):
         return LONE_SURROGATE.sub(REPLACEMENT, value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return json.dumps(value)
     if isinstance(value, dict):
-        return {without_lone_surrogates(key): without_lone_surrogates(inner) for key, inner in value.items()}
+        return {sendable(key): sendable(inner) for key, inner in value.items()}
     if isinstance(value, (list, tuple)):
-        return [without_lone_surrogates(inner) for inner in value]
+        return [sendable(inner) for inner in value]
     return value
 
 
@@ -119,7 +122,7 @@ class FrameWriter:
         self.limit_seconds = seconds
 
     def write(self, message: dict) -> None:
-        data = (json.dumps(without_lone_surrogates({"jsonrpc": JSONRPC_VERSION, **message}), ensure_ascii=True) + "\n").encode(ENCODING)
+        data = (json.dumps(sendable({"jsonrpc": JSONRPC_VERSION, **message}), ensure_ascii=True) + "\n").encode(ENCODING)
         if self.abandoned:
             raise ClientGone("the client stopped reading")
         if self.limit_seconds is None:

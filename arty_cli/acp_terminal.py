@@ -2,7 +2,8 @@ import contextlib
 import io
 import threading
 
-from arty_cli import agent, docked, permissions, tools, view
+from arty_cli import agent, asked_call, docked, permissions, tools, view
+from arty_cli.acp_request import exact_request
 from arty_cli.acp_wire import ClientGone
 from arty_cli.screen import ERROR_MARK, Terminal
 
@@ -83,6 +84,13 @@ def locations_of(workspace, arguments: dict) -> list[dict]:
         return [{"path": str(workspace.resolve(path))}]
     except (tools.ToolError, OSError, ValueError):
         return []
+
+
+def details_of(workspace, name: str, arguments: dict) -> dict:
+    found = {"kind": KINDS.get(name, "other"), "rawInput": concealed_value(arguments),
+             "locations": locations_of(workspace, arguments)}
+    content = diff_content(workspace, name, arguments)
+    return {**found, "content": content} if content else found
 
 
 class AcpTerminal(Terminal):
@@ -166,13 +174,8 @@ class AcpTerminal(Terminal):
     def tool_call_record(self, call: dict) -> dict:
         name, arguments, _problem = agent.call_parts(call)
         arguments = arguments or {}
-        found = {"toolCallId": call.get("id") or f"call-{len(self.calls) + 1}", "title": shown(agent.step_line(name, arguments)),
-                 "kind": KINDS.get(name, "other"), "status": "pending", "rawInput": concealed_value(arguments),
-                 "locations": locations_of(self.workspace, arguments)}
-        content = diff_content(self.workspace, name, arguments)
-        if content:
-            found["content"] = content
-        return found
+        return {"toolCallId": call.get("id") or f"call-{len(self.calls) + 1}", "title": shown(agent.step_line(name, arguments)),
+                "status": "pending", **details_of(self.workspace, name, arguments)}
 
     def show_tool_call(self, call: dict) -> None:
         record = self.tool_call_record(call)
@@ -204,20 +207,22 @@ class AcpTerminal(Terminal):
                    "status": "failed" if failed else "completed", "rawOutput": shown(result),
                    "content": [text_content(clipped(result))]})
 
-    def tool_call_for(self, question: str, preview: str) -> dict:
+    def tool_call_for(self, question: str, preview: str, asked: asked_call.AskedCall | None) -> dict:
         with self.lock:
             record = self.calls.get(self.current or "")
             self.asked_count += 1
             fallback = f"ask-{self.asked_count}"
         found = {"toolCallId": record["toolCallId"] if record else fallback, "title": shown(question),
                  "status": "pending"}
-        if record:
-            found.update({key: record[key] for key in ("kind", "locations", "rawInput") if key in record})
-        content = list(record.get("content") or []) if record else []
+        details = details_of(asked.workspace, asked.name, asked.arguments) if asked else record or {}
+        found.update({key: details[key] for key in ("kind", "locations", "rawInput") if key in details})
+        content = list(details.get("content") or [])
         if preview and not any(item.get("type") == "diff" for item in content):
             content.append(text_content(clipped(preview)))
         if content:
             found["content"] = content
+        if asked:
+            found["_meta"] = {"arty": {"request": exact_request(asked)}}
         return found
 
     def is_asking(self) -> bool:
@@ -233,8 +238,9 @@ class AcpTerminal(Terminal):
             self.asking -= 1
 
     def ask(self, question: str, preview: str = "", scope: str = "") -> str:
-        options = KEEP_OPTIONS if scope == permissions.KEEP_OR_PUT_BACK else ASK_OPTIONS
-        chosen = self.chosen_option(self.tool_call_for(question, preview), options)
+        keeps = scope == permissions.KEEP_OR_PUT_BACK
+        asked = None if keeps else asked_call.current()
+        chosen = self.chosen_option(self.tool_call_for(question, preview, asked), KEEP_OPTIONS if keeps else ASK_OPTIONS)
         answer = AGREEING_OPTION_IDS.get(chosen or "", permissions.NO)
         if answer == permissions.NO and self.current:
             self.declined.add(self.current)

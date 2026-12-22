@@ -28,7 +28,8 @@ def hang_forever(_messages):
 
 
 def options(**chosen) -> argparse.Namespace:
-    given = {"model": None, "permission_mode": "default", "auto_edit": False, "rules": "off", "sandbox": False}
+    given = {"model": None, "permission_mode": "default", "auto_edit": False, "rules": "off", "sandbox": False,
+             "session_rules": []}
     return argparse.Namespace(**{**given, **chosen})
 
 
@@ -41,7 +42,7 @@ def raise_interrupt_in(thread: threading.Thread):
 
 class FakeClient:
     def __init__(self, brain, mode: str = "default", answers=None, frame_limit: int = acp_server.MAX_FRAME_BYTES,
-                 load_settings=lambda: READY, interrupt=None):
+                 load_settings=lambda: READY, interrupt=None, session_rules=()):
         self.brain = brain
         self.answers = answers if answers is not None else {}
         self.received = queue.Queue()
@@ -54,7 +55,8 @@ class FakeClient:
         from_server, to_client_write = os.pipe()
         self.stdin_of_server = os.fdopen(self.to_server, "wb", buffering=0)
         self.log = io.StringIO()
-        factory = acp_sessions.Factory(options(permission_mode=mode), load_settings=load_settings,
+        factory = acp_sessions.Factory(options(permission_mode=mode, session_rules=list(session_rules)),
+                                       load_settings=load_settings,
                                        make_client=lambda config: brain)
         holder = {}
         self.server = acp_server.Server(os.fdopen(to_server_read, "rb"), os.fdopen(to_client_write, "wb"), factory,

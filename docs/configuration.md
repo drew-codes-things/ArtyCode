@@ -66,7 +66,16 @@ all of them as `outside/<name>/<model>`; a server that can't be reached shows as
 
 A file written before servers had names, with `outside_url` and `outside_key` (and `ARTY_OUTSIDE_URL`,
 `ARTY_OUTSIDE_KEY`, `ARTY_OUTSIDE_PROTOCOL`), keeps working as one server named `outside` whose models are listed as
-`outside/<model>`. It is rewritten in the new form only when you add, update or remove a server.
+`outside/<model>`. It is rewritten in the new form only when you add, update or remove a server. Its saved key and
+protocol are used only for its saved address: an `ARTY_OUTSIDE_URL` with another address needs `ARTY_OUTSIDE_KEY` too,
+unless that server is on this computer.
+
+When a saved server in `remote_servers` is itself named `outside`, the `ARTY_OUTSIDE_*` variables win over it for that
+process only: the settings file is not changed, and the other saved servers stay as they are. Each variable replaces its
+own part, with one exception: an `ARTY_OUTSIDE_URL` that is not the saved address takes neither the saved key nor the
+saved protocol, so a saved key is never sent to another address. Give `ARTY_OUTSIDE_KEY` with it, unless the server is on
+this computer; without one ArtyCode stops with a message saying so. The model is not changed: name one that server has
+with `--model` or `ARTY_CLI_MODEL`.
 
 ## What ArtyCode works out for each remote model
 

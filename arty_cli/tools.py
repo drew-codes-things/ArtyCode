@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import admin, docked, settings, wake, webfetch
+from arty_cli import admin, asked_call, docked, settings, wake, webfetch
 
 DEFAULT_RESULT_CHARS = 16_000
 TRANSCRIPT_TOOL = "search_transcripts"
@@ -59,6 +59,7 @@ NOT_TEXT_COMMAND = "command must be text"
 WRONG_TYPE_ECHO_CHARS = 80
 NUMBER_TEXT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 FRACTIONAL_NUMBERS = ("wait_seconds",)
+COMMAND_TOOLS = ("run_command", docked.START_TOOL)
 CHANGING_TOOLS = ("write_file", "edit_file", "multi_edit", "notebook_edit")
 NOTEBOOK_SUFFIX = ".ipynb"
 CELL_TYPES = ("code", "markdown", "raw")
@@ -90,7 +91,13 @@ BARE_MISS = f"{NOT_FOUND}; read the file again and copy the text exactly"
 LINKED_PLACE = "{place} is a link (to {target}), so ArtyCode doesn't write through it"
 LINKED_WHILE_WRITING = ("a folder on the way to {place} is a link or changed while ArtyCode was writing, so nothing was "
                         "written")
+CHANGED_SINCE_SHOWN = ("{path} changed after this edit was shown, so nothing was written. Read the file, then send the edit "
+                       "again")
+FOLDER_CHANGED = ("the folder {place} was moved or replaced after this command was shown, so the command was not run. "
+                  "Look at the folder, then send the command again")
 HELD_FOLDER_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+COMMAND_FOLDER_FLAGS = HELD_FOLDER_FLAGS | getattr(os, "O_PATH", 0)
+MAC_PATH_BYTES = 1024
 NO_LINK_FOLDER_FLAGS = HELD_FOLDER_FLAGS | getattr(os, "O_NOFOLLOW", 0)
 LINK_ERRORS = (errno.ELOOP, errno.ENOTDIR)
 WRITES_BENEATH = sys.platform != "win32" and os.open in os.supports_dir_fd
@@ -215,6 +222,7 @@ class Workspace:
         self.code_map = None
         self.ignore_rules = {}
         self.ignore_lock = threading.Lock()
+        self.change_lock = threading.Lock()
         self.sandbox = None
         self.rules = None
         self.receipts = None
@@ -1018,13 +1026,23 @@ def planned_text(name: str, arguments: dict, workspace) -> tuple[Path, str, str]
     raise ToolError(f"{name} doesn't change files")
 
 
+def refuse_unshown_change(workspace, name: str, change: tuple[Path, str, str]) -> None:
+    call = asked_call.current()
+    if call is None or call.workspace is not workspace or call.name != name or call.shown_change is None:
+        return
+    if call.shown_change != change:
+        raise ToolError(CHANGED_SINCE_SHOWN.format(path=workspace.shown(change[0])))
+
+
 def changed_file(workspace, name: str, arguments: dict) -> tuple[Path, str, str]:
-    target, before, after = planned_change(name, arguments, workspace)
-    existed = target.exists()
-    if existed:
-        workspace.check_fresh(target, before)
-    write_text_beneath(workspace.as_written(str(arguments.get("path", ""))), after, workspace.root)
-    workspace.record_change(target, before if existed else None, after)
+    with workspace.change_lock:
+        target, before, after = planned_change(name, arguments, workspace)
+        refuse_unshown_change(workspace, name, (target, before, after))
+        existed = target.exists()
+        if existed:
+            workspace.check_fresh(target, before)
+        write_text_beneath(workspace.as_written(str(arguments.get("path", ""))), after, workspace.root)
+        workspace.record_change(target, before if existed else None, after)
     return target, before, after
 
 
@@ -1438,22 +1456,87 @@ def start_process(workspace, command: str) -> subprocess.Popen:
     return subprocess.Popen(arguments, **pipes, **options)
 
 
-def command_folder(workspace, cwd: str) -> str:
+@dataclass(frozen=True)
+class HeldFolder:
+    name: str
+    place: Path
+    identity: os.stat_result
+
+
+def command_folder(workspace, cwd: str) -> Path:
+    if not cwd:
+        return workspace.root
     folder = workspace.resolve(str(cwd))
     if not folder.is_relative_to(workspace.root):
         raise ToolError(f"cwd must be a folder inside the project, not {cwd}")
     if not folder.is_dir():
         raise ToolError(f"cwd {cwd} is not a folder in the project")
-    return workspace.shown(folder)
+    return folder
 
 
-def in_folder(command: str, folder: str) -> str:
-    if not folder or folder == ".":
-        return command
+def spelled_by_the_system(held: int, folder: Path) -> Path:
+    if sys.platform == "darwin":
+        import fcntl
+        return Path(os.fsdecode(fcntl.fcntl(held, fcntl.F_GETPATH, bytes(MAC_PATH_BYTES)).rstrip(b"\0")))
+    place = held_folder_place(held) or folder
+    if place != folder:
+        raise ToolError(FOLDER_CHANGED.format(place=folder))
+    return place
+
+
+@contextlib.contextmanager
+def held_folder(workspace, cwd: str):
+    folder = command_folder(workspace, cwd)
+    name = workspace.shown(folder)
+    if not WRITES_BENEATH:
+        yield HeldFolder(name, folder, os.stat(folder))
+        return
+    held = os.open(folder, COMMAND_FOLDER_FLAGS)
+    try:
+        yield HeldFolder(name, spelled_by_the_system(held, folder), os.fstat(held))
+    finally:
+        os.close(held)
+
+
+def refuse_changed_folder(held: HeldFolder) -> None:
+    try:
+        is_same = os.path.samestat(os.stat(held.place), held.identity) and held.place.resolve() == held.place
+    except OSError:
+        is_same = False
+    if not is_same:
+        raise ToolError(FOLDER_CHANGED.format(place=held.place))
+
+
+def in_folder(command: str, held: HeldFolder) -> str:
     if sys.platform == "win32":
-        quoted = folder.replace("'", "''")
-        return f"Set-Location -LiteralPath '{quoted}' -ErrorAction Stop; {command}"
-    return f"cd -- {shlex.quote(folder)} && {command}"
+        quoted = held.name.replace("'", "''")
+        return command if held.name == "." else f"Set-Location -LiteralPath '{quoted}' -ErrorAction Stop; {command}"
+    place = shlex.quote(str(held.place))
+    refusal = shlex.quote(f"Error: {FOLDER_CHANGED.format(place=held.place)}")
+    return f'cd -- {place} && [ "$(env pwd -P)" = {place} ] || {{ echo {refusal}; exit 1; }}; {command}'
+
+
+def asked_command(workspace) -> asked_call.AskedCall | None:
+    call = asked_call.current()
+    return call if call is not None and call.workspace is workspace and call.name in COMMAND_TOOLS else None
+
+
+@contextlib.contextmanager
+def folder_to_run_in(workspace, cwd: str):
+    call = asked_command(workspace)
+    if call is None:
+        with held_folder(workspace, cwd) as held:
+            yield held
+        return
+    if call.folder is None:
+        raise ToolError(call.folder_problem)
+    yield call.folder
+
+
+def placed_command(workspace, command: str, cwd: str) -> str:
+    with folder_to_run_in(workspace, cwd) as held:
+        refuse_changed_folder(held)
+        return in_folder(command, held)
 
 
 def start_job(workspace, command: str, run_as: str = "", cwd: str = "", rules: tuple = NO_WAKE) -> str:
@@ -1549,7 +1632,7 @@ def wait_for_output(process: subprocess.Popen, seconds: float, poll_seconds: flo
 
 def run_command(workspace, command, timeout_seconds=DEFAULT_COMMAND_SECONDS, background=False, cwd="",
                 wake_on_exit=False, wake_on_match="", wake_when_quiet=None):
-    run_as = in_folder(command, command_folder(workspace, cwd) if cwd else "")
+    run_as = placed_command(workspace, command, cwd)
     rules = (bool(wake_on_exit), wake_on_match or "", wake_when_quiet or None)
     if background:
         return start_job(workspace, command, run_as, cwd, rules)
@@ -1622,10 +1705,10 @@ def terminal_start(workspace, command, cwd="", wait_seconds=docked.DEFAULT_WAIT_
     require_docked()
     if not str(command or "").strip():
         raise ToolError("command must name the program to start")
-    run_as = in_folder(command, command_folder(workspace, cwd) if cwd else "")
     if docked.is_shell(command):
-        run_as = docked.SHELL_SETUP + in_folder(docked.without_line_editing(command),
-                                                command_folder(workspace, cwd) if cwd else "")
+        run_as = docked.SHELL_SETUP + placed_command(workspace, docked.without_line_editing(command), cwd)
+    else:
+        run_as = placed_command(workspace, command, cwd)
     terminal = workspace.terminals.start(command, terminal_spawn(workspace, run_as))
     terminal.wait_for_output(waited_seconds(workspace, wait_seconds), str(until or ""))
     return terminal_report(workspace, terminal)

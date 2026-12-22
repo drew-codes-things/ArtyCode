@@ -102,7 +102,7 @@ CARRIAGE_RETURN = "\r"
 READING_TOOLS = ("read_file", "list_files", "search", "search_code", "impact", eyes.VIEW_IMAGE)
 FREE_TOOLS = ("command_output", "stop_command", "todo_write", tools.TRANSCRIPT_TOOL, *docked.FREE_TOOLS)
 TYPING_TOOLS = (docked.START_TOOL, docked.SEND_TOOL)
-CONFINED_TOOLS = ("run_command", docked.START_TOOL)
+CONFINED_TOOLS = tools.COMMAND_TOOLS
 EDITS = "edits"
 WEB_SEARCH = "web_search"
 DEFAULT, AUTO_EDIT, AUTO, PLAN, ALLOW_ALL = "default", "auto-edit", "auto", "plan", "allow-all"
@@ -139,7 +139,7 @@ UNCHECKABLE_COMMAND = ("A permission rule in the settings forbids some commands,
                        "is allowed, write it again as plain words without those; don't try another way round the rule.")
 UNCHECKABLE_QUESTION = "Run: {command}? (allow-all still asks: ArtyCode can't tell which programs this runs)"
 RULE_SHAPE = re.compile(r"^([A-Za-z0-9_*?\[\]-]+)(?:\((.*)\))?$", re.DOTALL)
-TOOL_PATTERN = re.compile(r"^[A-Za-z0-9_*?\[\]-]+$")
+TOOL_PATTERN = re.compile(r"[A-Za-z0-9_*?\[\]-]+")
 ALLOW_WORD, ASK_WORD, DENY_WORD = "allow", "ask", "deny"
 RULE_WORDS = (ALLOW_WORD, ASK_WORD, DENY_WORD)
 RULE_LIST_KEYS = (ALLOW_WORD, DENY_WORD)
@@ -162,6 +162,11 @@ UNCHECKABLE_ASKED = ("A permission rule in the settings asks before some command
                      "round the rule.")
 RULES_STOP = ("{problem}. ArtyCode doesn't start while a permission rule it can't read might forbid or ask about "
               "something; fix it in that file.")
+SESSION_RULES = "--session-rules"
+SESSION_WORDS = (ASK_WORD, DENY_WORD)
+SESSION_RULES_STOP = ("The rules given with {option} can't be used, so no session is opened: {problem}. Fix them where "
+                      "ArtyCode is started.")
+SESSION_WORD_PROBLEM = "do should be ask or deny, because these rules can only tighten the saved ones, not {given!r}"
 RULE_LINES_LEAD = ("Deny rules win in every mode; otherwise the last allow or ask rule that matches decides "
                    "(project rules first, then your own).")
 RULE_LINES_AUTO = "In auto mode an ask rule refuses the call and tells Arty why, instead of asking."
@@ -1953,7 +1958,7 @@ def entry_problem(entry: object) -> str:
     if entry.get("do") not in RULE_WORDS:
         return f"do should be allow, ask or deny, not {entry.get('do')!r}"
     tool = entry.get("tool")
-    if not isinstance(tool, str) or not TOOL_PATTERN.match(tool):
+    if not isinstance(tool, str) or not TOOL_PATTERN.fullmatch(tool):
         return f"tool should be a tool name (letters, digits, _ and -, with * ? [ ] as wildcards), not {tool!r}"
     return pattern_problem(entry)
 
@@ -2095,6 +2100,51 @@ def load_rules(personal_folder: Path, workspace, include_project: bool) -> tuple
     if stopping:
         raise settings.SettingsError("\n".join(stopping))
     return rules, skipped
+
+
+def session_rule_problem(entry: object) -> str:
+    if isinstance(entry, dict) and entry.get("do") not in SESSION_WORDS:
+        return SESSION_WORD_PROBLEM.format(given=entry.get("do"))
+    return entry_problem(entry)
+
+
+class RepeatedKey(ValueError):
+    pass
+
+
+def without_repeated_keys(pairs: list[tuple[str, object]]) -> dict:
+    found = {}
+    for key, value in pairs:
+        if key in found:
+            raise RepeatedKey(f"a rule has {key!r} twice, so it isn't clear which one counts")
+        found[key] = value
+    return found
+
+
+def session_rules_in(text: str, root: Path) -> list[tuple[str, str]]:
+    try:
+        listed = json.loads(text, object_pairs_hook=without_repeated_keys)
+    except RepeatedKey:
+        raise
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"they are not valid JSON ({error})") from None
+    if not isinstance(listed, list):
+        raise ValueError(f"they should be a JSON list of rules, not {type(listed).__name__}")
+    found = []
+    for number, entry in enumerate(listed, start=1):
+        problem = session_rule_problem(entry)
+        rule = "" if problem else rule_of_entry(entry, root)
+        if not rule:
+            raise ValueError(f"entry {number} ({json.dumps(entry)}): {problem or EMPTY_PATH}")
+        found.append((entry["do"], rule))
+    return found
+
+
+def session_rules(given: list[str], root: Path) -> list[tuple[str, str]]:
+    try:
+        return [rule for text in given for rule in session_rules_in(text, root)]
+    except ValueError as error:
+        raise settings.SettingsError(SESSION_RULES_STOP.format(option=SESSION_RULES, problem=error)) from None
 
 
 def rule_lines(rules: Rules, mode: str) -> list[str]:
@@ -2299,6 +2349,9 @@ class Gate:
         cwd = str(arguments.get("cwd") or "")
         if not cwd:
             return self.workspace.root
+        call = tools.asked_command(self.workspace)
+        if call is not None and call.folder is not None:
+            return self.workspace.root / call.folder.name
         try:
             return self.workspace.resolve(cwd)
         except (tools.ToolError, OSError, ValueError):
@@ -2414,7 +2467,7 @@ class Gate:
 
     def check(self, name: str, arguments: dict) -> str | None:
         if name in TYPING_TOOLS:
-            return self.rule_refusal(name, arguments) or self.check_docked(name, arguments)
+            return self.rule_refusal(name, arguments) or self.check_typing_rule(name, arguments)
         denied = self.rule_refusal(name, arguments)
         if denied:
             return denied
@@ -2456,6 +2509,13 @@ class Gate:
             return self.check_command(str(arguments.get("command", "")), bool(arguments.get("background")),
                                       self.command_folder(arguments))
         return self.check_other(name, read_only=False, arguments=arguments)
+
+    def check_typing_rule(self, name: str, arguments: dict) -> str | None:
+        if self.mode == PLAN or not self.rule_asks(name, arguments):
+            return self.check_docked(name, arguments)
+        if name == docked.START_TOOL:
+            return self.rule_refusal("run_command", arguments) or self.confirm_rule_ask(name, arguments)
+        return self.confirm_rule_ask(name, arguments) or self.check_docked(name, arguments)
 
     def check_docked(self, name: str, arguments: dict) -> str | None:
         if name == docked.START_TOOL:
