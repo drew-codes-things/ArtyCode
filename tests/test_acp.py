@@ -502,6 +502,76 @@ def test_a_folder_already_closed_to_this_user_is_refused_with_that_reason(two_fo
     assert result.startswith("Error") and "ermission" in result and "moved or replaced" not in result
 
 
+def open_places() -> list[str]:
+    found = []
+    for number in os.listdir("/proc/self/fd"):
+        with contextlib.suppress(OSError):
+            found.append(os.readlink(f"/proc/self/fd/{number}"))
+    return found
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_the_folder_shown_is_held_open_until_the_command_started_and_closed_after_it(two_folders, monkeypatch):
+    shown = str((two_folders / "shown").resolve())
+    workspace, started, held = tools.Workspace(two_folders), tools.start_process, []
+
+    def noting_start(*given):
+        held.append(open_places().count(shown))
+        return started(*given)
+
+    monkeypatch.setattr(tools, "start_process", noting_start)
+    call = {"command": MARK_FOLDER, "cwd": "shown"}
+    with agent.asked_about(workspace, "run_command", call):
+        held.append(open_places().count(shown))
+        tools.run("run_command", call, workspace)
+    assert held == [1, 1] and marked_folders(two_folders) == ["shown"]
+    assert open_places().count(shown) == 0
+
+
+@pytest.mark.skipif(not docked.SUPPORTED, reason="POSIX only")
+def test_a_shell_in_a_terminal_starts_in_the_folder_asked_for(two_folders):
+    workspace = tools.Workspace(two_folders)
+    try:
+        tools.run("terminal_start", {"command": "bash", "cwd": "shown", "wait_seconds": 5}, workspace)
+        tools.run("terminal_send", {"terminal": "1", "text": f"touch {MARKED}; echo do''ne", "until": "done",
+                                    "wait_seconds": 10}, workspace)
+    finally:
+        workspace.stop_jobs()
+    assert marked_folders(two_folders) == ["shown"]
+
+
+def test_a_command_in_another_workspace_does_not_take_the_folder_shown_for_this_one(two_folders):
+    first, second = tools.Workspace(two_folders / "shown"), tools.Workspace(two_folders / "other")
+    with agent.asked_about(first, "run_command", {"command": MARK_FOLDER}):
+        tools.run("run_command", {"command": MARK_FOLDER}, second)
+    assert marked_folders(two_folders) == ["other"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links need rights on Windows")
+def test_a_folder_reached_through_a_new_link_is_refused_even_when_it_is_the_same_folder(two_folders):
+    with tools.held_folder(tools.Workspace(two_folders), "shown") as held:
+        tools.refuse_changed_folder(held)
+        (two_folders / "shown").rename(two_folders / "moved")
+        (two_folders / "shown").symlink_to("moved", target_is_directory=True)
+        with pytest.raises(tools.ToolError, match="moved or replaced"):
+            tools.refuse_changed_folder(held)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_a_folder_replaced_while_it_is_being_opened_is_refused(two_folders, monkeypatch):
+    found = tools.command_folder
+
+    def found_then_replaced(*given):
+        folder = found(*given)
+        replace_with_a_link(two_folders)
+        return folder
+
+    monkeypatch.setattr(tools, "command_folder", found_then_replaced)
+    with pytest.raises(tools.ToolError, match="moved or replaced"):
+        with tools.held_folder(tools.Workspace(two_folders), "shown"):
+            pass
+
+
 def test_a_command_is_refused_when_the_project_itself_was_replaced_before_the_answer(made, two_folders):
     _shown, result = ran_while_asked(made, two_folders, "run_command", {}, replace_the_project)
     assert marked_folders(two_folders.parent) == [] and "the command was not run" in result
