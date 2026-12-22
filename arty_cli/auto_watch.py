@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from arty_cli import admin, safe_git, settings
+from arty_cli import admin, link_safety, safe_git, settings
 
 MAX_KEPT_BYTES = 256 * 1024
 MAX_FOLDER_ENTRIES = 5000
@@ -29,9 +29,10 @@ TOO_BIG = "changed (too big to compare)"
 TOO_MANY = "more than the watch can compare"
 UNWATCHED_LINK = ("is a link out of the project, made, pointed elsewhere or grown during the session, to a temp folder "
                   "too big or too general to watch for new git repositories")
-READING = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-FOLDER_OPENING = os.O_RDONLY | os.O_DIRECTORY
-WRITING_NEW = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+READING = link_safety.flags("O_RDONLY", "O_NOFOLLOW", "O_NONBLOCK")
+FOLDER_OPENING = link_safety.flags("O_RDONLY", "O_DIRECTORY")
+NO_LINK_FOLDER_OPENING = link_safety.flags("O_RDONLY", "O_DIRECTORY", "O_NOFOLLOW")
+WRITING_NEW = link_safety.flags("O_WRONLY", "O_CREAT", "O_EXCL", "O_NOFOLLOW")
 LINKED_ERRORS = (errno.ELOOP, errno.ENOTDIR)
 AFTER_COMMAND = "A command in the auto sandbox changed files that can run code later:"
 WHILE_BACKGROUND = "While a background command ran in the auto sandbox, files that can run code later changed:"
@@ -122,7 +123,7 @@ class Budget:
 
 def read_regular_file(path: Path, budget: Budget) -> bytes | None:
     try:
-        handle = os.open(path, READING)
+        handle = link_safety.opened_to_read(path)
     except OSError:
         return None
     with os.fdopen(handle, "rb") as opened:
@@ -409,7 +410,7 @@ def opened_folder(folder: Path, earlier: Snapshot) -> int:
     if known is None and folder.parent != folder:
         parent = opened_folder(folder.parent, earlier)
         try:
-            return os.open(folder.name, FOLDER_OPENING | os.O_NOFOLLOW, dir_fd=parent)
+            return os.open(folder.name, NO_LINK_FOLDER_OPENING, dir_fd=parent)
         except OSError as error:
             raise OSError(LINKED_FOLDER) if error.errno in LINKED_ERRORS else error
         finally:

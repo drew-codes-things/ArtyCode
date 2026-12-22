@@ -24,6 +24,7 @@ from arty_cli import (admin, asked_call, docked, elevation, eyes, finish, own_fi
                       sandbox, settings, tools)
 
 YES, NO, ALWAYS, SAVE = "y", "n", "a", "s"
+GIT_TEXT_ON_WINDOWS = {**safe_git.UTF8_ON_WINDOWS, "errors": "surrogateescape"} if safe_git.UTF8_ON_WINDOWS else {}
 AUTO_ANSWER = "u"
 AGREEING = (YES, ALWAYS, SAVE)
 RULE_WILDCARDS = re.compile(r"([*?\[])")
@@ -897,7 +898,7 @@ def git_settings_run_programs(root) -> bool:
     try:
         listed = subprocess.run([git, "config", "--list", "--show-scope", "--includes"], cwd=root, text=True,
                                 capture_output=True, timeout=GIT_CONFIG_SECONDS, stdin=subprocess.DEVNULL,
-                                env=safe_git.environment())
+                                env=safe_git.environment(), **GIT_TEXT_ON_WINDOWS)
     except (OSError, subprocess.TimeoutExpired):
         return True
     for line in listed.stdout.splitlines():
@@ -1122,7 +1123,8 @@ def git_listing(location: list[str], folder: Path, listing: tuple[str, ...]) -> 
         return None
     try:
         listed = subprocess.run([git, *location, *listing], cwd=folder, text=True, capture_output=True,
-                                timeout=GIT_CONFIG_SECONDS, stdin=subprocess.DEVNULL, env=safe_git.environment())
+                                timeout=GIT_CONFIG_SECONDS, stdin=subprocess.DEVNULL, env=safe_git.environment(),
+                                **GIT_TEXT_ON_WINDOWS)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return listed.stdout.splitlines() if listed.returncode == 0 else None
