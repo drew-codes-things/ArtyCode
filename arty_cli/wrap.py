@@ -8,6 +8,8 @@ SPACE_RUN = re.compile(r"( +)")
 FENCE = "```"
 LINE_SPACES = " \t"
 MOST_HANG_SHARE = 2
+ROW_INDENT, ROW_HANG = "  ", "      "
+WIDEST_CHARACTER = 2
 CLEAR_TO_LINE_END = "\033[K"
 
 
@@ -48,6 +50,21 @@ def wrapped_line(text: str, width: int, hang: str | None = None) -> list[str]:
         current += (gap if has_words or current == indent and not lines else "") + piece
         gap = ""
     return lines + [current]
+
+
+def most_columns(character: str) -> int:
+    return 1 if character.isascii() else WIDEST_CHARACTER
+
+
+def row_lines(text: str, width: int) -> list[str]:
+    lines, current, used = [], ROW_INDENT, len(ROW_INDENT)
+    for character in text:
+        if used + most_columns(character) > width:
+            lines.append(current)
+            current, used = ROW_HANG, len(ROW_HANG)
+        current += character
+        used += most_columns(character)
+    return [*lines, current]
 
 
 class Flow:

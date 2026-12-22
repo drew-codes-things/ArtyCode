@@ -2,7 +2,7 @@ import contextlib
 import io
 import threading
 
-from arty_cli import agent, docked, permissions, tools, view
+from arty_cli import agent, docked, permissions, tools, view, wrap
 from arty_cli.acp_wire import ClientGone
 from arty_cli.screen import ERROR_MARK, Terminal
 
@@ -127,6 +127,9 @@ class AcpTerminal(Terminal):
         self.err.flush()
         if colour == "error":
             self.message(f"{text}\n\n")
+
+    def note_rows(self, rows: list[str], colour: str = "dim") -> None:
+        self.note("\n".join(f"{wrap.ROW_INDENT}{row}" for row in rows), colour)
 
     def end_line(self) -> None:
         return

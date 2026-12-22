@@ -9,6 +9,7 @@ import pytest
 
 from arty_cli import (cli, commands, helpers, hooks, mcp, memory, mentions, permissions, repomap, screen, settings,
                       skills, switches, tools)
+from arty_cli.acp_terminal import AcpTerminal
 from tests.scripted import ScriptedBrain, project, session_for
 
 FAKE_SECRET = "MADE_UP_KEY=not-a-real-secret-123"
@@ -35,12 +36,18 @@ def link(path, target):
     return path
 
 
-def start(project, personal, monkeypatch, answer="y", interactive=True):
+class Screen(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def start(project, personal, monkeypatch, answer="y", interactive=True, shown=io.StringIO):
     asked = []
     monkeypatch.setattr(screen, "is_interactive", lambda: interactive)
     monkeypatch.setattr("builtins.input", lambda prompt="": asked.append(prompt) or (answer if isinstance(answer, str) else next(answer)))
     workspace = tools.Workspace(project)
     terminal = cli.Terminal(io.StringIO(), io.StringIO())
+    terminal.err = shown()
     trusted = cli.project_notes_allowed(workspace, personal, terminal)
     loaded = cli.session_extras(workspace, trusted, terminal, None)
     text = "\n".join([memory.instructions(workspace, personal, trusted), skills.listing(loaded.skills),
@@ -554,7 +561,7 @@ def test_a_long_list_counts_what_it_leaves_out_and_still_names_every_link(projec
     named = [line for line in told.splitlines() if line.startswith("  .arty/skills/") or line == "  ARTY.md"]
     assert sum("(a link to prod.env)" in line for line in named) == 100
     left = 200 + (not known) - len(named)
-    assert left > 0 and f"  and {left} more, none of them a link" in told.splitlines()
+    assert left > 0 and f"  and {left} more notes, commands, skills or helpers, none of them a link" in told.splitlines()
 
 
 def test_a_folder_too_big_to_search_says_so_before_the_first_question(project, personal, monkeypatch):
@@ -649,3 +656,58 @@ def test_a_planted_link_to_an_approved_note_does_not_keep_that_note_out(project,
     told = session.terminal.err.getvalue()
     assert sent.count("Deep rule.") == 1 and "Following api/deep/ARTY.md" in told
     assert told.count("New rules file found at api/ARTY.md") == 1
+
+
+def test_a_terminal_shows_one_file_on_each_line(project, personal, monkeypatch):
+    monkeypatch.setenv("COLUMNS", "80")
+    names = [f"part{number}/ARTY.md" for number in range(10)]
+    for name in names:
+        write(project / name, "Rule.\n")
+    _text, _asked, told = start(project, personal, monkeypatch, "n", shown=Screen)
+    lines = told.splitlines()
+    at = lines.index(f"  {names[0]}")
+    assert lines[at:at + 10] == [f"  {name}" for name in names]
+
+
+@pytest.mark.parametrize("filler", ["x", "x ", "\u4e2d", "\U0001f600"])
+def test_a_long_name_never_looks_like_a_row_of_its_own(project, personal, monkeypatch, filler):
+    monkeypatch.setenv("COLUMNS", "80")
+    deep = "/".join([(filler * 40)[:60 if filler.isascii() else 40].strip() + "  ARTY.md (safe)"] * 4)
+    write(project / deep / "ARTY.md", "Rule.\n")
+    write(project / "AGENTS.md", "Use tabs.\n")
+    _text, _asked, told = start(project, personal, monkeypatch, "n", shown=Screen)
+    lines = told.splitlines()
+    first = next(at for at, line in enumerate(lines) if line.startswith('  "'))
+    rest = lines[first + 1:next(at for at, line in enumerate(lines) if line.startswith("Leaving"))]
+    assert len(rest) > 2 and all(line.startswith("      ") for line in rest)
+    assert all(sum(1 if character.isascii() else 2 for character in line) < 80 for line in lines[first:first + len(rest)])
+    assert lines[first][2:] + "".join(line[6:] for line in rest) == f'"{deep}/ARTY.md"'
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_links_come_last_with_a_count_next_to_the_question(project, personal, monkeypatch, known):
+    write(project / "ARTY.md", "Use tabs.\n")
+    write(project / ".arty" / "settings.json", "{}")
+    if known:
+        start(project, personal, monkeypatch)
+    write(project / "prod.env", FAKE_SECRET)
+    link(project / "AGENTS.md", project / "prod.env")
+    os.link(write(project / "docs.md", "Rule.\n"), project / ".arty" / "one.md")
+    write(project / ".arty" / "helpers" / "aide.md", "Look.\n")
+    os.link(project / "docs.md", project / ".arty" / "helpers" / "zed.md")
+    for number in range(41):
+        write(project / ".arty" / "skills" / f"plain{number}" / "SKILL.md", "Fine.\n")
+    _text, _asked, told = start(project, personal, monkeypatch, "n")
+    lines = told.splitlines()
+    last = next(at for at, line in enumerate(lines) if line.startswith("Leaving"))
+    assert lines[last - 3:last] == ["  .arty/helpers/zed.md (the same file also has another name on this disk)",
+                                    "  AGENTS.md (a link to prod.env)",
+                                    "Files that lead somewhere else, listed last: 2"]
+    assert known or "  .arty/settings.json" in lines
+
+
+def test_an_editor_gets_the_list_as_one_message_with_a_line_for_each_file():
+    sent = []
+    terminal = AcpTerminal("one", lambda _session, update: sent.append(update["content"]["text"]), None, io.StringIO())
+    terminal.note_rows(["ARTY.md", "x" * 200], "error")
+    assert sent == [f"  ARTY.md\n  {'x' * 200}\n\n"]

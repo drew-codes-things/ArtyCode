@@ -450,9 +450,9 @@ rules, ArtyCode doesn't start in that folder until the link is replaced by a fil
 such a link either. A project `/command`, a review checklist or a hook can't attach a secret file with `@`, also not by
 completing a name with your words: it goes only when you type the whole `@name` yourself.
 
-The first question lists every one of these files, the ones in subfolders too, and says where a link leads. A long list
-counts the ordinary files it leaves out and always names the links. A name with anything unusual in it is shown in
-quotes, with unprintable characters written as codes such as `\x9d`.
+The first question lists every one of these files, the ones in subfolders too, and says where a link leads. Links come
+last, next to the question, and are always named; a long list counts the ordinary files it leaves out. A name with
+anything unusual in it is shown in quotes, with unprintable characters written as codes such as `\x9d`.
 
 **What asks again after you trusted a folder.** Editing your own `ARTY.md`, `AGENTS.md` or `/commands` never asks. The
 next start lists these and asks once, and until you say yes only they are left out: a notes file or command that has

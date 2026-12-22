@@ -319,6 +319,13 @@ class Terminal:
             self.err.write(self.paint(shown, colour) + "\n")
         self.err.flush()
 
+    def note_rows(self, rows: list[str], colour: str = "dim") -> None:
+        self.end_line()
+        width = wrap.room() if self.err.isatty() else sys.maxsize
+        for shown in (line for row in rows for line in wrap.row_lines(view.readable(row), width)):
+            self.err.write(self.paint(shown, colour) + "\n")
+        self.err.flush()
+
     def show_plan(self, plan: str) -> None:
         flow = wrap.Flow()
         self.err.write((flow.feed(plan.rstrip()) if self.err.isatty() else plan.rstrip()) + "\n")

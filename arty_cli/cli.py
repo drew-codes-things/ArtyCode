@@ -44,7 +44,8 @@ CHANGED_QUESTION = ("This folder's hooks, MCP servers or permission rules (.arty
 NOTES_QUESTION = "Follow them? [y/n]: "
 SETUP_LEAD = "Saying yes lets ArtyCode use these files, now or when the work reaches their folder:"
 SETTINGS_CHANGED = "This folder's hooks or MCP servers changed since you trusted it."
-MORE_FILES = "  and {count} more, none of them a link"
+MORE_FILES = "and {count} more notes, commands, skills or helpers, none of them a link"
+LINK_COUNT = "Files that lead somewhere else, listed last: {count}"
 MAX_LISTED_FILES = 40
 SEARCH_WAS_CUT = ("This folder is too big to search, so its subfolders can hold more ARTY.md and AGENTS.md files. Those "
                   "won't be followed.")
@@ -198,24 +199,28 @@ def settings_files(workspace) -> list[own_files.OwnFile]:
     return found
 
 
-def listed_files(files) -> str:
+def tell_files(terminal: Terminal, lead: str, files, own_settings=()) -> None:
     ordered = sorted(files, key=lambda found: found.name)
-    linked = [found for found in ordered if found.leads_elsewhere()]
-    others = [found for found in ordered if not found.leads_elsewhere()]
-    lines = [f"  {found.described()}" for found in [*linked, *others[:MAX_LISTED_FILES]]]
+    others = [found.described() for found in ordered if not found.leads_elsewhere()]
+    always = [found.described() for found in own_settings if not found.leads_elsewhere()]
+    linked = [found.described() for found in [*own_settings, *ordered] if found.leads_elsewhere()]
     left = len(others) - MAX_LISTED_FILES
-    return "\n".join([*lines, *([MORE_FILES.format(count=left)] if left > 0 else [])])
+    more = [MORE_FILES.format(count=left)] if left > 0 else []
+    terminal.note(lead, "error")
+    terminal.note_rows([*others[:MAX_LISTED_FILES], *more, *always, *linked], "error")
+    if linked:
+        terminal.note(LINK_COUNT.format(count=len(linked)), "error")
 
 
 def shown_setup(workspace, terminal: Terminal) -> tuple[dict[str, str], dict[str, str]]:
     scan = memory.scan_nested_notes(workspace.root)
     nested = memory.nested_notes(workspace.root, scan.files)
     marks, files = setup_marks(workspace)
-    listed = listed_files([*files.values(), *nested.values(), *settings_files(workspace)])
-    if listed:
-        terminal.note(f"{SETUP_LEAD}\n{listed}", "error")
     if not scan.complete:
         terminal.note(SEARCH_WAS_CUT, "error")
+    listed, own_settings = [*files.values(), *nested.values()], settings_files(workspace)
+    if listed or own_settings:
+        tell_files(terminal, SETUP_LEAD, listed, own_settings)
     return memory.digests_of(nested), marks
 
 
@@ -236,10 +241,10 @@ def review_nested_notes(workspace, personal: Path, terminal: Terminal, fingerpri
         trust_reviewed(workspace, personal, fingerprint, current, marks)
         return
     unchanged = {path: digest for path, digest in current.items() if path not in waiting}
-    listed = listed_files([*(files[name] for name in setup_waiting), *(nested[path] for path in waiting)])
+    listed = [*(files[name] for name in setup_waiting), *(nested[path] for path in waiting)]
     if screen.is_interactive():
-        terminal.note(f"{count} new or changed rules file{'' if count == 1 else 's'} since you trusted "
-                      f"this folder:\n{listed}", "error")
+        tell_files(terminal, f"{count} new or changed rules file{'' if count == 1 else 's'} since you trusted "
+                             "this folder:", listed)
         try:
             answer = terminal.asked(NOTES_QUESTION).strip().lower()
         except (EOFError, KeyboardInterrupt):
@@ -248,8 +253,8 @@ def review_nested_notes(workspace, personal: Path, terminal: Terminal, fingerpri
             trust_reviewed(workspace, personal, fingerprint, current, marks)
             return
     else:
-        terminal.note(f"{count} new or changed rules file(s) in this folder were not followed. Start ArtyCode "
-                      f"here in a terminal to approve them:\n{listed}", "error")
+        tell_files(terminal, f"{count} new or changed rules file(s) in this folder were not followed. Start ArtyCode "
+                             "here in a terminal to approve them:", listed)
     trust_reviewed(workspace, personal, fingerprint, unchanged, without(marks, setup_waiting))
     terminal.note("Leaving the new or changed rules files out.")
 
@@ -269,8 +274,7 @@ def project_notes_allowed(workspace, personal: Path, terminal: Terminal) -> bool
                       "Start ArtyCode here in a terminal to trust it.", "error")
         return False
     if state == memory.CHANGED:
-        listed = listed_files(settings_files(workspace))
-        terminal.note(f"{SETTINGS_CHANGED}\n{listed}" if listed else SETTINGS_CHANGED, "error")
+        tell_files(terminal, SETTINGS_CHANGED, [], settings_files(workspace))
     else:
         notes, marks = shown_setup(workspace, terminal)
     try:
