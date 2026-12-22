@@ -2293,7 +2293,7 @@ class Gate:
 
     def confirm_rule_ask(self, name: str, arguments: dict) -> str | None:
         target = call_target(self.workspace, name, arguments)
-        remembered = "" if self.rules.unread else f"{RULE_ASK_MARK}{name}:{target}"
+        remembered = f"{RULE_ASK_MARK}{name}:{target}"
         if remembered in self.always:
             return None
         changes = name in tools.CHANGING_TOOLS
@@ -2437,6 +2437,8 @@ class Gate:
 
     def confirm_scoped(self, question: str, preview: str, remembered: list[str], rules_to_save: list[str],
                        scope: str = "") -> str | None:
+        if self.rules.unread:
+            return self.confirm_each_time(question, preview)
         answer = self.ask(question, preview, scope)
         if answer == SAVE and self.saved_as_rules(rules_to_save):
             return None
@@ -2586,8 +2588,8 @@ class Gate:
         has_keyboard = terminals is not None and terminals.keyboard is not None
         return has_keyboard and self.mode not in QUIET_MODES and not self.runs_like_auto() and not self.is_helper
 
-    def confirm_each_time(self, question: str) -> str | None:
-        return None if self.ask(question, "", ASK_EACH_TIME) in AGREEING else self.refused()
+    def confirm_each_time(self, question: str, preview: str = "") -> str | None:
+        return None if self.ask(question, preview, ASK_EACH_TIME) in AGREEING else self.refused()
 
     def check_program_line(self, terminal, line: str) -> str | None:
         for piece in line.splitlines():

@@ -6,8 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from arty_cli import (cli, codesearch, commands, held_windows, hooks, lint, mcp, memory, mentions, own_files, permissions, repomap, sandbox, settings,
-                      skills, tools, tui)
+from arty_cli import (api_session, cli, codesearch, commands, held_windows, hooks, lint, mcp, memory, mentions, own_files, permissions, repomap, sandbox, settings,
+                      screen, skills, tools, tui)
 from tests.test_cli import FakeBrain, ready
 
 pytestmark = pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
@@ -363,3 +363,24 @@ def test_the_start_goes_on_when_the_trust_file_cannot_be_opened(ready, capsys, m
     with locked(settings.config_dir() / memory.TRUST_FILE):
         code, shown = started(capsys)
     assert code == 0 and "Couldn't save" in shown
+
+
+@pytest.mark.parametrize("call, arguments", [("read_file", {"path": "a.txt"}), ("run_command", {"command": "make"})])
+def test_questions_offer_only_this_one_time_while_settings_are_unreadable(ready, call, arguments):
+    scopes = []
+
+    def ask(question, preview="", scope=""):
+        scopes.append(scope)
+        return permissions.YES
+
+    with locked(rules_file(ready, "personal")):
+        gate, _notes = gate_over(ready, permissions.YES, [])
+        gate.ask = ask
+        assert gate.check(call, arguments) is None
+        assert gate.confirm("A hook asks you to confirm") is None
+    assert scopes == [permissions.ASK_EACH_TIME, permissions.ASK_EACH_TIME]
+
+
+def test_a_one_time_question_is_not_sent_to_api_clients_as_keep_or_put_back():
+    assert api_session.kind_of(screen.EACH_TIME_ANSWERS) == api_session.PERMISSION_KIND
+    assert api_session.kind_of(screen.KEEP_ANSWERS) == api_session.KEEP_KIND
