@@ -396,8 +396,8 @@ def test_a_place_behind_a_shut_folder_is_locked_and_not_missing(tmp_path, bits):
             for check in (own_files.is_file, own_files.is_there):
                 with pytest.raises(PermissionError):
                     check(tmp_path / "shut" / "inside")
-            assert own_files.may_be_there(tmp_path / "shut" / "inside")
-    assert not own_files.is_there(tmp_path / "absent") and not own_files.may_be_there(tmp_path / "absent")
+            assert sandbox.nearest_reachable(tmp_path / "shut" / "inside") == tmp_path / "shut"
+    assert not own_files.is_there(tmp_path / "absent") and sandbox.nearest_reachable(tmp_path / "absent") is None
     assert not own_files.is_file(tmp_path / "shut") and own_files.is_there(tmp_path / "shut")
     assert not own_files.is_file(tmp_path / "shut" / "inside" / "below")
 
@@ -477,19 +477,21 @@ def test_deny_rules_that_lock_up_while_being_read_are_kept_or_reported(tmp_path,
 
 
 @pytest.mark.parametrize("bits", [NO_ACCESS, LIST_ONLY, NO_ENTRY])
-def test_git_hooks_that_cannot_be_seen_are_not_left_unprotected(tmp_path, bits):
+def test_git_hooks_that_cannot_be_seen_are_protected_with_their_whole_folder(tmp_path, bits):
     made(tmp_path / ".git" / "hooks" / "pre-commit")
-    with locked(tmp_path / ".git", bits), pytest.raises(PermissionError):
-        sandbox.protected_places(tmp_path)
+    with locked(tmp_path / ".git", bits):
+        assert sandbox.protected_places(tmp_path) == [tmp_path / ".git"]
 
 
-def test_a_place_that_cannot_be_seen_stays_among_the_places_to_protect(tmp_path):
-    made(tmp_path / "shut" / "start.sh")
-    with locked(tmp_path / "shut", NO_ENTRY):
-        assert tmp_path / "shut" / "start.sh" in sandbox.unique_places([tmp_path / "shut" / "start.sh"])
+def test_a_place_that_cannot_be_seen_is_protected_by_the_folder_holding_it(tmp_path):
+    made(tmp_path / "home" / "shut" / "start.sh")
+    with locked(tmp_path / "home" / "shut", NO_ENTRY):
+        found = sandbox.places_to_protect([tmp_path / "home" / "shut" / "start.sh"], tmp_path / "project",
+                                          tmp_path / "home")
+    assert found == [tmp_path / "home" / "shut"]
 
 
-def test_a_secret_that_cannot_be_seen_is_not_dropped_from_the_hidden_ones(tmp_path):
+def test_a_secret_that_cannot_be_seen_is_left_out_of_the_hidden_ones(tmp_path):
     made(tmp_path / "shut" / "key")
-    with locked(tmp_path / "shut", NO_ENTRY), pytest.raises(PermissionError):
-        sandbox.hidden_paths(tmp_path, (tmp_path / "shut" / "key",))
+    with locked(tmp_path / "shut", NO_ENTRY):
+        assert sandbox.hidden_paths(tmp_path, (tmp_path / "shut" / "key",)) == []

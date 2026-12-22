@@ -86,10 +86,10 @@ def is_locked(path: Path) -> bool:
                 pass
         elif stat.S_ISREG(kind):
             os.close(os.open(path, FILE_FLAGS))
-    except PermissionError:
-        return True
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
+    except (OSError, ValueError):
+        return True
     return False
 
 
@@ -100,10 +100,12 @@ def is_there_file(path: Path) -> bool:
 def mode_at(path: Path) -> int:
     try:
         return os.stat(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
     except PermissionError:
         raise
-    except (OSError, ValueError):
-        return 0
+    except (OSError, ValueError) as error:
+        raise PermissionError(f"{path} can't be looked at: {error}") from error
 
 
 def is_file(path: Path) -> bool:
@@ -112,13 +114,6 @@ def is_file(path: Path) -> bool:
 
 def is_there(path: Path) -> bool:
     return bool(mode_at(path))
-
-
-def may_be_there(path: Path) -> bool:
-    try:
-        return is_there(path)
-    except PermissionError:
-        return True
 
 
 def shown_character(character: str) -> str:
