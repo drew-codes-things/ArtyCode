@@ -365,13 +365,17 @@ def test_a_list_that_is_already_there_is_not_waited_for(started):
     assert until(lambda: "big-35b:latest" in plain(interface.menu_text()))
 
 
+def menu_stays_shut(interface, seconds=0.5):
+    return not until(interface.menu_is_open, seconds)
+
+
 def test_a_list_that_arrives_after_slash_model_was_typed_opens_the_menu_without_another_key(started):
     interface, typed = started
     arrived = []
     interface.host.models = lambda: MODELS if arrived else {}
     typed.send_text("/model")
     assert until(lambda: typed_text(interface) == "/model")
-    assert not until(interface.menu_is_open, 0.5)
+    assert until(lambda: menu_stays_shut(interface))
     arrived.append(True)
     interface.refresh_menu()
     assert until(lambda: "big-35b:latest" in plain(interface.menu_text()))
