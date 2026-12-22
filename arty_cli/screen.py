@@ -6,6 +6,7 @@ import sys
 import time
 
 from arty_cli import agent, context, docked, permissions, prompt_line, remote, stopkey, view, waiting, wrap
+from arty_cli.marks import ERROR_MARK
 
 PERMISSION_PROMPT, PLAN_APPROVAL = "permission_prompt", "plan_approval"
 NOTIFICATION_LEADS = {PERMISSION_PROMPT: "ArtyCode needs your permission",
@@ -57,7 +58,6 @@ REFUSED_NOT_ASKED = "Refused without asking (no terminal to ask in): {question}"
 INSTEAD_QUESTION = "What should Arty do instead? (Enter to just say no) "
 CHECKBOXES = {"pending": "☐", "in_progress": "☐", "done": "☑"}
 CHECKBOX_COLOURS = {"pending": "reset", "in_progress": "accent", "done": "dim"}
-ERROR_MARK = "Error"
 REMOTE_ANSWER_HINT = "  Or answer Allow or Deny on another device."
 
 

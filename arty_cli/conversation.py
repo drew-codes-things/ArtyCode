@@ -11,7 +11,7 @@ from arty_cli import rules
 from arty_cli import (agent, brain, checks, claims, context, contract, handoff, learned, memory, mentions, models, offering,
                       own_files, permissions, plan_build, plans, prompts, providers, prune, receipts, remote, sandbox, sessions, settings, skills, speed,
                       tools, turn_revert, wake)
-from arty_cli.screen import ERROR_MARK
+from arty_cli.marks import ERROR_MARK, NOTE_ACK
 
 NOTE_MARK = "#"
 SHELL_MARK = "!"
@@ -43,7 +43,6 @@ START_CONTEXT_LEAD = "(Added by a SessionStart hook:)"
 MANUAL, AUTOMATIC = "manual", "auto"
 STARTUP, RESUME, CLEAR = "startup", "resume", "clear"
 MAX_TURN_CHARS = 80
-NOTE_ACK = "Noted."
 NO_SUMMARY = "The model didn't send a note."
 SUMMARY_REQUEST = handoff.REQUEST
 SCOPED_LEAD = "(You are now working in a folder with its own notes; follow them for files under it:)"
