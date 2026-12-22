@@ -1,9 +1,11 @@
 import contextlib
+import ctypes
 import io
 import json
 import os
 import sys
 import time
+from ctypes import wintypes
 
 from arty_cli import agent, context, docked, permissions, prompt_line, remote, stopkey, view, waiting, wrap
 
@@ -64,8 +66,19 @@ REMOTE_ANSWER_HINT = "  Or answer Allow or Deny on another device."
 MAX_KEPT_STEPS = 300
 
 
+def is_windows_null_device(stream) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import msvcrt
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
+    except (AttributeError, ImportError, OSError, ValueError):
+        return False
+    return not ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(wintypes.DWORD()))
+
+
 def is_interactive() -> bool:
-    return sys.stdin.isatty()
+    return sys.stdin.isatty() and not is_windows_null_device(sys.stdin)
 
 
 def write_utf8_when_redirected(streams=None, platform: str = sys.platform) -> None:
