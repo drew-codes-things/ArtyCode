@@ -1,4 +1,5 @@
 import contextlib
+import io
 import os
 from types import SimpleNamespace
 
@@ -186,3 +187,57 @@ def test_locking_a_trusted_settings_file_counts_as_a_change(ready):
     before = cli.setup_fingerprint(tools.Workspace(ready))
     with locked(path):
         assert cli.setup_fingerprint(tools.Workspace(ready)) != before
+
+
+def answered(project, monkeypatch, answer):
+    monkeypatch.setattr(cli.screen, "is_interactive", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y" if cli.CHANGED_QUESTION in prompt else answer)
+    workspace = tools.Workspace(project)
+    terminal = cli.Terminal(io.StringIO(), io.StringIO())
+    assert cli.project_notes_allowed(workspace, settings.config_dir(), terminal)
+    return workspace, terminal.err.getvalue() + terminal.out.getvalue()
+
+
+def project_commands(workspace):
+    found = commands.find(workspace, settings.config_dir())
+    return {name for name, command in found.items() if command.source == commands.PROJECT_SOURCE}
+
+
+@pytest.mark.parametrize("target, bits", [("commands", NO_ACCESS), ("commands", LIST_ONLY), ("commands/go.md", NO_ACCESS),
+                                          ("", NO_ACCESS)])
+def test_what_the_trust_question_could_not_show_is_asked_about_after_unlocking(ready, monkeypatch, target, bits):
+    made(ready / "ARTY.md")
+    made(ready / ".arty" / "commands" / "go.md")
+    with locked(ready / ".arty" / target, bits):
+        workspace, shown = answered(ready, monkeypatch, "y")
+        assert "can't be read" in shown or "Couldn't read" in shown
+    assert project_commands(workspace) == set()
+    workspace, shown = answered(ready, monkeypatch, "n")
+    assert "go.md" in shown and project_commands(workspace) == set()
+    workspace, shown = answered(ready, monkeypatch, "y")
+    assert "go.md" in shown and project_commands(workspace) == {"/go"}
+    assert "go.md" not in answered(ready, monkeypatch, "n")[1]
+
+
+def test_a_folder_locked_after_it_was_trusted_is_asked_about_again(ready, monkeypatch):
+    made(ready / ".arty" / "commands" / "go.md")
+    answered(ready, monkeypatch, "y")
+    with locked(ready / ".arty" / "commands"):
+        answered(ready, monkeypatch, "n")
+    workspace, shown = answered(ready, monkeypatch, "n")
+    assert "go.md" in shown and project_commands(workspace) == set()
+
+
+@pytest.mark.parametrize("target", ["ARTY.md", ".arty/skills/one/SKILL.md"])
+def test_an_unreadable_note_or_skill_is_not_loaded_before_it_is_shown(ready, monkeypatch, target):
+    made(ready / "AGENTS.md")
+    made(ready / target, "LATE rule.\n")
+    with locked(ready / target):
+        workspace, _shown = answered(ready, monkeypatch, "y")
+    loaded = memory.instructions(workspace, settings.config_dir()) + str(
+        skills.find(settings.config_dir(), workspace, True))
+    assert "LATE rule." not in loaded
+    workspace, shown = answered(ready, monkeypatch, "y")
+    loaded = memory.instructions(workspace, settings.config_dir()) + str(
+        skills.find(settings.config_dir(), workspace, True))
+    assert target.rsplit("/", 1)[-1] in shown and "LATE rule." in loaded

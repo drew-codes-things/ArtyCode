@@ -23,6 +23,7 @@ NOT_APPROVED = ("{name} was left out: it is new or changed since you trusted thi
 LINKED_TO = "a link to {place}"
 SHARED_NAME = "the same file also has another name on this disk"
 SHARED_MARK = "//shared"
+UNSEEN_MARK = "//unseen"
 PLAIN_NAME = re.compile(r"[\w./@+,=:~#%-]+", re.ASCII)
 QUOTE = '"'
 LONG_START, LONG_SHARE_START, SHARE_START = "\\\\?\\", "\\\\?\\UNC\\", "\\\\"
@@ -36,6 +37,10 @@ OPENS_BENEATH = bool(NO_LINK) and os.open in os.supports_dir_fd
 
 
 class Refused(OSError):
+    pass
+
+
+class Unreadable(Refused):
     pass
 
 
@@ -182,7 +187,7 @@ def opened(root: Path, real: Path, name: str) -> int:
     except OSError as error:
         if error.errno in LINK_ERRORS:
             raise Refused(SWAPPED.format(name=name)) from None
-        raise Refused(UNREADABLE.format(name=name, reason=error.strerror or type(error).__name__)) from None
+        raise Unreadable(UNREADABLE.format(name=name, reason=error.strerror or type(error).__name__)) from None
     if found is None:
         raise Refused(SWAPPED.format(name=name))
     return found
@@ -199,7 +204,7 @@ def read(root: Path, path: Path) -> OwnFile:
         try:
             data = handle.read()
         except OSError as error:
-            raise Refused(UNREADABLE.format(name=shown, reason=error.strerror or type(error).__name__)) from None
+            raise Unreadable(UNREADABLE.format(name=shown, reason=error.strerror or type(error).__name__)) from None
     return OwnFile(name, real.relative_to(Path(root).resolve()).as_posix(), linked, details.st_nlink > 1, data)
 
 
@@ -208,7 +213,14 @@ def settings_text(path: Path, root: Path | None) -> str:
 
 
 def is_approved(mark: str, approved: str) -> bool:
-    return not mark or approved in (mark, mark + SHARED_MARK)
+    return approved != UNSEEN_MARK and (not mark or approved in (mark, mark + SHARED_MARK))
+
+
+def approved_mark(approved: dict[str, str], name: str) -> str:
+    if name in approved:
+        return approved[name]
+    in_unseen_folder = any(folder.endswith("/") and name.startswith(folder) for folder in approved)
+    return UNSEEN_MARK if in_unseen_folder else ""
 
 
 def leave_out(workspace, problem: str) -> None:
@@ -229,7 +241,7 @@ def text_for(workspace, path: Path, watch_contents: bool = False) -> str | None:
         return None
     mark = found.content_mark() if watch_contents else found.link_mark()
     approved = workspace.approved_setup
-    if approved is not None and not is_approved(mark, approved.get(found.name, "")):
+    if approved is not None and not is_approved(mark, approved_mark(approved, found.name)):
         leave_out(workspace, NOT_APPROVED.format(name=shown_name(found.name)))
         return None
     return found.text
