@@ -17,7 +17,7 @@ SEARCH_DEFINITION = tools.function(
 
 def argument_preview(arguments: dict) -> str:
     shown = json.dumps(arguments, indent=2, ensure_ascii=False)
-    return shown if len(shown) <= MAX_ARGUMENT_PREVIEW_CHARS else shown[:MAX_ARGUMENT_PREVIEW_CHARS] + "\n..."
+    return shown if len(shown) <= MAX_ARGUMENT_PREVIEW_CHARS else shown[:MAX_ARGUMENT_PREVIEW_CHARS] + "\n... (cut)"
 
 
 def search_count(arguments: dict) -> int:

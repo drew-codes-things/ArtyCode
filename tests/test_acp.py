@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from arty_cli import (acp_mcp, acp_server, acp_sessions, acp_wire, agent, auto_watch, extras, mcp, permissions, remote,
-                       settings, view)
+from arty_cli import (acp_mcp, acp_request, acp_server, acp_sessions, acp_terminal, acp_wire, agent, asked_call, auto_watch,
+                       extras, mcp, permissions, remote, settings, tools, view)
 from tests.acp_client import FakeClient, StreamingBrain, hang_forever
 from tests import fake_http_mcp
 from tests.scripted import OPEN_DESCRIPTORS, project, require_raw_byte_names
@@ -293,6 +293,87 @@ def test_auto_edit_writes_without_asking(made, project):
     client.prompt(session_id, "make the file")
     assert client.requests_seen == []
     assert (project / "made.txt").read_text() == "hello\n"
+
+
+def exact_of(request: dict) -> dict:
+    return request["params"]["toolCall"]["_meta"]["arty"]["request"]
+
+
+def asked_with(made, project, *steps) -> list[dict]:
+    client = made([*steps, "Done."], answers={"session/request_permission": allow})
+    client.initialize()
+    client.prompt(client.new_session(project), "go")
+    return client.requests_seen
+
+
+def test_a_command_question_carries_the_exact_command_the_title_cannot_show(made, project):
+    (project / "sub").mkdir()
+    command = "echo password=hunter2hunter2 \u202e\x1b[31m " + "x" * 30_000 + " && echo the end"
+    client = made([[("run_command", {"command": command, "cwd": "sub", "background": True})], "Done."],
+                  answers={"session/request_permission": reject})
+    client.initialize()
+    client.prompt(client.new_session(project), "go")
+    asked = client.requests_seen[0]
+    assert exact_of(asked) == {"type": "command", "tool": "run_command", "command": command,
+                               "cwd": str((project / "sub").resolve()), "background": True, "exact": True}
+    assert command not in asked["params"]["toolCall"]["title"]
+
+
+def test_an_edit_question_carries_the_change_as_it_stands_when_asked(made, project):
+    (project / "a.txt").write_bytes(b"one\r\ntwo\x1b\r\n")
+    first, second = asked_with(made, project, [("read_file", {"path": "a.txt"})],
+                               [("edit_file", {"path": "a.txt", "old_text": "one", "new_text": "1"}),
+                                ("edit_file", {"path": "a.txt", "old_text": "two", "new_text": "2"})])
+    target = str((project / "a.txt").resolve())
+    assert exact_of(first) == {"type": "edit", "tool": "edit_file", "path": target, "exact": True,
+                               "oldText": "one\r\ntwo\x1b\r\n", "newText": "1\r\ntwo\x1b\r\n"}
+    assert exact_of(second) == {"type": "edit", "tool": "edit_file", "path": target, "exact": True,
+                                "oldText": "1\r\ntwo\x1b\r\n", "newText": "1\r\n2\x1b\r\n"}
+    assert second["params"]["toolCall"]["content"][0]["oldText"].startswith("1\n")
+
+
+def test_a_new_file_has_no_old_text_and_a_change_too_big_to_send_says_so(made, project):
+    small, big = asked_with(made, project, [WRITE], [
+        ("write_file", {"path": "big.txt", "content": "x" * acp_request.MAX_EXACT_BYTES})])
+    assert exact_of(small)["oldText"] is None and exact_of(small)["newText"] == "hello\n"
+    assert exact_of(big)["exact"] is False and "left out" in exact_of(big)["reason"]
+    assert "newText" not in exact_of(big)
+
+
+def test_questions_of_helpers_name_the_helpers_own_call(made, project, tmp_path):
+    for name in ("left.txt", "right.txt"):
+        (tmp_path / name).write_text(name)
+
+    def helper(messages):
+        if messages[-1]["role"] == "tool":
+            return "Found it."
+        return [("read_file", {"path": messages[-1]["content"]})]
+
+    wanted = {str(tmp_path / "left.txt"), str(tmp_path / "right.txt")}
+    asked = asked_with(made, project, [("explore", {"task": path}) for path in sorted(wanted)], *[helper] * 4)
+    assert {exact_of(request)["arguments"]["path"] for request in asked} == wanted
+    assert {exact_of(request)["tool"] for request in asked} == {"read_file"}
+
+
+def exact_for(folder, name: str, arguments: dict) -> dict:
+    return acp_request.exact_request(asked_call.AskedCall(tools.Workspace(folder), name, arguments))
+
+
+def test_a_request_that_is_not_exact_says_why(project):
+    missing = exact_for(project, "edit_file", {"path": "gone.txt", "old_text": "a", "new_text": "b"})
+    assert missing["exact"] is False and "gone.txt" in missing["reason"]
+    replaced = exact_for(project, "run_command", {"command": "echo \ud800"})
+    assert replaced["exact"] is False and "U+FFFD" in replaced["reason"] and replaced["command"] == "echo \ufffd"
+
+
+def test_a_question_about_keeping_a_change_carries_no_call_to_run(project):
+    asked = []
+    terminal = acp_terminal.AcpTerminal("s", lambda *_: None, lambda _session, call, _options: asked.append(call))
+    with asked_call.about(asked_call.AskedCall(tools.Workspace(project), "run_command", {"command": "ls"})):
+        terminal.ask("Keep it?", "", permissions.KEEP_OR_PUT_BACK)
+        terminal.ask("Run: ls")
+    terminal.ask("Put back?")
+    assert ["_meta" in call for call in asked] == [False, True, False]
 
 
 def ruled(*entries) -> list[str]:

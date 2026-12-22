@@ -7,8 +7,8 @@ from pathlib import Path
 
 from arty_cli import extras as extra_tools
 from arty_cli import brain as brain_module
-from arty_cli import (auto_watch, checks, claims, codemode, context, docked, finish, hooks, learned, offering,
-                      permissions, plans, prune, pullrequests, receipts, remote, repair, review, rules, sandbox, tools,
+from arty_cli import (asked_call, auto_watch, checks, claims, codemode, context, docked, finish, hooks, learned,
+                      offering, permissions, plans, prune, pullrequests, receipts, remote, repair, review, rules, sandbox, tools,
                       wake, worktrees)
 from arty_cli import settings as settings_module
 
@@ -331,6 +331,7 @@ class WaitingQuestion:
         self.question = question
         self.preview = preview
         self.scope = scope
+        self.call = asked_call.current()
         self.answer = permissions.NO
         self.answered = threading.Event()
 
@@ -368,7 +369,8 @@ class Helpers:
     def answer_waiting_questions(self) -> None:
         while not self.waiting.empty():
             waiting = self.waiting.get_nowait()
-            waiting.answer = self.ask(waiting.question, waiting.preview, waiting.scope)
+            with asked_call.about(waiting.call):
+                waiting.answer = self.ask(waiting.question, waiting.preview, waiting.scope)
             waiting.answered.set()
 
     def helper_gate(self, mode: str, workspace=None):
@@ -706,7 +708,9 @@ def result_of(call: dict, helpers: Helpers, can_explore: bool, done: list, extra
     if not is_known_tool(name, helpers.offered, extras):
         return f"{repair.UNKNOWN_TOOL_LEAD} {name}. {repair.unknown_tool_help(helpers.offered)}"
     on_main_thread = threading.current_thread() is helpers.asking_thread
-    with working(helpers.screen, step_line(name, arguments), on_main_thread and name != codemode.TOOL):
+    asked = asked_call.AskedCall(helpers.workspace, name, arguments)
+    with (working(helpers.screen, step_line(name, arguments), on_main_thread and name != codemode.TOOL),
+          asked_call.about(asked)):
         result = tool_result(name, arguments, helpers, can_explore, done, extras, before, on_refused)
     tell(helpers.screen, "show_outcome", *outcome_line(name, result))
     if name == "todo_write" and not result.startswith(ERROR_LEAD):

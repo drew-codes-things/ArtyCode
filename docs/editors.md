@@ -148,6 +148,24 @@ invisible characters, soft hyphens, direction-changing characters and tag charac
 `x`, `u` or `U` with hex digits, or a hidden character) is doubled, so text that spells an escape never reads the same
 as the character it spells. A Windows line ending is not shown.
 
+A title is a readable summary: it has secrets hidden and can be shortened (ending in an ellipsis), and long previews
+end in `(cut)` or `(diff cut)`. So a permission request about a tool call also carries exactly what a yes would run, in
+`toolCall._meta.arty.request`:
+
+| `type` | Fields beside `tool` (the tool's name) |
+|---|---|
+| `command` | `command`, the text given to the shell (PowerShell on Windows, bash elsewhere); `cwd`, the folder it runs in; `background`, true when it is started and left running |
+| `edit` | `path`; `oldText`, the whole file now, or null for a new file; `newText`, the whole file after |
+| `tool` | `arguments`, for every other tool (for text typed into a terminal only the new text; the title has the whole line) |
+
+It is worked out when the question is asked, so an edit that follows another in the same step starts from the file as it
+then is, and a question from a helper names the helper's own call. `exact` is true when everything is there, unchanged.
+When it is false, `reason` says why: the request would take more than 2 MiB (then the command, texts or arguments are left
+out, never cut), the edit can't be worked out, or it holds characters JSON can't carry. A client should then say that it
+can't show the whole request. Unlike the title and `rawInput`, these fields are raw: secrets in a command are not hidden,
+and control and direction-changing characters are not marked. Mark them before showing the text, and don't log it. A
+question that is not about a call (keep or put back a change, approve a plan) has no `request`.
+
 When the editor stops reading or the process is told to end, the open sessions are still closed, each message the
 agent sends while ending is given a short deadline, and the exit status is 128 plus the signal number. A command a
 session was running is stopped.
