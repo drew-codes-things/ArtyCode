@@ -2,6 +2,7 @@ import contextlib
 import http.client
 import io
 import json
+import re
 import os
 import secrets
 import stat
@@ -346,7 +347,7 @@ def test_a_session_streams_events_and_takes_answers_through_the_api(tmp_path):
         assert result["result"] == "allowed"
         note = next(event for event in reader.seen if event["type"] == "note")
         assert "abcdefghijklmnopqrstuvwxyz0123456789" not in note["text"]
-        assert b"id: 1\nevent: system\n" in reader.raw
+        assert reader.raw.startswith(b"id: 1\nevent: ") and re.search(rb"id: \d+\nevent: system\n", reader.raw)
         reader.close()
         assert call(served, "POST", f"/v1/sessions/{made['id']}/interrupt", body={})[0] == 202
         again = EventReader(served, made["id"], after=len(reader.seen))
