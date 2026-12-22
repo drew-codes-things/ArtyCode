@@ -478,6 +478,29 @@ def test_a_folder_that_is_not_there_when_asked_is_not_exact_and_never_run_in_lat
     assert marked_folders(two_folders) == [] and "not a folder in the project" in result
 
 
+def test_an_edit_is_refused_when_a_helper_changed_the_file_after_it_was_shown(made, project):
+    (project / "a.txt").write_text("one\ntwo\n")
+    other_edit = {"path": "a.txt", "old_text": "one", "new_text": "1"}
+
+    def answer(params):
+        if len(client.requests_seen) == 1:
+            (opened,) = client.server.open.values()
+            assert tools.run("edit_file", other_edit, opened.session.workspace).startswith("Edited")
+        return allow(params)
+
+    edit = ("edit_file", {"path": "a.txt", "old_text": "two", "new_text": "2"})
+    client = made([[("read_file", {"path": "a.txt"})], [edit], [edit], "Done."],
+                  answers={"session/request_permission": answer})
+    client.initialize()
+    client.prompt(client.new_session(project), "go")
+    first, second = client.requests_seen
+    assert exact_of(first)["newText"] == "one\n2\n"
+    refused = client.brain.tool_results(-2)[-1]
+    assert refused.startswith("Error") and "after this edit was shown" in refused
+    assert exact_of(second)["oldText"] == "1\ntwo\n" and exact_of(second)["newText"] == "1\n2\n"
+    assert (project / "a.txt").read_text() == "1\n2\n"
+
+
 def test_a_question_about_keeping_a_change_carries_no_call_to_run(project):
     asked = []
     terminal = acp_terminal.AcpTerminal("s", lambda *_: None, lambda _session, call, _options: asked.append(call))

@@ -25,7 +25,8 @@ def command_parts(call: AskedCall) -> dict:
 
 
 def edit_parts(call: AskedCall) -> dict:
-    target, before, after = tools.planned_change(call.name, call.arguments, call.workspace)
+    call.shown_change = tools.planned_change(call.name, call.arguments, call.workspace)
+    target, before, after = call.shown_change
     return {"path": str(target), "oldText": before if target.exists() else None, "newText": after}
 
 

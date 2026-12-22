@@ -91,6 +91,8 @@ BARE_MISS = f"{NOT_FOUND}; read the file again and copy the text exactly"
 LINKED_PLACE = "{place} is a link (to {target}), so ArtyCode doesn't write through it"
 LINKED_WHILE_WRITING = ("a folder on the way to {place} is a link or changed while ArtyCode was writing, so nothing was "
                         "written")
+CHANGED_SINCE_SHOWN = ("{path} changed after this edit was shown, so nothing was written. Read the file, then send the edit "
+                       "again")
 FOLDER_CHANGED = ("the folder {place} was moved or replaced after this command was shown, so the command was not run. "
                   "Look at the folder, then send the command again")
 HELD_FOLDER_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
@@ -220,6 +222,7 @@ class Workspace:
         self.code_map = None
         self.ignore_rules = {}
         self.ignore_lock = threading.Lock()
+        self.change_lock = threading.Lock()
         self.sandbox = None
         self.rules = None
         self.receipts = None
@@ -1023,13 +1026,23 @@ def planned_text(name: str, arguments: dict, workspace) -> tuple[Path, str, str]
     raise ToolError(f"{name} doesn't change files")
 
 
+def refuse_unshown_change(workspace, name: str, change: tuple[Path, str, str]) -> None:
+    call = asked_call.current()
+    if call is None or call.workspace is not workspace or call.name != name or call.shown_change is None:
+        return
+    if call.shown_change != change:
+        raise ToolError(CHANGED_SINCE_SHOWN.format(path=workspace.shown(change[0])))
+
+
 def changed_file(workspace, name: str, arguments: dict) -> tuple[Path, str, str]:
-    target, before, after = planned_change(name, arguments, workspace)
-    existed = target.exists()
-    if existed:
-        workspace.check_fresh(target, before)
-    write_text_beneath(workspace.as_written(str(arguments.get("path", ""))), after, workspace.root)
-    workspace.record_change(target, before if existed else None, after)
+    with workspace.change_lock:
+        target, before, after = planned_change(name, arguments, workspace)
+        refuse_unshown_change(workspace, name, (target, before, after))
+        existed = target.exists()
+        if existed:
+            workspace.check_fresh(target, before)
+        write_text_beneath(workspace.as_written(str(arguments.get("path", ""))), after, workspace.root)
+        workspace.record_change(target, before if existed else None, after)
     return target, before, after
 
 

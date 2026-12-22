@@ -264,6 +264,27 @@ def test_background_output_keeps_only_the_tail(workspace, monkeypatch):
     assert "199" in output and "earlier lines dropped" in output
 
 
+def test_two_edits_of_one_file_at_the_same_time_are_both_kept(workspace, monkeypatch):
+    target = workspace.root / "both.txt"
+    target.write_text("one\ntwo\n")
+    tools.run("read_file", {"path": "both.txt"}, workspace)
+    write, first_is_writing = tools.write_text_beneath, threading.Event()
+
+    def slow_write(*given):
+        first_is_writing.set()
+        time.sleep(0.3)
+        write(*given)
+
+    monkeypatch.setattr(tools, "write_text_beneath", slow_write)
+    edits = [{"path": "both.txt", "old_text": old, "new_text": new} for old, new in (("one", "1"), ("two", "2"))]
+    first = threading.Thread(target=tools.run, args=("edit_file", edits[0], workspace))
+    first.start()
+    first_is_writing.wait(5)
+    tools.run("edit_file", edits[1], workspace)
+    first.join()
+    assert target.read_text() == "1\n2\n"
+
+
 def test_a_folder_is_entered_the_windows_way_on_windows(workspace, monkeypatch):
     (workspace.root / "it's").mkdir()
     monkeypatch.setattr(tools.sys, "platform", "win32")
