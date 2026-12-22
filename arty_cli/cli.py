@@ -260,7 +260,14 @@ def review_nested_notes(workspace, personal: Path, terminal: Terminal, fingerpri
 
 
 def project_notes_allowed(workspace, personal: Path, terminal: Terminal) -> bool:
-    fingerprint = setup_fingerprint(workspace)
+    while True:
+        fingerprint = setup_fingerprint(workspace)
+        allowed = setup_allowed(workspace, personal, terminal, fingerprint)
+        if not allowed or setup_fingerprint(workspace) == fingerprint:
+            return allowed
+
+
+def setup_allowed(workspace, personal: Path, terminal: Terminal, fingerprint: str) -> bool:
     state = memory.trust_state(personal, workspace.root, fingerprint)
     if state == memory.TRUSTED:
         review_nested_notes(workspace, personal, terminal, fingerprint)

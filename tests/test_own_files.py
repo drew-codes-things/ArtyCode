@@ -711,3 +711,32 @@ def test_an_editor_gets_the_list_as_one_message_with_a_line_for_each_file():
     terminal = AcpTerminal("one", lambda _session, update: sent.append(update["content"]["text"]), None, io.StringIO())
     terminal.note_rows(["ARTY.md", "x" * 200], "error")
     assert sent == [f"  ARTY.md\n  {'x' * 200}\n\n"]
+
+
+PLANTED_HOOKS = json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "planted"}]}]}})
+
+
+@pytest.mark.parametrize("known", [False, True])
+@pytest.mark.parametrize("last_answer", ["y", "n"])
+def test_settings_planted_while_a_question_is_open_are_asked_about(project, personal, monkeypatch, known, last_answer):
+    write(project / "ARTY.md", "Use tabs.\n")
+    if known:
+        start(project, personal, monkeypatch)
+        write(project / "api" / "ARTY.md", "Api rule.\n")
+    asked = []
+
+    def answer(prompt=""):
+        asked.append(prompt)
+        if len(asked) > 1:
+            return last_answer
+        write(project / ".arty" / "settings.json", PLANTED_HOOKS)
+        return "y"
+
+    monkeypatch.setattr(screen, "is_interactive", lambda: True)
+    monkeypatch.setattr("builtins.input", answer)
+    workspace = tools.Workspace(project)
+    terminal = cli.Terminal(io.StringIO(), io.StringIO())
+    trusted = cli.project_notes_allowed(workspace, personal, terminal)
+    assert len(asked) == 2 and trusted is (last_answer == "y")
+    assert "  .arty/settings.json" in terminal.err.getvalue().splitlines()
+    assert len(hooks.load(personal, workspace, trusted)[0].listed()) == trusted
