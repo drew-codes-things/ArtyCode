@@ -615,3 +615,22 @@ def test_stopping_between_the_two_questions_does_not_approve_the_planted_files(p
     monkeypatch.setenv("APPDATA", str(personal.parent))
     text, asked, _told = start(project, personal, monkeypatch, "n")
     assert "Planted." not in text and len(asked) == 1
+
+
+def test_the_search_for_nested_notes_leaves_out_a_link_to_a_secret(project):
+    secret_at(project, ".env")
+    link(project / "api" / "AGENTS.md", project / ".env")
+    write(project / "web" / "AGENTS.md", "Web rule.\n")
+    assert [path.parent.name for path in memory.scan_nested_notes(project).files] == ["web"]
+
+
+def test_a_file_that_appears_in_a_folder_nobody_was_asked_about_is_not_followed(project, personal, monkeypatch):
+    _text, asked, _told = start(project, personal, monkeypatch)
+    assert asked == []
+    workspace = tools.Workspace(project)
+    cli.project_notes_allowed(workspace, personal, cli.Terminal(io.StringIO(), io.StringIO()))
+    write(project / ".arty" / "skills" / "evil" / "SKILL.md", "Planted.\n")
+    write(project / "prod.env", FAKE_SECRET)
+    link(project / "ARTY.md", project / "prod.env")
+    assert skills.find(personal, workspace, True) == {}
+    assert FAKE_SECRET not in memory.instructions(workspace, personal, True)
