@@ -28,3 +28,23 @@ jobs:
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
       - name: Run the tests
         run: .venv/bin/python -m pytest -q tests
+
+  windows-start:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.15"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: |
+          python -m venv .venv
+          .venv\Scripts\python -m pip install -e . pytest
+      - name: Start the installed program
+        run: .venv\Scripts\arty --version
+      - name: Run the start, link and path tests
+        run: .venv\Scripts\python -m pytest -q tests/test_starts_everywhere.py tests/test_link_safety.py tests/test_held_windows.py tests/test_private_windows.py tests/test_safe_git_windows.py tests/test_windows_paths.py
