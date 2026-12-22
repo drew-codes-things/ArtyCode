@@ -1754,7 +1754,7 @@ def expanded_at(text: str, index: int, known: dict) -> tuple[str, int]:
 
 
 def with_variables(text: str, known: dict) -> str:
-    text, pieces, index = HOME_TILDE.sub(known["HOME"] + "/", text), [], 0
+    text, pieces, index = HOME_TILDE.sub(lambda found: known["HOME"] + "/", text), [], 0
     while index < len(text):
         if text[index] != "$":
             pieces.append(text[index])
