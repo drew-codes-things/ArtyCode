@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from arty_cli import (cli, commands, hooks, lint, mcp, memory, mentions, own_files, permissions, repomap, sandbox, settings,
+from arty_cli import (cli, codesearch, commands, hooks, lint, mcp, memory, mentions, own_files, permissions, repomap, sandbox, settings,
                       skills, tools, tui)
 from tests.test_cli import FakeBrain, ready
 
@@ -259,3 +259,21 @@ def test_completing_inside_a_locked_folder_does_not_raise(tmp_path, bits, partia
     made(tmp_path / "locked" / "sub" / "file.txt")
     with locked(tmp_path / "locked", bits):
         tui.project_paths(tmp_path, partial)
+
+
+@pytest.mark.parametrize("blocked, bits", [("secret.py", NO_ACCESS), ("sub", NO_ACCESS), ("sub", LIST_ONLY)])
+def test_search_code_skips_what_it_cannot_read_and_says_so(tmp_path, blocked, bits):
+    made(tmp_path / "open.py", "def wanted():\n    pass\n")
+    made(tmp_path / "secret.py", "def wanted_too():\n    pass\n")
+    made(tmp_path / "sub" / "inner.py", "def wanted_three():\n    pass\n")
+    with locked(tmp_path / blocked, bits):
+        found = codesearch.search_code(tools.Workspace(tmp_path), "wanted")
+    assert "open.py:1" in found and "1 file or folder could not be read" in found
+
+
+@pytest.mark.parametrize("bits, asked", [(NO_ACCESS, "sub/inner.py"), (LIST_ONLY, "sub/inner.py"), (NO_ACCESS, "sub")])
+def test_search_code_of_a_locked_place_says_it_could_not_be_read(tmp_path, bits, asked):
+    made(tmp_path / "sub" / "inner.py", "def wanted():\n    pass\n")
+    with locked(tmp_path / "sub", bits):
+        found = codesearch.search_code(tools.Workspace(tmp_path), "wanted", asked)
+    assert "could not be read" in found

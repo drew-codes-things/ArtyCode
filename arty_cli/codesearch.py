@@ -6,7 +6,7 @@ from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import repomap, tools
+from arty_cli import own_files, repomap, tools
 from arty_cli.secret_files import SECRET_HOME_FOLDERS, is_secret_name
 
 DEFAULT_DEPTH = 2
@@ -920,21 +920,30 @@ def ranked_by_meaning(index: Index, query: str, scope) -> list[tuple[float, Defi
     return sorted(scored, key=lambda pair: (-pair[0], pair[1].file, pair[1].line))
 
 
-def searched_files(workspace, folder: Path, glob: str, ignores: Ignores) -> list[Path]:
+def searched_files(workspace, folder: Path, glob: str, ignores: Ignores, unreadable: list) -> list[Path]:
     found = []
-    for current, folders, files in os.walk(folder):
+    for current, folders, files in os.walk(folder, onerror=unreadable.append):
         folders[:] = sorted(name for name in folders if name not in tools.SKIPPED_FOLDERS
                             and not is_folder_hidden_from_search(
                                 (Path(current) / name).relative_to(workspace.root).as_posix(), ignores))
         for name in sorted(files):
             candidate = Path(current) / name
             relative = candidate.relative_to(workspace.root).as_posix()
-            if (not is_hidden_from_search(relative, ignores) and tools.matches_glob(name, relative, glob)
-                    and not candidate.is_symlink() and candidate.stat().st_size <= tools.MAX_SEARCHED_FILE_BYTES):
+            if (is_hidden_from_search(relative, ignores) or not tools.matches_glob(name, relative, glob)
+                    or os.path.islink(candidate)):
+                continue
+            if own_files.is_locked(candidate):
+                unreadable.append(candidate)
+            elif candidate.stat().st_size <= tools.MAX_SEARCHED_FILE_BYTES:
                 found.append(candidate)
                 if len(found) >= MAX_SEARCHED_FILES:
                     return found
     return found
+
+
+def unreadable_notes(count: int) -> list[str]:
+    what = "file or folder could not be read and was" if count == 1 else "files or folders could not be read and were"
+    return [f"{count} {what} not searched."] if count else []
 
 
 def exact_pattern(query: str) -> str:
@@ -975,13 +984,17 @@ def search_code(workspace, query, path=".", glob="*"):
         raise tools.ToolError(OUTSIDE_PROJECT.format(path=path, tool="search_code"))
     relative_place = "" if folder == workspace.root else folder.relative_to(workspace.root).as_posix()
     ignores = Ignores(workspace.root, workspace.ignore_rules, workspace.ignore_lock)
-    hidden = (relative_place and (is_hidden_from_search(relative_place, ignores) if folder.is_file()
+    hidden = (relative_place and (is_hidden_from_search(relative_place, ignores) if own_files.is_there_file(folder)
                                   else is_folder_hidden_from_search(relative_place, ignores)))
     if hidden:
         raise tools.ToolError(HIDDEN_PATH.format(path=path, tool="search_code"))
     prefix = "" if folder == workspace.root else folder.relative_to(workspace.root).as_posix() + "/"
     index = code_index(workspace)
-    files = searched_files(workspace, folder, glob, ignores) if folder.is_dir() else [folder]
+    unreadable = []
+    if own_files.is_locked(folder):
+        unreadable, files = [folder], []
+    else:
+        files = searched_files(workspace, folder, glob, ignores, unreadable) if folder.is_dir() else [folder]
     texts, more, note = exact_lines(workspace, query, files)
     asked = query.strip()
 
@@ -994,7 +1007,7 @@ def search_code(workspace, query, path=".", glob="*"):
     meaning = [found for _, found in ranked_by_meaning(index, asked, in_scope)
                if (found.file, found.line) not in shown_places][:MAX_MEANING_MATCHES]
     if not (texts or named or meaning):
-        return f"No matches for {query} (exact or by meaning)."
+        return "\n".join([f"No matches for {query} (exact or by meaning).", *unreadable_notes(len(unreadable))])
     out = [f"search_code {asked!r}. Meaning method: {MEANING_METHOD}."]
     if named:
         out += ["Definitions named exactly that:", *[f"  {definition_line(found)}" for found in named]]
@@ -1007,6 +1020,7 @@ def search_code(workspace, query, path=".", glob="*"):
     if meaning:
         out += ["Related by meaning (names, paths, docstrings):", *[f"  {definition_line(found)}" for found in meaning]]
     out.extend(note for note in index_notes(index))
+    out.extend(unreadable_notes(len(unreadable)))
     if ignores.limited and IGNORE_BUDGET_NOTE not in out:
         out.append(IGNORE_BUDGET_NOTE)
     return tools.clipped("\n".join(out), workspace.result_chars)
