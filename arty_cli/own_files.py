@@ -44,6 +44,10 @@ class Unreadable(Refused):
     pass
 
 
+class Locked(Unreadable, PermissionError):
+    pass
+
+
 @dataclass(frozen=True)
 class OwnFile:
     name: str
@@ -204,6 +208,11 @@ def opened_then_compared(real: Path) -> int | None:
     return None
 
 
+def unreadable(name: str, error: OSError) -> Unreadable:
+    kind = Locked if isinstance(error, PermissionError) else Unreadable
+    return kind(UNREADABLE.format(name=name, reason=error.strerror or type(error).__name__))
+
+
 def opened(root: Path, real: Path, name: str) -> int:
     real_root = Path(root).resolve()
     try:
@@ -211,7 +220,7 @@ def opened(root: Path, real: Path, name: str) -> int:
     except OSError as error:
         if error.errno in LINK_ERRORS:
             raise Refused(SWAPPED.format(name=name)) from None
-        raise Unreadable(UNREADABLE.format(name=name, reason=error.strerror or type(error).__name__)) from None
+        raise unreadable(name, error) from None
     if found is None:
         raise Refused(SWAPPED.format(name=name))
     return found
@@ -228,7 +237,7 @@ def read(root: Path, path: Path) -> OwnFile:
         try:
             data = handle.read()
         except OSError as error:
-            raise Unreadable(UNREADABLE.format(name=shown, reason=error.strerror or type(error).__name__)) from None
+            raise unreadable(shown, error) from None
     return OwnFile(name, real.relative_to(Path(root).resolve()).as_posix(), linked, details.st_nlink > 1, data)
 
 

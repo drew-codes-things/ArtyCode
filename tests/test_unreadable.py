@@ -448,6 +448,34 @@ def test_server_settings_that_cannot_be_seen_are_not_read_as_empty(tmp_path):
             mcp_sign_in.personal_table(tmp_path / "personal")
 
 
+def denying_workspace(tmp_path):
+    made(tmp_path / "project" / permissions.PROJECT_SETTINGS, '{"permissions": {"deny": ["bash(rm *)"]}}')
+    return SimpleNamespace(root=tmp_path / "project")
+
+
+@pytest.mark.parametrize("reading", ["is_locked", "settings_text"])
+def test_deny_rules_that_lock_up_while_being_read_are_kept_or_reported(tmp_path, monkeypatch, reading):
+    workspace = denying_workspace(tmp_path)
+    path = workspace.root / permissions.PROJECT_SETTINGS
+    real = getattr(own_files, reading)
+
+    def locking(asked, *rest):
+        if reading == "settings_text":
+            asked.chmod(NO_ACCESS)
+            return real(asked, *rest)
+        answer = real(asked, *rest)
+        if asked == path:
+            asked.chmod(NO_ACCESS)
+        return answer
+
+    monkeypatch.setattr(own_files, reading, locking)
+    try:
+        rules, _ = permissions.load_rules(tmp_path / "personal", workspace, True)
+    finally:
+        path.chmod(0o600)
+    assert rules.unread or "bash(rm *)" in rules.deny
+
+
 @pytest.mark.parametrize("bits", [NO_ACCESS, LIST_ONLY, NO_ENTRY])
 def test_git_hooks_that_cannot_be_seen_are_not_left_unprotected(tmp_path, bits):
     made(tmp_path / ".git" / "hooks" / "pre-commit")

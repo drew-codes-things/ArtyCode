@@ -2063,6 +2063,8 @@ def read_rule_list(kind: str, listed: object, problems: RuleProblems, root: Path
 def permission_table(path: Path, problems: RuleProblems, linked_within: Path | None) -> dict:
     try:
         whole = json.loads(own_files.settings_text(path, linked_within))
+    except PermissionError:
+        raise
     except (OSError, ValueError) as error:
         problems.note(None, f"couldn't read the file ({error})")
         return {}
@@ -2084,7 +2086,7 @@ def permission_table(path: Path, problems: RuleProblems, linked_within: Path | N
 
 def rules_in(path: Path, root: Path, linked_within: Path | None = None) -> tuple[list[tuple[str, str]], RuleProblems]:
     problems = RuleProblems(path)
-    if not path.is_file():
+    if not own_files.is_file(path):
         return [], problems
     table = permission_table(path, problems, linked_within)
     found = []
@@ -2099,13 +2101,20 @@ def rules_in(path: Path, root: Path, linked_within: Path | None = None) -> tuple
 def load_rules(personal_folder: Path, workspace, include_project: bool) -> tuple[Rules, list[str]]:
     personal = Path(personal_folder) / SETTINGS_FILE
     project = workspace.root / PROJECT_SETTINGS
-    places = ([(project, workspace.root)] if include_project else []) + [(personal, None)]
     rules, skipped, stopping = Rules(), [], []
-    for path in filter(own_files.is_locked, (project, personal)):
+
+    def leave_unread(path: Path) -> None:
         rules.unread = True
         skipped.append(UNREAD_RULES.format(path=path))
-    for path, linked_within in ((path, within) for path, within in places if not own_files.is_locked(path)):
-        found, problems = rules_in(path, workspace.root, linked_within)
+
+    if not include_project and own_files.is_locked(project):
+        leave_unread(project)
+    for path, linked_within in ([(project, workspace.root)] if include_project else []) + [(personal, None)]:
+        try:
+            found, problems = rules_in(path, workspace.root, linked_within)
+        except PermissionError:
+            leave_unread(path)
+            continue
         for word, rule in found:
             rules.add(word, rule, str(path))
         skipped += problems.skipped
