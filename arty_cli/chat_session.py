@@ -1,10 +1,12 @@
+import copy
 import socket
 import sys
 from pathlib import Path
 
-from arty_cli import (agent, checks, commands, context, context_slider, context_view, handoff, helpers, hooks, learned, mcp, mcp_sign_in, memory,
+from arty_cli import (agent, at_once, checks, commands, context, context_slider, context_view, handoff, helpers, hooks, learned, mcp, mcp_sign_in, memory,
                       models, oauth, own_files, permissions, plan_build, providers, pullrequests, remote, replay, review, rules, sandbox, screen, sessions,
                       settings, sign_ins, skills, slider_prompt, suggest, tools, view, worktrees)
+from arty_cli.at_once import HELP_COMMAND, HELP_MARK
 from arty_cli.conversation import NOTE_ACK, RESUME, SUMMARY_ACK, SUMMARY_LEADS, TODO_MARKS, Conversation
 
 SESSIONS_FOLDER = sessions.SESSIONS_FOLDER
@@ -66,7 +68,7 @@ HELP_GROUPS = (
         "Esc": "stop the current request, keeping what finished; then type /remote or anything else straight away",
         "Ctrl-C": "clear what you typed, twice to leave (at the plain prompt it stops the request)",
         "Ctrl-D, /exit": "leave",
-        "Enter while Arty works": "queue a message: Arty reads it at its next step (commands wait)",
+        "Enter while Arty works": "queue a message: Arty reads it at its next step (commands wait, those that only show something open at once)",
         "Ctrl-X": "send what is queued (and typed) now: ends the running step, letting an edit or git step finish",
         "Alt+Enter": "start another line (so does a line ending in \\)",
         "Up, Down, Ctrl-R": "earlier requests in this project, and searching them",
@@ -624,6 +626,25 @@ class Session(Conversation):
             self.terminal.note(heading, "accent")
             for usage, meaning in rows.items():
                 self.terminal.note(f"  {usage:{width}}{self.terminal.paint(meaning, 'dim')}", "reset")
+
+    def detached(self) -> "Session":
+        apart = copy.copy(self)
+        apart.terminal = self.terminal.detached()
+        apart.messages, apart.turns = list(self.messages), list(self.turns)
+        apart.workspace = copy.copy(self.workspace)
+        apart.workspace.todos = list(self.workspace.todos)
+        apart.workspace.left_out = dict(self.workspace.left_out)
+        apart.can_slide = lambda: False
+        apart.tell_left_out = lambda: None
+        return apart
+
+    def shown_lines(self, line: str) -> list[str]:
+        try:
+            apart = self.detached()
+            apart.command(HELP_COMMAND if line == HELP_MARK else line)
+        except Exception as error:
+            return [f"{at_once.TROUBLE} ({type(error).__name__}: {error})."]
+        return apart.terminal.out.getvalue().splitlines()
 
     def command(self, line: str) -> bool:
         name, _, rest = line.partition(" ")

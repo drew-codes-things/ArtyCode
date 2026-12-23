@@ -138,7 +138,13 @@ Worked for 12s · 6 steps · ↓ 2.1k tokens
   writing what would be its last answer is acted on too, before the request ends. Several steers typed before that
   point arrive together as one message, in the order you typed them (a background job that finishes then goes in the same message; at the last answer only your steers count, jobs keep their own rules). A message with an `@file` or `@folder` that exists in the project (so also a picture; `@dataclass` or an address is just text),
   a `/command`, `!command`, `# note` or `?` is not a steer: it waits and runs as the next request, one after another,
-  and stays in the `queued:` list until it does. A steer is only taken into the request that was running when you
+  and stays in the `queued:` list until it does (the line says `runs after this request`). The commands that only show
+  something don't wait: `/help` (or `?`), `/status`, `/todos`, `/memory`, `/context`, `/skills`, `/helpers`, `/hooks`,
+  `/permissions`, `/last`, `/learned`, `/rewind`, `/mode` and `/rules` with nothing after them, `/plan list`,
+  `/plan models` and `/transcripts <text>` open at once in a panel over the box, apart from the reply that is being
+  written, while Arty works on. Up, Down, PageUp and PageDown scroll it and Esc or `q` closes it. `/context` shows its
+  numbers there without the slider. A command that changes something waits, `/diff` too (it stops background jobs
+  before it reads), and so does every command of your own. A steer is only taken into the request that was running when you
   typed it; if that ended first, it runs as the next request. While Arty asks you a question (a permission, a
   choice), the box is not a steer: Enter answers the question and nothing typed then is queued. Steers are saved in
   the conversation like any other message, so `/resume` brings them back (an older ArtyCode showing a conversation saved with this one lists a steer as a request of its own). **Esc** stops the running request, keeping

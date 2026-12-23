@@ -382,6 +382,7 @@ class SessionHost:
         self.commands = session.slash_choices
         self.models = session.model_choices
         self.await_models = session.await_models
+        self.shown_lines = session.shown_lines
         self.paint = session.terminal.paint
         self.theme = look.theme_for(session.terminal.colour)
         self.clock = clock

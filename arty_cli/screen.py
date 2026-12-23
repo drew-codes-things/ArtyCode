@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import io
 import json
 import os
@@ -158,6 +159,15 @@ class Terminal:
 
     def doing(self, label: str):
         return self.working(view.concealed(label), time.monotonic())
+
+    def detached(self) -> "Terminal":
+        apart = copy.copy(self)
+        apart.out = apart.err = io.StringIO()
+        apart.colour = apart.mid_line = False
+        apart.console = apart.view = apart.events = apart.remote = None
+        apart.waiting = apart.stop_key = apart.measure = None
+        apart.flow = wrap.Flow()
+        return apart
 
     def finishing(self, what: str):
         held = getattr(self.console, "finishing", None)

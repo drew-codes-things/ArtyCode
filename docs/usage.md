@@ -157,7 +157,8 @@ commands are not offered there, so a plan file is made from the chat or `-p` onl
 
 Typing while a request runs corrects it without stopping it: a plain-text message is injected at the next safe point
 (after the running step finished, before the next request to the model) as a mid-job correction, and several of them
-arrive together in the order typed. Messages with `@files` or pictures and `/commands` wait and run as the next
+arrive together in the order typed. Commands that only show something, such as `/status` or `/todos`, open at once.
+Messages with `@files` or pictures and all other `/commands` wait and run as the next
 request; Ctrl-X ends the running step and sends what is queued now; Esc stops the request and holds the queue until
 you send or edit it ([the terminal
 interface](terminal-interface.md#the-terminal-interface) has the details).

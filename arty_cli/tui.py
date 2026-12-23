@@ -32,7 +32,7 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar
 
-from arty_cli import agent, context, context_slider, conversation, docked, input_queue, look, permissions, prompt_line, remote, suggest, tools, view, wake, waiting, wrap
+from arty_cli import agent, at_once, context, context_slider, conversation, docked, input_queue, look, permissions, prompt_line, remote, suggest, tools, view, wake, waiting, wrap
 
 HISTORY_FOLDER = "history"
 PROJECT_KEY_CHARS = 16
@@ -81,6 +81,10 @@ SEND_HINT = "ctrl+x to send now"
 SENDING_AFTER = "sending after this {}"
 SENDING_NOW = "sending now"
 LEAST_QUEUED_CELLS = 40
+WAITS_HINT = "runs after this request"
+PANEL_HINT = "  ↑↓ or pgup pgdn to scroll · esc or q to go back · Arty works on"
+SHORT_PANEL_HINT = "  ↑↓ · esc to go back"
+MORE_BELOW = "↓ {} more below"
 HELD_HINT = "  held after the stop · enter sends them · esc takes the last one back to edit"
 POINTER = "❯"
 QUIT_HINT = "  Press Ctrl-C again to quit"
@@ -105,7 +109,6 @@ SHORTEST_LABEL = 16
 BUSY_PLACEHOLDER = "Type to steer this job, or a /command to run after it"
 SHORTCUTS_MARK = "?"
 SHORTCUTS_LABEL = "? for shortcuts"
-HELP_COMMAND = "/help"
 MODE_HINT = "(shift+tab to cycle)"
 CONTEXT_LEFT = "{}% context left"
 CONTEXT_USED = "{} / {}"
@@ -293,7 +296,46 @@ class StepEntry:
         return self.rows
 
 
+class TextPanel:
+    hints = (PANEL_HINT, SHORT_PANEL_HINT)
+
+    def __init__(self, title: str, lines: list[str], width):
+        self.title = f" {title} "
+        self.lines = [line[:MAX_ROW_CHARS].expandtabs(TAB_COLUMNS) for line in lines[:MAX_EXPANDED_ROWS]] or [NO_OUTPUT]
+        self.width = width
+        self.wrapped = {}
+        self.top = 0
+
+    def rows(self) -> list[str]:
+        width = self.width()
+        if width not in self.wrapped:
+            self.wrapped = {width: [row for line in self.lines for row in wrap.wrapped_line(line, width)]}
+        return self.wrapped[width]
+
+    def move(self, step: int) -> None:
+        self.top += step
+
+    def jump(self, first: bool) -> None:
+        self.top = 0 if first else len(self.rows())
+
+    def toggle(self) -> None:
+        return
+
+    def scroll(self, direction: int, rows: int) -> None:
+        self.top += direction * max(rows - 1, 1)
+
+    def window(self, rows: int) -> list[tuple[str, int]]:
+        everything = self.rows()
+        self.top = min(max(self.top, 0), max(len(everything) - rows, 0))
+        shown = [(row, self.top + place) for place, row in enumerate(everything[self.top:self.top + rows])]
+        below = len(everything) - self.top - len(shown)
+        return [*shown[:-1], (MORE_BELOW.format(below + 1), shown[-1][1])] if below else shown
+
+
 class StepBrowser:
+    title = STEPS_TITLE
+    hints = (BROWSER_HINT, SHORT_BROWSER_HINT)
+
     def __init__(self, source, selected: int | None = None):
         self.source = source
         self.entries: dict[int, StepEntry] = {}
@@ -552,12 +594,14 @@ def fitted_hint(full: str, short: str, room: int) -> str:
     return full if len(full) <= room else short[:room]
 
 
-def queued_row(text: str, hint: str, room: int, keeps_hint: bool) -> str:
+def queued_row(text: str, hints: list[str], room: int, keeps_first: bool) -> str:
     row = f"{QUEUED_LEAD}{text.splitlines()[0] if text.strip() else ''}"
-    left = room - get_cwidth(JOIN + hint)
-    if not hint or (not keeps_hint and get_cwidth(row) > left and left < LEAST_QUEUED_CELLS):
-        return row[:room]
-    return f"{clipped_cells(row, max(left, 1))}{JOIN}{hint}"[:room]
+    for count in range(len(hints), 0, -1):
+        tail = "".join(JOIN + hint for hint in hints[:count])
+        left = room - get_cwidth(tail)
+        if get_cwidth(row) <= left or left >= LEAST_QUEUED_CELLS or (keeps_first and count == 1):
+            return f"{clipped_cells(row, max(left, 1))}{tail}"[:room]
+    return row[:room]
 
 
 def status_parts(frame: int, seconds: float, label: str, tokens: int, room: int) -> tuple[str, str, str]:
@@ -966,7 +1010,7 @@ class Interface:
 
     def ask_for_help(self) -> None:
         self.close_shortcuts()
-        self.submit(HELP_COMMAND)
+        self.submit(at_once.HELP_COMMAND)
 
     def holds_the_draft(self) -> bool:
         return self.is_choosing() or self.browser is not None or self.sliding is not None
@@ -1011,6 +1055,15 @@ class Interface:
         self.transcript.follow()
         self.redraw()
         return True
+
+    def put_up(self, title: str, lines: list[str]) -> None:
+        panel = TextPanel(title, lines, lambda: max(self.room() - 2 - 2 * PANEL_PADDING, 1))
+        while not self.leaving:
+            if self.question is None and self.sliding is None:
+                self.browser = panel
+                self.redraw()
+                return
+            time.sleep(POLL_SECONDS)
 
     def close_browser(self) -> None:
         self.browser = None
@@ -1123,6 +1176,10 @@ class Interface:
         return self.messages.texts()
 
     def submit(self, text: str) -> None:
+        shown_lines = getattr(self.host, "shown_lines", None)
+        if self.busy and shown_lines is not None and at_once.is_shown_at_once(text):
+            threading.Thread(target=lambda: self.put_up(text, shown_lines(text)), daemon=True).start()
+            return
         with self.lock:
             self.messages.put(text, busy=self.busy)
 
@@ -1368,8 +1425,8 @@ class Interface:
 
     def open_question(self, text: str, choices, searchable: bool = False, start: str | None = None) -> None:
         self.begin_pause()
-        self.browser = None
         self.question = Question(text, list(choices), opened_at=self.clock(), searchable=searchable)
+        self.browser = None
         self.drop_completions_under_question()
         if start is not None and start in self.question.keys():
             self.question.selected = self.question.keys().index(start)
@@ -1409,8 +1466,8 @@ class Interface:
 
     def line(self, text: str) -> str:
         self.begin_pause()
-        self.browser = None
         self.question = Question(text, [])
+        self.browser = None
         self.in_loop(self.take_the_box)
         try:
             return self.wait_answer() or ""
@@ -1502,7 +1559,7 @@ class Interface:
         body = []
         for text, _number in browser.window(self.choice_rows(BROWSER_ROWS)):
             body.append([("class:selected" if text.startswith(POINTER) else "", clipped_cells(text, inner))])
-        return lines_to_fragments(panel_lines(STEPS_TITLE, body, self.room()))
+        return lines_to_fragments(panel_lines(browser.title, body, self.room()))
 
     def slider_text(self):
         state = self.sliding
@@ -1531,11 +1588,16 @@ class Interface:
     def queued_text(self):
         room = self.room()
         texts = self.queued
-        hints = [""] * (len(texts) - 1) + [self.send_hint()]
-        rows = [queued_row(text, hint, room, self.sending) for text, hint in zip(texts, hints)]
+        rows = [queued_row(text, self.queued_hints(text, number == len(texts)), room, self.sending)
+                for number, text in enumerate(texts, 1)]
         if self.messages.held:
             rows.append(HELD_HINT[:room])
         return [("class:dim", "\n".join(rows))]
+
+    def queued_hints(self, text: str, is_last: bool) -> list[str]:
+        waits = self.busy and not self.sending and not conversation.is_plain_text(text)
+        hints = [WAITS_HINT] if waits else []
+        return hints + [hint for hint in [self.send_hint()] if is_last and hint]
 
     def send_hint(self) -> str:
         if not self.takes_sends():
@@ -1601,8 +1663,9 @@ class Interface:
             return [("class:dim", QUIT_HINT)]
         if self.wants_line:
             return [("class:dim", LINE_HINT)]
-        if self.browser is not None:
-            return [("class:dim", fitted_hint(BROWSER_HINT, SHORT_BROWSER_HINT, room))]
+        browser = self.browser
+        if browser is not None:
+            return [("class:dim", fitted_hint(*browser.hints, room))]
         if self.question is not None and self.question.searchable:
             return [("class:dim", fitted_hint(SEARCH_HINT, SHORT_SEARCH_HINT, room))]
         if self.question is not None:

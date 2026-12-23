@@ -11,11 +11,11 @@ from arty_cli import rules
 from arty_cli import (agent, brain, checks, claims, context, contract, handoff, learned, memory, mentions, models, offering,
                       own_files, permissions, plan_build, plans, prompts, providers, prune, receipts, remote, sandbox, sessions, settings, skills, speed,
                       tools, turn_revert, wake)
+from arty_cli.at_once import HELP_MARK
 from arty_cli.screen import ERROR_MARK
 
 NOTE_MARK = "#"
 SHELL_MARK = "!"
-HELP_MARK = "?"
 SUMMARY_LEAD = "Carry on from this summary of our conversation so far:"
 SUMMARY_HEADING = "Summary of our conversation so far:"
 SUMMARY_ACK = "Got it, carrying on from there."

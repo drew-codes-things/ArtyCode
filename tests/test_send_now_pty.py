@@ -115,3 +115,20 @@ def test_ctrl_x_sends_a_queue_held_by_escape(chat):
     terminal.type(CTRL_X)
     request_after_the_send(terminal, brain)
     leave(terminal)
+
+
+def test_a_command_that_only_shows_something_opens_while_the_reply_streams_on(chat):
+    terminal, brain = chat
+    send_line(terminal, STREAM_REQUEST)
+    assert terminal.sees("tick tick")
+    send_line(terminal, "/status")
+    assert terminal.sees("Mode: allow-all"), terminal.shown[-1500:]
+    terminal.type(ESCAPE)
+    terminal.read_for(1.0)
+    assert not brain.dropped.is_set()
+    send_line(terminal, "/mode auto-edit")
+    assert terminal.sees("queued: /mode auto-edit · runs after this request"), terminal.shown[-800:]
+    terminal.type(CTRL_X)
+    assert wait_until(terminal, brain.dropped.is_set)
+    assert terminal.sees("Mode: auto-edit"), terminal.shown[-800:]
+    leave(terminal)
