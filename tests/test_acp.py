@@ -1,4 +1,5 @@
 import contextlib
+import io
 import json
 import os
 import random
@@ -14,7 +15,7 @@ import pytest
 
 from arty_cli import (acp_mcp, acp_request, acp_server, acp_sessions, acp_terminal, acp_wire, agent, asked_call, auto_watch,
                        docked, extras, mcp, permissions, remote, settings, tools, view)
-from tests.acp_client import FakeClient, StreamingBrain, hang_forever
+from tests.acp_client import WAIT_SECONDS, FakeClient, StreamingBrain, hang_forever, raise_interrupt_in
 from tests import fake_http_mcp
 from tests.portable import python_call
 from tests.scaling import assert_grows_linearly
@@ -1704,6 +1705,46 @@ def test_a_message_after_a_write_cut_short_starts_on_a_fresh_line():
     lines = [line for line in os.fdopen(read_end, "rb").read().split(b"\n") if line]
     assert json.loads(lines[-1])["method"] == "after"
     assert len(lines) == 2
+
+
+def write_noting_an_interrupt(writer: acp_wire.FrameWriter, message: dict, interrupted: threading.Event) -> None:
+    try:
+        writer.write(message)
+    except KeyboardInterrupt:
+        interrupted.set()
+
+
+def test_an_interrupt_during_the_write_of_a_whole_message_puts_no_empty_line_before_the_next():
+    read_end, write_end = os.pipe()
+    writer = acp_wire.FrameWriter(os.fdopen(write_end, "wb"))
+    interrupted = threading.Event()
+    big = {"method": "big", "params": {"text": "x" * 2_000_000}}
+    writing = threading.Thread(target=write_noting_an_interrupt, args=(writer, big, interrupted), daemon=True)
+    writing.start()
+    with os.fdopen(read_end, "rb", buffering=0) as sent:
+        begun = sent.read(1)
+        raise_interrupt_in(writing)()
+        lines = io.BufferedReader(sent)
+        assert json.loads(begun + lines.readline()) == {"jsonrpc": "2.0", **big}
+        assert interrupted.wait(WAIT_SECONDS)
+        writer.notify("after", {"n": 1})
+        assert json.loads(lines.readline())["method"] == "after"
+        writer.stream.close()
+
+
+def test_an_interrupt_during_the_flush_of_a_whole_message_puts_no_empty_line_before_the_next():
+    class InterruptedOnce(io.BytesIO):
+        interrupts = [KeyboardInterrupt]
+
+        def flush(self) -> None:
+            if self.interrupts:
+                raise self.interrupts.pop()
+
+    writer = acp_wire.FrameWriter(InterruptedOnce())
+    with pytest.raises(KeyboardInterrupt):
+        writer.notify("first", {})
+    writer.notify("after", {})
+    assert [json.loads(line)["method"] for line in writer.stream.getvalue().splitlines()] == ["first", "after"]
 
 
 def test_a_stalled_editor_cannot_hold_up_the_teardown_writes_forever():

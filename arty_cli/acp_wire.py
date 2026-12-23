@@ -1,9 +1,12 @@
 import contextlib
 import json
 import math
+import operator
 import re
 import signal
 import threading
+from collections import deque
+from functools import partial
 
 from arty_cli import view
 
@@ -110,11 +113,15 @@ def sendable(value):
     return value
 
 
+def run_unbroken(*steps) -> None:
+    deque(map(operator.call, steps), maxlen=0)
+
+
 class FrameWriter:
     def __init__(self, stream):
         self.stream = stream
         self.lock = threading.Lock()
-        self.dirty = False
+        self.unfinished: list[bool] = []
         self.limit_seconds: float | None = None
         self.abandoned = False
 
@@ -147,13 +154,9 @@ class FrameWriter:
     def send(self, data: bytes) -> None:
         with self.lock, interrupts_held():
             try:
-                if self.dirty:
-                    self.stream.write(b"\n")
-                    self.dirty = False
-                self.dirty = True
-                self.stream.write(data)
-                self.stream.flush()
-                self.dirty = False
+                lead = b"\n" if self.unfinished else b""
+                run_unbroken(partial(self.unfinished.append, True), partial(self.stream.write, lead + data),
+                             self.unfinished.clear, self.stream.flush)
             except (BrokenPipeError, ValueError, OSError) as error:
                 raise ClientGone(f"the client closed the connection: {error}") from None
 
