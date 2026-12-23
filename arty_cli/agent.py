@@ -634,7 +634,7 @@ def finishing(screen, what: str):
 def write_under_way(name: str, arguments: dict) -> str:
     if name in tools.CHANGING_TOOLS:
         return EDIT
-    is_git_step = name == "run_command" and permissions.writes_with_git(str(arguments.get("command") or ""))
+    is_git_step = name == "run_command" and permissions.git_writes_in(str(arguments.get("command") or ""))
     return GIT_STEP if is_git_step else ""
 
 

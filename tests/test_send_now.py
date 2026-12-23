@@ -480,7 +480,13 @@ def test_a_plain_command_is_stopped_with_its_processes(project):
 
 
 @pytest.mark.parametrize("command, writes", [
-    ("git commit -m one", True), ("cd src && git merge topic", True), ('git commit -m "$(cat note)"', True),
+    ("git commit -m one", True), ("cd src && git merge topic", True),
+    ('git commit -m "$(cat note)"', True), ("git add a.txt > log", True),
+    ("bash -c 'git commit -m one'", True), ('sh -c "git merge topic"', True),
+    ("env A=1 bash -c 'git commit -m one'", True), ("sudo -u me sh -c 'git commit -m one'", True),
+    ("sudo git commit -m one", True), ("ls && bash -c 'git commit -m one'", True),
+    ("ls; sh -c 'cd src && git add . && git commit -m one'", True),
+    ("bash -c 'git status'", False), ("sudo git log", False), ("bash -c 'echo git'", False), ("git --version", False),
     ("git status", False), ("git log --oneline | head", False), ("pytest -q", False), ("echo digit > a.txt", False)])
 def test_only_commands_that_write_with_git_count_as_a_git_step(command, writes):
     assert agent.write_under_way("run_command", {"command": command}) == (agent.GIT_STEP if writes else "")

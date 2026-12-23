@@ -37,6 +37,7 @@ RG_RUNNING_OPTIONS = ("--pre", "--hostname-bin")
 GIT_WRITING_OPTIONS = ("--output", "--ext-diff", "--exec-path")
 GIT_RUNNING_OPTIONS = ("--textconv", "--upload-pack", "--receive-pack", "--exec=", "--open-files-in-pager")
 GIT_NAMED = re.compile(r"\bgit\b")
+UNREAD_GIT_STEP = "git"
 GIT_CONFIG_OPTIONS = ("-c", "--config-env")
 GIT_GREP_PAGER_OPTION = "-O"
 GH_PROGRAM = "gh"
@@ -649,11 +650,12 @@ def is_read_only_git(arguments: list[str]) -> bool:
     return arguments[0] != "branch" or is_branch_listing(arguments[1:])
 
 
-def writes_with_git(command: str) -> bool:
-    pieces = [words_of(text) for _joiner, text in command_pieces(command)]
-    if not pieces:
-        return bool(GIT_NAMED.search(command)) and not is_read_only_command(command)
-    return any(not is_read_only_git(git_global_options(run.arguments).rest) for words in pieces for run in git_runs_in(words))
+def git_writes_in(command: str) -> list[str]:
+    runs = [words for words in auto_runs(command) if program_name(words[0].lstrip("\\")) == admin.GIT_PROGRAM]
+    given = [git_global_options(words[1:]).rest for words in runs]
+    writes = [words[0] for words in given if words and not is_read_only_git(words)]
+    is_unreadable = not command_pieces(command)
+    return writes or ([UNREAD_GIT_STEP] if is_unreadable and GIT_NAMED.search(command) else [])
 
 
 def git_option_runs_or_writes(arguments: list[str]) -> bool:
