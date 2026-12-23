@@ -257,6 +257,18 @@ def test_a_stopped_helper_starts_nothing_more_from_the_same_reply(watched):
     assert not (workspace.root / "a.txt").exists() and holds.held == []
 
 
+def test_your_own_commit_is_finished_shown_and_told_like_any_other(project):
+    committed_project(project)
+    (project / "a.txt").write_text("beta\n")
+    line, session = sent_during(project, ScriptedBrain([]), begun_when_exists(project / "started"),
+                                f"!{COMMIT} && echo landed", session_for)
+    assert "finishing the commit, then sending" in line and "landed\n\n[exit code 0]" in session.terminal.out.getvalue()
+    assert "Stopped." not in session.terminal.err.getvalue()
+    told = [str(message["content"]) for message in session.messages]
+    assert any("landed\n\n[exit code 0]" in content for content in told)
+    assert git(project, "log", "--format=%s").split() == ["one", "start"]
+
+
 def test_a_write_begun_while_a_send_waits_is_told_on_the_line_and_waited_for(started):
     interface, typed = started
     with interface.working(), interface.interruptible():

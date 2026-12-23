@@ -100,7 +100,7 @@ class Session(Conversation):
     moving_to = None
 
     def run_shell(self, command: str) -> None:
-        with self.terminal.stoppable(), self.finishing_first(command):
+        with self.finishing_first(command), self.terminal.stoppable():
             output = tools.run("run_command", {"command": command}, self.workspace)
         self.terminal.show_output(output + "\n")
         self.messages.append({"role": "user", "content": f"{SHELL_LEAD}{command}` myself. Output:)\n{output}"})
