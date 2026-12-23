@@ -48,7 +48,7 @@ class Command:
 
 
 def command_files(folder: Path) -> list[Path]:
-    return sorted(folder.glob("*.md")) if folder.is_dir() else []
+    return sorted(folder.glob("*.md")) if not own_files.is_locked(folder) and folder.is_dir() else []
 
 
 def by_name(texts: dict[Path, str], source: str) -> dict[str, Command]:
@@ -65,7 +65,7 @@ def project_texts(workspace) -> dict[Path, str]:
 
 def find(workspace, personal_folder: Path, include_project: bool = True) -> dict[str, Command]:
     found = {name: Command(name, template, BUILT_IN_SOURCE) for name, template in BUILT_IN.items()}
-    mine = command_files(Path(personal_folder) / COMMAND_FOLDER)
+    mine = own_files.readable(workspace, Path(personal_folder) / COMMAND_FOLDER, command_files)
     found.update(by_name({path: path.read_text(encoding="utf-8", errors="replace") for path in mine}, "yours"))
     if include_project:
         found.update(by_name(project_texts(workspace), PROJECT_SOURCE))

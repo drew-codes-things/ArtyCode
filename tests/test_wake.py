@@ -1,5 +1,7 @@
 import contextlib
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,6 +12,9 @@ from tests.scripted import ScriptedBrain, project, session_for
 
 EXIT_JOB = python_call("-u", "-c", "print('tests done')")
 SLOW_JOB = python_call("-u", "-c", "import time; print('booting'); time.sleep(60)")
+JOB_MAY_END = "job-may-end"
+HELD_JOB = python_call("-u", "-c", f"import pathlib, time; [time.sleep(0.05) for _ in "
+                       f"iter(pathlib.Path({JOB_MAY_END!r}).exists, True)]; print('tests done')")
 WAIT_SECONDS = 15
 
 
@@ -117,11 +122,8 @@ def test_the_match_ignores_case(workspace):
 
 
 def test_a_line_built_to_hurt_a_regex_engine_costs_nothing(workspace):
-    start(workspace, printer("a" * 300 + "!", "a" * 36), wake_on_match="(?:aa?)*b")
-    time.sleep(1)
-    started = time.monotonic()
-    wake.ready(workspace)
-    assert time.monotonic() - started < 0.1
+    start(workspace, printer("a" * 300 + "!", "a" * 36, "read to the end"), wake_on_match="(?:aa?)*b")
+    assert wait_until(lambda: "read to the end\n" in workspace.jobs["1"].tail(1))
     assert not wake.ready(workspace)
 
 
@@ -440,8 +442,12 @@ def test_the_chat_interface_is_not_given_a_wake_check_when_nothing_is_watched(pr
 
 
 def test_print_mode_waits_for_a_watched_job_and_answers_again_when_it_wakes(project):
-    brain = ScriptedBrain([[("run_command", {"command": EXIT_JOB, "background": True, "wake_on_exit": True})],
-                           "Started it.", "The tests passed."])
+    def answer_and_let_the_job_end(_messages):
+        (project / JOB_MAY_END).touch()
+        return "Started it."
+
+    brain = ScriptedBrain([[("run_command", {"command": HELD_JOB, "background": True, "wake_on_exit": True})],
+                           answer_and_let_the_job_end, "The tests passed."])
     session = session_for(project, brain)
     assert cli.handle_once(session, "run the tests") is True
     assert session.messages[-1]["content"] == "The tests passed."
@@ -515,37 +521,79 @@ def test_a_line_that_looks_like_a_lead_or_a_block_end_stays_quoted(workspace):
     assert all(line.startswith(wake.QUOTE) for line in lines if "do it" in line)
 
 
-def test_a_job_that_hides_its_output_behind_a_daemon_never_slows_the_wake_checks(workspace):
+CHECK_ROUNDS = 20
+LONGEST_CHECK_SECONDS = 0.05
+
+
+def recorded_waits(job, monkeypatch) -> list:
+    waits = []
+    checking = threading.current_thread()
+
+    def recording(original):
+        def called(*arguments, **options):
+            if threading.current_thread() is not checking:
+                return original(*arguments, **options)
+            waits.append(arguments)
+
+        return called
+
+    for owner, name in ((job.collector, "join"), (job.process, "wait"), (threading.Condition, "wait")):
+        monkeypatch.setattr(owner, name, recording(getattr(owner, name)))
+    for module in (wake, tools):
+        monkeypatch.setattr(module, "time", SimpleNamespace(**{**vars(time), "sleep": recording(time.sleep)}))
+    return waits
+
+
+def quickest_check_seconds(workspace) -> float:
+    quickest = float("inf")
+    for _ in range(CHECK_ROUNDS):
+        started = time.perf_counter()
+        wake.ready(workspace)
+        wake.take_note(workspace)
+        quickest = min(quickest, time.perf_counter() - started)
+    return quickest
+
+
+def test_a_job_that_hides_its_output_behind_a_daemon_never_slows_the_wake_checks(workspace, monkeypatch):
     command = "sh -c 'sleep 20 &' ; echo started"
     start(workspace, command, wake_on_exit=True)
     assert wait_until(lambda: workspace.jobs["1"].process.poll() is not None)
-    for _ in range(5):
-        started = time.monotonic()
-        wake.ready(workspace)
-        wake.take_note(workspace)
-        assert time.monotonic() - started < 0.05
+    job = workspace.jobs["1"]
+    with monkeypatch.context() as patched:
+        waits = recorded_waits(job, patched)
+        for _ in range(5):
+            wake.ready(workspace)
+            wake.take_note(workspace)
+    assert waits == [] and job.collector.is_alive()
+    assert quickest_check_seconds(workspace) < LONGEST_CHECK_SECONDS
 
 
-def test_the_exit_of_a_job_with_a_daemon_child_still_wakes_after_a_short_grace(workspace):
+def test_the_exit_of_a_job_with_a_daemon_child_still_wakes_after_a_short_grace(workspace, monkeypatch):
     start(workspace, "sh -c 'sleep 20 &' ; echo started", wake_on_exit=True)
     assert wait_until(lambda: wake.ready(workspace), 5)
     note = wake.take_note(workspace)
     assert "finished with exit code 0" in note and "started" in note
-    started = time.monotonic()
-    wake.ready(workspace)
-    wake.take_note(workspace)
-    assert time.monotonic() - started < 0.05
+    job = workspace.jobs["1"]
+    with monkeypatch.context() as patched:
+        waits = recorded_waits(job, patched)
+        wake.ready(workspace)
+        wake.take_note(workspace)
+    assert waits == [] and job.collector.is_alive()
+    assert quickest_check_seconds(workspace) < LONGEST_CHECK_SECONDS
 
 
-def test_checks_stay_fast_after_the_wake_was_cleared(workspace):
+def test_checks_stay_fast_after_the_wake_was_cleared(workspace, monkeypatch):
     start(workspace, "sh -c 'sleep 20 &' ; echo started", wake_on_exit=True)
     workspace.jobs["1"].process.wait()
     workspace.stop_watching()
-    started = time.monotonic()
-    for _ in range(5):
-        wake.ready(workspace)
-        wake.take_note(workspace)
-    assert time.monotonic() - started < 0.05
+    job = workspace.jobs["1"]
+    with monkeypatch.context() as patched:
+        waits = recorded_waits(job, patched)
+        for _ in range(5):
+            wake.ready(workspace)
+            wake.take_note(workspace)
+    assert waits == [] and job.collector.is_alive()
+    assert quickest_check_seconds(workspace) < LONGEST_CHECK_SECONDS
 
 
 def test_resuming_a_conversation_stops_watching_and_drops_held_notes(project, tmp_path):

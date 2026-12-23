@@ -14,7 +14,7 @@ from urllib.parse import unquote, urlparse
 
 from arty_cli import __version__, attachments, cli, permissions, remote, rules
 from arty_cli.acp_mcp import editor_servers
-from arty_cli.acp_sessions import Factory, SetupFailed, mode_state, modes_up_to
+from arty_cli.acp_sessions import Factory, RulesRefused, SetupFailed, mode_state, modes_up_to
 from arty_cli.acp_terminal import AcpTerminal
 from arty_cli.acp_wire import (AUTH_REQUIRED, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, MAX_FRAME_BYTES,
                                METHOD_NOT_FOUND, SESSION_NOT_FOUND, ClientGone, FrameReader, FrameTooLarge,
@@ -28,6 +28,8 @@ TEARDOWN_WRITE_SECONDS = 2.0
 STOP_END_TURN, STOP_CANCELLED = "end_turn", "cancelled"
 CLOSED = object()
 FILE_SCHEME = "file"
+DRIVE_IN_A_LINK = re.compile(r"/[A-Za-z]:/")
+THIS_COMPUTER_IN_A_LINK = ("", "localhost")
 NEEDS_INITIALIZE = "send initialize before anything else"
 MAX_OPEN_SESSIONS = 8
 SESSION_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -138,6 +140,9 @@ def parsed_options(argv: list[str]) -> argparse.Namespace:
                         help="built-in working rules: on (told and checked), tell-only or off")
     parser.add_argument("--sandbox", action="store_true",
                         help="run commands in a sandbox: only the project folder is writable, no network")
+    parser.add_argument(permissions.SESSION_RULES, action="append", default=[], metavar="JSON",
+                        help="extra ask and deny rules for these sessions, a JSON list written like permissions.rules in "
+                             "settings.json: they only tighten the saved rules and are never saved")
     return parser.parse_args(argv)
 
 
@@ -162,13 +167,23 @@ def session_id_from(params: dict) -> str:
     return found
 
 
+def path_in_link(parts) -> str | None:
+    path = unquote(parts.path)
+    if sys.platform != "win32":
+        return path
+    on_a_drive_here = parts.netloc.lower() in THIS_COMPUTER_IN_A_LINK and DRIVE_IN_A_LINK.match(path)
+    return path[1:] if on_a_drive_here else None
+
+
 def file_in_project(uri: str, root: Path) -> str | None:
     parts = urlparse(uri)
     if parts.scheme != FILE_SCHEME:
         return None
-    path = Path(unquote(parts.path))
+    named = path_in_link(parts)
+    if named is None:
+        return None
     try:
-        return path.resolve().relative_to(root).as_posix()
+        return Path(named).resolve().relative_to(root).as_posix()
     except (ValueError, OSError):
         return None
 
@@ -538,6 +553,8 @@ class Server:
             session, closer = self.factory.assemble(folder, saved, terminal, servers)
         except SetupFailed as error:
             raise RpcError(AUTH_REQUIRED, str(error)) from None
+        except RulesRefused as error:
+            raise RpcError(INVALID_PARAMS, str(error)) from None
         flags = Flags()
         terminal.turn_gate = TurnGate(self, flags)
         found = Open(session, terminal, closer, flags)

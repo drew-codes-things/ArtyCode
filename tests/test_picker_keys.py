@@ -1,6 +1,7 @@
-import time
-
 import pytest
+from prompt_toolkit.buffer import CompletionState
+from prompt_toolkit.completion import Completion
+from prompt_toolkit.document import Document
 
 from arty_cli import models, tui, view
 from tests.test_tui import (BACKSPACE, CTRL_C, CTRL_O, DOWN, END, ESCAPE, HOME, PAGE_DOWN, PAGE_UP, PASTE_END,
@@ -129,20 +130,19 @@ def test_a_typed_number_still_switches_through_the_same_path(tmp_path, monkeypat
     assert client.model == "own/Paint"
 
 
+def put_up_a_completion_menu(interface):
+    interface.buffer.complete_state = CompletionState(Document("/model"), [Completion("/model")])
+
+
 def test_a_question_opening_cancels_a_completion_menu_under_it(started):
-    interface, typed = started
-    interface.host.models = lambda: tui_models()
-    typed.send_text("/model")
-    assert until(lambda: typed_text(interface) == "/model")
-    until(lambda: interface.buffer.complete_state is not None, 2)
+    interface, _typed = started
+    put_up_a_completion_menu(interface)
+    assert interface.menu_is_open()
     interface.open_question("Run it?", [("y", "yes"), ("n", "no")])
-    time.sleep(0.4)
     assert interface.buffer.complete_state is None
-
-
-def tui_models():
-    from tests.test_tui import MODELS
-    return MODELS
+    put_up_a_completion_menu(interface)
+    interface.buffer.on_completions_changed.fire()
+    assert interface.buffer.complete_state is None
 
 
 def type_draft(interface, typed, text):

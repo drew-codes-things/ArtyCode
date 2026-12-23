@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from arty_cli import own_files
-from arty_cli.origins import LOOPBACK_HOSTS
+from arty_cli.origins import LOOPBACK_HOSTS, is_same_address
 from arty_cli.remote_model import (TEXT_TOOL_FORMAT, THINKING_CHOICES, TOOL_FORMAT_CHOICES, ModelOverride,
                                    merged_profile)
 
@@ -32,11 +32,12 @@ OPTIONAL_SETTINGS = ("context_tokens", "max_command_seconds", "search_with", "fi
                      "plan_model", "build_model")
 PROJECT_SETTINGS = Path(".arty") / "settings.json"
 GLOB_CHARACTERS = "*?["
-NOT_STORED = ("project_model_overrides",)
+NOT_STORED = ("project_model_overrides", "key_addresses", "secret_addresses")
 MOST_TEMPERATURE = 2
 SWITCHED_ON = ("on", "true", "yes", "1")
 SWITCHED_OFF = ("off", "false", "no", "0")
 LEGACY_SERVER_NAME = "outside"
+OUTSIDE_FIELDS = ("outside_url", "outside_key", "outside_protocol")
 SERVER_NAME = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 TEMPORARY_NAME_BYTES = 8
 REPLACE_ATTEMPTS = 20
@@ -106,6 +107,8 @@ class Settings:
     build_model: str = ""
     update_notice: str = ""
     skipped_update: str = ""
+    key_addresses: tuple[str, ...] | None = None
+    secret_addresses: tuple[str, ...] | None = None
 
     def is_ready(self) -> bool:
         return self.has_arty() or self.has_outside()
@@ -117,7 +120,7 @@ class Settings:
         return bool(self.servers())
 
     def has_legacy_server(self) -> bool:
-        return bool(self.outside_url and self.outside_key)
+        return bool(self.outside_url and (self.outside_key or is_on_this_computer(self.outside_url)))
 
     def servers(self) -> tuple[RemoteServer, ...]:
         named = {server.name for server in self.remote_servers}
@@ -142,7 +145,8 @@ class Settings:
         return not self.remote_servers and self.has_legacy_server()
 
     def is_legacy(self, server: RemoteServer) -> bool:
-        return server.name == LEGACY_SERVER_NAME and not any(each.name == server.name for each in self.remote_servers)
+        named = any(each.name == server.name for each in self.remote_servers)
+        return server.name == LEGACY_SERVER_NAME and (not named or server.url == self.outside_url)
 
     def with_server(self, server: RemoteServer) -> "Settings":
         if any(each.name == server.name for each in self.remote_servers):
@@ -222,9 +226,9 @@ def profiles_matching(profiles: tuple[ModelOverride, ...], model: str) -> list[M
 
 
 def stored_object(path: Path, root: Path | None = None) -> dict:
-    if not path.exists():
-        return {}
     try:
+        if not own_files.is_there(path):
+            return {}
         stored = json.loads(own_files.settings_text(path, root))
     except (OSError, ValueError) as error:
         raise SettingsError(f"Can't read the settings in {path}: {error}") from None
@@ -323,15 +327,56 @@ def model_was_chosen(path: Path | None = None, environ=os.environ) -> bool:
     return bool(environ.get(ENVIRONMENT_NAMES["model"]) or saved.get("model"))
 
 
+def key_not_sent_elsewhere() -> SettingsError:
+    return SettingsError(f"{ENVIRONMENT_NAMES['outside_url']} names another address than the saved server "
+                         f"{LEGACY_SERVER_NAME!r}, and the saved key is not sent there. Set "
+                         f"{ENVIRONMENT_NAMES['outside_key']} too, or unset {ENVIRONMENT_NAMES['outside_url']}.")
+
+
+def without_key_for_another_address(saved: Settings, given: dict) -> Settings:
+    if not saved.outside_key or is_same_address(given.get("outside_url", saved.outside_url), saved.outside_url):
+        return saved
+    is_named = any(server.name == LEGACY_SERVER_NAME for server in saved.remote_servers)
+    if not is_named and "outside_key" not in given and not is_on_this_computer(given["outside_url"]):
+        raise key_not_sent_elsewhere()
+    return replace(saved, outside_key="", outside_protocol="")
+
+
+def with_environment_server(loaded: Settings, given: dict) -> Settings:
+    saved = next((server for server in loaded.remote_servers if server.name == LEGACY_SERVER_NAME), None)
+    if saved is None or not any(name in given for name in OUTSIDE_FIELDS):
+        return loaded
+    url = given.get("outside_url", saved.url)
+    kept = saved if is_same_address(url, saved.url) else RemoteServer(LEGACY_SERVER_NAME, url, "")
+    server = replace(kept, url=url, key=given.get("outside_key", kept.key),
+                     protocol=given.get("outside_protocol", kept.protocol))
+    if not server.is_valid():
+        raise key_not_sent_elsewhere()
+    return loaded.with_server(server)
+
+
+def addresses_among(*urls: str) -> tuple[str, ...]:
+    return tuple(url for url in urls if url)
+
+
+def with_places_for_saved_secrets(loaded: Settings, saved: Settings, given: dict) -> Settings:
+    key_places = addresses_among(saved.base_url, saved.remote_url)
+    secret_places = addresses_among(saved.remote_url)
+    return replace(loaded, key_addresses=None if "api_key" in given else key_places,
+                   secret_addresses=None if "access_client_secret" in given else secret_places)
+
+
 def load(path: Path | None = None, environ=os.environ) -> Settings:
     loaded = Settings(**without_retired_default(read_file(path or config_path(environ))))
     overrides = {name: environ[variable] for name, variable in ENVIRONMENT_NAMES.items() if environ.get(variable)}
-    return replace(loaded, **overrides)
+    kept = without_key_for_another_address(loaded, overrides)
+    placed = with_places_for_saved_secrets(replace(kept, **overrides), loaded, overrides)
+    return with_environment_server(placed, overrides)
 
 
 def with_project_profiles(config: Settings, root: Path, trusted: bool) -> Settings:
     path = Path(root) / PROJECT_SETTINGS
-    if not trusted or not path.exists():
+    if not trusted or own_files.is_locked(path) or not path.exists():
         return config
     return replace(config, project_model_overrides=stored_overrides_in(
         stored_object(path, root).get("model_overrides", []), path))
@@ -378,8 +423,12 @@ def save(settings: Settings, path: Path | None = None) -> Path:
     return asked
 
 
+def stored_settings(path: Path | None = None) -> Settings:
+    return Settings(**read_file(path or config_path()))
+
+
 def stored_servers(path: Path | None = None) -> tuple[RemoteServer, ...]:
-    return Settings(**read_file(path or config_path())).servers()
+    return stored_settings(path).servers()
 
 
 def remember_servers(servers: tuple[RemoteServer, ...], path: Path | None = None, **changes) -> Path:

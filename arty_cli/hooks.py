@@ -87,7 +87,7 @@ def apply_json(found: dict, event: str, outcome: Outcome) -> None:
 
 
 def read_settings(path: Path, root: Path | None = None) -> tuple[dict, list[str]]:
-    if not path.is_file():
+    if own_files.is_locked(path) or not path.is_file():
         return {}, []
     try:
         found = json.loads(own_files.settings_text(path, root))

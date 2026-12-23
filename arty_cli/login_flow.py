@@ -5,7 +5,7 @@ import webbrowser
 from dataclasses import replace
 from urllib.parse import urlparse
 
-from arty_cli import authorise, brain, local_servers, settings, webfetch
+from arty_cli import authorise, brain, local_servers, origins, settings
 from arty_cli.screen import Terminal
 
 FAILED = 1
@@ -25,6 +25,10 @@ BAD_SERVER_NAME = "A server name is 1 to 32 letters, digits, - or _."
 NO_SERVERS = "No outside servers are saved. Run `arty-cli login outside` to add one."
 PROTOCOL_WORDS = {brain.MESSAGES_PROTOCOL: "Messages API", brain.OPENAI_PROTOCOL: "OpenAI-compatible",
                   "": "kind checked when first used"}
+SECRET_PROMPT = "Send the saved Cloudflare Access secret to {url} too? y/N: "
+SECRET_KEPT_BACK = ("Nothing was saved. To log in there without that secret, take access_client_id and "
+                    "access_client_secret out of {path} first.")
+YES_ANSWERS = ("y", "yes")
 WEB_SCHEMES = ("http", "https")
 MAX_MODELS_SHOWN = 20
 
@@ -54,17 +58,14 @@ def reaches_the_internet(url: str) -> bool:
         found = {entry[4][0] for entry in socket.getaddrinfo(host, None)}
     except (socket.gaierror, UnicodeError):
         return False
-    return any(webfetch.is_public(address) for address in found)
+    return any(origins.leaves_home(address) for address in found)
 
 
 def arty_by_authorising(terminal: Terminal, current: settings.Settings) -> str:
     route = (brain.routes(replace(current, base_url="")) or brain.routes(current) or [None])[0]
     if route is None:
         raise authorise.AuthoriseError("Give at least one Arty brain address.")
-    if route.url.startswith("http://"):
-        if reaches_the_internet(route.url):
-            raise authorise.AuthoriseError(f"{route.url} is a public address over plain http, so the approval and "
-                                           "key could be read or swapped on the way. Use the https address instead.")
+    if origins.is_plain_http(route.url):
         terminal.note("Authorising over plain http: only do this on your own home network.", "error")
     request = authorise.start(route.url, route.headers)
     terminal.note(f"Approve this computer in Arty. The code is {request.user_code}", "accent")
@@ -81,7 +82,8 @@ def outside_address_problem(address: str) -> str:
     if parsed.username or parsed.password or parsed.query:
         return "Give the plain address, with no user, password or query in it."
     if parsed.scheme == "http" and reaches_the_internet(address):
-        return f"{address} is a public address over plain http, so the key could be read on the way. Use https."
+        return (f"{address} is a public address over plain http, so the key could be read on the way. Use https, "
+                "or its number on your home network (such as http://192.168.1.10:8081).")
     return ""
 
 
@@ -219,6 +221,28 @@ def explain_missing_address(terminal: Terminal, current: settings.Settings) -> i
     return FAILED
 
 
+def arty_addresses(current: settings.Settings) -> list[str]:
+    return [url for url in (current.base_url, current.remote_url) if url]
+
+
+def arty_address_problem(current: settings.Settings) -> str:
+    for url in arty_addresses(current):
+        problem = outside_address_problem(url)
+        if problem:
+            return f"ArtyCode can't log in to {origins.without_userinfo(url)}. {problem}"
+    return ""
+
+
+def may_send_saved_secret(terminal: Terminal, current: settings.Settings) -> bool:
+    stored = settings.stored_settings()
+    is_for_a_new_address = bool(stored.access_client_secret and current.remote_url
+                                and not origins.is_same_address(current.remote_url, stored.remote_url))
+    if not is_for_a_new_address or input(SECRET_PROMPT.format(url=current.remote_url)).strip().lower() in YES_ANSWERS:
+        return True
+    terminal.note(SECRET_KEPT_BACK.format(path=settings.config_path()), "error")
+    return False
+
+
 def login(terminal: Terminal) -> int:
     current = settings.load()
     if not knows_where_arty_is(current):
@@ -226,13 +250,22 @@ def login(terminal: Terminal) -> int:
     handler = chosen_login(terminal)
     if handler is outside_server:
         return outside_server(terminal)
+    problem = arty_address_problem(current)
+    if problem:
+        terminal.note(f"{problem} Nothing was saved.", "error")
+        return FAILED
+    if not may_send_saved_secret(terminal, current):
+        return FAILED
+    places = " and ".join(arty_addresses(current))
+    terminal.note(f"This login is for {places}, and its key is sent nowhere else.")
     try:
-        key = handler(terminal, current)
+        key = handler(terminal, replace(current, secret_addresses=None))
     except authorise.AuthoriseError as error:
         terminal.note(f"{error} Nothing was saved.", "error")
         return FAILED
     if not key:
         terminal.note("No key was given. Nothing was saved.", "error")
         return FAILED
-    terminal.note(f"Saved to {settings.remember(api_key=key)}. Arty answers from now on.", "green")
+    saved = settings.remember(api_key=key, base_url=current.base_url, remote_url=current.remote_url)
+    terminal.note(f"Saved to {saved}. Arty answers from now on.", "green")
     return 0

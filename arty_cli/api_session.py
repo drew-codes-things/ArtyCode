@@ -23,7 +23,7 @@ UNREADABLE = "A line from the server wasn't a JSON object, so it was left out."
 def kind_of(answers: dict) -> str:
     if permissions.AUTO_ANSWER in answers.values():
         return PLAN_KIND
-    if permissions.ALWAYS not in answers.values():
+    if permissions.ALWAYS not in answers.values() and answers != screen.EACH_TIME_ANSWERS:
         return KEEP_KIND
     return PERMISSION_KIND
 

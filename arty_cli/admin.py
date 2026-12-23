@@ -13,7 +13,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from arty_cli import safe_git, settings
+from arty_cli import link_safety, safe_git, settings
 
 ESCALATING_PROGRAMS = {"sudo", "su", "doas", "pkexec", "run0", "sudoedit", "gksudo", "gksu", "kdesu", "kdesudo",
                        "gsudo", "runas", "runuser", "sg", "newgrp", "calife"}
@@ -1244,10 +1244,10 @@ def is_trusted_path(path: str, writable: list[Path], hops: int = 0) -> bool:
     current = Path(parts[0])
     for index, part in enumerate(parts[1:], start=1):
         step = current / part
-        if os.path.islink(step):
+        if link_safety.is_link(step):
             if not is_trusted_folder(real_place(str(current)), writable):
                 return False
-            target = Path(os.path.normpath(current / os.readlink(step)))
+            target = Path(os.path.normpath(current / link_safety.link_target(step)))
             return is_trusted_path(str(target.joinpath(*parts[index + 1:])), writable, hops + 1)
         current = step
     return is_trusted_folder(current.parent, writable)
@@ -1260,8 +1260,8 @@ def link_holders(path: str, hops: int = 0) -> list[Path]:
     current = Path(parts[0])
     for index, part in enumerate(parts[1:], start=1):
         step = current / part
-        if os.path.islink(step):
-            target = Path(os.path.normpath(current / os.readlink(step)))
+        if link_safety.is_link(step):
+            target = Path(os.path.normpath(current / link_safety.link_target(step)))
             return [real_place(str(current)), *link_holders(str(target.joinpath(*parts[index + 1:])), hops + 1)]
         current = step
     return []
@@ -1314,10 +1314,12 @@ def git_environment(environ=os.environ) -> dict:
 
 def enclosing_git_markers(root: Path) -> list[Path]:
     markers = [folder / GIT_FOLDER for folder in (Path(root), *Path(root).parents)]
-    return [marker for marker in markers if marker.is_dir() or marker.is_file()]
+    return [marker for marker in markers if os.path.isdir(marker) or os.path.isfile(marker)]
 
 
 def named_common_folder(own: Path) -> Path | None:
+    if not os.path.isfile(own / GIT_COMMON_FILE):
+        return None
     try:
         named = (own / GIT_COMMON_FILE).read_text(errors="replace").strip()
     except OSError:
@@ -1326,7 +1328,7 @@ def named_common_folder(own: Path) -> Path | None:
 
 
 def marked_git_folders(marker: Path) -> list[Path]:
-    own = real_place(str(marker)) if marker.is_dir() else linked_git_folder(marker)
+    own = real_place(str(marker)) if os.path.isdir(marker) else linked_git_folder(marker)
     if own is None:
         return []
     common = named_common_folder(own)
@@ -1338,25 +1340,47 @@ def git_folders_found(root: Path) -> list[Path]:
 
 
 def is_git_folder(folder: Path) -> bool:
-    marked = (folder / GIT_CONFIG).is_file() or (folder / GIT_COMMON_FILE).is_file()
-    return marked and (folder / GIT_HEAD_FILE).is_file()
+    marked = os.path.isfile(folder / GIT_CONFIG) or os.path.isfile(folder / GIT_COMMON_FILE)
+    return marked and os.path.isfile(folder / GIT_HEAD_FILE)
+
+
+def is_shut(folder: Path) -> bool:
+    try:
+        with os.scandir(folder):
+            pass
+        os.stat(os.path.join(folder, os.curdir))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError):
+        return True
+    return False
 
 
 def inner_git_folders(git_folder: Path) -> list[Path]:
     found = []
+
+    def keep_unlisted(error: OSError) -> None:
+        if is_shut(error.filename):
+            found.append(real_place(error.filename))
+
     for name in GIT_INNER_FOLDERS:
         inner = git_folder / name
-        if not inner.is_dir() or inner.is_symlink():
+        if not os.path.isdir(inner) or os.path.islink(inner):
             continue
-        for current, folders, _files in os.walk(inner):
-            if is_git_folder(Path(current)):
+        for current, folders, _files in os.walk(inner, onerror=keep_unlisted):
+            shut = is_shut(Path(current))
+            if shut or is_git_folder(Path(current)):
                 found.append(real_place(current))
+            if shut:
+                folders.clear()
             if len(found) >= MAX_GIT_SEARCH_FOLDERS:
                 return found
     return found
 
 
 def linked_git_folder(marker: Path) -> Path | None:
+    if not os.path.isfile(marker):
+        return None
     try:
         named = marker.read_text(errors="replace").strip()
     except OSError:
@@ -1416,7 +1440,7 @@ def git_marker_folder(entry: os.DirEntry) -> Path | None:
 
 
 def small_file_start(path: Path, limit: int) -> bytes | None:
-    handle = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    handle = link_safety.opened_to_read(path)
     try:
         return os.read(handle, limit) if stat.S_ISREG(os.fstat(handle).st_mode) else None
     finally:
@@ -1744,7 +1768,7 @@ def expanded_at(text: str, index: int, known: dict) -> tuple[str, int]:
 
 
 def with_variables(text: str, known: dict) -> str:
-    text, pieces, index = HOME_TILDE.sub(known["HOME"] + "/", text), [], 0
+    text, pieces, index = HOME_TILDE.sub(lambda found: known["HOME"] + "/", text), [], 0
     while index < len(text):
         if text[index] != "$":
             pieces.append(text[index])
@@ -1807,14 +1831,14 @@ def noted_mention(word: str, sources: bool, sourced: bool, reading: StartFileRea
     if GLOB_PATTERN.search(word):
         reading.folders.append(glob_folder(word))
         return None
-    if place.is_dir():
+    if os.path.isdir(place):
         if sources:
             reading.folders.append(place)
         return None
     reading.files.append(place)
-    if sourced and not place.exists():
+    if sourced and not os.path.exists(place):
         reading.folders.append(nearest_existing_folder(place))
-    return place if place.is_file() else None
+    return place if os.path.isfile(place) else None
 
 
 def read_start_text(place: Path, home: Path, known: dict, reading: StartFileReading) -> list[tuple[Path, dict]]:
@@ -1864,7 +1888,7 @@ def read_start_files(home: Path, environ=os.environ) -> StartFileReading:
 
 
 def nearest_existing_folder(place: Path) -> Path:
-    return next((folder for folder in place.parents if folder.is_dir()), Path(place.anchor))
+    return next((folder for folder in place.parents if os.path.isdir(folder)), Path(place.anchor))
 
 
 def is_too_big(place: Path) -> bool:

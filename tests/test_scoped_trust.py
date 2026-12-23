@@ -90,6 +90,20 @@ def test_a_small_tree_with_no_notes_is_complete_and_asks_nothing(project):
     assert cli.has_project_setup(tools.Workspace(project)) is False
 
 
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a folder this account cannot open")
+@pytest.mark.parametrize("bits", [0, 0o444, 0o600])
+def test_a_locked_subfolder_does_not_stop_the_start_and_the_rest_is_still_checked(project, pathlib_checks, bits):
+    make_folder(project, "web")
+    locked = make_folder(project, "locked", "LOCKED rule.\n")
+    locked.chmod(bits)
+    try:
+        assert cli.has_project_setup(tools.Workspace(project)) is True
+        assert [path.parent.name for path in memory.scan_nested_notes(project).files] == ["web"]
+        assert memory.scoped_note_files(project, [locked / "file.txt"]) == []
+    finally:
+        locked.chmod(0o700)
+
+
 def test_a_folder_nobody_was_asked_about_is_allowed_but_not_trusted(project, tmp_path):
     workspace = tools.Workspace(project)
     terminal = cli.Terminal(io.StringIO(), io.StringIO())
@@ -237,7 +251,7 @@ def start_flow(project, tmp_path, answer=None, interactive=True, monkeypatch=Non
 def test_the_trust_record_keeps_each_approved_nested_note_with_its_hash(project, tmp_path, monkeypatch):
     folder = make_folder(project, "api")
     _workspace, personal, _terminal, trusted, approved = start_flow(project, tmp_path, "y", monkeypatch=monkeypatch)
-    assert trusted and approved == {str((folder / "AGENTS.md").resolve()): hashlib.sha256(b"NOTE rule.\n").hexdigest()}
+    assert trusted and approved == {str((folder / "AGENTS.md").resolve()): hashlib.sha256((folder / "AGENTS.md").read_bytes()).hexdigest()}
     assert memory.approved_notes(personal, project) == approved
 
 

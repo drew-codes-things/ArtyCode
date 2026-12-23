@@ -101,7 +101,7 @@ def test_an_unreachable_brain_is_a_relay_error_without_a_status():
 
 def test_the_relay_uses_the_brains_route_key_and_access_headers():
     class Client:
-        settings = type("Settings", (), {"api_key": "secret"})
+        settings = type("Settings", (), {"api_key": "secret", "key_addresses": None, "secret_addresses": None})
 
         def pick_route(self):
             return brain.Route("https://arty.example/v1/", {"CF-Access-Client-Id": "id"})

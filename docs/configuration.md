@@ -27,6 +27,23 @@ a minute. `/model` marks a model the server lists as `"available": false` with "
 Arty's brain says one is offline), and a chat with a model the server answers with 503 `model_unavailable` says the model
 is offline right now instead of waiting and retrying.
 
+## Which address gets the saved key
+
+`arty-cli login` saves the address of your Arty brain (`base_url`, `remote_url`) with the key, and the saved key is sent
+only to an address in the settings file. When `ARTY_URL` or `ARTY_REMOTE_URL` names another one, the saved key is not
+sent there and ArtyCode says so: run `arty-cli login` to log in to that address, or set `ARTY_API_KEY` for it yourself. A
+key in `ARTY_API_KEY` is your own choice and is always used. The saved Cloudflare Access secret goes only to the saved
+`remote_url`; login asks before it is sent to a new one, and `ARTY_ACCESS_CLIENT_ID` with `ARTY_ACCESS_CLIENT_SECRET`
+replace it. A project's `.arty/settings.json` can't set an address.
+
+Over plain `http` a saved key is sent only to this computer or an address on your home network; login refuses any other
+`http` address. An IPv6 address counts as home when it is private or in the same network (/64) as this computer. A name
+that also leads to an address elsewhere is refused: use `https`, or the number of the server on your home network. Requests to such an address skip any proxy settings. The address on your network (`base_url`) must also prove it knows the key first, as before.
+
+If you logged in before addresses were saved and yours is only in `ARTY_URL` or `ARTY_REMOTE_URL`, run `arty-cli login`
+once more. With the address in the settings file nothing changes,
+unless it is an `http` address that also leads outside your home network.
+
 ## A model server on this computer
 
 `arty-cli login local` asks ports 1234, 1337, 5001, 8000, 8080 and 11434 on 127.0.0.1 for `/v1/models` (1.5 s each, at
@@ -66,7 +83,16 @@ all of them as `outside/<name>/<model>`; a server that can't be reached shows as
 
 A file written before servers had names, with `outside_url` and `outside_key` (and `ARTY_OUTSIDE_URL`,
 `ARTY_OUTSIDE_KEY`, `ARTY_OUTSIDE_PROTOCOL`), keeps working as one server named `outside` whose models are listed as
-`outside/<model>`. It is rewritten in the new form only when you add, update or remove a server.
+`outside/<model>`. It is rewritten in the new form only when you add, update or remove a server. Its saved key and
+protocol are used only for its saved address: an `ARTY_OUTSIDE_URL` with another address needs `ARTY_OUTSIDE_KEY` too,
+unless that server is on this computer.
+
+When a saved server in `remote_servers` is itself named `outside`, the `ARTY_OUTSIDE_*` variables win over it for that
+process only: the settings file is not changed, and the other saved servers stay as they are. Each variable replaces its
+own part, with one exception: an `ARTY_OUTSIDE_URL` that is not the saved address takes neither the saved key nor the
+saved protocol, so a saved key is never sent to another address. Give `ARTY_OUTSIDE_KEY` with it, unless the server is on
+this computer; without one ArtyCode stops with a message saying so. The model is not changed: name one that server has
+with `--model` or `ARTY_CLI_MODEL`.
 
 ## What ArtyCode works out for each remote model
 

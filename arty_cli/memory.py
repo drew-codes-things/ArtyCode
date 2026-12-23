@@ -12,6 +12,8 @@ SHARED_AGENT_FILE = "AGENTS.md"
 PROJECT_NOTE_FILES = (MEMORY_FILE, SHARED_AGENT_FILE)
 NOTE_PREFIX = "- "
 TRUST_FILE = "trusted-folders.json"
+TRUST_NOT_SAVED = ("Couldn't save your trust answer in {path} ({reason}), so you'll be asked again, and new notes in "
+                   "subfolders may not be followed")
 PRIVATE_FILE_MODE = 0o600
 TRUSTED, CHANGED, UNKNOWN = "trusted", "changed", "unknown"
 NOT_RECORDED = ""
@@ -98,7 +100,7 @@ def is_trusted(personal_folder: Path, project: Path, fingerprint: str = NOT_RECO
 
 
 def trust(personal_folder: Path, project: Path, fingerprint: str = NOT_RECORDED, notes: dict | None = None,
-          setup: dict | None = None) -> None:
+          setup: dict | None = None) -> str:
     records = stored_records(personal_folder)
     folder = str(Path(project).resolve())
     kept = approved_notes(personal_folder, project) if notes is None else dict(notes)
@@ -106,16 +108,22 @@ def trust(personal_folder: Path, project: Path, fingerprint: str = NOT_RECORDED,
     record = {FINGERPRINT_KEY: fingerprint, **({NOTES_KEY: kept} if kept else {}),
               **({} if known is None else {SETUP_KEY: known})}
     if records.get(folder) == record:
-        return
+        return ""
     target = Path(personal_folder) / TRUST_FILE
-    target.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE_MODE)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        json.dump({**records, folder: record}, handle, indent=2)
+    if own_files.is_locked(target):
+        return TRUST_NOT_SAVED.format(path=target, reason="it can't be opened")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE_MODE)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump({**records, folder: record}, handle, indent=2)
+    except OSError as error:
+        return TRUST_NOT_SAVED.format(path=target, reason=error.strerror or type(error).__name__)
+    return ""
 
 
 def project_note_files(root: Path) -> list[Path]:
-    return [Path(root) / name for name in PROJECT_NOTE_FILES if (Path(root) / name).is_file()]
+    return [Path(root) / name for name in PROJECT_NOTE_FILES if own_files.is_there_file(Path(root) / name)]
 
 
 def unique_files(paths) -> list[Path]:
@@ -127,7 +135,11 @@ def unique_files(paths) -> list[Path]:
 
 def note_texts(workspace, personal_folder: Path, include_project: bool = True) -> dict[Path, str]:
     personal = Path(personal_folder) / MEMORY_FILE
-    texts = {personal: personal.read_text(encoding="utf-8", errors="replace")} if personal.is_file() else {}
+    texts = {}
+    if own_files.is_locked(personal):
+        own_files.leave_out(workspace, own_files.LOCKED.format(name=own_files.shown_name(str(personal))))
+    elif personal.is_file():
+        texts[personal] = personal.read_text(encoding="utf-8", errors="replace")
     for path in project_note_files(workspace.root) if include_project else []:
         text = None if path in texts else own_files.text_for(workspace, path)
         if text is not None:
@@ -144,7 +156,10 @@ def folders_below(root: Path, folder: Path) -> list[Path]:
 
 
 def working_folder(place: Path) -> Path:
-    return place if place.is_dir() else place.parent
+    try:
+        return place if place.is_dir() else place.parent
+    except PermissionError:
+        return place.parent
 
 
 def is_inside(root: Path, path: Path) -> bool:
@@ -166,8 +181,12 @@ def is_skipped_folder(root: Path, folder: Path) -> bool:
     folder = Path(folder)
     if folder == Path(root):
         return False
-    return (folder.name in SKIPPED_FOLDERS or folder.name.startswith(".")
-            or (folder / VIRTUALENV_MARKER).is_file() or (folder / OWN_REPOSITORY_MARKER).exists())
+    if folder.name in SKIPPED_FOLDERS or folder.name.startswith("."):
+        return True
+    try:
+        return own_files.is_file(folder / VIRTUALENV_MARKER) or own_files.is_there(folder / OWN_REPOSITORY_MARKER)
+    except PermissionError:
+        return True
 
 
 def reachable_folders(root: Path, folders: list[Path]) -> list[Path]:
@@ -261,6 +280,8 @@ def scoped_instructions(workspace, reads: list[NoteRead]) -> ScopedNotes:
 def add_note(workspace, note: str) -> Path:
     path = workspace.root / MEMORY_FILE
     own_files.checked_place(workspace.root, path)
+    if own_files.is_locked(path):
+        raise own_files.Refused(own_files.LOCKED.format(name=path.name))
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
     separator = "" if not existing or existing.endswith("\n") else "\n"
     path.write_text(f"{existing}{separator}{NOTE_PREFIX}{note.strip()}\n", encoding="utf-8")

@@ -20,10 +20,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import (admin, docked, elevation, eyes, finish, own_files, plans, pullrequests, rules, safe_git, sandbox,
-                      settings, tools)
+from arty_cli import (admin, asked_call, docked, elevation, eyes, finish, own_files, plans, pullrequests, rules, safe_git,
+                      sandbox, settings, tools)
 
 YES, NO, ALWAYS, SAVE = "y", "n", "a", "s"
+GIT_TEXT_ON_WINDOWS = {**safe_git.UTF8_ON_WINDOWS, "errors": "surrogateescape"} if safe_git.UTF8_ON_WINDOWS else {}
 AUTO_ANSWER = "u"
 AGREEING = (YES, ALWAYS, SAVE)
 RULE_WILDCARDS = re.compile(r"([*?\[])")
@@ -104,7 +105,7 @@ CARRIAGE_RETURN = "\r"
 READING_TOOLS = ("read_file", "list_files", "search", "search_code", "impact", eyes.VIEW_IMAGE)
 FREE_TOOLS = ("command_output", "stop_command", "todo_write", tools.TRANSCRIPT_TOOL, *docked.FREE_TOOLS)
 TYPING_TOOLS = (docked.START_TOOL, docked.SEND_TOOL)
-CONFINED_TOOLS = ("run_command", docked.START_TOOL)
+CONFINED_TOOLS = tools.COMMAND_TOOLS
 EDITS = "edits"
 WEB_SEARCH = "web_search"
 DEFAULT, AUTO_EDIT, AUTO, PLAN, ALLOW_ALL = "default", "auto-edit", "auto", "plan", "allow-all"
@@ -141,7 +142,7 @@ UNCHECKABLE_COMMAND = ("A permission rule in the settings forbids some commands,
                        "is allowed, write it again as plain words without those; don't try another way round the rule.")
 UNCHECKABLE_QUESTION = "Run: {command}? (allow-all still asks: ArtyCode can't tell which programs this runs)"
 RULE_SHAPE = re.compile(r"^([A-Za-z0-9_*?\[\]-]+)(?:\((.*)\))?$", re.DOTALL)
-TOOL_PATTERN = re.compile(r"^[A-Za-z0-9_*?\[\]-]+$")
+TOOL_PATTERN = re.compile(r"[A-Za-z0-9_*?\[\]-]+")
 ALLOW_WORD, ASK_WORD, DENY_WORD = "allow", "ask", "deny"
 RULE_WORDS = (ALLOW_WORD, ASK_WORD, DENY_WORD)
 RULE_LIST_KEYS = (ALLOW_WORD, DENY_WORD)
@@ -154,6 +155,10 @@ EVERYTHING_INSIDE = "*"
 EMPTY_PATH = "the path names nothing once ~, ./ and .. are worked out (write the folder or file it should cover)"
 RULE_ASK_MARK = "\0rule-ask:"
 RULE_ASK_QUESTION = "A permission rule in the settings asks before this: {call}. Allow it?"
+UNREAD_RULES = ("Couldn't read {path}, so its permission rules and hooks are unknown: ArtyCode asks before every "
+                "action")
+UNREAD_IN_AUTO = ("Refused: a settings file can't be read, so every action has to be asked about, and auto mode "
+                  "never asks")
 RULE_ASKED_IN_AUTO = ("A permission rule in the settings says to ask before this, and auto mode never asks, so it "
                       "wasn't done. Don't try another way round it; tell the user, who can do it themselves or switch "
                       "to another mode.")
@@ -164,6 +169,11 @@ UNCHECKABLE_ASKED = ("A permission rule in the settings asks before some command
                      "round the rule.")
 RULES_STOP = ("{problem}. ArtyCode doesn't start while a permission rule it can't read might forbid or ask about "
               "something; fix it in that file.")
+SESSION_RULES = "--session-rules"
+SESSION_WORDS = (ASK_WORD, DENY_WORD)
+SESSION_RULES_STOP = ("The rules given with {option} can't be used, so no session is opened: {problem}. Fix them where "
+                      "ArtyCode is started.")
+SESSION_WORD_PROBLEM = "do should be ask or deny, because these rules can only tighten the saved ones, not {given!r}"
 RULE_LINES_LEAD = ("Deny rules win in every mode; otherwise the last allow or ask rule that matches decides "
                    "(project rules first, then your own).")
 RULE_LINES_AUTO = "In auto mode an ask rule refuses the call and tells Arty why, instead of asking."
@@ -300,6 +310,9 @@ SCRIPT_FILE_OPTION = "-f"
 TEE_PROGRAM = "tee"
 KEEP_OR_PUT_BACK = "\0keep-or-put-back"
 ASK_EACH_TIME = "\0each-time"
+BLOCKED_SANDBOX_QUESTION = ("The sandbox can't start here: {reason}.\nRun this without the sandbox: {command}?")
+BLOCKED_SANDBOX_HELPER = ("Not run: the sandbox can't start here ({reason}), and a helper has nobody to ask before "
+                          "running a command without it.")
 SSH_RESOLVE_SECONDS = 5
 SSH_USER_SETTING = "user"
 SSH_USER_CONFIG = Path(".ssh") / "config"
@@ -902,7 +915,7 @@ def git_settings_run_programs(root) -> bool:
     try:
         listed = subprocess.run([git, "config", "--list", "--show-scope", "--includes"], cwd=root, text=True,
                                 capture_output=True, timeout=GIT_CONFIG_SECONDS, stdin=subprocess.DEVNULL,
-                                env=safe_git.environment())
+                                env=safe_git.environment(), **GIT_TEXT_ON_WINDOWS)
     except (OSError, subprocess.TimeoutExpired):
         return True
     for line in listed.stdout.splitlines():
@@ -1127,7 +1140,8 @@ def git_listing(location: list[str], folder: Path, listing: tuple[str, ...]) -> 
         return None
     try:
         listed = subprocess.run([git, *location, *listing], cwd=folder, text=True, capture_output=True,
-                                timeout=GIT_CONFIG_SECONDS, stdin=subprocess.DEVNULL, env=safe_git.environment())
+                                timeout=GIT_CONFIG_SECONDS, stdin=subprocess.DEVNULL, env=safe_git.environment(),
+                                **GIT_TEXT_ON_WINDOWS)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return listed.stdout.splitlines() if listed.returncode == 0 else None
@@ -1854,6 +1868,7 @@ class Rules:
         self.deny = list(deny)
         self.said = [SaidRule(ALLOW_WORD, rule) for rule in allow] + [SaidRule(ASK_WORD, rule) for rule in ask]
         self.sources = {}
+        self.unread = False
 
     @classmethod
     def from_lists(cls, allow: list[str], deny: list[str]) -> "Rules":
@@ -1904,6 +1919,8 @@ class Rules:
         return self.last_said(name, target, [target, *program_runs(target)]) == ALLOW_WORD
 
     def asks(self, name: str, target: str) -> bool:
+        if self.unread:
+            return True
         if not self.ask:
             return False
         if name != "run_command":
@@ -1963,7 +1980,7 @@ def entry_problem(entry: object) -> str:
     if entry.get("do") not in RULE_WORDS:
         return f"do should be allow, ask or deny, not {entry.get('do')!r}"
     tool = entry.get("tool")
-    if not isinstance(tool, str) or not TOOL_PATTERN.match(tool):
+    if not isinstance(tool, str) or not TOOL_PATTERN.fullmatch(tool):
         return f"tool should be a tool name (letters, digits, _ and -, with * ? [ ] as wildcards), not {tool!r}"
     return pattern_problem(entry)
 
@@ -2059,6 +2076,8 @@ def read_rule_list(kind: str, listed: object, problems: RuleProblems, root: Path
 def permission_table(path: Path, problems: RuleProblems, linked_within: Path | None) -> dict:
     try:
         whole = json.loads(own_files.settings_text(path, linked_within))
+    except PermissionError:
+        raise
     except (OSError, ValueError) as error:
         problems.note(None, f"couldn't read the file ({error})")
         return {}
@@ -2080,7 +2099,7 @@ def permission_table(path: Path, problems: RuleProblems, linked_within: Path | N
 
 def rules_in(path: Path, root: Path, linked_within: Path | None = None) -> tuple[list[tuple[str, str]], RuleProblems]:
     problems = RuleProblems(path)
-    if not path.is_file():
+    if not own_files.is_file(path):
         return [], problems
     table = permission_table(path, problems, linked_within)
     found = []
@@ -2094,10 +2113,21 @@ def rules_in(path: Path, root: Path, linked_within: Path | None = None) -> tuple
 
 def load_rules(personal_folder: Path, workspace, include_project: bool) -> tuple[Rules, list[str]]:
     personal = Path(personal_folder) / SETTINGS_FILE
-    places = ([(workspace.root / PROJECT_SETTINGS, workspace.root)] if include_project else []) + [(personal, None)]
+    project = workspace.root / PROJECT_SETTINGS
     rules, skipped, stopping = Rules(), [], []
-    for path, linked_within in places:
-        found, problems = rules_in(path, workspace.root, linked_within)
+
+    def leave_unread(path: Path) -> None:
+        rules.unread = True
+        skipped.append(UNREAD_RULES.format(path=path))
+
+    if not include_project and own_files.is_locked(project):
+        leave_unread(project)
+    for path, linked_within in ([(project, workspace.root)] if include_project else []) + [(personal, None)]:
+        try:
+            found, problems = rules_in(path, workspace.root, linked_within)
+        except PermissionError:
+            leave_unread(path)
+            continue
         for word, rule in found:
             rules.add(word, rule, str(path))
         skipped += problems.skipped
@@ -2105,6 +2135,51 @@ def load_rules(personal_folder: Path, workspace, include_project: bool) -> tuple
     if stopping:
         raise settings.SettingsError("\n".join(stopping))
     return rules, skipped
+
+
+def session_rule_problem(entry: object) -> str:
+    if isinstance(entry, dict) and entry.get("do") not in SESSION_WORDS:
+        return SESSION_WORD_PROBLEM.format(given=entry.get("do"))
+    return entry_problem(entry)
+
+
+class RepeatedKey(ValueError):
+    pass
+
+
+def without_repeated_keys(pairs: list[tuple[str, object]]) -> dict:
+    found = {}
+    for key, value in pairs:
+        if key in found:
+            raise RepeatedKey(f"a rule has {key!r} twice, so it isn't clear which one counts")
+        found[key] = value
+    return found
+
+
+def session_rules_in(text: str, root: Path) -> list[tuple[str, str]]:
+    try:
+        listed = json.loads(text, object_pairs_hook=without_repeated_keys)
+    except RepeatedKey:
+        raise
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"they are not valid JSON ({error})") from None
+    if not isinstance(listed, list):
+        raise ValueError(f"they should be a JSON list of rules, not {type(listed).__name__}")
+    found = []
+    for number, entry in enumerate(listed, start=1):
+        problem = session_rule_problem(entry)
+        rule = "" if problem else rule_of_entry(entry, root)
+        if not rule:
+            raise ValueError(f"entry {number} ({json.dumps(entry)}): {problem or EMPTY_PATH}")
+        found.append((entry["do"], rule))
+    return found
+
+
+def session_rules(given: list[str], root: Path) -> list[tuple[str, str]]:
+    try:
+        return [rule for text in given for rule in session_rules_in(text, root)]
+    except ValueError as error:
+        raise settings.SettingsError(SESSION_RULES_STOP.format(option=SESSION_RULES, problem=error)) from None
 
 
 def rule_lines(rules: Rules, mode: str) -> list[str]:
@@ -2126,7 +2201,7 @@ def site_rule(url: str, tool: str = "web_fetch") -> str:
 
 
 def saved_settings(path: Path) -> dict:
-    if not path.is_file():
+    if not own_files.is_file(path):
         return {}
     table = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(table, dict) or not isinstance(table.get("permissions", {}), dict):
@@ -2171,9 +2246,23 @@ def is_protected_place(path: Path, root: Path) -> bool:
 
 def diff_preview(workspace, name: str, arguments: dict) -> str:
     try:
-        path, before, after = tools.planned_change(name, arguments, workspace)
+        return change_preview(workspace, name, arguments)
     except (tools.ToolError, OSError):
         return ""
+
+
+def asked_diff(workspace, name: str, arguments: dict) -> str:
+    call = asked_call.current()
+    try:
+        return change_preview(workspace, name, arguments)
+    except (tools.ToolError, OSError) as error:
+        if call is not None and call.is_about(workspace, name):
+            call.could_not_show(error)
+        return ""
+
+
+def change_preview(workspace, name: str, arguments: dict) -> str:
+    path, before, after = tools.planned_change(name, arguments, workspace)
     shown = workspace.shown(path)
     lines = difflib.unified_diff(before.splitlines(), after.splitlines(), fromfile=shown, tofile=shown, lineterm="")
     preview = "\n".join(lines)
@@ -2213,6 +2302,8 @@ class Gate:
             return UNCHECKABLE_COMMAND
         if not self.runs_like_auto():
             return None
+        if self.rules.unread:
+            return UNREAD_IN_AUTO
         if self.rules.cannot_check_asks(name, target, folder):
             return UNCHECKABLE_ASKED
         return RULE_ASKED_IN_AUTO if self.rules.asks(name, target) else None
@@ -2228,7 +2319,7 @@ class Gate:
         if remembered in self.always:
             return None
         changes = name in tools.CHANGING_TOOLS
-        preview = diff_preview(self.workspace, name, arguments) if changes else ""
+        preview = asked_diff(self.workspace, name, arguments) if changes else ""
         protected = f" ({PROTECTED_NOTE})" if changes and self.protects(arguments) else ""
         call = f"{name}({target})" if target else name
         return self.confirm(RULE_ASK_QUESTION.format(call=call) + protected, preview, remember=remembered)
@@ -2292,7 +2383,7 @@ class Gate:
     def confirm_protected_change(self, name: str, arguments: dict) -> str | None:
         verb = change_verb(name, arguments)
         question = f"{verb} {arguments.get('path')}? ({PROTECTED_NOTE})"
-        return None if self.ask(question, diff_preview(self.workspace, name, arguments)) in AGREEING else self.refused()
+        return None if self.ask(question, asked_diff(self.workspace, name, arguments)) in AGREEING else self.refused()
 
     def reaches_outside(self, path: str, folder: Path) -> bool:
         if is_directory_stack_form(path) or WINDOWS_ABSOLUTE.match(path) or names_a_provider_drive(path):
@@ -2309,6 +2400,9 @@ class Gate:
         cwd = str(arguments.get("cwd") or "")
         if not cwd:
             return self.workspace.root
+        call = tools.asked_command(self.workspace)
+        if call is not None and call.folder is not None:
+            return self.workspace.root / call.folder.name
         try:
             return self.workspace.resolve(cwd)
         except (tools.ToolError, OSError, ValueError):
@@ -2365,6 +2459,8 @@ class Gate:
 
     def confirm_scoped(self, question: str, preview: str, remembered: list[str], rules_to_save: list[str],
                        scope: str = "") -> str | None:
+        if self.rules.unread:
+            return self.confirm_each_time(question, preview)
         answer = self.ask(question, preview, scope)
         if answer == SAVE and self.saved_as_rules(rules_to_save):
             return None
@@ -2422,9 +2518,21 @@ class Gate:
         return self.confirm_scoped(question, "", [SESSION_PREFIX_MARK + prefix for prefix in prefixes],
                                    [prefix_rule(prefix) for prefix in prefixes], scope_text(prefixes))
 
+    def blocked_sandbox(self) -> str:
+        box = getattr(self.workspace, "sandbox", None)
+        if box is None or box.active or not (self.mode in QUIET_MODES or self.auto_parented):
+            return ""
+        problem = box.auto_problem() if self.runs_like_auto() else getattr(box, "reason", "")
+        return problem if isinstance(problem, sandbox.Blocked) else ""
+
+    def confirm_without_sandbox(self, command: str, reason: str) -> str | None:
+        if self.auto_parented:
+            return BLOCKED_SANDBOX_HELPER.format(reason=reason)
+        return self.confirm_each_time(BLOCKED_SANDBOX_QUESTION.format(reason=reason, command=command))
+
     def check(self, name: str, arguments: dict) -> str | None:
         if name in TYPING_TOOLS:
-            return self.rule_refusal(name, arguments) or self.check_docked(name, arguments)
+            return self.rule_refusal(name, arguments) or self.check_typing_rule(name, arguments)
         denied = self.rule_refusal(name, arguments)
         if denied:
             return denied
@@ -2432,6 +2540,9 @@ class Gate:
             return plans.PLAN_FILE_REFUSAL
         if self.mode != PLAN and rules.is_record_change(self.workspace, name, arguments):
             return rules.append_only_refusal(self.workspace, name, arguments)
+        unsandboxed = self.blocked_sandbox() if name == "run_command" else ""
+        if unsandboxed:
+            return self.confirm_without_sandbox(str(arguments.get("command") or ""), unsandboxed)
         if self.rule_asks(name, arguments) and not (self.mode == PLAN and self.changes_things(name, arguments)):
             return self.confirm_rule_ask(name, arguments)
         if name == pullrequests.TOOL:
@@ -2466,6 +2577,13 @@ class Gate:
             return self.check_command(str(arguments.get("command", "")), bool(arguments.get("background")),
                                       self.command_folder(arguments))
         return self.check_other(name, read_only=False, arguments=arguments)
+
+    def check_typing_rule(self, name: str, arguments: dict) -> str | None:
+        if self.mode == PLAN or not self.rule_asks(name, arguments):
+            return self.check_docked(name, arguments)
+        if name == docked.START_TOOL:
+            return self.rule_refusal("run_command", arguments) or self.confirm_rule_ask(name, arguments)
+        return self.confirm_rule_ask(name, arguments) or self.check_docked(name, arguments)
 
     def check_docked(self, name: str, arguments: dict) -> str | None:
         if name == docked.START_TOOL:
@@ -2507,8 +2625,8 @@ class Gate:
         has_keyboard = terminals is not None and terminals.keyboard is not None
         return has_keyboard and self.mode not in QUIET_MODES and not self.runs_like_auto() and not self.is_helper
 
-    def confirm_each_time(self, question: str) -> str | None:
-        return None if self.ask(question, "", ASK_EACH_TIME) in AGREEING else self.refused()
+    def confirm_each_time(self, question: str, preview: str = "") -> str | None:
+        return None if self.ask(question, preview, ASK_EACH_TIME) in AGREEING else self.refused()
 
     def check_program_line(self, terminal, line: str) -> str | None:
         for piece in line.splitlines():
@@ -2635,11 +2753,12 @@ class Gate:
         return self.confirm(f"Search the web for: {query}?", remember=WEB_SEARCH, rule=WEB_SEARCH)
 
     def check_change(self, name: str, arguments: dict) -> str | None:
-        preview = diff_preview(self.workspace, name, arguments)
         if self.outside(arguments):
-            return self.confirm(f"Change a file outside the project: {arguments.get('path')}?", preview)
+            return self.confirm(f"Change a file outside the project: {arguments.get('path')}?",
+                                asked_diff(self.workspace, name, arguments))
         if self.mode == AUTO_EDIT or EDITS in self.always:
             return None
+        preview = asked_diff(self.workspace, name, arguments)
         verb = change_verb(name, arguments)
         return self.confirm(f"{verb} {arguments.get('path')}?", preview, remember=EDITS,
                             rule=self.rule_for(name, arguments))
@@ -2676,7 +2795,10 @@ class Gate:
 
     def auto_sandboxed(self) -> bool:
         box = getattr(self.workspace, "sandbox", None)
-        return box is not None and (box.active or not box.auto_problem())
+        if box is None:
+            return False
+        problem = "" if box.active else box.auto_problem()
+        return not problem or isinstance(problem, sandbox.Blocked)
 
     def later_place_reason(self, place: Path) -> str:
         private = sandbox.named_private_folders(Path.home())

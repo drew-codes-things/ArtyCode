@@ -1,6 +1,8 @@
+import contextlib
 import http.client
 import io
 import json
+import re
 import os
 import secrets
 import stat
@@ -345,7 +347,7 @@ def test_a_session_streams_events_and_takes_answers_through_the_api(tmp_path):
         assert result["result"] == "allowed"
         note = next(event for event in reader.seen if event["type"] == "note")
         assert "abcdefghijklmnopqrstuvwxyz0123456789" not in note["text"]
-        assert b"id: 1\nevent: system\n" in reader.raw
+        assert reader.raw.startswith(b"id: 1\nevent: ") and re.search(rb"id: \d+\nevent: system\n", reader.raw)
         reader.close()
         assert call(served, "POST", f"/v1/sessions/{made['id']}/interrupt", body={})[0] == 202
         again = EventReader(served, made["id"], after=len(reader.seen))
@@ -382,10 +384,9 @@ def test_connections_beyond_the_limit_are_turned_away(tmp_path):
     try:
         holder = serve.socket.create_connection(("127.0.0.1", served.port))
         time.sleep(0.3)
-        assert call(served, "GET", "/v1/sessions")[0] == 503
+        allowed = seconds_allowed_to_free_a_slot(served)
         holder.close()
-        time.sleep(0.3)
-        assert call(served, "GET", "/v1/sessions")[0] == 200
+        assert status_soon(served, "/v1/sessions", 200, allowed)
     finally:
         server.shutdown()
         server.server_close()
@@ -585,6 +586,26 @@ def processes_running(command: str) -> list[int]:
         except OSError:
             continue
     return found
+
+
+SLOT_FREED_LEAST_SECONDS = 2.0
+SLOT_FREED_ROUND_TRIPS = 100
+
+
+def seconds_allowed_to_free_a_slot(served) -> float:
+    started = time.monotonic()
+    assert call(served, "GET", "/v1/sessions")[0] == 503
+    return max(SLOT_FREED_LEAST_SECONDS, SLOT_FREED_ROUND_TRIPS * (time.monotonic() - started))
+
+
+def status_soon(served, path: str, status: int, wait: float) -> bool:
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        with contextlib.suppress(ConnectionError):
+            if call(served, "GET", path)[0] == status:
+                return True
+        time.sleep(0.05)
+    return False
 
 
 def seen_soon(command: str, wait: float = 30.0) -> bool:
@@ -806,10 +827,9 @@ def test_one_client_cannot_take_every_connection(tmp_path, monkeypatch):
     try:
         holder = serve.socket.create_connection(("127.0.0.1", served.port))
         time.sleep(0.3)
-        assert call(served, "GET", "/v1/sessions")[0] == 503
+        allowed = seconds_allowed_to_free_a_slot(served)
         holder.close()
-        time.sleep(0.3)
-        assert call(served, "GET", "/v1/sessions")[0] == 200
+        assert status_soon(served, "/v1/sessions", 200, allowed)
     finally:
         server.shutdown()
         server.server_close()

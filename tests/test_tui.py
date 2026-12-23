@@ -365,13 +365,17 @@ def test_a_list_that_is_already_there_is_not_waited_for(started):
     assert until(lambda: "big-35b:latest" in plain(interface.menu_text()))
 
 
+def menu_stays_shut(interface, seconds=0.5):
+    return not until(interface.menu_is_open, seconds)
+
+
 def test_a_list_that_arrives_after_slash_model_was_typed_opens_the_menu_without_another_key(started):
     interface, typed = started
     arrived = []
     interface.host.models = lambda: MODELS if arrived else {}
     typed.send_text("/model")
     assert until(lambda: typed_text(interface) == "/model")
-    assert not until(interface.menu_is_open, 0.5)
+    assert until(lambda: menu_stays_shut(interface))
     arrived.append(True)
     interface.refresh_menu()
     assert until(lambda: "big-35b:latest" in plain(interface.menu_text()))
@@ -397,7 +401,8 @@ def test_a_list_that_arrives_while_a_question_is_open_leaves_it_alone(started):
     interface.open_question("Run it?", [("y", "yes"), ("n", "no")])
     arrived.append(True)
     interface.refresh_menu()
-    assert not until(lambda: interface.buffer.complete_state is not None, 0.5)
+    assert until(lambda: interface.buffer.complete_state is None)
+    assert not until(interface.menu_is_open, 0.5)
     assert interface.question is not None
 
 
@@ -1010,9 +1015,10 @@ def test_typing_filters_the_list_and_enter_picks_the_first_match(started):
     interface, typed = started
     open_model_picker(interface)
     settle_keys(typed, "own/")
-    assert [row for row in highlighted(interface)] and len(shown_choice_rows(interface)) == 2
+    assert until(lambda: len(shown_choice_rows(interface)) == 2)
+    assert highlighted(interface)
     settle_keys(typed, "ske")
-    assert len(shown_choice_rows(interface)) == 1
+    assert until(lambda: len(shown_choice_rows(interface)) == 1)
     settle_keys(typed, "\r")
     assert interface.wait_answer(3) == "4"
 
@@ -1028,9 +1034,9 @@ def test_backspace_widens_the_filter_again(started):
     interface, typed = started
     open_model_picker(interface)
     settle_keys(typed, "paintx")
-    assert shown_choice_rows(interface) == []
+    assert until(lambda: shown_choice_rows(interface) == [])
     settle_keys(typed, BACKSPACE)
-    assert len(shown_choice_rows(interface)) == 1
+    assert until(lambda: len(shown_choice_rows(interface)) == 1)
 
 
 def test_enter_with_nothing_matching_picks_nothing(started):
@@ -1065,6 +1071,7 @@ def test_a_small_window_shows_fewer_rows_and_scrolls_to_keep_the_highlight_in_vi
     interface.test_clock.advance(tui.ANSWER_PAUSE_SECONDS)
     assert len(shown_choice_rows(interface)) == 3
     settle_keys(typed, END)
+    assert until(lambda: "model-30" in shown_choice_rows(interface)[-1])
     rows = shown_choice_rows(interface)
     assert len(rows) == 3 and "model-30" in rows[-1] and tui.POINTER in rows[-1]
 

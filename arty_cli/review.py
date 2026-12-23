@@ -14,8 +14,8 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import admin, permissions, safe_git, screen, settings, switches, worktrees
-from arty_cli.conversation import NOTE_ACK
+from arty_cli import admin, link_safety, permissions, safe_git, screen, settings, switches, worktrees
+from arty_cli.marks import NOTE_ACK
 
 SWITCH = "sandboxReview"
 DIFF, APPLY = "diff", "apply"
@@ -43,10 +43,10 @@ READ_BITS_TO_EXECUTE_SHIFT = 2
 EXECUTE_BITS = 0o111
 READ_BITS = 0o444
 PERMISSION_BITS = 0o7777
-OPEN_FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
-FOLDER_FLAGS = OPEN_FOLDER | os.O_NOFOLLOW
-READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+OPEN_FOLDER = link_safety.flags("O_RDONLY", "O_DIRECTORY", "O_CLOEXEC")
+FOLDER_FLAGS = link_safety.flags("O_RDONLY", "O_DIRECTORY", "O_CLOEXEC", "O_NOFOLLOW")
+READ_FLAGS = link_safety.flags("O_RDONLY", "O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC")
+WRITE_FLAGS = link_safety.flags("O_WRONLY", "O_CREAT", "O_EXCL", "O_NOFOLLOW", "O_CLOEXEC")
 TEMP_LEAD = ".arty-apply-"
 TEMP_TOKEN_BYTES = 6
 HARDENING = ("-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false")
@@ -91,7 +91,6 @@ TOOL_CACHES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_c
 SUMMARY_MARKS = {"added": "A", "changed": "M", "deleted": "D"}
 MAX_SUMMARY_LINES = 40
 NO_DEVICE = "/dev/null"
-YES_NO = worktrees.YES_NO
 APPLY_CHOICES = (("y", "Yes, apply them"), ("n", "No, keep them in the copy (Enter)"))
 DISCARD_CHOICES = (("y", "Yes, throw them away"), ("n", "No, keep them (Enter)"))
 APPLY_LEAD = "(I brought the copy's changes into the project folder with /apply:)"
@@ -1077,7 +1076,7 @@ def asked(terminal, question: str, choices: tuple) -> str:
         terminal.note(NOT_ASKED.format(question=question), "error")
         return permissions.NO
     prompt = terminal.show_choices(question, choices)
-    return terminal.answer(prompt, YES_NO, question)[0]
+    return terminal.answer(prompt, worktrees.YES_NO, question)[0]
 
 
 def headless_end(workspace, wanted_result: str, answered: bool) -> tuple[str, bool]:

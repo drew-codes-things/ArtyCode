@@ -5,7 +5,7 @@ import time
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
-from arty_cli import file_lock, oauth, settings
+from arty_cli import file_lock, oauth, own_files, settings
 
 SIGN_INS_FILE = "mcp-sign-ins.json"
 SIGN_INS_LOCK_FILE = "mcp-sign-ins.lock"
@@ -68,13 +68,22 @@ class Store:
         self.lock_path = Path(personal_folder) / SIGN_INS_LOCK_FILE
         self.lock = threading.Lock()
 
+    def unreadable(self, error: Exception) -> SignInError:
+        return SignInError(f"Couldn't read the saved sign-ins in {self.path}: {error}", needs_sign_in=False)
+
+    def has_file(self) -> bool:
+        try:
+            return own_files.is_file(self.path)
+        except OSError as error:
+            raise self.unreadable(error) from None
+
     def table(self) -> dict:
-        if not self.path.is_file():
+        if not self.has_file():
             return {}
         try:
             found = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
-            raise SignInError(f"Couldn't read the saved sign-ins in {self.path}: {error}", needs_sign_in=False) from None
+            raise self.unreadable(error) from None
         table = found.get(SIGN_INS_KEY) if isinstance(found, dict) else None
         return table if isinstance(table, dict) else {}
 
@@ -82,7 +91,7 @@ class Store:
         return stored_record(self.table().get(name))
 
     def get(self, name: str) -> Record | None:
-        if not self.path.is_file():
+        if not self.has_file():
             return None
         try:
             with self.held():
@@ -108,7 +117,7 @@ class Store:
             return self.saved(name, record)
 
     def remove(self, name: str) -> bool:
-        if not self.path.is_file():
+        if not self.has_file():
             return False
         with self.held():
             table = self.table()

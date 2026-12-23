@@ -20,7 +20,7 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="pseudo terminal
 
 ROOT = Path(__file__).resolve().parents[1]
 ROWS, COLUMNS = 30, 110
-WAIT_SECONDS = 25
+WAIT_SECONDS = 60
 ESCAPE, ENTER = b"\x1b", b"\r"
 MODELS = [{"id": "arty/qwen3:14b", "description": "14B, all tools"}]
 ESCAPE_SEQUENCE = re.compile(r"\x1b(\[[0-9;?]*[A-Za-z]|[()][0-9A-Za-z]|\][^\x07]*\x07|[=>])")

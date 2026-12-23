@@ -55,6 +55,9 @@ SEARCH_WAS_CUT = ("This folder is too big to search, so its subfolders can hold 
                   "won't be followed.")
 REPO_MAP_FOLDER = "repomap"
 FINGERPRINTED_FILES = (hooks.PROJECT_FOLDER / hooks.SETTINGS_FILE, mcp.PROJECT_FILE)
+SETUP_FOLDERS = (commands.PROJECT_COMMANDS, skills.PROJECT_SKILLS, helpers.PROJECT_HELPERS)
+SETUP_PLACES = (*SETUP_FOLDERS, *FINGERPRINTED_FILES)
+LOCKED_CONTENT = b"\0locked\0"
 SETUP_CHANGED_BEFORE_SAVE = ("This folder's settings or MCP servers changed since you trusted it, so you'll be "
                              "asked about them again next time.")
 BRANCH_CHECK_SECONDS = 5.0
@@ -136,6 +139,8 @@ def with_named_worktree(argv: list[str]) -> list[str]:
 
 def has_project_setup(workspace) -> bool:
     root = workspace.root
+    if any(own_files.is_locked(root / place) for place in SETUP_PLACES):
+        return True
     return (bool(memory.project_note_files(root)) or memory.scan_nested_notes(root).needs_asking
             or (root / commands.PROJECT_COMMANDS).is_dir()
             or (root / skills.PROJECT_SKILLS).is_dir() or (root / helpers.PROJECT_HELPERS).is_dir()
@@ -148,7 +153,10 @@ def setup_fingerprint(workspace) -> str:
     for name in FINGERPRINTED_FILES:
         path = workspace.root / name
         digest.update(f"{name.as_posix()}\0".encode())
-        digest.update(path.read_bytes() if path.is_file() else b"\0absent\0")
+        if own_files.is_locked(path):
+            digest.update(LOCKED_CONTENT)
+        else:
+            digest.update(path.read_bytes() if path.is_file() else b"\0absent\0")
     return digest.hexdigest()
 
 
@@ -171,12 +179,16 @@ def watched_files(workspace) -> list[tuple[Path, bool]]:
 
 
 def setup_marks(workspace) -> tuple[dict[str, str], dict[str, own_files.OwnFile]]:
-    marks, files = {}, {}
+    marks = {f"{place.as_posix()}/": own_files.UNSEEN_MARK for place in SETUP_FOLDERS
+             if own_files.is_locked(workspace.root / place)}
+    files = {}
     for path, watch_contents in watched_files(workspace):
         try:
             found = own_files.read(workspace.root, path)
         except own_files.Refused as error:
             own_files.leave_out(workspace, str(error))
+            if isinstance(error, own_files.Unreadable):
+                marks[own_files.name_of(workspace.root, path)] = own_files.UNSEEN_MARK
             continue
         files[found.name] = found
         mark = found.content_mark() if watch_contents else found.link_mark()
@@ -185,21 +197,30 @@ def setup_marks(workspace) -> tuple[dict[str, str], dict[str, own_files.OwnFile]
     return marks, files
 
 
-def setup_to_review(marks: dict[str, str], recorded: dict[str, str] | None) -> set[str]:
+def setup_to_review(marks: dict[str, str], recorded: dict[str, str] | None, readable=()) -> set[str]:
     if recorded is None:
         return {name for name, mark in marks.items() if mark.endswith(own_files.SHARED_MARK)}
-    return {name for name, mark in marks.items() if not own_files.is_approved(mark, recorded.get(name, ""))}
+    changed = {name for name, mark in marks.items() if mark != own_files.UNSEEN_MARK
+               and not own_files.is_approved(mark, own_files.approved_mark(recorded, name))}
+    return changed | {name for name in readable
+                      if own_files.approved_mark(recorded, name) == own_files.UNSEEN_MARK}
 
 
 def without(marks: dict[str, str], waiting: set[str]) -> dict[str, str]:
     return {name: mark for name, mark in marks.items() if name not in waiting}
 
 
+def held_back(marks: dict[str, str], waiting: set[str], recorded: dict[str, str] | None) -> dict[str, str]:
+    still_unseen = {name: own_files.UNSEEN_MARK for name in waiting
+                    if own_files.approved_mark(recorded or {}, name) == own_files.UNSEEN_MARK}
+    return {**without(marks, waiting), **still_unseen}
+
+
 def settings_files(workspace) -> list[own_files.OwnFile]:
     found = []
     for path in (workspace.root / name for name in FINGERPRINTED_FILES):
         with contextlib.suppress(own_files.Refused):
-            found += [own_files.read(workspace.root, path)] if path.is_file() else []
+            found += [own_files.read(workspace.root, path)] if own_files.is_there_file(path) else []
     return found
 
 
@@ -223,6 +244,8 @@ def shown_setup(workspace, terminal: Terminal) -> tuple[dict[str, str], dict[str
     marks, files = setup_marks(workspace)
     if not scan.complete:
         terminal.note(SEARCH_WAS_CUT, "error")
+    for problem in own_files.untold(workspace):
+        terminal.note(problem, "error")
     listed, own_settings = [*files.values(), *nested.values()], settings_files(workspace)
     checklist = commands.review_place(workspace.root)
     if listed or own_settings or checklist:
@@ -230,8 +253,13 @@ def shown_setup(workspace, terminal: Terminal) -> tuple[dict[str, str], dict[str
     return memory.digests_of(nested), marks
 
 
+def report_unsaved(workspace, problem: str) -> None:
+    if problem:
+        own_files.leave_out(workspace, problem)
+
+
 def trust_reviewed(workspace, personal: Path, fingerprint: str, notes: dict[str, str], setup: dict[str, str]) -> None:
-    memory.trust(personal, workspace.root, fingerprint, notes, setup)
+    report_unsaved(workspace, memory.trust(personal, workspace.root, fingerprint, notes, setup))
     workspace.approved_setup = setup
 
 
@@ -241,7 +269,8 @@ def review_nested_notes(workspace, personal: Path, terminal: Terminal, fingerpri
     current = memory.digests_of(nested)
     waiting = {path for path, digest in current.items() if recorded.get(path) != digest}
     marks, files = setup_marks(workspace)
-    setup_waiting = setup_to_review(marks, memory.approved_setup(personal, workspace.root))
+    approved_before = memory.approved_setup(personal, workspace.root)
+    setup_waiting = setup_to_review(marks, approved_before, files)
     count = len(waiting) + len(setup_waiting)
     if not count:
         trust_reviewed(workspace, personal, fingerprint, current, marks)
@@ -261,7 +290,7 @@ def review_nested_notes(workspace, personal: Path, terminal: Terminal, fingerpri
     else:
         tell_files(terminal, f"{count} new or changed rules file(s) in this folder were not followed. Start ArtyCode "
                              "here in a terminal to approve them:", listed)
-    trust_reviewed(workspace, personal, fingerprint, unchanged, without(marks, setup_waiting))
+    trust_reviewed(workspace, personal, fingerprint, unchanged, held_back(marks, setup_waiting, approved_before))
     terminal.note("Leaving the new or changed rules files out.")
 
 
@@ -275,8 +304,8 @@ def project_notes_allowed(workspace, personal: Path, terminal: Terminal) -> bool
 
 def setup_allowed(workspace, personal: Path, terminal: Terminal, fingerprint: str) -> bool:
     lacks_record = memory.lacks_fingerprint(personal, workspace.root)
-    if lacks_record and not any((workspace.root / name).is_file() for name in FINGERPRINTED_FILES):
-        memory.trust(personal, workspace.root, fingerprint)
+    if lacks_record and not any(own_files.is_there_file(workspace.root / name) for name in FINGERPRINTED_FILES):
+        report_unsaved(workspace, memory.trust(personal, workspace.root, fingerprint))
     state = memory.trust_state(personal, workspace.root, fingerprint)
     if state == memory.TRUSTED:
         review_nested_notes(workspace, personal, terminal, fingerprint)
@@ -300,8 +329,8 @@ def setup_allowed(workspace, personal: Path, terminal: Terminal, fingerprint: st
         answer = ""
     if answer in ("y", "yes"):
         if state == memory.CHANGED:
-            memory.trust(personal, workspace.root, fingerprint,
-                         setup=memory.approved_setup(personal, workspace.root) or {})
+            kept = memory.approved_setup(personal, workspace.root) or {}
+            report_unsaved(workspace, memory.trust(personal, workspace.root, fingerprint, setup=kept))
             review_nested_notes(workspace, personal, terminal, fingerprint)
         else:
             trust_reviewed(workspace, personal, fingerprint, notes, marks)
@@ -756,7 +785,8 @@ def carried_setup(personal: Path, real: Path, copy: Path, fingerprint: str) -> d
         memory.trust(personal, real, fingerprint, setup=recorded)
     marks, _files = setup_marks(folder_setup(copy))
     same = without(marks, setup_to_review(marks, recorded))
-    return {**(memory.approved_setup(personal, copy) or {}), **same}
+    unseen = {name: mark for name, mark in recorded.items() if mark == own_files.UNSEEN_MARK}
+    return {**(memory.approved_setup(personal, copy) or {}), **same, **unseen}
 
 
 def session_in_folder(arguments, config, terminal: Terminal) -> int:
@@ -930,10 +960,10 @@ class TrustKeepingRuleFile:
         trusted_before = self.setup_still_trusted()
         if not self.rules.add_allow(rule):
             return False
-        if trusted_before:
-            memory.trust(settings.config_dir(), self.folder.root, setup_fingerprint(self.folder))
-        else:
+        if not trusted_before:
             self.tell(SETUP_CHANGED_BEFORE_SAVE)
+        elif problem := memory.trust(settings.config_dir(), self.folder.root, setup_fingerprint(self.folder)):
+            self.tell(problem, "error")
         if self.job is not None:
             self.mirrored_into_copy()
         return True

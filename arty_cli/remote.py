@@ -62,12 +62,16 @@ def next_step(status: int, starting: bool = False) -> str:
 
 
 class Relay:
-    def __init__(self, url: str, headers: dict, opener=origins.open_at_origin):
+    def __init__(self, url: str, headers: dict, opener=origins.open_at_origin, problem=lambda: ""):
         self.url = url.rstrip("/")
         self.headers = headers
         self.opener = opener
+        self.problem = problem
 
     def call(self, method: str, path: str, body: dict | None = None, timeout: float = CALL_SECONDS) -> dict:
+        problem = self.problem()
+        if problem:
+            raise RelayError(problem)
         headers = {**self.headers, "Accept": "application/json"}
         data = None
         if body is not None:
@@ -115,7 +119,7 @@ def relay_for(client) -> Relay:
     route = client.pick_route()
     headers = {"Authorization": f"Bearer {client.settings.api_key}", "User-Agent": f"arty-cli/{__version__}",
                **route.headers}
-    return Relay(route.url, headers)
+    return Relay(route.url, headers, problem=lambda: brain.route_problem(client.settings, route))
 
 
 def printable(text: str) -> str:

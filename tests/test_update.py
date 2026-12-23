@@ -11,11 +11,13 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from arty_cli import __version__, safe_git, settings, update
 from arty_cli.update import read_release as real_read_release
+from tests.ticking_clock import TickingClock
 
 OLD, NEW = "a" * 40, "b" * 40
 SAFETY_WORDS = {word for words in safe_git.ADDED_WORDS.values() for word in words}
@@ -384,10 +386,10 @@ def test_check_and_skip_together_are_refused_with_the_usage(tmp_path):
 NESTING_BOMB = '{"tag_name":' + "[" * 100_000 + "]" * 100_000 + "}"
 HUGE_VERSION = "9" * 5000
 MOST_VERSION_CHARACTERS = 32
-DRIP_BYTES = 40
+DRIP_BYTES = 300
 DRIP_STEP_SECONDS = 0.1
 DEADLINE_SECONDS = 1
-DEADLINE_SLACK_SECONDS = 1.5
+CLOCK_STEP_SECONDS = 0.125
 
 
 def test_a_deeply_nested_release_answer_shows_nothing_and_is_logged(tmp_path, caplog):
@@ -499,6 +501,8 @@ def test_the_release_check_uses_the_opener_that_refuses_redirects():
 
 
 def test_a_slow_drip_is_stopped_at_the_total_deadline(monkeypatch):
+    sent_everything = threading.Event()
+
     class Drip(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200)
@@ -510,18 +514,27 @@ def test_a_slow_drip_is_stopped_at_the_total_deadline(monkeypatch):
                     time.sleep(DRIP_STEP_SECONDS)
             except OSError:
                 return
+            sent_everything.set()
 
         def log_message(self, *_details):
             return
 
     server = serving(Drip)
     monkeypatch.setattr(update, "NOTICE_SECONDS", DEADLINE_SECONDS)
+    clock = TickingClock(CLOCK_STEP_SECONDS)
+    monkeypatch.setattr(update, "time", SimpleNamespace(monotonic=clock.monotonic))
     local = f"http://127.0.0.1:{server.server_address[1]}/"
-    started = time.monotonic()
+    socket_timeouts = []
+
+    def opened(request, timeout):
+        socket_timeouts.append(timeout)
+        return urllib.request.urlopen(local, timeout=timeout)
+
     try:
         with pytest.raises(OSError):
-            real_read_release("https://example.test/releases/latest",
-                              opener=lambda request, timeout: urllib.request.urlopen(local, timeout=timeout))
+            real_read_release("https://example.test/releases/latest", opener=opened)
     finally:
         server.shutdown()
-    assert time.monotonic() - started < DEADLINE_SECONDS + DEADLINE_SLACK_SECONDS
+    assert socket_timeouts == [DEADLINE_SECONDS]
+    assert clock.read_up_to(threading.current_thread()) == CLOCK_STEP_SECONDS + DEADLINE_SECONDS
+    assert not sent_everything.is_set()

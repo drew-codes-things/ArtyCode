@@ -17,11 +17,13 @@ SWAPPED = "{name} was left out: it changed while it was being read"
 NOT_A_FILE = "{name} was left out: it is not an ordinary file"
 LINK_LOOP = "{name} was left out: its links go round in a circle"
 UNREADABLE = "Couldn't read {name}: {reason}, so it was left out"
+LOCKED = "{name} can't be read, so it was left out"
 NOT_APPROVED = ("{name} was left out: it is new or changed since you trusted this folder. Start ArtyCode here again to "
                 "be asked about it")
 LINKED_TO = "a link to {place}"
 SHARED_NAME = "the same file also has another name on this disk"
 SHARED_MARK = "//shared"
+UNSEEN_MARK = "//unseen"
 PLAIN_NAME = re.compile(r"[\w./@+,=:~#%-]+", re.ASCII)
 QUOTE = '"'
 LONG_START, LONG_SHARE_START, SHARE_START = "\\\\?\\", "\\\\?\\UNC\\", "\\\\"
@@ -35,6 +37,14 @@ OPENS_BENEATH = bool(NO_LINK) and os.open in os.supports_dir_fd
 
 
 class Refused(OSError):
+    pass
+
+
+class Unreadable(Refused):
+    pass
+
+
+class Locked(Unreadable, PermissionError):
     pass
 
 
@@ -66,6 +76,44 @@ class OwnFile:
     def described(self) -> str:
         said = ([LINKED_TO.format(place=shown_name(self.place))] if self.linked else []) + ([SHARED_NAME] if self.shared else [])
         return f"{shown_name(self.name)} ({'; '.join(said)})" if said else shown_name(self.name)
+
+
+def is_locked(path: Path) -> bool:
+    try:
+        kind = os.stat(path).st_mode
+        if stat.S_ISDIR(kind):
+            with os.scandir(path):
+                pass
+        elif stat.S_ISREG(kind):
+            os.close(os.open(path, FILE_FLAGS))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError):
+        return True
+    return False
+
+
+def is_there_file(path: Path) -> bool:
+    return is_locked(path) or Path(path).is_file()
+
+
+def mode_at(path: Path) -> int:
+    try:
+        return os.stat(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+    except PermissionError:
+        raise
+    except (OSError, ValueError) as error:
+        raise PermissionError(f"{path} can't be looked at: {error}") from error
+
+
+def is_file(path: Path) -> bool:
+    return stat.S_ISREG(mode_at(path))
+
+
+def is_there(path: Path) -> bool:
+    return bool(mode_at(path))
 
 
 def shown_character(character: str) -> str:
@@ -155,6 +203,11 @@ def opened_then_compared(real: Path) -> int | None:
     return None
 
 
+def unreadable(name: str, error: OSError) -> Unreadable:
+    kind = Locked if isinstance(error, PermissionError) else Unreadable
+    return kind(UNREADABLE.format(name=name, reason=error.strerror or type(error).__name__))
+
+
 def opened(root: Path, real: Path, name: str) -> int:
     real_root = Path(root).resolve()
     try:
@@ -162,7 +215,7 @@ def opened(root: Path, real: Path, name: str) -> int:
     except OSError as error:
         if error.errno in LINK_ERRORS:
             raise Refused(SWAPPED.format(name=name)) from None
-        raise Refused(UNREADABLE.format(name=name, reason=error.strerror or type(error).__name__)) from None
+        raise unreadable(name, error) from None
     if found is None:
         raise Refused(SWAPPED.format(name=name))
     return found
@@ -179,7 +232,7 @@ def read(root: Path, path: Path) -> OwnFile:
         try:
             data = handle.read()
         except OSError as error:
-            raise Refused(UNREADABLE.format(name=shown, reason=error.strerror or type(error).__name__)) from None
+            raise unreadable(shown, error) from None
     return OwnFile(name, real.relative_to(Path(root).resolve()).as_posix(), linked, details.st_nlink > 1, data)
 
 
@@ -188,7 +241,14 @@ def settings_text(path: Path, root: Path | None) -> str:
 
 
 def is_approved(mark: str, approved: str) -> bool:
-    return not mark or approved in (mark, mark + SHARED_MARK)
+    return approved != UNSEEN_MARK and (not mark or approved in (mark, mark + SHARED_MARK))
+
+
+def approved_mark(approved: dict[str, str], name: str) -> str:
+    if name in approved:
+        return approved[name]
+    in_unseen_folder = any(folder.endswith("/") and name.startswith(folder) for folder in approved)
+    return UNSEEN_MARK if in_unseen_folder else ""
 
 
 def leave_out(workspace, problem: str) -> None:
@@ -209,13 +269,24 @@ def text_for(workspace, path: Path, watch_contents: bool = False) -> str | None:
         return None
     mark = found.content_mark() if watch_contents else found.link_mark()
     approved = workspace.approved_setup
-    if approved is not None and not is_approved(mark, approved.get(found.name, "")):
+    if approved is not None and not is_approved(mark, approved_mark(approved, found.name)):
         leave_out(workspace, NOT_APPROVED.format(name=shown_name(found.name)))
         return None
     return found.text
 
 
+def readable(workspace, folder: Path, listed) -> list[Path]:
+    places = [folder] if is_locked(folder) else listed(folder)
+    for place in filter(is_locked, places):
+        leave_out(workspace, LOCKED.format(name=shown_name(str(place))))
+    return [place for place in places if not is_locked(place)]
+
+
 def may_look_in(workspace, folder: Path) -> bool:
+    if is_locked(folder):
+        place = folder.parent if is_locked(folder.parent) else folder
+        leave_out(workspace, LOCKED.format(name=shown_name(name_of(workspace.root, place))))
+        return False
     if not folder.is_dir():
         return False
     try:

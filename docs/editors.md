@@ -16,6 +16,7 @@ arty-cli acp                                   # asks before every change and co
 arty-cli acp --auto-edit                       # file edits without asking, commands still ask
 arty-cli acp --permission-mode plan            # look and plan only
 arty-cli acp --model arty/qwen3:14b --sandbox  # a model, and commands in the sandbox
+arty-cli acp --session-rules '[{"tool": "web_fetch", "do": "ask"}]'  # extra ask and deny rules, see below
 ```
 
 You never type these yourself: you put the command and arguments in the editor's settings, as below. Nothing but
@@ -111,12 +112,64 @@ The editor can never widen what the session allows:
 - A thread started in `auto` or `allow-all` behaves as those modes do in a terminal; start them only where you would
   start them there.
 
+### Extra rules for one session
+
+The program that starts `arty-cli acp` can add ask and deny rules for the sessions of that process with
+`--session-rules`. Its value is a JSON list of rules written exactly like `permissions.rules` in `settings.json` (see
+[Permission rules](permissions.md#permission-rules)):
+
+```json
+[
+  {"tool": "run_command", "match": "git push:*", "do": "deny"},
+  {"tool": "write_file", "path": "secrets/", "do": "deny"},
+  {"tool": "run_command", "do": "ask"}
+]
+```
+
+These rules only tighten what the saved settings allow:
+
+- A deny rule, saved or given here, always wins, in every mode.
+- An ask rule given here is read after every saved rule, so it beats a saved allow. It never lifts a saved deny. In a
+  session started in `auto`, which never asks, it refuses, as a saved ask rule does.
+- An allow rule is refused, and nothing given here is written to any file.
+
+Every new and loaded thread of the process gets them. The option can be given more than once and all the lists count.
+When a rule can't be read (JSON that isn't valid, an unknown key, a key given twice, an empty pattern, `allow`), no thread opens: `session/new`
+and `session/load` answer with an invalid params error that names the entry and what is wrong with it. As with saved
+rules, a tool name that no tool has is not an error. Pass the value as one argument, without a shell. On Windows start
+`arty-cli.exe` itself, since a `.cmd` file changes quotes.
+
+### What the editor is sent
+
 Titles, text and tool output sent to the editor have terminal control codes removed and secrets hidden, as in the
 terminal. Diffs are your own files, so they are sent in full, except that control characters, zero-width and
 invisible characters, soft hyphens, direction-changing characters and tag characters in them are shown as `\xNN`,
 `\uNNNN` or `\UNNNNNNNN` escapes. A backslash that is followed by what looks like an escape (another backslash,
 `x`, `u` or `U` with hex digits, or a hidden character) is doubled, so text that spells an escape never reads the same
 as the character it spells. A Windows line ending is not shown.
+
+A title is a readable summary: it has secrets hidden and can be shortened (ending in an ellipsis), and long previews
+end in `(cut)` or `(diff cut)`. So a permission request about a tool call also carries exactly what a yes would run, in
+`toolCall._meta.arty.request`:
+
+| `type` | Fields beside `tool` (the tool's name) |
+|---|---|
+| `command` | `command`, the text given to the shell (PowerShell on Windows, bash elsewhere); `cwd`, the folder it runs in; `background`, true when it is started and left running |
+| `edit` | `path`; `oldText`, the whole file now, or null for a new file; `newText`, the whole file after |
+| `tool` | `arguments`, for every other tool (for text typed into a terminal only the new text; the title has the whole line) |
+
+It is worked out when the question is asked, so an edit that follows another in the same step starts from the file as it
+then is, and a question from a helper names the helper's own call. `exact` is true when everything is there, unchanged.
+When it is false, `reason` says why: the request would take more than 2 MiB (then the command, texts or arguments are left
+out, never cut), the edit can't be worked out, or it holds characters JSON can't carry. A client should then say that it
+can't show the whole request. A number JSON has no way to write (NaN or an infinity) is sent as text, and then `exact` is
+false.
+
+What was shown is what runs. The folder of a command is worked out once, before the question: if a link on the way to it
+is pointed elsewhere while the question is open, the command still runs in the folder shown, and if that folder itself was
+moved or replaced, the command is refused. An edit is refused when its file changed after the question was asked. So is an edit that could not be worked out when the question was asked, also when it would fit by then. Unlike the title and `rawInput`, these fields are raw: secrets in a command are not hidden,
+and control and direction-changing characters are not marked. Mark them before showing the text, and don't log it. A
+question that is not about a call (keep or put back a change, approve a plan) has no `request`.
 
 When the editor stops reading or the process is told to end, the open sessions are still closed, each message the
 agent sends while ending is given a short deadline, and the exit status is 128 plus the signal number. A command a

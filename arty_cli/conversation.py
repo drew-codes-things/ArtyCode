@@ -12,7 +12,7 @@ from arty_cli import (agent, brain, checks, claims, context, contract, handoff, 
                       own_files, permissions, plan_build, plans, prompts, providers, prune, receipts, remote, sandbox, sessions, settings, skills, speed,
                       tools, turn_revert, wake)
 from arty_cli.at_once import HELP_MARK
-from arty_cli.screen import ERROR_MARK
+from arty_cli.marks import ERROR_MARK, NOTE_ACK
 
 NOTE_MARK = "#"
 SHELL_MARK = "!"
@@ -45,7 +45,6 @@ START_CONTEXT_LEAD = "(Added by a SessionStart hook:)"
 MANUAL, AUTOMATIC = "manual", "auto"
 STARTUP, RESUME, CLEAR = "startup", "resume", "clear"
 MAX_TURN_CHARS = 80
-NOTE_ACK = "Noted."
 NO_SUMMARY = "The model didn't send a note."
 SUMMARY_REQUEST = handoff.REQUEST
 SCOPED_LEAD = "(You are now working in a folder with its own notes; follow them for files under it:)"
@@ -174,6 +173,7 @@ class Conversation:
         self.put_backs = []
         client.on_thinking = terminal.count_thinking
         client.on_notice = lambda text: terminal.note(text, "error")
+        self.show_waiting_notices()
         self.remote = None
         self.remote_name = ""
         self.situational = set()
@@ -190,6 +190,11 @@ class Conversation:
             self.situational.add(handoff.TRANSCRIPT_TOOL)
         self.messages = self.restored(saved)
         self.settle_unfinished_actions()
+
+    def show_waiting_notices(self) -> None:
+        waiting = getattr(self.client, "notices", [])
+        while waiting:
+            self.terminal.note(waiting.pop(0), "error")
 
     def settle_unfinished_actions(self) -> None:
         self.workspace.receipts = receipts.Journal.beside(self.saved, self.terminal.note)

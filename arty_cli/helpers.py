@@ -47,7 +47,9 @@ def helper_in(path: Path, source: str, text: str) -> tuple[Helper | None, str]:
 
 
 def helper_files(folder: Path) -> list[Path]:
-    return sorted(folder.glob(f"*{HELPER_FILE_SUFFIX}")) if folder.is_dir() else []
+    if own_files.is_locked(folder) or not folder.is_dir():
+        return []
+    return sorted(folder.glob(f"*{HELPER_FILE_SUFFIX}"))
 
 
 def project_texts(workspace) -> dict[Path, str]:
@@ -70,7 +72,7 @@ def by_name(texts: dict[Path, str], source: str) -> tuple[dict[str, Helper], lis
 
 
 def find(personal_folder: Path, workspace, include_project: bool) -> tuple[dict[str, Helper], list[str]]:
-    mine = helper_files(Path(personal_folder) / HELPERS_FOLDER)
+    mine = own_files.readable(workspace, Path(personal_folder) / HELPERS_FOLDER, helper_files)
     found, problems = by_name({path: path.read_text(encoding="utf-8", errors="replace") for path in mine}, "yours")
     if include_project:
         project, trouble = by_name(project_texts(workspace), "this project")

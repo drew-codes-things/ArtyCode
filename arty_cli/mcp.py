@@ -107,6 +107,8 @@ def exposed_name(server: str, tool: str) -> str:
 
 
 def read_table(path: Path, root: Path | None = None) -> tuple[dict, list[str]]:
+    if own_files.is_locked(path):
+        return {}, [] if path.name == SETTINGS_FILE else [f"Couldn't read {path}, so none of its servers are started"]
     if not path.is_file():
         return {}, []
     try:
@@ -313,8 +315,9 @@ class WebServer:
 
     def opened(self, request, seconds: float):
         if self.credentials is None and self.follows_redirects:
-            return origins.open_at_origin(request, timeout=seconds)
-        return SIGNED_IN_OPENER.open(request, timeout=seconds)
+            return origins.open_near_home(request, timeout=seconds)
+        opener = origins.opener_near_home(request.full_url, SIGNED_IN_OPENER, NoRedirects)
+        return opener.open(request, timeout=seconds)
 
     def seconds_left(self, seconds: float) -> float:
         if self.deadline is None:

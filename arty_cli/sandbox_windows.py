@@ -281,7 +281,7 @@ def prepared(root: Path, home: Path) -> str:
 
 
 def in_project_drive(root: Path, command: str) -> str:
-    quoted_root = str(root).replace("'", "''")
+    quoted_root = tools.POWERSHELL_QUOTE.sub(r"\g<0>\g<0>", str(root))
     return (f"New-PSDrive -Name {PROJECT_DRIVE} -PSProvider FileSystem -Root '{quoted_root}' | Out-Null; "
             f"Set-Location {PROJECT_DRIVE}:\\; {command}")
 

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from arty_cli import mcp, oauth, permissions, screen, settings, sign_ins, view
+from arty_cli import mcp, oauth, own_files, permissions, screen, settings, sign_ins, view
 from arty_cli.screen import Terminal
 
 MCP_WORD = "mcp"
@@ -166,9 +166,9 @@ def personal_settings_path(personal: Path) -> Path:
 
 def personal_table(personal: Path) -> dict:
     path = personal_settings_path(personal)
-    if not path.is_file():
-        return {}
     try:
+        if not own_files.is_file(path):
+            return {}
         found = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise SignInStopped(f"Couldn't read {path} ({error}), so nothing was changed.") from None

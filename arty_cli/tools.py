@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from arty_cli import admin, docked, settings, wake, webfetch
+from arty_cli import admin, asked_call, docked, held_windows, link_safety, own_files, settings, wake, webfetch
 
 DEFAULT_RESULT_CHARS = 16_000
 TRANSCRIPT_TOOL = "search_transcripts"
@@ -59,6 +59,7 @@ NOT_TEXT_COMMAND = "command must be text"
 WRONG_TYPE_ECHO_CHARS = 80
 NUMBER_TEXT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 FRACTIONAL_NUMBERS = ("wait_seconds",)
+COMMAND_TOOLS = ("run_command", docked.START_TOOL)
 CHANGING_TOOLS = ("write_file", "edit_file", "multi_edit", "notebook_edit")
 NOTEBOOK_SUFFIX = ".ipynb"
 CELL_TYPES = ("code", "markdown", "raw")
@@ -77,7 +78,7 @@ NEW_FILE_MODE = 0o666
 POWERSHELL_EXIT_CODE = "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }"
 OWN_HIDDEN_CONSOLE = 0x08000000
 POWERSHELL_UTF8_OUTPUT = "try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }; "
-TEMPORARY_FILE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+TEMPORARY_FILE_FLAGS = link_safety.flags("O_WRONLY", "O_CREAT", "O_EXCL", "O_NOFOLLOW")
 TRUE_WORDS = ("true", "yes", "1")
 JSON_TYPES = {"array": list, "object": dict}
 CLOSEST_CONTEXT_LINES = 2
@@ -90,8 +91,19 @@ BARE_MISS = f"{NOT_FOUND}; read the file again and copy the text exactly"
 LINKED_PLACE = "{place} is a link (to {target}), so ArtyCode doesn't write through it"
 LINKED_WHILE_WRITING = ("a folder on the way to {place} is a link or changed while ArtyCode was writing, so nothing was "
                         "written")
-HELD_FOLDER_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-NO_LINK_FOLDER_FLAGS = HELD_FOLDER_FLAGS | getattr(os, "O_NOFOLLOW", 0)
+CHANGED_SINCE_SHOWN = ("{path} changed after this edit was shown, so nothing was written. Read the file, then send the edit "
+                       "again")
+NOT_SHOWN = ("{path} could not be changed this way when the user was asked ({reason}), so the edit was not shown and "
+             "nothing was written. Read the file, then send the edit again")
+FOLDER_CHANGED = ("the folder {place} was moved or replaced after this command was shown, so the command was not run. "
+                  "Look at the folder, then send the command again")
+FOLDER_CLOSED = "ArtyCode has no permission to enter the folder {place}, so the command was not run"
+NAME_END = "."
+POWERSHELL_QUOTE = re.compile("['\u2018-\u201b]")
+HELD_FOLDER_FLAGS = link_safety.flags("O_RDONLY", "O_DIRECTORY")
+COMMAND_FOLDER_FLAGS = HELD_FOLDER_FLAGS | getattr(os, "O_PATH", 0)
+MAC_PATH_BYTES = 1024
+NO_LINK_FOLDER_FLAGS = link_safety.flags("O_RDONLY", "O_DIRECTORY", "O_NOFOLLOW")
 LINK_ERRORS = (errno.ELOOP, errno.ENOTDIR)
 WRITES_BENEATH = sys.platform != "win32" and os.open in os.supports_dir_fd
 MAX_LINK_HOPS = 40
@@ -219,6 +231,7 @@ class Workspace:
         self.code_map = None
         self.ignore_rules = {}
         self.ignore_lock = threading.Lock()
+        self.change_lock = threading.Lock()
         self.sandbox = None
         self.rules = None
         self.receipts = None
@@ -355,12 +368,6 @@ def read_text(path: Path) -> str:
         raise ToolError(f"{path} is not a text file") from None
 
 
-def created_beside(path: Path) -> Path:
-    temporary = path.parent / f".{path.name}.{uuid.uuid4().hex}.arty-tmp"
-    os.close(os.open(temporary, TEMPORARY_FILE_FLAGS, NEW_FILE_MODE))
-    return temporary
-
-
 def is_unlinked_place(root: Path, place: Path) -> bool:
     root = Path(root)
     return Path(place).resolve() == root.resolve() / Path(place).relative_to(root)
@@ -373,7 +380,7 @@ def refuse_linked_place(root: Path, place: Path) -> None:
 
 
 def real_existing(paths) -> list[Path]:
-    found = [Path(os.path.realpath(path)) for path in paths if Path(path).exists()]
+    found = [Path(os.path.realpath(path)) for path in paths if os.path.exists(path)]
     return sorted(dict.fromkeys(found), key=lambda place: len(place.parts))
 
 
@@ -414,7 +421,7 @@ def is_writable_for_jobs(place: Path, binds: list[tuple[Path, bool]]) -> bool:
 
 
 def is_changeable_by_jobs(folder: Path, root: Path | None) -> bool:
-    named = [settings.auto_caches_dir(), settings.runtime_dir()]
+    named = [settings.auto_caches_dir(), *([] if sys.platform == "win32" else [settings.runtime_dir()])]
     binds = by_depth(home_binds(root, Path.home()) + [(Path(os.path.realpath(place)), True) for place in named])
     return is_writable_for_jobs(Path(os.path.realpath(folder)), binds)
 
@@ -426,13 +433,13 @@ def written_place(path: Path, root: Path | None) -> Path:
         if part in ("", "."):
             continue
         step = current.parent if part == ".." else current / part
-        if part == ".." or not step.is_symlink():
+        if part == ".." or not (step.is_symlink() or link_safety.is_folder_junction(step)):
             current = step
             continue
         hops += 1
         if hops > MAX_LINK_HOPS or is_changeable_by_jobs(current, root):
             raise ToolError(LINK_IN_REACH.format(place=path, real=os.path.realpath(path)))
-        target = Path(os.readlink(step))
+        target = Path(link_safety.link_target(step))
         current = Path(target.anchor) if target.is_absolute() else current
         waiting = [*target.parts[1:], *waiting] if target.is_absolute() else [*target.parts, *waiting]
     return current
@@ -466,7 +473,8 @@ def next_held_folder(held: int, part: str, make: bool, place: Path) -> int:
 def held_parent(path: Path, root: Path | None, make: bool):
     base, parts = writing_root(written_place(Path(path), root), root)
     held = os.open(base, HELD_FOLDER_FLAGS)
-    for part in parts[:-1]:
+    for depth, part in enumerate(parts[:-1]):
+        close_if_moved(held, Path(base, *parts[:depth]), path)
         held = next_held_folder(held, part, make, path)
     try:
         refuse_moved_folder(held, Path(base, *parts[:-1]), path)
@@ -488,6 +496,14 @@ def refuse_moved_folder(held: int, expected: Path, place: Path) -> None:
         raise ToolError(LINKED_WHILE_WRITING.format(place=place))
 
 
+def close_if_moved(held: int, expected: Path, place: Path) -> None:
+    try:
+        refuse_moved_folder(held, expected, place)
+    except ToolError:
+        os.close(held)
+        raise
+
+
 def existing_mode(name: str, held: int, place: Path) -> int | None:
     try:
         found = os.stat(name, dir_fd=held, follow_symlinks=False)
@@ -498,15 +514,28 @@ def existing_mode(name: str, held: int, place: Path) -> int | None:
     return found.st_mode & 0o7777
 
 
+@contextlib.contextmanager
+def links_refused(place: Path):
+    try:
+        yield
+    except held_windows.LinkedFolder:
+        raise ToolError(LINKED_WHILE_WRITING.format(place=place)) from None
+
+
+def temporary_name(name: str) -> str:
+    return f".{name}.{uuid.uuid4().hex}.arty-tmp"
+
+
 def write_bytes_beneath(path: Path, data: bytes, root: Path | None = None) -> None:
     if not WRITES_BENEATH:
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        write_plain_bytes(Path(path), data)
+        base, parts = writing_root(written_place(Path(path), root), root)
+        with links_refused(path):
+            held_windows.write_beneath(base, parts, data, temporary_name(parts[-1]))
         return
     with held_parent(Path(path), root, True) as (held, name):
         mode = existing_mode(name, held, path)
-        temporary = f".{name}.{uuid.uuid4().hex}.arty-tmp"
-        handle = os.open(temporary, TEMPORARY_FILE_FLAGS | getattr(os, "O_NOFOLLOW", 0), NEW_FILE_MODE, dir_fd=held)
+        temporary = temporary_name(name)
+        handle = os.open(temporary, TEMPORARY_FILE_FLAGS, NEW_FILE_MODE, dir_fd=held)
         try:
             with os.fdopen(handle, "wb") as written:
                 written.write(data)
@@ -525,28 +554,12 @@ def write_text_beneath(path: Path, text: str, root: Path | None = None) -> None:
 
 def remove_beneath(path: Path, root: Path | None = None) -> None:
     if not WRITES_BENEATH:
-        Path(path).unlink()
+        base, parts = writing_root(written_place(Path(path), root), root)
+        with links_refused(path):
+            held_windows.remove_beneath(base, parts)
         return
     with held_parent(Path(path), root, False) as (held, name):
         os.unlink(name, dir_fd=held)
-
-
-def write_plain_bytes(path: Path, data: bytes) -> None:
-    mode = path.stat().st_mode & 0o7777 if path.exists() else None
-    temporary = created_beside(path)
-    try:
-        with open(temporary, "wb") as handle:
-            handle.write(data)
-        if mode is not None:
-            os.chmod(temporary, mode)
-        os.replace(temporary, path)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
-def write_text(path: Path, text: str) -> None:
-    write_plain_bytes(Path(path), text.encode("utf-8"))
 
 
 def uses_windows_line_ends(text: str) -> bool:
@@ -1025,13 +1038,25 @@ def planned_text(name: str, arguments: dict, workspace) -> tuple[Path, str, str]
     raise ToolError(f"{name} doesn't change files")
 
 
+def refuse_unshown_change(workspace, name: str, change: tuple[Path, str, str]) -> None:
+    call = asked_call.current()
+    if call is None or not call.is_about(workspace, name):
+        return
+    if call.shown_change is None and call.unshown_reason:
+        raise ToolError(NOT_SHOWN.format(path=workspace.shown(change[0]), reason=call.unshown_reason))
+    if call.shown_change not in (None, change):
+        raise ToolError(CHANGED_SINCE_SHOWN.format(path=workspace.shown(change[0])))
+
+
 def changed_file(workspace, name: str, arguments: dict) -> tuple[Path, str, str]:
-    target, before, after = planned_change(name, arguments, workspace)
-    existed = target.exists()
-    if existed:
-        workspace.check_fresh(target, before)
-    write_text_beneath(workspace.as_written(str(arguments.get("path", ""))), after, workspace.root)
-    workspace.record_change(target, before if existed else None, after)
+    with workspace.change_lock:
+        target, before, after = planned_change(name, arguments, workspace)
+        refuse_unshown_change(workspace, name, (target, before, after))
+        existed = target.exists()
+        if existed:
+            workspace.check_fresh(target, before)
+        write_text_beneath(workspace.as_written(str(arguments.get("path", ""))), after, workspace.root)
+        workspace.record_change(target, before if existed else None, after)
     return target, before, after
 
 
@@ -1105,10 +1130,10 @@ def is_linked_out(workspace, folder: Path, candidate: Path) -> bool:
     return folder.is_relative_to(workspace.root) and not candidate.resolve().is_relative_to(workspace.root)
 
 
-def project_files(workspace, folder: Path, pattern: list[str]) -> list[Path]:
+def project_files(workspace, folder: Path, pattern: list[str], on_error=None) -> list[Path]:
     deepest = None if ANY_FOLDERS in pattern else len(pattern) - 1
     found = []
-    for current, folders, files in os.walk(folder):
+    for current, folders, files in os.walk(folder, onerror=on_error):
         depth = len(Path(current).relative_to(folder).parts)
         folders[:] = [] if deepest is not None and depth >= deepest else [
             name for name in folders if name not in SKIPPED_FOLDERS]
@@ -1141,8 +1166,16 @@ def matches_glob(name: str, relative: str, glob: str) -> bool:
     return any(fnmatch.fnmatch(name, spelling) or fnmatch.fnmatch(relative, spelling) for spelling in glob_spellings(glob))
 
 
-def searched_files(workspace, target: Path) -> list[Path]:
-    return [target] if target.is_file() else project_files(workspace, target, [ANY_FOLDERS, "*"])
+def searched_files(workspace, target: Path, unreadable: list) -> list[Path]:
+    if own_files.is_locked(target):
+        unreadable.append(target)
+        return []
+    return [target] if target.is_file() else project_files(workspace, target, [ANY_FOLDERS, "*"], unreadable.append)
+
+
+def unreadable_notes(count: int) -> list[str]:
+    what = "file or folder could not be read and was" if count == 1 else "files or folders could not be read and were"
+    return [f"{count} {what} not searched."] if count else []
 
 
 SEARCH_SECONDS = 10
@@ -1238,9 +1271,18 @@ def search(workspace, pattern, path=".", glob="*"):
         re.compile(pattern)
     except re.error as error:
         raise ToolError(f"bad pattern: {error}") from None
-    files = [candidate for candidate in searched_files(workspace, workspace.resolve(path))
-             if matches_glob(candidate.name, workspace.shown(candidate), glob)
-             and candidate.stat().st_size <= MAX_SEARCHED_FILE_BYTES]
+    unreadable, files = [], []
+    for candidate in searched_files(workspace, workspace.resolve(path), unreadable):
+        if not matches_glob(candidate.name, workspace.shown(candidate), glob):
+            continue
+        if own_files.is_locked(candidate):
+            unreadable.append(candidate)
+        elif candidate.stat().st_size <= MAX_SEARCHED_FILE_BYTES:
+            files.append(candidate)
+    return "\n".join([matched_text(workspace, pattern, files), *unreadable_notes(len(unreadable))])
+
+
+def matched_text(workspace, pattern: str, files: list[Path]) -> str:
     if not files:
         return f"No matches for {pattern}"
     matches, used = [], 0
@@ -1445,22 +1487,102 @@ def start_process(workspace, command: str) -> subprocess.Popen:
     return subprocess.Popen(arguments, **pipes, **options)
 
 
-def command_folder(workspace, cwd: str) -> str:
+@dataclass(frozen=True)
+class HeldFolder:
+    name: str
+    place: Path
+    identity: os.stat_result
+
+
+def is_a_folder(place: Path) -> bool:
+    try:
+        return stat.S_ISDIR(os.stat(place).st_mode)
+    except PermissionError:
+        raise
+    except (OSError, ValueError):
+        return False
+
+
+def command_folder(workspace, cwd: str) -> Path:
+    if not cwd:
+        return workspace.root
     folder = workspace.resolve(str(cwd))
     if not folder.is_relative_to(workspace.root):
         raise ToolError(f"cwd must be a folder inside the project, not {cwd}")
-    if not folder.is_dir():
+    if not is_a_folder(folder):
         raise ToolError(f"cwd {cwd} is not a folder in the project")
-    return workspace.shown(folder)
+    return folder
 
 
-def in_folder(command: str, folder: str) -> str:
-    if not folder or folder == ".":
-        return command
+def spelled_by_the_system(held: int, folder: Path) -> Path:
+    if sys.platform == "darwin":
+        import fcntl
+        return Path(os.fsdecode(fcntl.fcntl(held, fcntl.F_GETPATH, bytes(MAC_PATH_BYTES)).rstrip(b"\0")))
+    place = held_folder_place(held) or folder
+    if place != folder:
+        raise ToolError(FOLDER_CHANGED.format(place=folder))
+    return place
+
+
+@contextlib.contextmanager
+def held_folder(workspace, cwd: str):
+    folder = command_folder(workspace, cwd)
+    name = workspace.shown(folder)
+    if not WRITES_BENEATH:
+        yield HeldFolder(name, folder, os.stat(folder))
+        return
+    held = os.open(folder, COMMAND_FOLDER_FLAGS)
+    try:
+        yield HeldFolder(name, spelled_by_the_system(held, folder), os.fstat(held))
+    finally:
+        os.close(held)
+
+
+def refuse_changed_folder(held: HeldFolder) -> None:
+    try:
+        is_same = os.path.samestat(os.stat(held.place), held.identity) and held.place.resolve() == held.place
+    except PermissionError:
+        raise ToolError(FOLDER_CLOSED.format(place=held.place)) from None
+    except OSError:
+        is_same = False
+    if not is_same:
+        raise ToolError(FOLDER_CHANGED.format(place=held.place))
+    if not os.access(held.place, os.X_OK):
+        raise ToolError(FOLDER_CLOSED.format(place=held.place))
+
+
+def in_folder(command: str, held: HeldFolder) -> str:
     if sys.platform == "win32":
-        quoted = folder.replace("'", "''")
-        return f"Set-Location -LiteralPath '{quoted}' -ErrorAction Stop; {command}"
-    return f"cd -- {shlex.quote(folder)} && {command}"
+        quoted = POWERSHELL_QUOTE.sub(r"\g<0>\g<0>", held.name)
+        return command if held.name == "." else f"Set-Location -LiteralPath '{quoted}' -ErrorAction Stop; {command}"
+    place = shlex.quote(str(held.place))
+    refusal = shlex.quote(f"Error: {FOLDER_CHANGED.format(place=held.place)}")
+    printed = shlex.quote(f"{held.place}\n{NAME_END}")
+    return (f'cd -- {place} && [ "$(env pwd -P; echo {NAME_END})" = {printed} ] || {{ echo {refusal}; exit 1; }}; '
+            f"{command}")
+
+
+def asked_command(workspace) -> asked_call.AskedCall | None:
+    call = asked_call.current()
+    return call if call is not None and call.workspace is workspace and call.name in COMMAND_TOOLS else None
+
+
+@contextlib.contextmanager
+def folder_to_run_in(workspace, cwd: str):
+    call = asked_command(workspace)
+    if call is None:
+        with held_folder(workspace, cwd) as held:
+            yield held
+        return
+    if call.folder is None:
+        raise ToolError(call.folder_problem)
+    yield call.folder
+
+
+def placed_command(workspace, command: str, cwd: str) -> str:
+    with folder_to_run_in(workspace, cwd) as held:
+        refuse_changed_folder(held)
+        return in_folder(command, held)
 
 
 def start_job(workspace, command: str, run_as: str = "", cwd: str = "", rules: tuple = NO_WAKE) -> str:
@@ -1556,7 +1678,7 @@ def wait_for_output(process: subprocess.Popen, seconds: float, poll_seconds: flo
 
 def run_command(workspace, command, timeout_seconds=DEFAULT_COMMAND_SECONDS, background=False, cwd="",
                 wake_on_exit=False, wake_on_match="", wake_when_quiet=None):
-    run_as = in_folder(command, command_folder(workspace, cwd) if cwd else "")
+    run_as = placed_command(workspace, command, cwd)
     rules = (bool(wake_on_exit), wake_on_match or "", wake_when_quiet or None)
     if background:
         return start_job(workspace, command, run_as, cwd, rules)
@@ -1629,10 +1751,10 @@ def terminal_start(workspace, command, cwd="", wait_seconds=docked.DEFAULT_WAIT_
     require_docked()
     if not str(command or "").strip():
         raise ToolError("command must name the program to start")
-    run_as = in_folder(command, command_folder(workspace, cwd) if cwd else "")
     if docked.is_shell(command):
-        run_as = docked.SHELL_SETUP + in_folder(docked.without_line_editing(command),
-                                                command_folder(workspace, cwd) if cwd else "")
+        run_as = docked.SHELL_SETUP + placed_command(workspace, docked.without_line_editing(command), cwd)
+    else:
+        run_as = placed_command(workspace, command, cwd)
     terminal = workspace.terminals.start(command, terminal_spawn(workspace, run_as))
     terminal.wait_for_output(waited_seconds(workspace, wait_seconds), str(until or ""))
     return terminal_report(workspace, terminal)

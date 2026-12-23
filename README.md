@@ -99,6 +99,8 @@ address on your network (`http://<AI_ADDRESS>:8081/v1`) and `ARTY_REMOTE_URL` fo
 (`https://<your address>/v1`, with `ARTY_ACCESS_CLIENT_ID` and `ARTY_ACCESS_CLIENT_SECRET` if Cloudflare Access guards
 it). When neither is known, `arty login` (and the first run) shows the lines to copy for your shell (`export` on Linux,
 `$env:` and `setx` in PowerShell) and saves nothing.
+Login names the address it is for and saves it with the key; the key goes to that address only (see
+[Which address gets the saved key](docs/configuration.md#which-address-gets-the-saved-key)).
 
 `arty login` (or `arty-cli login`) then offers three ways in:
 
