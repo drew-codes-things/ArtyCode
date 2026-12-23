@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from arty_cli import at_once, chat_session, cli, commands, look, permissions, review, suggest, tui, view
+from arty_cli import at_once, chat_session, cli, commands, context_view, conversation, look, own_files, permissions, review, suggest, tui, view
 from tests.scripted import ScriptedBrain, project, session_for
 from tests.test_tui import CTRL_C, DOWN, ESCAPE, PATIENCE_SECONDS, plain, started, typed_text, until
 
@@ -79,7 +79,7 @@ def test_context_is_a_view_with_no_slider(project, monkeypatch):
     monkeypatch.setattr(chat_session.screen, "is_interactive", lambda: True)
     monkeypatch.setattr(cli.sys, "stdout", tui.Scroll(lambda line: None))
     monkeypatch.setattr(chat_session.slider_prompt, "ask", lambda slider: pytest.fail("a slider opened"))
-    assert any(line.startswith("Context limit") for line in session.shown_lines("/context"))
+    assert session.shown_lines("/context") == context_view.lines(session)
 
 
 def test_views_are_safe_while_the_worker_changes_what_they_read(project):
@@ -226,3 +226,67 @@ def test_the_last_step_is_shown_in_full(project):
     session = busy_session(project)
     session.terminal.last_step = view.Step("Read a.txt", "read_file", {"path": "a.txt"}, "one\ntwo")
     assert session.shown_lines("/last") == [f"{look.STEP_MARK} Read a.txt", "    one", "    two"]
+
+
+def test_a_view_keeps_reading_the_conversation_it_opened_on(project):
+    session = busy_session(project)
+    real = session.turns[0]
+
+    class TurnThatIsDroppedWhileRead(conversation.Turn):
+        @property
+        def content(self):
+            session.messages.clear()
+            return real.content
+
+        @content.setter
+        def content(self, _given):
+            pass
+
+    session.turns = [TurnThatIsDroppedWhileRead(real.index, real.checkpoints, real.text, real.content, real.steps,
+                                                real.checks)] * 2
+    assert [line[:2] for line in session.shown_lines("/rewind")[:2]] == ["1.", "2."]
+
+
+def test_the_last_step_opens_in_the_panel_and_not_in_the_live_steps(project):
+    session = busy_session(project)
+    session.terminal.last_step = view.Step("Read a.txt", "read_file", {"path": "a.txt"}, "one")
+
+    class LiveSteps:
+        def full_step(self, _step):
+            raise AssertionError("the step went to the live screen")
+
+    session.terminal.view = LiveSteps()
+    assert session.shown_lines("/last") == [f"{look.STEP_MARK} Read a.txt", "    one"]
+
+
+def test_a_view_leaves_the_notes_about_left_out_files_for_the_conversation(project):
+    session = busy_session(project)
+    session.workspace.left_out = {"ARTY.md was left out.": False}
+    assert "ARTY.md was left out." not in session.shown_lines("/mode")
+    session.command("/mode")
+    assert "ARTY.md was left out." in session.terminal.err.getvalue()
+
+
+def test_a_view_that_finds_a_file_to_leave_out_does_not_touch_the_list_the_request_reads(project, monkeypatch):
+    session = busy_session(project)
+    monkeypatch.setattr(chat_session.context_view, "active_rule_files",
+                        lambda apart: own_files.leave_out(apart.workspace, "ARTY.md was left out.") or [])
+    session.shown_lines("/memory")
+    assert session.workspace.left_out == {}
+
+
+def test_a_view_leaves_the_reply_on_the_live_screen_as_it_is(project):
+    session = busy_session(project)
+    terminal, stopped, reset = session.terminal, [], []
+
+    class ThinkingLine:
+        def stop(self):
+            stopped.append(True)
+
+    class Flow:
+        def reset(self):
+            reset.append(True)
+
+    terminal.waiting, terminal.flow, terminal.mid_line, terminal.colour = ThinkingLine(), Flow(), True, True
+    assert session.shown_lines("/mode") == [f"Mode: {permissions.DEFAULT}"]
+    assert terminal.mid_line and stopped == [] and reset == []

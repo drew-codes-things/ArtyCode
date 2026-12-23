@@ -634,9 +634,8 @@ class Session(Conversation):
     def detached(self) -> "Session":
         apart = copy.copy(self)
         apart.terminal = self.terminal.detached()
-        apart.messages, apart.turns = list(self.messages), list(self.turns)
+        apart.messages = list(self.messages)
         apart.workspace = copy.copy(self.workspace)
-        apart.workspace.todos = list(self.workspace.todos)
         apart.workspace.left_out = dict(self.workspace.left_out)
         apart.can_slide = lambda: False
         apart.tell_left_out = lambda: None

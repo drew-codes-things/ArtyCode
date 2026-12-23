@@ -164,8 +164,7 @@ class Terminal:
         apart = copy.copy(self)
         apart.out = apart.err = io.StringIO()
         apart.colour = apart.mid_line = False
-        apart.console = apart.view = apart.events = apart.remote = None
-        apart.waiting = apart.stop_key = apart.measure = None
+        apart.console = apart.view = apart.waiting = None
         apart.flow = wrap.Flow()
         return apart
 
