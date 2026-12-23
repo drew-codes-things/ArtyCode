@@ -2,7 +2,7 @@ import socket
 import sys
 from pathlib import Path
 
-from arty_cli import (checks, commands, context, context_slider, context_view, handoff, helpers, hooks, learned, mcp, mcp_sign_in, memory,
+from arty_cli import (agent, checks, commands, context, context_slider, context_view, handoff, helpers, hooks, learned, mcp, mcp_sign_in, memory,
                       models, oauth, own_files, permissions, plan_build, providers, pullrequests, remote, replay, review, rules, sandbox, screen, sessions,
                       settings, sign_ins, skills, slider_prompt, suggest, tools, view, worktrees)
 from arty_cli.conversation import NOTE_ACK, RESUME, SUMMARY_ACK, SUMMARY_LEADS, TODO_MARKS, Conversation
@@ -67,6 +67,7 @@ HELP_GROUPS = (
         "Ctrl-C": "clear what you typed, twice to leave (at the plain prompt it stops the request)",
         "Ctrl-D, /exit": "leave",
         "Enter while Arty works": "queue a message: Arty reads it at its next step (commands wait)",
+        "Ctrl-X": "send what is queued (and typed) now: ends the running step, letting an edit or git step finish",
         "Alt+Enter": "start another line (so does a line ending in \\)",
         "Up, Down, Ctrl-R": "earlier requests in this project, and searching them",
         "Tab, Enter": "take the highlighted /command, model or @file from the menu",
@@ -96,7 +97,9 @@ class Session(Conversation):
     moving_to = None
 
     def run_shell(self, command: str) -> None:
-        output = tools.run("run_command", {"command": command}, self.workspace)
+        arguments = {"command": command}
+        with self.terminal.stoppable(), agent.finishing(self.terminal, agent.write_under_way("run_command", arguments)):
+            output = tools.run("run_command", arguments, self.workspace)
         self.terminal.show_output(output + "\n")
         self.messages.append({"role": "user", "content": f"{SHELL_LEAD}{command}` myself. Output:)\n{output}"})
         self.messages.append({"role": "assistant", "content": "Noted."})
@@ -159,6 +162,10 @@ class Session(Conversation):
         self.terminal.note(f"Conversation: {len(self.messages)} messages, about "
                            f"{context.estimated_tokens(self.messages, self.client)} tokens (summarised past "
                            f"{self.compact_limit()} of {context.window_tokens(self.client)}), saved as {self.saved.id}")
+
+    def compact_when_asked(self) -> None:
+        with self.terminal.stoppable():
+            self.compact()
 
     def search_transcripts(self, query: str) -> None:
         if not query:
@@ -585,7 +592,7 @@ class Session(Conversation):
             self.terminal.note(notice, "error")
 
     def run_remote_requests(self) -> None:
-        if not self.remote:
+        if not self.remote or self.terminal.sends_first():
             return
         self.show_remote_notices(self.remote)
         if self.remote.ended:
@@ -595,7 +602,7 @@ class Session(Conversation):
         while message:
             self.terminal.note(f"From {message.by} (remote control): {message.text}", "accent")
             self.ask(message.text)
-            if not self.remote:
+            if not self.remote or self.terminal.sends_first():
                 return
             message = self.remote.next_message()
 
@@ -631,7 +638,7 @@ class Session(Conversation):
             "/memory": self.show_memory,
             "/learned": lambda: self.learned_command(rest.strip()),
             "/context": lambda: self.context_command(rest.strip()),
-            "/compact": self.compact,
+            "/compact": self.compact_when_asked,
             "/transcripts": lambda: self.search_transcripts(rest.strip()),
             "/undo": lambda: self.undo(rest.strip()),
             "/redo": self.redo,

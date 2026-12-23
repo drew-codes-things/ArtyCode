@@ -77,6 +77,7 @@ TOKEN_ROLES = (("Comment", "comment"), ("Literal.String", "string"), ("Literal.N
                ("Name.Builtin", "code"), ("Name.Decorator", "keyword"), ("Operator.Word", "keyword"))
 SHORTCUTS = (("/", "commands"), ("@", "attach a file"), ("!", "run a command yourself"), ("#", "save a project note"),
              ("enter", "send, or queue while Arty works"), ("alt+enter", "new line"), ("\\ enter", "new line"),
+             ("ctrl+x", "send what is queued now"),
              ("tab", "complete"), ("shift+tab", "change mode"), ("esc", "stop a request"),
              ("ctrl+o", "the last step in full"), ("ctrl+r", "search earlier requests"),
              ("ctrl+t", "take the docked terminal"),

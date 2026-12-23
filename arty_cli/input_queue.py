@@ -3,16 +3,20 @@ import threading
 import time
 from dataclasses import dataclass
 
+MESSAGE_GAP = "\n\n"
+
 
 @dataclass
 class Entry:
     text: str
     steers: bool
+    at_once: bool = False
 
 
 class InputQueue:
-    def __init__(self, is_steering):
+    def __init__(self, is_steering, is_plain=lambda text: False):
         self.is_steering = is_steering
+        self.is_plain = is_plain
         self.entries: list[Entry] = []
         self.held = False
         self.changed = threading.Condition()
@@ -31,7 +35,31 @@ class InputQueue:
                 if remaining is not None and remaining <= 0:
                     raise queue.Empty
                 self.changed.wait(remaining)
-            return self.entries.pop(0).text
+            return self.next_text()
+
+    def next_text(self) -> str:
+        count = 1
+        if self.joins_others(self.entries[0]):
+            while count < len(self.entries) and self.joins_others(self.entries[count]):
+                count += 1
+        taken, self.entries = self.entries[:count], self.entries[count:]
+        return MESSAGE_GAP.join(entry.text for entry in taken)
+
+    def joins_others(self, entry: Entry) -> bool:
+        return entry.at_once and self.is_plain(entry.text)
+
+    def send_now(self, text: str = "") -> None:
+        with self.changed:
+            if text:
+                self.entries.append(Entry(text, False))
+            for entry in self.entries:
+                entry.steers, entry.at_once = False, True
+            self.held = False
+            self.changed.notify_all()
+
+    def sends_first(self) -> bool:
+        with self.changed:
+            return any(entry.at_once for entry in self.entries)
 
     def get_nowait(self) -> str:
         return self.get(timeout=0)
@@ -64,6 +92,8 @@ class InputQueue:
     def hold(self) -> None:
         with self.changed:
             self.stop_steering()
+            for entry in self.entries:
+                entry.at_once = False
             self.held = bool(self.entries)
 
     def release(self) -> bool:

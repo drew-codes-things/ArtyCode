@@ -165,7 +165,7 @@ def test_a_line_typed_while_arty_works_is_queued_and_sent_when_the_turn_ends(sta
     with interface.working():
         typed.send_text("also run the linter\r")
         assert until(lambda: interface.queued == ["also run the linter"])
-        assert plain(interface.queued_text()) == "  queued: also run the linter"
+        assert plain(interface.queued_text()) == "  queued: also run the linter · ctrl+x to send now"
     assert interface.next_message() == "also run the linter"
     interface.show_request("also run the linter")
     assert interface.queued == [] and interface.sent == ["› also run the linter"]

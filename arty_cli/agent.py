@@ -58,6 +58,7 @@ STILL_TOO_LONG = ("The conversation is still longer than {model} context window{
 STUCK_FAILING_NOTE = ("You have made the same tool calls several times and they keep failing with the same error. "
                       "Don't make that call again: do it another way (for an edit that keeps missing, replace the "
                       "whole function or rewrite the file), or say what is blocking you.")
+EDIT, GIT_STEP, STEP = "edit", "git step", "step"
 EDITING_TOOLS = ("edit_file", "multi_edit")
 FAILED_EDITS_BEFORE_REWRITE = 3
 REWRITE_LEAD = "Carry on. Program notice from ArtyCode, not from the user:"
@@ -404,16 +405,19 @@ class Helpers:
             return worktrees.HELPER_IN_COPY
         if self.gate.runs_like_auto():
             return worktrees.HELPER_IN_AUTO
-        try:
-            with self.making_worktree:
-                place = worktrees.helper_worktree(self.workspace, name)
-        except worktrees.WorktreeError as error:
-            return f"Error: the helper's worktree couldn't be made: {error}"
-        try:
-            answer = self.helped(name, prompt, task, offered, self.gate.mode, place.workspace)
-        finally:
-            with self.making_worktree:
-                finished = worktrees.helper_finished(self.workspace, place)
+        with contextlib.ExitStack() as making:
+            making.enter_context(finishing(self.screen, GIT_STEP))
+            try:
+                with self.making_worktree:
+                    place = worktrees.helper_worktree(self.workspace, name)
+            except worktrees.WorktreeError as error:
+                return f"Error: the helper's worktree couldn't be made: {error}"
+            try:
+                making.close()
+                answer = self.helped(name, prompt, task, offered, self.gate.mode, place.workspace)
+            finally:
+                with self.making_worktree, finishing(self.screen, GIT_STEP):
+                    finished = worktrees.helper_finished(self.workspace, place)
         return f"{answer}\n\n{finished}"
 
     def kept_in_room(self, offered: list[dict]):
@@ -622,8 +626,35 @@ def run_where_allowed(name: str, arguments: dict, workspace, gate) -> str:
     return (earlier.lstrip("\n") + "\n" if earlier else "") + result
 
 
+def finishing(screen, what: str):
+    held = getattr(screen, "finishing", None)
+    return held(what) if held is not None and what else contextlib.nullcontext()
+
+
+def write_under_way(name: str, arguments: dict) -> str:
+    if name in tools.CHANGING_TOOLS:
+        return EDIT
+    is_git_step = name == "run_command" and permissions.writes_with_git(str(arguments.get("command") or ""))
+    return GIT_STEP if is_git_step else ""
+
+
+def confirmed_first(confirm, on_write, what: str):
+    def ask(*details, **options):
+        on_write("")
+        refusal = confirm(*details, **options)
+        if refusal is None:
+            on_write(what)
+        return refusal
+
+    return ask
+
+
+def nothing_to_finish(_what: str) -> None:
+    return None
+
+
 def performed(name: str, arguments: dict, workspace, gate, extras, done: list, decision: str = "",
-              reason: str = "", on_refused=None) -> str:
+              reason: str = "", on_refused=None, on_write=nothing_to_finish) -> str:
     try:
         refusal = reason_not_to_run(name, arguments, workspace, gate, extras, decision, reason)
     except (tools.ToolError, OSError, ValueError) as error:
@@ -643,17 +674,19 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
             done.append(activity_line(name, arguments))
         return result
     if name == pullrequests.TOOL:
-        result = pullrequests.run(workspace, gate.confirm_outward, arguments)
+        result = pullrequests.run(workspace, confirmed_first(gate.confirm_outward, on_write, GIT_STEP), arguments)
         claims.record(workspace, name, arguments, result)
         done.append(f"{name}: {one_line(result)}")
         return result
     if name == finish.UNDO_TOOL:
+        on_write(EDIT)
         with tools.paused_jobs(workspace):
             result = finish.undo_edits(workspace)
         done.append(f"{name}: {one_line(result)}")
         return result
     recorded = name in RECORDED_TOOLS
     watched = checks.watch(workspace, name, arguments)
+    on_write(write_under_way(name, arguments))
     try:
         result = receipts.around(workspace, gate.changes_things(name, arguments), name, arguments,
                                  lambda: run_where_allowed(name, arguments, workspace, gate))
@@ -691,6 +724,15 @@ def working(screen, line: str, on_main_thread: bool):
 
 
 def result_of(call: dict, helpers: Helpers, can_explore: bool, done: list, extras, on_refused=None) -> str:
+    with contextlib.ExitStack() as writes:
+        def on_write(what: str) -> None:
+            writes.close()
+            writes.enter_context(finishing(helpers.screen, what))
+
+        return carried_out(call, helpers, can_explore, done, extras, on_refused, on_write)
+
+
+def carried_out(call: dict, helpers: Helpers, can_explore: bool, done: list, extras, on_refused, on_write) -> str:
     name, arguments, problem = call_parts(call, helpers.offered)
     if arguments is None:
         return problem
@@ -707,7 +749,7 @@ def result_of(call: dict, helpers: Helpers, can_explore: bool, done: list, extra
         return f"{repair.UNKNOWN_TOOL_LEAD} {name}. {repair.unknown_tool_help(helpers.offered)}"
     on_main_thread = threading.current_thread() is helpers.asking_thread
     with working(helpers.screen, step_line(name, arguments), on_main_thread and name != codemode.TOOL):
-        result = tool_result(name, arguments, helpers, can_explore, done, extras, before, on_refused)
+        result = tool_result(name, arguments, helpers, can_explore, done, extras, before, on_refused, on_write)
     tell(helpers.screen, "show_outcome", *outcome_line(name, result))
     if name == "todo_write" and not result.startswith(ERROR_LEAD):
         tell(helpers.screen, "show_todos", helpers.workspace.todos)
@@ -725,7 +767,7 @@ def result_of(call: dict, helpers: Helpers, can_explore: bool, done: list, extra
 
 
 def tool_result(name: str, arguments: dict, helpers: Helpers, can_explore: bool, done: list, extras, before,
-                on_refused=None) -> str:
+                on_refused=None, on_write=nothing_to_finish) -> str:
     if name == codemode.TOOL:
         refusal = script_refusal(arguments, helpers.gate, before.decision, before.feedback)
         return refusal or script_result(arguments, helpers, done, extras)
@@ -740,7 +782,7 @@ def tool_result(name: str, arguments: dict, helpers: Helpers, can_explore: bool,
     if name == plans.PROGRESS_TOOL and can_explore:
         return plans.record_progress(helpers.workspace, arguments)
     return performed(name, arguments, helpers.workspace, helpers.gate, extras, done, before.decision,
-                     before.feedback, on_refused)
+                     before.feedback, on_refused, on_write)
 
 
 def script_parameters(offered: list[dict]) -> dict[str, list[str]]:
@@ -1126,6 +1168,15 @@ def is_refused_repair(call: dict, offered: list[dict]) -> bool:
     return bool(call_parts(call, offered)[2])
 
 
+def joined_by(messages: list[dict], steer, screen) -> bool:
+    if steer is None:
+        return False
+    with finishing(screen, STEP):
+        steered = steer()
+        messages.extend(steered)
+    return bool(steered)
+
+
 def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None, can_explore=True, done=None,
              squeeze=None, extras=None, stop_hooks=True, stopped=None, steer=None, late_steer=None, on_round=None) -> str:
     extras = extras or extra_tools.NONE
@@ -1205,9 +1256,7 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
                 nudges.append(reason)
                 messages.append({"role": "user", "content": answer})
                 continue
-            late_steers = late_steer() if late_steer else []
-            if late_steers:
-                messages.extend(late_steers)
+            if joined_by(messages, late_steer, screen):
                 continue
             if stop_hooks and finish.sent_back(workspace, gate.mode == permissions.PLAN, messages, screen):
                 continue
@@ -1265,9 +1314,7 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
                                      failed_edit_targets(calls, raw_results, workspace, gate)):
             messages.append({"role": "user", "content": rewrite_notice(workspace, path, failed_edits[path])})
             tell(screen, "show_activity", REWRITE_ACTIVITY.format(path=workspace.shown(Path(path))))
-        steered = steer() if steer else []
-        if steered:
-            messages.extend(steered)
+        if joined_by(messages, steer, screen):
             recent, failures, since_anchor = [], [], 0
             continue
         since_anchor = 0 if updates_checklist(calls) else since_anchor + 1

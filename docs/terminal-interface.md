@@ -145,7 +145,15 @@ Worked for 12s · 6 steps · ↓ 2.1k tokens
   every step that finished (and what it showed) in the conversation and dropping only the unfinished one; the tool
   that was running is stopped with everything it started. What was queued stays queued and is held: nothing runs
   until you send a message (it goes behind what was held) or press Enter on an empty box (which sends them all). With
-  an empty box, Esc takes the newest held message back into the box to edit it (clear the box to drop it). **Ctrl-C**
+  an empty box, Esc takes the newest held message back into the box to edit it (clear the box to drop it).
+  **Ctrl-X** sends what is queued now instead of at the next safe point: the running step is ended the way Esc ends one,
+  and everything queued goes in straight away as the next message, in the order you typed it (a `/command`, `!command`
+  or `# note` in between keeps its place and runs on its own). Text in the box is queued behind the rest and sent with
+  it. The request that was running stays in the conversation with every step that finished. A file edit or a git step
+  that is being written finishes first, and so does a `/command` that is at work; the line then says so, for example
+  `sending after this edit`, and Esc still stops at once. A queue held after Esc is sent by Ctrl-X too. It does nothing
+  while Arty is idle, with nothing queued and an empty box, or while a question is on screen, which it never answers.
+  The line shows `ctrl+x to send now` as long as something is queued; on a narrow window that hint goes first. **Ctrl-C**
   clears what you typed; on an empty line it asks once more and the second Ctrl-C leaves, dropping the queue.
   **Ctrl-D** on an empty line leaves.
 - **Menus.** `/` opens a list of commands under the box that narrows as you type, each with what it does; after

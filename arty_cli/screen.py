@@ -159,8 +159,26 @@ class Terminal:
     def doing(self, label: str):
         return self.working(view.concealed(label), time.monotonic())
 
+    def finishing(self, what: str):
+        held = getattr(self.console, "finishing", None)
+        return held(what) if held is not None else contextlib.nullcontext()
+
+    def stoppable(self):
+        opened = getattr(self.console, "interruptible", None)
+        return opened() if opened is not None else contextlib.nullcontext()
+
+    def stopped_to_send(self) -> bool:
+        stopped = getattr(self.console, "stopped_to_send", None)
+        return stopped is not None and stopped()
+
+    def sends_first(self) -> bool:
+        waiting = getattr(self.console, "sends_first", None)
+        return waiting is not None and waiting()
+
     def interruptible(self):
-        if self.console or not (is_interactive() and self.shows_status()):
+        if self.console:
+            return self.stoppable()
+        if not (is_interactive() and self.shows_status()):
             return contextlib.nullcontext()
         keys = stopkey.keys_here()
         if keys is None:

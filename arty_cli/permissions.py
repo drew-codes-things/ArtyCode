@@ -36,6 +36,7 @@ FIND_ACTIONS = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fp
 RG_RUNNING_OPTIONS = ("--pre", "--hostname-bin")
 GIT_WRITING_OPTIONS = ("--output", "--ext-diff", "--exec-path")
 GIT_RUNNING_OPTIONS = ("--textconv", "--upload-pack", "--receive-pack", "--exec=", "--open-files-in-pager")
+GIT_NAMED = re.compile(r"\bgit\b")
 GIT_CONFIG_OPTIONS = ("-c", "--config-env")
 GIT_GREP_PAGER_OPTION = "-O"
 GH_PROGRAM = "gh"
@@ -646,6 +647,13 @@ def is_read_only_git(arguments: list[str]) -> bool:
     if git_option_runs_or_writes(arguments):
         return False
     return arguments[0] != "branch" or is_branch_listing(arguments[1:])
+
+
+def writes_with_git(command: str) -> bool:
+    pieces = [words_of(text) for _joiner, text in command_pieces(command)]
+    if not pieces:
+        return bool(GIT_NAMED.search(command)) and not is_read_only_command(command)
+    return any(not is_read_only_git(git_global_options(run.arguments).rest) for words in pieces for run in git_runs_in(words))
 
 
 def git_option_runs_or_writes(arguments: list[str]) -> bool:

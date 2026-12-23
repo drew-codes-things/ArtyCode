@@ -38,6 +38,8 @@ MAX_LISTED_DONE = 40
 MAX_SUMMARISED_RESULT_CHARS = 2_000
 STOPPED = "That request stopped before it finished."
 ASK_AGAIN = "Ask again when it's back."
+STOPPED_TO_SEND = "Stopped to send what you typed."
+KEPT_TO_SEND = "The request and what already ran stay in the conversation."
 HOOK_CONTEXT_LEAD = "(Added by a hook:)"
 START_CONTEXT_LEAD = "(Added by a SessionStart hook:)"
 MANUAL, AUTOMATIC = "manual", "auto"
@@ -492,7 +494,10 @@ class Conversation:
                                offered=self.sent_definitions())
         except KeyboardInterrupt:
             self.workspace.stop_terminals()
-            self.abandon_turn(self.done, (self.remote.stop_reason() if self.remote else "") or "Stopped.")
+            if self.terminal.stopped_to_send():
+                self.abandon_turn(self.done, STOPPED_TO_SEND, keeps_request=True)
+            else:
+                self.abandon_turn(self.done, (self.remote.stop_reason() if self.remote else "") or "Stopped.")
             self.keep_dropped_wakes(held)
             plan_build.keep_pending(self)
             return False
@@ -752,10 +757,10 @@ class Conversation:
             if journal.mark_boundary(kept, saved_calls_in(self.messages)):
                 self.boundaries += 1
 
-    def abandon_turn(self, done: list[str], reason: str) -> None:
+    def abandon_turn(self, done: list[str], reason: str, keeps_request: bool = False) -> None:
         self.tell_remote({"type": "error", "text": reason})
         kept = self.finished_upto()
-        if not done and not self.compacted_in_turn and kept == self.turn_start + 1:
+        if not keeps_request and not done and not self.compacted_in_turn and kept == self.turn_start + 1:
             self.mark_history_boundary(self.messages[:self.turn_start])
             del self.messages[self.turn_start:]
             self.terminal.note(f"{reason} That request was dropped from the conversation.", "error")
@@ -764,6 +769,9 @@ class Conversation:
         self.messages.append({"role": "assistant", "content": stopped_note(done)})
         self.keep_history("", f"stopped before it finished: {reason}")
         self.remember()
+        if keeps_request:
+            self.terminal.note(f"{reason} {KEPT_TO_SEND}")
+            return
         self.terminal.note(f"{reason} What already ran is noted in the conversation.", "error")
 
     def kept_turns(self) -> list[Turn]:
@@ -1068,8 +1076,12 @@ class Conversation:
             self.remote.tell_mode(self.gate.mode)
 
 
+def is_plain_text(text: str) -> bool:
+    return bool(text.strip()) and not text.startswith(NOT_STEERING_MARKS)
+
+
 def is_steering_text(text: str, root: Path | None = None) -> bool:
-    return bool(text.strip()) and not text.startswith(NOT_STEERING_MARKS) and not names_a_path(text, root)
+    return is_plain_text(text) and not names_a_path(text, root)
 
 
 def names_a_path(text: str, root: Path | None) -> bool:

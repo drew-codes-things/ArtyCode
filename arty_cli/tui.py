@@ -77,6 +77,10 @@ REFUSAL_KEY = "n"
 ANSWER_PAUSE_SECONDS = 0.5
 LINE_CONTINUES = "\\"
 QUEUED_LEAD = "  queued: "
+SEND_HINT = "ctrl+x to send now"
+SENDING_AFTER = "sending after this {}"
+SENDING_NOW = "sending now"
+LEAST_QUEUED_CELLS = 40
 HELD_HINT = "  held after the stop · enter sends them · esc takes the last one back to edit"
 POINTER = "❯"
 QUIT_HINT = "  Press Ctrl-C again to quit"
@@ -548,6 +552,14 @@ def fitted_hint(full: str, short: str, room: int) -> str:
     return full if len(full) <= room else short[:room]
 
 
+def queued_row(text: str, hint: str, room: int, keeps_hint: bool) -> str:
+    row = f"{QUEUED_LEAD}{text.splitlines()[0] if text.strip() else ''}"
+    left = room - get_cwidth(JOIN + hint)
+    if not hint or (not keeps_hint and get_cwidth(row) > left and left < LEAST_QUEUED_CELLS):
+        return row[:room]
+    return f"{clipped_cells(row, max(left, 1))}{JOIN}{hint}"[:room]
+
+
 def status_parts(frame: int, seconds: float, label: str, tokens: int, room: int) -> tuple[str, str, str]:
     spinner = waiting.FRAMES[frame % len(waiting.FRAMES)]
     elapsed = waiting.elapsed_text(seconds)
@@ -664,9 +676,11 @@ class Interface:
         self.history_file = history_file
         self.interrupt = interrupt
         self.clock = clock
-        self.messages = input_queue.InputQueue(self.is_steering)
+        self.messages = input_queue.InputQueue(self.is_steering, conversation.is_plain_text)
         self.lock = threading.Lock()
         self.busy = False
+        self.sending = self.can_cut = self.cut_sent = False
+        self.writes = []
         self.leaving = False
         self.status = None
         self.question = None
@@ -787,6 +801,7 @@ class Interface:
         keys.add("up", filter=typing & menu_open)(lambda event: self.move_menu(-1))
         keys.add("down", filter=typing & menu_open)(lambda event: self.move_menu(1))
         keys.add("escape", filter=~is_searching)(lambda event: self.escape())
+        keys.add("c-x", filter=~is_searching, eager=True)(lambda event: self.send_now())
         keys.add("c-c", filter=~is_searching)(lambda event: self.control_c())
         keys.add("c-d", filter=typing & nothing_typed)(lambda event: self.quit())
         keys.add("c-o", filter=~is_searching)(lambda event: self.expand())
@@ -1123,11 +1138,86 @@ class Interface:
         elif self.busy:
             self.buffer.cancel_completion()
             self.hold_queue()
-            self.interrupt()
+            self.interrupt_request()
         elif self.buffer.complete_state is not None:
             self.buffer.cancel_completion()
         elif not self.buffer.text:
             self.edit_last_queued()
+
+    def interrupt_request(self) -> None:
+        with self.lock:
+            self.sending = self.cut_sent = False
+            if self.busy:
+                self.interrupt()
+
+    def takes_sends(self) -> bool:
+        return self.question is None and not self.holds_the_draft()
+
+    def send_now(self) -> None:
+        typed = self.buffer.text if self.buffer.text.strip() else ""
+        with self.lock:
+            has_work = not self.messages.empty() or (self.busy and bool(typed))
+            if not has_work or not self.takes_sends():
+                return
+            self.messages.send_now(typed)
+            self.sending = self.busy
+            self.cut_when_free()
+        if typed:
+            self.buffer.reset(append_to_history=True)
+        self.transcript.follow()
+        self.redraw()
+
+    def cut_when_free(self) -> None:
+        if self.sending and self.can_cut and not self.writes and not self.cut_sent:
+            self.cut_sent = True
+            self.interrupt()
+
+    @contextlib.contextmanager
+    def finishing(self, what: str):
+        with self.lock:
+            counted = [] if self.sending else [what]
+            self.writes += counted
+        try:
+            yield
+        finally:
+            with self.lock:
+                if counted and what in self.writes:
+                    self.writes.remove(what)
+                self.cut_when_free()
+
+    @contextlib.contextmanager
+    def interruptible(self):
+        try:
+            with self.lock:
+                self.can_cut = True
+                is_due = self.sending
+            if is_due:
+                raise KeyboardInterrupt
+            yield
+        finally:
+            self.close_to_cuts()
+
+    def close_to_cuts(self) -> None:
+        while True:
+            try:
+                with self.lock:
+                    self.can_cut = False
+                self.redraw()
+                self.cut_sent = False
+                return
+            except KeyboardInterrupt:
+                self.can_cut = False
+                if not self.cut_sent:
+                    raise
+                self.cut_sent = False
+
+    def stopped_to_send(self) -> bool:
+        with self.lock:
+            stopped, self.sending = self.sending, False
+            return stopped
+
+    def sends_first(self) -> bool:
+        return self.messages.sends_first()
 
     def edit_last_queued(self) -> None:
         text = self.messages.pop_last()
@@ -1163,8 +1253,7 @@ class Interface:
     def quit(self) -> None:
         self.leaving = True
         self.refuse()
-        if self.busy:
-            self.interrupt()
+        self.interrupt_request()
         self.leave()
 
     def refuse(self) -> None:
@@ -1356,9 +1445,19 @@ class Interface:
         try:
             yield
         finally:
-            with self.lock:
-                self.busy = False
-                self.messages.end_turn()
+            self.finish_work()
+
+    def finish_work(self) -> None:
+        while True:
+            try:
+                with self.lock:
+                    self.busy = self.sending = self.can_cut = self.cut_sent = False
+                    self.writes = []
+                    self.messages.end_turn()
+                self.redraw()
+                return
+            except KeyboardInterrupt:
+                continue
 
     def restore_queued(self, texts: list[str]) -> None:
         self.messages.restore(texts)
@@ -1431,10 +1530,21 @@ class Interface:
 
     def queued_text(self):
         room = self.room()
-        rows = [f"{QUEUED_LEAD}{text.splitlines()[0] if text.strip() else ''}"[:room] for text in list(self.queued)]
+        texts = self.queued
+        hints = [""] * (len(texts) - 1) + [self.send_hint()]
+        rows = [queued_row(text, hint, room, self.sending) for text, hint in zip(texts, hints)]
         if self.messages.held:
             rows.append(HELD_HINT[:room])
         return [("class:dim", "\n".join(rows))]
+
+    def send_hint(self) -> str:
+        if not self.takes_sends():
+            return ""
+        if not self.sending:
+            return SEND_HINT
+        if self.cut_sent:
+            return SENDING_NOW
+        return SENDING_AFTER.format(next(iter(list(self.writes)), agent.STEP))
 
     def status_text(self):
         status = self.status
