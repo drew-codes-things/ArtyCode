@@ -282,8 +282,9 @@ def wake_prompts(brain):
             if message["role"] == "user" and wake.WAKE_LEAD in message["content"]]
 
 
-def wait_then_list(session):
+def let_the_job_end_then_list(session):
     def step(_messages):
+        (session.workspace.root / JOB_MAY_END).touch()
         assert wait_until(lambda: wake.ready(session.workspace))
         return [("list_files", {})]
 
@@ -291,8 +292,8 @@ def wait_then_list(session):
 
 
 def test_a_wake_reaches_the_model_at_the_next_tool_result_during_a_turn(project):
-    brain = ScriptedBrain([[("run_command", {"command": EXIT_JOB, "background": True, "wake_on_exit": True})],
-                           lambda messages: wait_then_list(session)(messages), "All done."])
+    brain = ScriptedBrain([[("run_command", {"command": HELD_JOB, "background": True, "wake_on_exit": True})],
+                           lambda messages: let_the_job_end_then_list(session)(messages), "All done."])
     session = session_for(project, brain)
     assert session.ask("run the tests and tell me")
     delivered = wake_prompts(brain)
@@ -304,8 +305,8 @@ def test_a_wake_reaches_the_model_at_the_next_tool_result_during_a_turn(project)
 
 
 def test_a_wake_note_shown_mid_turn_is_the_same_note_the_model_gets(project):
-    brain = ScriptedBrain([[("run_command", {"command": EXIT_JOB, "background": True, "wake_on_exit": True})],
-                           lambda messages: wait_then_list(session)(messages),
+    brain = ScriptedBrain([[("run_command", {"command": HELD_JOB, "background": True, "wake_on_exit": True})],
+                           lambda messages: let_the_job_end_then_list(session)(messages),
                            "Done."])
     session = session_for(project, brain)
     session.ask("go")
