@@ -58,7 +58,7 @@ STILL_TOO_LONG = ("The conversation is still longer than {model} context window{
 STUCK_FAILING_NOTE = ("You have made the same tool calls several times and they keep failing with the same error. "
                       "Don't make that call again: do it another way (for an edit that keeps missing, replace the "
                       "whole function or rewrite the file), or say what is blocking you.")
-EDIT, GIT_STEP, STEP = "edit", "git step", "step"
+EDIT, COMMIT, GIT_STEP, TOOL_CALL, STEP = "the edit", "the commit", "the git step", "the tool call", "the step"
 EDITING_TOOLS = ("edit_file", "multi_edit")
 FAILED_EDITS_BEFORE_REWRITE = 3
 REWRITE_LEAD = "Carry on. Program notice from ArtyCode, not from the user:"
@@ -327,6 +327,10 @@ class Quiet:
             self.screen.show_activity(f"  {line}")
 
 
+class HelperStopped(Exception):
+    pass
+
+
 class WaitingQuestion:
     def __init__(self, question: str, preview: str, scope: str):
         self.question = question
@@ -337,7 +341,7 @@ class WaitingQuestion:
 
 
 class Helpers:
-    def __init__(self, brain, workspace, gate, screen, extras):
+    def __init__(self, brain, workspace, gate, screen, extras, stopped=None):
         self.brain = brain
         self.workspace = workspace
         self.gate = gate
@@ -345,7 +349,7 @@ class Helpers:
         self.extras = extras.without_stop_hooks()
         self.lock = threading.Lock()
         self.making_worktree = threading.Lock()
-        self.stopped = threading.Event()
+        self.stopped = stopped or threading.Event()
         self.asking_thread = threading.current_thread()
         self.waiting = queue.Queue()
         self.offered = []
@@ -406,7 +410,7 @@ class Helpers:
         if self.gate.runs_like_auto():
             return worktrees.HELPER_IN_AUTO
         with contextlib.ExitStack() as making:
-            making.enter_context(finishing(self.screen, GIT_STEP))
+            making.enter_context(self.workspace.finishing(GIT_STEP))
             try:
                 with self.making_worktree:
                     place = worktrees.helper_worktree(self.workspace, name)
@@ -416,7 +420,7 @@ class Helpers:
                 making.close()
                 answer = self.helped(name, prompt, task, offered, self.gate.mode, place.workspace)
             finally:
-                with self.making_worktree, finishing(self.screen, GIT_STEP):
+                with self.workspace.finishing(GIT_STEP), self.making_worktree:
                     finished = worktrees.helper_finished(self.workspace, place)
         return f"{answer}\n\n{finished}"
 
@@ -626,16 +630,19 @@ def run_where_allowed(name: str, arguments: dict, workspace, gate) -> str:
     return (earlier.lstrip("\n") + "\n" if earlier else "") + result
 
 
-def finishing(screen, what: str):
-    held = getattr(screen, "finishing", None)
-    return held(what) if held is not None and what else contextlib.nullcontext()
+def command_under_way(command: str) -> str:
+    writes = permissions.git_writes_in(command)
+    if "commit" in writes:
+        return COMMIT
+    return GIT_STEP if writes else ""
 
 
-def write_under_way(name: str, arguments: dict) -> str:
-    if name in tools.CHANGING_TOOLS:
+def write_under_way(name: str, arguments: dict, extras) -> str:
+    if extras.handles(name):
+        return TOOL_CALL if extras.may_change_things(name) else ""
+    if name in (*tools.CHANGING_TOOLS, finish.UNDO_TOOL):
         return EDIT
-    is_git_step = name == "run_command" and permissions.git_writes_in(str(arguments.get("command") or ""))
-    return GIT_STEP if is_git_step else ""
+    return command_under_way(str(arguments.get("command") or "")) if name == "run_command" else ""
 
 
 def confirmed_first(confirm, on_write, what: str):
@@ -665,6 +672,7 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
         if on_refused is not None:
             on_refused()
         return refusal
+    on_write(write_under_way(name, arguments, extras))
     if extras.handles(name):
         result = receipts.around(workspace, extras.may_change_things(name), name, arguments,
                                  lambda: extras.run(name, arguments))
@@ -679,14 +687,12 @@ def performed(name: str, arguments: dict, workspace, gate, extras, done: list, d
         done.append(f"{name}: {one_line(result)}")
         return result
     if name == finish.UNDO_TOOL:
-        on_write(EDIT)
         with tools.paused_jobs(workspace):
             result = finish.undo_edits(workspace)
         done.append(f"{name}: {one_line(result)}")
         return result
     recorded = name in RECORDED_TOOLS
     watched = checks.watch(workspace, name, arguments)
-    on_write(write_under_way(name, arguments))
     try:
         result = receipts.around(workspace, gate.changes_things(name, arguments), name, arguments,
                                  lambda: run_where_allowed(name, arguments, workspace, gate))
@@ -727,7 +733,10 @@ def result_of(call: dict, helpers: Helpers, can_explore: bool, done: list, extra
     with contextlib.ExitStack() as writes:
         def on_write(what: str) -> None:
             writes.close()
-            writes.enter_context(finishing(helpers.screen, what))
+            if what:
+                writes.enter_context(helpers.workspace.finishing(what))
+            if helpers.stopped.is_set():
+                raise HelperStopped(HELPER_STOPPED)
 
         return carried_out(call, helpers, can_explore, done, extras, on_refused, on_write)
 
@@ -1168,10 +1177,10 @@ def is_refused_repair(call: dict, offered: list[dict]) -> bool:
     return bool(call_parts(call, offered)[2])
 
 
-def joined_by(messages: list[dict], steer, screen) -> bool:
+def joined_by(messages: list[dict], steer, workspace) -> bool:
     if steer is None:
         return False
-    with finishing(screen, STEP):
+    with workspace.finishing(STEP):
         steered = steer()
         messages.extend(steered)
     return bool(steered)
@@ -1187,7 +1196,7 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
         claims.start_request(workspace)
         plans.start_request(workspace)
     done = [] if done is None else done
-    helpers = Helpers(brain, workspace, gate, screen, extras)
+    helpers = Helpers(brain, workspace, gate, screen, extras, stopped)
     request, since_anchor = request_of(messages), 0
     recent, continued, steered_from, nudges = [], 0, None, []
     approved_with, reminded = None, False
@@ -1256,7 +1265,7 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
                 nudges.append(reason)
                 messages.append({"role": "user", "content": answer})
                 continue
-            if joined_by(messages, late_steer, screen):
+            if joined_by(messages, late_steer, workspace):
                 continue
             if stop_hooks and finish.sent_back(workspace, gate.mode == permissions.PLAN, messages, screen):
                 continue
@@ -1314,7 +1323,7 @@ def run_turn(messages: list[dict], brain, workspace, gate, screen, offered=None,
                                      failed_edit_targets(calls, raw_results, workspace, gate)):
             messages.append({"role": "user", "content": rewrite_notice(workspace, path, failed_edits[path])})
             tell(screen, "show_activity", REWRITE_ACTIVITY.format(path=workspace.shown(Path(path))))
-        if joined_by(messages, steer, screen):
+        if joined_by(messages, steer, workspace):
             recent, failures, since_anchor = [], [], 0
             continue
         since_anchor = 0 if updates_checklist(calls) else since_anchor + 1

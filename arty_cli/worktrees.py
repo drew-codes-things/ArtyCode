@@ -323,7 +323,7 @@ def helper_workspace(parent, root: Path):
     if box is not None:
         found.sandbox = sandbox.Sandbox(found.root, box.choice, home=box.home, secret_paths=box.secret_paths)
     found.lint = linted_like(parent.lint, found.root, found.sandbox)
-    found.rules, found.receipts = parent.rules, parent.receipts
+    found.rules, found.receipts, found.finishing = parent.rules, parent.receipts, parent.finishing
     for shared in ("finish_check", "claim_check"):
         if hasattr(parent, shared):
             setattr(found, shared, getattr(parent, shared))

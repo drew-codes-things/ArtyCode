@@ -152,6 +152,7 @@ class Conversation:
         if gate is not None:
             gate.on_plan_approved = lambda: plan_build.leave_plan_phase(self)
         self.terminal = terminal
+        self.workspace.finishing = terminal.finishing
         self.saved = saved
         self.personal = settings.config_dir()
         self.project_trusted = project_trusted

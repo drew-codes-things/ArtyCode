@@ -205,7 +205,7 @@ def test_a_write_finishes_before_the_step_is_ended_and_the_line_says_so(started)
         queue_up(interface, typed, "first")
         with interface.finishing(agent.EDIT):
             typed.send_text(CTRL_X)
-            assert until(lambda: "sending after this edit" in plain(interface.queued_text()))
+            assert until(lambda: "finishing the edit, then sending" in plain(interface.queued_text()))
             assert interface.interrupted == []
         assert interface.interrupted == [True]
 
@@ -227,7 +227,7 @@ def test_work_outside_a_turn_is_never_cut_by_ctrl_x(started):
     with interface.working():
         queue_up(interface, typed, "first")
         typed.send_text(CTRL_X)
-        assert until(lambda: "sending after this step" in plain(interface.queued_text()))
+        assert until(lambda: "finishing the step, then sending" in plain(interface.queued_text()))
         assert interface.interrupted == []
     assert interface.next_message() == "first"
 
@@ -401,11 +401,17 @@ def test_a_request_stopped_before_its_first_step_is_not_dropped(project):
 
 
 def pressed_during(interface, typed, begun, seen):
+    real_send = interface.send_now
+
+    def send_and_look():
+        real_send()
+        seen.append(plain(interface.queued_text()))
+
     def press():
         assert begun.wait(PATIENCE_SECONDS)
+        interface.send_now = send_and_look
         typed.send_text(f"next thing{CTRL_X}")
-        assert until(lambda: interface.sending)
-        seen.append(plain(interface.queued_text()))
+        assert until(lambda: seen)
 
     presser = threading.Thread(target=press)
     presser.start()
@@ -431,7 +437,7 @@ def test_an_edit_being_written_is_finished_before_the_message_goes_in(project, m
         interface.submit("write them")
         talk(session, interface)
         presser.join(PATIENCE_SECONDS)
-    assert "sending after this edit" in seen[0]
+    assert "finishing the edit, then sending" in seen[0]
     assert (project / "a.txt").read_text() == "whole\n" and not (project / "b.txt").exists()
     assert sorted(path.name for path in project.iterdir()) == ["a.txt"]
     assert "a.txt" in brain.prompts[-1][-2]["content"] and brain.prompts[-1][-1]["content"] == "next thing"
@@ -458,7 +464,7 @@ def test_a_git_step_is_finished_before_the_message_goes_in(project):
         interface.submit("commit it")
         talk(session, interface)
         presser.join(PATIENCE_SECONDS)
-    assert "sending after this git step" in seen[0]
+    assert "finishing the commit, then sending" in seen[0]
     assert git(project, "log", "--format=%s").split() == ["one"]
     assert not (project / ".git" / "index.lock").exists()
 
@@ -479,17 +485,17 @@ def test_a_plain_command_is_stopped_with_its_processes(project):
     assert not (project / "finished").exists() and brain.prompts[-1][-1]["content"] == "next thing"
 
 
-@pytest.mark.parametrize("command, writes", [
-    ("git commit -m one", True), ("cd src && git merge topic", True),
-    ('git commit -m "$(cat note)"', True), ("git add a.txt > log", True),
-    ("bash -c 'git commit -m one'", True), ('sh -c "git merge topic"', True),
-    ("env A=1 bash -c 'git commit -m one'", True), ("sudo -u me sh -c 'git commit -m one'", True),
-    ("sudo git commit -m one", True), ("ls && bash -c 'git commit -m one'", True),
-    ("ls; sh -c 'cd src && git add . && git commit -m one'", True),
-    ("bash -c 'git status'", False), ("sudo git log", False), ("bash -c 'echo git'", False), ("git --version", False),
-    ("git status", False), ("git log --oneline | head", False), ("pytest -q", False), ("echo digit > a.txt", False)])
-def test_only_commands_that_write_with_git_count_as_a_git_step(command, writes):
-    assert agent.write_under_way("run_command", {"command": command}) == (agent.GIT_STEP if writes else "")
+@pytest.mark.parametrize("command, waits_for", [
+    ("git commit -m one", agent.COMMIT), ("cd src && git merge topic", agent.GIT_STEP),
+    ('git commit -m "$(cat note)"', agent.COMMIT), ("git add a.txt > log", agent.GIT_STEP),
+    ("bash -c 'git commit -m one'", agent.COMMIT), ('sh -c "git merge topic"', agent.GIT_STEP),
+    ("env A=1 bash -c 'git commit -m one'", agent.COMMIT), ("sudo -u me sh -c 'git commit -m one'", agent.COMMIT),
+    ("sudo git commit -m one", agent.COMMIT), ("ls && bash -c 'git commit -m one'", agent.COMMIT),
+    ("ls; sh -c 'cd src && git add . && git commit -m one'", agent.COMMIT),
+    ("bash -c 'git status'", ""), ("sudo git log", ""), ("bash -c 'echo git'", ""), ("git --version", ""),
+    ("git status", ""), ("git log --oneline | head", ""), ("pytest -q", ""), ("echo digit > a.txt", "")])
+def test_only_commands_that_write_with_git_count_as_a_git_step(command, waits_for):
+    assert agent.command_under_way(command) == waits_for
 
 
 def test_a_correction_taken_into_the_request_is_kept_when_a_send_arrives_with_it(project):

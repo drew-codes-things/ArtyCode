@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import socket
 import sys
@@ -69,7 +70,7 @@ HELP_GROUPS = (
         "Ctrl-C": "clear what you typed, twice to leave (at the plain prompt it stops the request)",
         "Ctrl-D, /exit": "leave",
         "Enter while Arty works": "queue a message: Arty reads it at its next step (commands wait, those that only show something open at once)",
-        "Ctrl-X": "send what is queued (and typed) now: ends the running step, letting an edit or git step finish",
+        "Ctrl-X": "send what is queued (and typed) now: ends the running step, letting an edit, git step or changing MCP tool finish",
         "Alt+Enter": "start another line (so does a line ending in \\)",
         "Up, Down, Ctrl-R": "earlier requests in this project, and searching them",
         "Tab, Enter": "take the highlighted /command, model or @file from the menu",
@@ -99,13 +100,16 @@ class Session(Conversation):
     moving_to = None
 
     def run_shell(self, command: str) -> None:
-        arguments = {"command": command}
-        with self.terminal.stoppable(), agent.finishing(self.terminal, agent.write_under_way("run_command", arguments)):
-            output = tools.run("run_command", arguments, self.workspace)
+        with self.terminal.stoppable(), self.finishing_first(command):
+            output = tools.run("run_command", {"command": command}, self.workspace)
         self.terminal.show_output(output + "\n")
         self.messages.append({"role": "user", "content": f"{SHELL_LEAD}{command}` myself. Output:)\n{output}"})
         self.messages.append({"role": "assistant", "content": "Noted."})
         self.remember()
+
+    def finishing_first(self, command: str):
+        what = agent.command_under_way(command)
+        return self.workspace.finishing(what) if what else contextlib.nullcontext()
 
     def add_note(self, note: str) -> None:
         try:

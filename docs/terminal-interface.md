@@ -155,9 +155,10 @@ Worked for 12s · 6 steps · ↓ 2.1k tokens
   **Ctrl-X** sends what is queued now instead of at the next safe point: the running step is ended the way Esc ends one,
   and everything queued goes in straight away as the next message, in the order you typed it (a `/command`, `!command`
   or `# note` in between keeps its place and runs on its own). Text in the box is queued behind the rest and sent with
-  it. The request that was running stays in the conversation with every step that finished. A file edit or a git step
-  that is being written finishes first, and so does a `/command` that is at work; the line then says so, for example
-  `sending after this edit`, and Esc still stops at once. A queue held after Esc is sent by Ctrl-X too. It does nothing
+  it. The request that was running stays in the conversation with every step that finished. A file edit, a git
+  step or a call to an MCP tool that isn't marked read-only finishes first, whether Arty or one of its helpers runs
+  it, and so does a `/command` that is at work; helpers start no new ones meanwhile. The line then says what it waits
+  for, for example `finishing the commit, then sending`, and Esc still stops at once. A queue held after Esc is sent by Ctrl-X too. It does nothing
   while Arty is idle, with nothing queued and an empty box, or while a question is on screen, which it never answers.
   The line shows `ctrl+x to send now` as long as something is queued; on a narrow window that hint goes first. **Ctrl-C**
   clears what you typed; on an empty line it asks once more and the second Ctrl-C leaves, dropping the queue.

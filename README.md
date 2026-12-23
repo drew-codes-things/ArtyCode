@@ -187,7 +187,7 @@ arty serve                                   # a local HTTP API with a key, for 
 | `/replay` | A timeline of the turns in this project's saved conversations and action journals, oldest first, each marked passed, failed or incomplete. `/replay 2` opens one: the command that went wrong, its exit code, the files it changed and the last passing check before it. `/replay export [number] [file] [overwrite]` writes the turns as JSON with secrets hidden, by default under ArtyCode's state folder, never over an existing file unless you add `overwrite` |
 | `/mcp add` | Pick an online service (Notion, Linear, Sentry, Stripe and more) and sign in to it in your browser (a server that needs no sign-in is added without one); its tools work straight away. Also `arty mcp add <service>` |
 | **Esc** | Stop the running request, keeping every step that finished, and give the prompt back so `/remote` or anything else can be typed straight away |
-| **Ctrl-X** | While a request runs: end the running step and send what is queued (and typed) now. An edit or git step being written finishes first |
+| **Ctrl-X** | While a request runs: end the running step and send what is queued (and typed) now. An edit, a git step or an MCP tool that may change something finishes first, in helpers too |
 | **Shift+Tab** | Move on to the next mode: default, auto-edit, auto, plan, then default again |
 | **Ctrl-O** or `/last` | Everything the last step with output gave back |
 | **Ctrl-D** (on an empty line) or `/exit` | Leave |

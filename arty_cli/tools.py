@@ -197,6 +197,10 @@ class Job:
         self.collector.join(STOPPED_OUTPUT_SECONDS)
 
 
+def nothing_waits(_what: str):
+    return contextlib.nullcontext()
+
+
 class Workspace:
     def __init__(self, root):
         self.root = Path(root).resolve()
@@ -229,6 +233,7 @@ class Workspace:
         self.plan = None
         self.approved_setup = None
         self.left_out = {}
+        self.finishing = nothing_waits
 
     def lint_note(self, path: Path, text: str) -> str:
         if self.lint is None:

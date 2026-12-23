@@ -94,7 +94,7 @@ def test_ctrl_x_lets_a_commit_finish_and_says_so(chat):
     terminal.type(b"second thing" + ENTER)
     terminal.read_for(0.4)
     terminal.type(b"third thing" + CTRL_X + CTRL_X)
-    assert terminal.sees("sending after this git step"), terminal.shown[-1500:]
+    assert terminal.sees("commit, then sending"), terminal.shown[-1500:]
     request_after_the_send(terminal, brain)
     logged = subprocess.run(["git", "log", "--format=%s"], cwd=brain.folder, capture_output=True, text=True).stdout
     assert logged.split() == ["slow-commit"]

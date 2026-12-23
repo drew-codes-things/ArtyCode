@@ -78,7 +78,8 @@ ANSWER_PAUSE_SECONDS = 0.5
 LINE_CONTINUES = "\\"
 QUEUED_LEAD = "  queued: "
 SEND_HINT = "ctrl+x to send now"
-SENDING_AFTER = "sending after this {}"
+SENDING_AFTER = "finishing {}, then sending"
+WRITES_JOIN = " and "
 SENDING_NOW = "sending now"
 LEAST_QUEUED_CELLS = 40
 WAITS_HINT = "runs after this request"
@@ -724,7 +725,7 @@ class Interface:
         self.lock = threading.Lock()
         self.busy = False
         self.sending = self.can_cut = self.cut_sent = False
-        self.writes = []
+        self.writes = {}
         self.leaving = False
         self.status = None
         self.question = None
@@ -1229,18 +1230,24 @@ class Interface:
             self.cut_sent = True
             self.interrupt()
 
+    def let_a_send_go_first(self) -> None:
+        while self.sending and threading.current_thread() is not threading.main_thread():
+            time.sleep(POLL_SECONDS)
+
     @contextlib.contextmanager
     def finishing(self, what: str):
-        with self.lock:
-            counted = [] if self.sending else [what]
-            self.writes += counted
+        write = object()
+        self.let_a_send_go_first()
         try:
+            with self.lock:
+                self.writes[write] = what
+            self.redraw()
             yield
         finally:
             with self.lock:
-                if counted and what in self.writes:
-                    self.writes.remove(what)
+                self.writes.pop(write, None)
                 self.cut_when_free()
+            self.redraw()
 
     @contextlib.contextmanager
     def interruptible(self):
@@ -1509,7 +1516,7 @@ class Interface:
             try:
                 with self.lock:
                     self.busy = self.sending = self.can_cut = self.cut_sent = False
-                    self.writes = []
+                    self.writes = {}
                     self.messages.end_turn()
                 self.redraw()
                 return
@@ -1606,7 +1613,7 @@ class Interface:
             return SEND_HINT
         if self.cut_sent:
             return SENDING_NOW
-        return SENDING_AFTER.format(next(iter(list(self.writes)), agent.STEP))
+        return SENDING_AFTER.format(WRITES_JOIN.join(dict.fromkeys(list(self.writes.values()))) or agent.STEP)
 
     def status_text(self):
         status = self.status
