@@ -104,16 +104,20 @@ def test_a_commit_by_one_helper_is_finished_first(project, command, options):
 def test_edits_by_several_helpers_are_all_finished_first_and_no_new_one_starts(project, monkeypatch):
     begun = threading.Event()
     under_way = []
-    real_write = tools.write_text_beneath
+    real_change, real_write = tools.changed_file, tools.write_text_beneath
 
-    def write_together(path, text, root=None):
-        under_way.append(path.name)
+    def change_together(workspace, name, arguments):
+        under_way.append(arguments["path"])
         assert until(lambda: len(under_way) >= 2)
         begun.set()
+        return real_change(workspace, name, arguments)
+
+    def write_slowly(path, text, root=None):
         time.sleep(SLOW_WRITE_SECONDS if path.name == "a.txt" else 4 * SLOW_WRITE_SECONDS)
         real_write(path, text, root)
 
-    monkeypatch.setattr(tools, "write_text_beneath", write_together)
+    monkeypatch.setattr(tools, "changed_file", change_together)
+    monkeypatch.setattr(tools, "write_text_beneath", write_slowly)
     found = []
     second = [[("write_file", {"path": "c.txt", "content": "whole too\n"})]]
     brain = TeamBrain([handed_to_helpers("one", "two")], {"one": [WRITES], "two": second})
