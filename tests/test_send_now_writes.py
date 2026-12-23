@@ -7,7 +7,7 @@ import pytest
 from arty_cli import agent, extras, finish, helpers, permissions, pullrequests, tools, worktrees
 from tests.scripted import ScriptedBrain, call_of, project, session_for
 from tests.test_agent import Screen, StubHub
-from tests.test_send_now import CTRL_X, git, leave_after, live_interface, pressed_during, talk
+from tests.test_send_now import (CTRL_X, git, leave_after, live_interface, pressed_during, talk, wait_to_be_stopped)
 from tests.test_tui import ESCAPE, PATIENCE_SECONDS, plain, started, until
 
 assert project and started
@@ -267,6 +267,105 @@ def test_your_own_commit_is_finished_shown_and_told_like_any_other(project):
     told = [str(message["content"]) for message in session.messages]
     assert any("landed\n\n[exit code 0]" in content for content in told)
     assert git(project, "log", "--format=%s").split() == ["one", "start"]
+
+
+def test_your_own_plain_command_is_stopped(project):
+    _line, session = sent_during(project, ScriptedBrain([]), begun_when_exists(project / "started"),
+                                 "!touch started; sleep 3; touch finished", session_for)
+    assert "Stopped." in session.terminal.err.getvalue()
+    time.sleep(3)
+    assert not (project / "finished").exists()
+
+
+def test_a_summary_you_asked_for_is_stopped(project, monkeypatch):
+    begun = threading.Event()
+
+    def slow_summary(*_arguments, **_options):
+        begun.set()
+        wait_to_be_stopped()
+
+    def session_with_slow_summary(folder, brain):
+        session = session_for(folder, brain)
+        monkeypatch.setattr(session, "hand_off", slow_summary)
+        return session
+
+    _line, session = sent_during(project, ScriptedBrain([]), begun, "/compact", session_with_slow_summary)
+    assert "Stopped." in session.terminal.err.getvalue()
+
+
+class LockWithALateInterrupt:
+    def __init__(self, lock):
+        self.lock, self.left = lock, 1
+
+    def __enter__(self):
+        if self.left:
+            self.left -= 1
+            raise KeyboardInterrupt
+        return self.lock.__enter__()
+
+    def __exit__(self, *details):
+        return self.lock.__exit__(*details)
+
+
+def interrupted_late(interface):
+    interface.lock = LockWithALateInterrupt(interface.lock)
+
+
+def without_an_interrupt(action):
+    try:
+        action()
+    except KeyboardInterrupt:
+        pytest.fail("the late interrupt got out")
+
+
+def test_a_cut_that_lands_just_after_the_step_ended_is_not_felt(started):
+    interface, _typed = started
+    interface.can_cut = interface.cut_sent = True
+    interrupted_late(interface)
+    without_an_interrupt(interface.close_to_cuts)
+    assert not interface.can_cut and not interface.cut_sent
+
+
+def test_an_escape_that_lands_just_after_the_step_ended_still_stops(started):
+    interface, _typed = started
+    interface.can_cut = True
+    interrupted_late(interface)
+    with pytest.raises(KeyboardInterrupt):
+        interface.close_to_cuts()
+    assert not interface.can_cut
+
+
+def test_an_interrupt_that_lands_as_the_work_ends_leaves_arty_ready(started):
+    interface, _typed = started
+    interface.busy = True
+    interrupted_late(interface)
+    without_an_interrupt(interface.finish_work)
+    assert not interface.busy and interface.lock.left == 0
+
+
+def test_a_local_send_stops_the_run_of_requests_from_another_device(project, monkeypatch):
+    session, asked = session_for(project, ScriptedBrain([])), []
+
+    class Message:
+        by, text = "phone", "from the phone"
+
+    class Bridge:
+        ended = False
+
+        def take_notices(self):
+            return []
+
+        def next_message(self):
+            return Message() if len(asked) < 2 else None
+
+    class Console:
+        def sends_first(self):
+            return bool(asked)
+
+    monkeypatch.setattr(session, "ask", asked.append)
+    session.remote, session.terminal.console = Bridge(), Console()
+    session.run_remote_requests()
+    assert asked == ["from the phone"]
 
 
 def test_a_write_begun_while_a_send_waits_is_told_on_the_line_and_waited_for(started):
