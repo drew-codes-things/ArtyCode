@@ -282,6 +282,22 @@ def test_the_key_is_in_the_shortcuts_and_in_the_help():
     assert "Ctrl-X" in dict(chat_session.HELP_GROUPS)["Keys"]
 
 
+def on_the_ui_thread(interface, action):
+    over = threading.Event()
+
+    def act():
+        action()
+        over.set()
+
+    interface.in_loop(act)
+    assert over.wait(PATIENCE_SECONDS)
+
+
+def queue_and_type(interface, queued, typed):
+    interface.submit(queued)
+    interface.buffer.text = typed
+
+
 def test_nothing_typed_is_lost_when_the_request_ends_as_ctrl_x_arrives(tmp_path):
     chance = random.Random(7)
     with live_interface(tmp_path) as (interface, _typed):
@@ -290,11 +306,10 @@ def test_nothing_typed_is_lost_when_the_request_ends_as_ctrl_x_arrives(tmp_path)
             pressed = threading.Event()
 
             def press():
-                interface.submit(texts[0])
-                interface.buffer.text = texts[1]
+                on_the_ui_thread(interface, lambda: queue_and_type(interface, *texts))
                 pressed.set()
                 time.sleep(chance.random() / 1000)
-                interface.send_now()
+                on_the_ui_thread(interface, interface.send_now)
 
             presser = threading.Thread(target=press)
             try:
@@ -308,7 +323,7 @@ def test_nothing_typed_is_lost_when_the_request_ends_as_ctrl_x_arrives(tmp_path)
             presser.join(PATIENCE_SECONDS)
             got = [interface.next_message()] if interface.queued else []
             left = interface.buffer.text
-            interface.buffer.text = ""
+            on_the_ui_thread(interface, interface.buffer.reset)
             assert "\n\n".join([*got, *([left] if left else [])]) == "\n\n".join(texts)
 
 
