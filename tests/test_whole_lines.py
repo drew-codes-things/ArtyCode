@@ -365,6 +365,20 @@ def ended_sender() -> whole_lines.LineSender:
     return sender
 
 
+class LostQueue(queue.SimpleQueue):
+    def get(self, block=True, timeout=None):
+        raise RuntimeError("lost")
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_a_sender_that_breaks_down_is_named_as_ended(monkeypatch):
+    monkeypatch.setattr(whole_lines.queue, "SimpleQueue", LostQueue)
+    sender = whole_lines.LineSender(io.BytesIO(), "broken")
+    monkeypatch.undo()
+    with pytest.raises(BrokenPipeError):
+        in_a_thread(lambda: sender.send(b"late\n"))
+
+
 def test_an_ended_sender_is_named_even_when_the_time_is_up_as_well():
     with pytest.raises(BrokenPipeError):
         ended_sender().send(b"late\n", 0)
