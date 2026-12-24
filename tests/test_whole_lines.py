@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import queue
 import select
 import signal
 import subprocess
@@ -341,6 +342,42 @@ def test_a_message_for_a_sender_that_was_told_to_stop_fails_at_once():
     sender.stop()
     with pytest.raises(BrokenPipeError):
         in_a_thread(lambda: sender.send(b"late\n"))
+
+
+class SlowStream(io.BytesIO):
+    def write(self, data) -> int:
+        time.sleep(3 * whole_lines.INTERRUPT_SEEN_WITHIN_SECONDS)
+        return super().write(data)
+
+
+def test_a_live_sender_whose_thread_is_wrongly_marked_as_ended_still_delivers():
+    sender = whole_lines.LineSender(SlowStream(), "marked")
+    sender.sender.is_alive = lambda: False
+    in_a_thread(lambda: sender.send(b"slow\n"))
+    assert sender.stream.getvalue() == b"slow\n"
+    sender.stop()
+
+
+def ended_sender() -> whole_lines.LineSender:
+    sender = whole_lines.LineSender(io.BytesIO(), "ended")
+    sender.stop()
+    sender.sender.join(WAIT_SECONDS)
+    return sender
+
+
+def test_an_ended_sender_is_named_even_when_the_time_is_up_as_well():
+    with pytest.raises(BrokenPipeError):
+        ended_sender().send(b"late\n", 0)
+
+
+class ResultAfterTheFirstLook(queue.SimpleQueue):
+    def get(self, block=True, timeout=None):
+        self.put(None)
+        raise queue.Empty
+
+
+def test_a_result_that_comes_as_the_sender_ends_counts():
+    assert whole_lines.outcome_within(ResultAfterTheFirstLook(), None, ended_sender().ended) is None
 
 
 def test_a_call_to_a_closed_mcp_server_says_that_it_has_stopped(slow_reader, tmp_path):
