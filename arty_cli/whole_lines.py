@@ -13,13 +13,22 @@ class NotTaken(TimeoutError):
     pass
 
 
-def outcome_within(outcome: queue.SimpleQueue, seconds: float | None) -> BaseException | None:
+def last_outcome(outcome: queue.SimpleQueue) -> BaseException | None:
+    try:
+        return outcome.get_nowait()
+    except queue.Empty:
+        return BrokenPipeError("nothing sends messages here any more")
+
+
+def outcome_within(outcome: queue.SimpleQueue, seconds: float | None, sender: threading.Thread) -> BaseException | None:
     deadline = math.inf if seconds is None else time.monotonic() + seconds
     while True:
         left = max(deadline - time.monotonic(), 0)
         try:
             return outcome.get(timeout=min(left, INTERRUPT_SEEN_WITHIN_SECONDS))
         except queue.Empty:
+            if not sender.is_alive():
+                return last_outcome(outcome)
             if time.monotonic() >= deadline:
                 raise NotTaken(f"a message was not taken within {seconds:g} s") from None
 
@@ -29,12 +38,13 @@ class LineSender:
         self.stream = stream
         self.waiting = queue.SimpleQueue()
         self.cut_short = False
-        threading.Thread(target=self.send_in_order, name=name, daemon=True).start()
+        self.sender = threading.Thread(target=self.send_in_order, name=name, daemon=True)
+        self.sender.start()
 
     def send(self, line: bytes, seconds: float | None = None) -> None:
         outcome = queue.SimpleQueue()
         self.waiting.put((line, outcome))
-        failure = outcome_within(outcome, seconds)
+        failure = outcome_within(outcome, seconds, self.sender)
         if failure is not None:
             raise failure
 

@@ -3,6 +3,7 @@ import json
 import os
 import select
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -16,6 +17,7 @@ needs_posix_signals = pytest.mark.skipif(not hasattr(signal, "pthread_kill"), re
 WATCHED = {__file__, acp_wire.__file__, whole_lines.__file__}
 FEWEST_STEPS = 50
 CUT_AFTER_BYTES = 10
+EDITOR_PAUSE_SECONDS = 0.5
 BIG_TEXT = "x" * 500_000
 BEFORE, INSIDE, RIGHT_AFTER, FLUSH_BEGINS, FLUSH_ENDS = "before", "inside", "right after", "flush begins", "flush ends"
 
@@ -332,6 +334,52 @@ def test_a_call_after_an_interrupted_one_reaches_the_mcp_server_as_a_message_of_
     assert slow_reader.run("mcp__slow__echo", {"text": "small"}) == "heard"
     texts = [json.loads(line)["params"]["arguments"]["text"] for line in (tmp_path / "lines").read_text().splitlines()[-2:]]
     assert texts == [BIG_TEXT, "small"]
+
+
+def test_a_message_for_a_sender_that_was_told_to_stop_fails_at_once():
+    sender = whole_lines.LineSender(io.BytesIO(), "stopped")
+    sender.stop()
+    with pytest.raises(BrokenPipeError):
+        in_a_thread(lambda: sender.send(b"late\n"))
+
+
+def test_a_call_to_a_closed_mcp_server_says_that_it_has_stopped(slow_reader, tmp_path):
+    (tmp_path / "go").touch()
+    slow_reader.close()
+    assert "has stopped" in in_a_thread(lambda: slow_reader.run("mcp__slow__echo", {"text": "late"}))
+
+
+ENDED_WHILE_THE_EDITOR_IS_SLOW = """
+import io, json, os, select, signal, sys, threading, time
+from arty_cli import acp_server, remote
+
+asked, ask = os.pipe()
+server = acp_server.Server(os.fdopen(asked, "rb"), sys.stdout.buffer, None, interrupt=remote.interrupt_main_thread, log=io.StringIO())
+server.methods["initialize"] = lambda *_: {"text": "x" * 500_000}
+
+def drive():
+    os.write(ask, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).encode() + b"\\n")
+    while select.select([], [1], [], 0)[1]:
+        time.sleep(0.001)
+    os.kill(os.getpid(), signal.SIGTERM)
+    print("told to end", file=sys.stderr, flush=True)
+
+threading.Thread(target=drive, daemon=True).start()
+server.run_ending_on_signals()
+"""
+
+
+@needs_posix_signals
+def test_a_message_the_editor_is_still_reading_arrives_whole_when_arty_is_told_to_end():
+    child = subprocess.Popen([sys.executable, "-c", ENDED_WHILE_THE_EDITOR_IS_SLOW], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert child.stderr.readline() == b"told to end\n"
+        time.sleep(EDITOR_PAUSE_SECONDS)
+        sent, _ = child.communicate(timeout=WAIT_SECONDS)
+    finally:
+        child.kill()
+    assert json.loads(sent)["result"]["text"] == BIG_TEXT
+    assert child.returncode == 128 + signal.SIGTERM
 
 
 @needs_posix_signals
