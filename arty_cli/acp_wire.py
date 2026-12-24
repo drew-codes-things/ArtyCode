@@ -1,14 +1,11 @@
 import contextlib
 import json
 import math
-import operator
 import re
 import signal
 import threading
-from collections import deque
-from functools import partial
 
-from arty_cli import view
+from arty_cli import view, whole_lines
 
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
@@ -23,6 +20,7 @@ DISCARD_CHUNK_BYTES = 65_536
 ENCODING = "utf-8"
 LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 REPLACEMENT = "\ufffd"
+SENDER_NAME = "acp-sender"
 
 
 class RpcError(Exception):
@@ -113,52 +111,41 @@ def sendable(value):
     return value
 
 
-def run_unbroken(*steps) -> None:
-    deque(map(operator.call, steps), maxlen=0)
-
-
 class FrameWriter:
     def __init__(self, stream):
         self.stream = stream
-        self.lock = threading.Lock()
-        self.unfinished: list[bool] = []
+        self.lines = whole_lines.LineSender(stream, SENDER_NAME)
         self.limit_seconds: float | None = None
         self.abandoned = False
+        self.finished = False
 
     def limit_each_write_to(self, seconds: float) -> None:
         self.limit_seconds = seconds
 
     def write(self, message: dict) -> None:
-        data = (json.dumps(sendable({"jsonrpc": JSONRPC_VERSION, **message}), ensure_ascii=True) + "\n").encode(ENCODING)
-        if self.abandoned:
-            raise ClientGone("the client stopped reading")
-        if self.limit_seconds is None:
-            self.send(data)
-            return
-        failure = []
-        sender = threading.Thread(target=self.send_noting, args=(data, failure), daemon=True)
-        sender.start()
-        sender.join(self.limit_seconds)
-        if sender.is_alive():
-            self.abandoned = True
-            raise ClientGone("the client did not read a message in time")
-        if failure:
-            raise failure[0]
+        self.send((json.dumps(sendable({"jsonrpc": JSONRPC_VERSION, **message}), ensure_ascii=True) + "\n").encode(ENCODING))
 
-    def send_noting(self, data: bytes, failure: list) -> None:
+    def finish(self) -> None:
         try:
-            self.send(data)
-        except ClientGone as error:
-            failure.append(error)
+            with contextlib.suppress(ClientGone):
+                self.send(whole_lines.NOTHING)
+        finally:
+            self.finished = True
+            self.lines.stop()
 
     def send(self, data: bytes) -> None:
-        with self.lock, interrupts_held():
-            try:
-                lead = b"\n" if self.unfinished else b""
-                run_unbroken(partial(self.unfinished.append, True), partial(self.stream.write, lead + data),
-                             self.unfinished.clear, self.stream.flush)
-            except (BrokenPipeError, ValueError, OSError) as error:
-                raise ClientGone(f"the client closed the connection: {error}") from None
+        if self.abandoned:
+            raise ClientGone("the client stopped reading")
+        if self.finished:
+            raise ClientGone("the connection has ended")
+        try:
+            with interrupts_held():
+                self.lines.send(data, self.limit_seconds)
+        except whole_lines.NotTaken:
+            self.abandoned = True
+            raise ClientGone("the client did not read a message in time") from None
+        except (ValueError, OSError) as error:
+            raise ClientGone(f"the client closed the connection: {error}") from None
 
     def result(self, request_id, result: dict) -> None:
         self.write({"id": request_id, "result": result})

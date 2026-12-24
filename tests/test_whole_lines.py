@@ -1,0 +1,274 @@
+import io
+import json
+import os
+import signal
+import sys
+import threading
+
+import pytest
+
+from arty_cli import acp_wire, whole_lines
+from tests.acp_client import WAIT_SECONDS, raise_interrupt_in
+
+needs_posix_signals = pytest.mark.skipif(not hasattr(signal, "pthread_kill"), reason="POSIX signal delivery")
+WATCHED = {__file__, acp_wire.__file__, whole_lines.__file__}
+FEWEST_STEPS = 50
+CUT_AFTER_BYTES = 10
+BEFORE, INSIDE, RIGHT_AFTER, FLUSH_BEGINS, FLUSH_ENDS = "before", "inside", "right after", "flush begins", "flush ends"
+
+
+def methods_of(sent: bytes) -> list[str]:
+    assert sent.endswith(b"\n")
+    return [json.loads(line)["method"] for line in sent[:-1].split(b"\n")]
+
+
+def in_a_thread(work):
+    found = []
+
+    def run() -> None:
+        try:
+            found.append((work(), None))
+        except BaseException as error:
+            found.append((None, error))
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(WAIT_SECONDS)
+    assert found, "the work did not end"
+    result, error = found[0]
+    if error is not None:
+        raise error
+    return result
+
+
+class InTwoHalves(io.BytesIO):
+    def write(self, data) -> int:
+        half = len(data) // 2
+        super().write(data[:half])
+        super().write(data[half:])
+        return len(data)
+
+    def flush(self) -> None:
+        super().flush()
+
+
+def is_interrupted_at_step(wanted: int, work) -> bool:
+    steps = 0
+
+    def trace(frame, _event, _argument):
+        nonlocal steps
+        if frame.f_code.co_filename not in WATCHED:
+            return None
+        frame.f_trace_opcodes = True
+        steps += 1
+        if steps == wanted:
+            raise KeyboardInterrupt
+        return trace
+
+    sys.settrace(trace)
+    try:
+        work()
+    except KeyboardInterrupt:
+        return True
+    finally:
+        sys.settrace(None)
+    return False
+
+
+def senders_named(name: str) -> list[threading.Thread]:
+    return [thread for thread in threading.enumerate() if thread.name == name]
+
+
+@pytest.fixture
+def writer_to():
+    made = []
+
+    def make(stream) -> acp_wire.FrameWriter:
+        made.append(acp_wire.FrameWriter(stream))
+        return made[-1]
+
+    yield make
+    for writer in made:
+        writer.finish()
+    for sender in senders_named(acp_wire.SENDER_NAME):
+        sender.join(WAIT_SECONDS)
+
+
+def sent_when_interrupted_at(step: int) -> tuple[bool, bytes]:
+    writer = acp_wire.FrameWriter(InTwoHalves())
+    interrupted = is_interrupted_at_step(step, lambda: writer.notify("first", {}))
+    writer.limit_each_write_to(WAIT_SECONDS)
+    writer.notify("after", {})
+    writer.finish()
+    return interrupted, writer.stream.getvalue()
+
+
+def test_an_interrupt_at_any_single_step_of_a_write_leaves_only_whole_messages():
+    def broken_steps() -> tuple[int, list]:
+        step, broken = 1, []
+        while True:
+            interrupted, sent = sent_when_interrupted_at(step)
+            if not interrupted:
+                return step, broken
+            try:
+                whole = methods_of(sent) in (["first", "after"], ["after"])
+            except ValueError:
+                whole = False
+            if not whole:
+                broken.append((step, sent))
+            step += 1
+
+    steps, broken = in_a_thread(broken_steps)
+    assert broken == []
+    assert steps > FEWEST_STEPS
+
+
+class InterruptingAt(io.BytesIO):
+    def __init__(self, point: str, caller: threading.Thread):
+        super().__init__()
+        self.points = {point}
+        self.caller = caller
+
+    def reach(self, point: str) -> None:
+        if point in self.points:
+            self.points.clear()
+            raise_interrupt_in(self.caller)()
+            if threading.current_thread() is self.caller:
+                run_until_interrupted()
+
+    def write(self, data) -> int:
+        half = len(data) // 2
+        self.reach(BEFORE)
+        super().write(data[:half])
+        self.reach(INSIDE)
+        super().write(data[half:])
+        self.reach(RIGHT_AFTER)
+        return len(data)
+
+    def flush(self) -> None:
+        self.reach(FLUSH_BEGINS)
+        super().flush()
+        self.reach(FLUSH_ENDS)
+
+
+def run_until_interrupted() -> None:
+    while True:
+        os.getpid()
+
+
+@pytest.mark.parametrize("point", [BEFORE, INSIDE, RIGHT_AFTER, FLUSH_BEGINS, FLUSH_ENDS])
+def test_a_caller_interrupted_while_its_message_goes_out_leaves_it_whole_and_first(writer_to, point):
+    def sent() -> bytes:
+        writer = writer_to(InterruptingAt(point, threading.current_thread()))
+        with pytest.raises(KeyboardInterrupt):
+            writer.notify("first", {})
+            run_until_interrupted()
+        writer.notify("after", {})
+        return writer.stream.getvalue()
+
+    assert methods_of(in_a_thread(sent)) == ["first", "after"]
+
+
+class FailingOnce(io.BytesIO):
+    def __init__(self):
+        super().__init__()
+        self.failures = [OSError("no room")]
+
+    def write(self, data) -> int:
+        if self.failures:
+            super().write(data[:CUT_AFTER_BYTES])
+            raise self.failures.pop()
+        return super().write(data)
+
+
+def test_a_message_the_stream_cut_short_makes_the_next_one_start_on_a_fresh_line(writer_to):
+    writer = writer_to(FailingOnce())
+    with pytest.raises(acp_wire.ClientGone):
+        writer.notify("first", {})
+    writer.notify("second", {})
+    writer.notify("third", {})
+    cut, _break, rest = writer.stream.getvalue().partition(b"\n")
+    assert len(cut) == CUT_AFTER_BYTES
+    assert methods_of(rest) == ["second", "third"]
+
+
+def end_main_thread() -> None:
+    signal.pthread_kill(threading.main_thread().ident, signal.SIGTERM)
+
+
+class HeldHalfway(io.BytesIO):
+    def __init__(self, interrupt=end_main_thread):
+        super().__init__()
+        self.go_on = threading.Event()
+        self.interrupts = [interrupt]
+
+    def write(self, data) -> int:
+        super().write(data[:CUT_AFTER_BYTES])
+        if self.interrupts:
+            self.interrupts.pop()()
+            assert self.go_on.wait(WAIT_SECONDS)
+        super().write(data[CUT_AFTER_BYTES:])
+        return len(data)
+
+
+def test_an_interrupt_that_does_not_wake_the_waiting_caller_is_still_seen_while_the_editor_stalls(writer_to):
+    def held_then_whole() -> tuple[bytes, list[str]]:
+        writer = writer_to(HeldHalfway(raise_interrupt_in(threading.current_thread())))
+        with pytest.raises(KeyboardInterrupt):
+            writer.notify("first", {})
+            run_until_interrupted()
+        held = writer.stream.getvalue()
+        writer.stream.go_on.set()
+        writer.notify("after", {})
+        return held, methods_of(writer.stream.getvalue())
+
+    held, methods = in_a_thread(held_then_whole)
+    assert len(held) == CUT_AFTER_BYTES
+    assert methods == ["first", "after"]
+
+
+@pytest.fixture
+def leaving_on_terminate():
+    def leave(_number, _frame):
+        raise SystemExit(1)
+
+    before = signal.signal(signal.SIGTERM, leave)
+    yield
+    signal.signal(signal.SIGTERM, before)
+
+
+@needs_posix_signals
+def test_the_last_messages_wait_for_one_whose_writer_was_told_to_end(writer_to, leaving_on_terminate):
+    writer = writer_to(HeldHalfway())
+    with pytest.raises(SystemExit):
+        writer.notify("first", {})
+    writer.stream.go_on.set()
+    writer.limit_each_write_to(WAIT_SECONDS)
+    writer.finish()
+    assert methods_of(writer.stream.getvalue()) == ["first"]
+    assert not writer.abandoned
+
+
+def test_a_finished_writer_ends_its_sender_and_takes_no_more_messages(writer_to):
+    others = senders_named(acp_wire.SENDER_NAME)
+    writer = writer_to(io.BytesIO())
+    writer.notify("first", {})
+    waiting = [sender for sender in senders_named(acp_wire.SENDER_NAME) if sender not in others]
+    writer.finish()
+    for sender in waiting:
+        sender.join(WAIT_SECONDS)
+    assert [sender.is_alive() for sender in waiting] == [False]
+    with pytest.raises(acp_wire.ClientGone):
+        writer.notify("late", {})
+    assert methods_of(writer.stream.getvalue()) == ["first"]
+
+
+@needs_posix_signals
+def test_finishing_gives_up_on_an_editor_that_stopped_reading(writer_to, leaving_on_terminate):
+    writer = writer_to(HeldHalfway())
+    with pytest.raises(SystemExit):
+        writer.notify("first", {})
+    writer.limit_each_write_to(0.05)
+    writer.finish()
+    assert writer.abandoned
+    writer.stream.go_on.set()

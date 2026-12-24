@@ -700,6 +700,7 @@ def test_every_message_is_valid_json_whatever_numbers_it_holds():
     read_end, write_end = os.pipe()
     writer = acp_wire.FrameWriter(os.fdopen(write_end, "wb"))
     writer.notify("session/update", {"rawInput": {"n": float("nan"), "m": float("inf"), "k": 2}})
+    writer.finish()
     writer.stream.close()
     with os.fdopen(read_end, "rb") as sent:
         text = sent.read().decode()
@@ -1701,6 +1702,7 @@ def test_a_message_after_a_write_cut_short_starts_on_a_fresh_line():
     with pytest.raises(SystemExit):
         writer.notify("big", {"text": "x" * 100})
     writer.notify("after", {"n": 1})
+    writer.finish()
     writer.stream.close()
     lines = [line for line in os.fdopen(read_end, "rb").read().split(b"\n") if line]
     assert json.loads(lines[-1])["method"] == "after"
@@ -1729,6 +1731,7 @@ def test_an_interrupt_during_the_write_of_a_whole_message_puts_no_empty_line_bef
         assert interrupted.wait(WAIT_SECONDS)
         writer.notify("after", {"n": 1})
         assert json.loads(lines.readline())["method"] == "after"
+        writer.finish()
         writer.stream.close()
 
 
@@ -1744,6 +1747,7 @@ def test_an_interrupt_during_the_flush_of_a_whole_message_puts_no_empty_line_bef
     with pytest.raises(KeyboardInterrupt):
         writer.notify("first", {})
     writer.notify("after", {})
+    writer.finish()
     assert [json.loads(line)["method"] for line in writer.stream.getvalue().splitlines()] == ["first", "after"]
 
 
@@ -1758,6 +1762,7 @@ def test_a_stalled_editor_cannot_hold_up_the_teardown_writes_forever():
     assert writer.abandoned
     with pytest.raises(acp_wire.ClientGone):
         writer.notify("more", {})
+    writer.finish()
     os.close(read_end)
 
 

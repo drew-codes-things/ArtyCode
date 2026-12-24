@@ -276,6 +276,7 @@ class Server:
             self.defer_ending_signals()
             self.writer.limit_each_write_to(TEARDOWN_WRITE_SECONDS)
             self.close_sessions()
+            self.writer.finish()
         return 0
 
     def defer_ending_signals(self) -> None:
