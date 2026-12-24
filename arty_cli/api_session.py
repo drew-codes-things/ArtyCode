@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 
 from arty_cli import cli, permissions, remote, screen
+from arty_cli.acp_wire import interrupts_held
 from arty_cli.serve import SESSION_MARK, is_within
 
 POLL_SECONDS = 0.2
@@ -50,7 +51,7 @@ class Channel:
         self.reader.start()
 
     def emit(self, event: dict) -> None:
-        with self.writing:
+        with self.writing, interrupts_held():
             self.out.write(json.dumps(event, ensure_ascii=False) + "\n")
             self.out.flush()
 

@@ -1,19 +1,22 @@
 import io
 import json
 import os
+import select
 import signal
 import sys
 import threading
+import time
 
 import pytest
 
-from arty_cli import acp_wire, whole_lines
+from arty_cli import acp_wire, api_session, mcp, remote, tools, whole_lines
 from tests.acp_client import WAIT_SECONDS, raise_interrupt_in
 
 needs_posix_signals = pytest.mark.skipif(not hasattr(signal, "pthread_kill"), reason="POSIX signal delivery")
 WATCHED = {__file__, acp_wire.__file__, whole_lines.__file__}
 FEWEST_STEPS = 50
 CUT_AFTER_BYTES = 10
+BIG_TEXT = "x" * 500_000
 BEFORE, INSIDE, RIGHT_AFTER, FLUSH_BEGINS, FLUSH_ENDS = "before", "inside", "right after", "flush begins", "flush ends"
 
 
@@ -272,3 +275,99 @@ def test_finishing_gives_up_on_an_editor_that_stopped_reading(writer_to, leaving
     writer.finish()
     assert writer.abandoned
     writer.stream.go_on.set()
+
+
+SLOW_READER = """
+import json, sys, time
+from pathlib import Path
+folder = Path(sys.argv[1])
+TOOLS = {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}
+for line in sys.stdin:
+    with (folder / "lines").open("a") as lines:
+        lines.write(line)
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    result = {"initialize": {}, "tools/list": TOOLS}.get(message["method"],
+                                                         {"content": [{"type": "text", "text": "heard"}]})
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+    while message["method"] == "tools/list" and not (folder / "go").exists():
+        time.sleep(0.01)
+"""
+
+
+@pytest.fixture
+def mcp_senders_before():
+    return senders_named(mcp.SENDER_NAME)
+
+
+@pytest.fixture
+def slow_reader(tmp_path):
+    script = tmp_path / "slow_reader.py"
+    script.write_text(SLOW_READER)
+    hub = mcp.Hub(tools.Workspace(tmp_path), call_seconds=WAIT_SECONDS)
+    assert hub.start([mcp.ServerConfig("slow", sys.executable, [str(script), str(tmp_path)], {}, "yours")]) == []
+    yield hub
+    (tmp_path / "go").touch()
+    hub.close()
+
+
+def interrupt_once_the_pipe_is_full(descriptor: int) -> None:
+    while select.select([], [descriptor], [], 0)[1]:
+        time.sleep(0.001)
+    remote.interrupt_main_thread()
+
+
+def call_interrupted_halfway(hub) -> None:
+    descriptor = hub.servers["slow"].process.stdin.fileno()
+    threading.Thread(target=interrupt_once_the_pipe_is_full, args=(descriptor,), daemon=True).start()
+    with pytest.raises(KeyboardInterrupt):
+        hub.run("mcp__slow__echo", {"text": BIG_TEXT})
+
+
+@needs_posix_signals
+def test_a_call_after_an_interrupted_one_reaches_the_mcp_server_as_a_message_of_its_own(slow_reader, tmp_path):
+    call_interrupted_halfway(slow_reader)
+    (tmp_path / "go").touch()
+    assert slow_reader.run("mcp__slow__echo", {"text": "small"}) == "heard"
+    texts = [json.loads(line)["params"]["arguments"]["text"] for line in (tmp_path / "lines").read_text().splitlines()[-2:]]
+    assert texts == [BIG_TEXT, "small"]
+
+
+@needs_posix_signals
+def test_closing_an_mcp_server_that_never_read_a_message_ends_it_and_its_sender(mcp_senders_before, slow_reader, monkeypatch):
+    monkeypatch.setattr(mcp, "CLOSE_SECONDS", 0.05)
+    server = slow_reader.servers["slow"]
+    call_interrupted_halfway(slow_reader)
+    waiting = [sender for sender in senders_named(mcp.SENDER_NAME) if sender not in mcp_senders_before]
+    server.close()
+    assert server.process.poll() is not None
+    for sender in waiting:
+        sender.join(WAIT_SECONDS)
+    assert [sender.is_alive() for sender in waiting] == [False]
+
+
+class InterruptedPipe(io.RawIOBase):
+    def __init__(self):
+        self.sent = b""
+        self.interrupts = [remote.interrupt_main_thread]
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data) -> int:
+        taken = bytes(data[:CUT_AFTER_BYTES]) if self.interrupts else bytes(data)
+        self.sent += taken
+        if self.interrupts:
+            self.interrupts.pop()()
+        return len(taken)
+
+
+@needs_posix_signals
+def test_an_event_of_an_api_session_goes_out_whole_when_its_turn_is_stopped_during_the_write():
+    pipe = InterruptedPipe()
+    channel = api_session.Channel(io.TextIOWrapper(io.BufferedWriter(pipe), encoding="utf-8"), None, "default")
+    with pytest.raises(KeyboardInterrupt):
+        channel.emit({"method": "first", "text": BIG_TEXT})
+    channel.emit({"method": "after"})
+    assert methods_of(pipe.sent) == ["first", "after"]

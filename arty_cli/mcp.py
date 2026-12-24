@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from arty_cli import __version__, oauth, origins, own_files, sign_ins
+from arty_cli import __version__, oauth, origins, own_files, sign_ins, whole_lines
 
 PROTOCOL_VERSION = "2025-06-18"
 SETTINGS_FILE = "settings.json"
@@ -44,6 +44,7 @@ AUTH_ERROR_CODES = (401, "invalid_token")
 PLAIN_ENTRY_KEYS = {"type", "url"}
 PLAIN_TYPE = "http"
 READ_CHUNK_BYTES = 8192
+SENDER_NAME = "mcp-sender"
 YOURS = "yours"
 CONNECTED, NEEDS_SIGN_IN, NOT_STARTED = "connected", "needs sign-in again", "didn't start"
 
@@ -468,6 +469,7 @@ class Server:
         self.stderr_tail = ""
         self.next_id = 0
         self.process = None
+        self.lines = None
         self.ended = False
 
     def start(self) -> list[Tool]:
@@ -477,6 +479,7 @@ class Server:
         self.process = subprocess.Popen([program, *self.config.args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, cwd=self.workspace.root, text=True, encoding="utf-8",
                                         errors="replace", env={**os.environ, **self.config.env})
+        self.lines = whole_lines.LineSender(self.process.stdin.buffer, SENDER_NAME)
         threading.Thread(target=self.read_answers, daemon=True).start()
         threading.Thread(target=self.read_errors, daemon=True).start()
         self.request("initialize", initialize_params(), self.start_seconds)
@@ -499,8 +502,7 @@ class Server:
 
     def send(self, message: dict) -> None:
         try:
-            self.process.stdin.write(json.dumps(message) + "\n")
-            self.process.stdin.flush()
+            self.lines.send((json.dumps(message) + "\n").encode("utf-8"))
         except (OSError, ValueError):
             self.ended = True
             raise McpError(self.stopped_message()) from None
@@ -550,15 +552,26 @@ class Server:
         return ""
 
     def close(self) -> str:
-        if self.process is None or self.process.poll() is not None:
+        if self.process is None:
             return ""
         try:
+            self.end_process()
+        finally:
+            if self.lines is not None:
+                self.lines.stop()
+        return ""
+
+    def end_process(self) -> None:
+        if self.process.poll() is not None:
+            return
+        try:
+            if self.lines is not None:
+                self.lines.wait_until_sent(CLOSE_SECONDS)
             self.process.stdin.close()
             self.process.wait(timeout=CLOSE_SECONDS)
         except (OSError, subprocess.TimeoutExpired):
             self.process.kill()
             self.process.wait()
-        return ""
 
 
 @dataclass(frozen=True)
